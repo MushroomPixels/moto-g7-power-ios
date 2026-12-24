@@ -15,17 +15,17 @@ python3 -I "$root/tools/gen_font.py" "$font" "$obj/font.h"
 CFLAGS="--target=aarch64-none-elf -O2 -ffreestanding -nostdlib -fno-pic -fno-pie
 	-mgeneral-regs-only -mstrict-align -fno-stack-protector -fno-builtin
 	-Wall -Wextra -I$obj"
-for f in start.S main.c console.c fdt.c emmc.c pstore.c mmu.c; do
+for f in start.S main.c console.c fdt.c emmc.c pstore.c mmu.c gic.c; do
 	clang $CFLAGS -c "$here/$f" -o "$obj/${f%.*}.o"
 done
 
 # No relocation pass at runtime: the C objects must be PC-relative only.
-abs=$(llvm-readelf -r "$obj"/main.o "$obj"/console.o "$obj"/fdt.o "$obj"/emmc.o "$obj"/pstore.o "$obj"/mmu.o | grep -c R_AARCH64_ABS64 || true)
+abs=$(llvm-readelf -r "$obj"/main.o "$obj"/console.o "$obj"/fdt.o "$obj"/emmc.o "$obj"/pstore.o "$obj"/mmu.o "$obj"/gic.o | grep -c R_AARCH64_ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2
 	llvm-readelf -r "$obj"/*.o | grep ABS64 >&2; exit 1; }
 
 clang $CFLAGS -fuse-ld=lld -static -Wl,-T,"$here/shim.ld" -Wl,--build-id=none \
-	-Wl,--image-base=0 "$obj"/start.o "$obj"/main.o "$obj"/console.o "$obj"/fdt.o "$obj"/emmc.o "$obj"/pstore.o "$obj"/mmu.o \
+	-Wl,--image-base=0 "$obj"/start.o "$obj"/main.o "$obj"/console.o "$obj"/fdt.o "$obj"/emmc.o "$obj"/pstore.o "$obj"/mmu.o "$obj"/gic.o \
 	-o "$obj/shim.elf"
 llvm-objcopy -O binary "$obj/shim.elf" "$obj/Image"
 # LK copies the file only: pad to image_size so .bss and the stack exist.

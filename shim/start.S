@@ -84,7 +84,8 @@ vectors:
 	vent	2
 	vent	3
 	vent	4
-	vent	5
+	.balign	0x80		/* 5: current EL, SPx, IRQ -> handled, returns */
+	b	irq_entry
 	vent	6
 	vent	7
 	vent	8
@@ -95,5 +96,41 @@ vectors:
 	vent	13
 	vent	14
 	vent	15
+
+/* IRQ from the shim itself (EL1, SP_EL1): save caller-saved regs, call
+ * shim_irq() in C, restore, return. */
+irq_entry:
+	sub	sp, sp, #(22 * 8)
+	stp	x0, x1, [sp, #0]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x17, [sp, #128]
+	stp	x18, x29, [sp, #144]
+	mrs	x0, elr_el1
+	mrs	x1, spsr_el1
+	stp	x30, x0, [sp, #160]
+	str	x1, [sp, #176]
+	bl	shim_irq
+	ldr	x1, [sp, #176]
+	ldp	x30, x0, [sp, #160]
+	msr	spsr_el1, x1
+	msr	elr_el1, x0
+	ldp	x18, x29, [sp, #144]
+	ldp	x16, x17, [sp, #128]
+	ldp	x14, x15, [sp, #112]
+	ldp	x12, x13, [sp, #96]
+	ldp	x10, x11, [sp, #80]
+	ldp	x8, x9, [sp, #64]
+	ldp	x6, x7, [sp, #48]
+	ldp	x4, x5, [sp, #32]
+	ldp	x2, x3, [sp, #16]
+	ldp	x0, x1, [sp, #0]
+	add	sp, sp, #(22 * 8)
+	eret
 
 	.ltorg

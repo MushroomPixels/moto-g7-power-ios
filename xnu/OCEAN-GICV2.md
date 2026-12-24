@@ -41,7 +41,19 @@ ocean's DT: `arm,armv8-timer` interrupts `<1 2 ..> <1 3 ..> <1 4 ..> <1 1 ..>`, 
 **17** (hyp). sweet hardcodes `SWEET_VTIMER_INTID` = 27 (the GICv3 convention).
 ocean must use **20** for the virtual timer, or 19 if XNU uses the physical one.
 
-## Open questions to settle on the phone (shim first)
-- Does a write to `GICD_ISENABLER0` from non-secure EL1 stick for PPI 20? (Group 1 PPIs
-  are non-secure on msm8953 Linux, so it should.)
-- Take one virtual-timer interrupt in the shim through GICC_IAR/EOIR before touching XNU.
+## Verified on the phone (shim `gic.c`, 2026-12-24)
+
+Same steps the XNU patch will do, from non-secure EL1:
+
+| Check | Result |
+|---|---|
+| GICD_CTLR / GICC_CTLR as LK leaves them | 0x0 / 0x1 (we set both bit 0) |
+| This CPU's interface bit (banked GICD_ITARGETSR0) | **0x1** on cpu0: the IPI target mask, not the MPIDR |
+| Enable PPI 20 + SGI 1 in banked GICD_ISENABLER0 | sticks (0x1000ff) |
+| Virtual timer, polled | GICD_ISPENDR0 bit 20 set, GICC_HPPIR = 20, **GICC_IAR = 20** |
+| SGI 1 to self via GICD_SGIR (filter "self") | **GICC_IAR = 1** |
+| Real IRQ exceptions (DAIF.I cleared) | **10 / 10** virtual-timer IRQs taken, IAR -> EOIR each time, no spurious |
+
+So: Group 1 non-secure delivery, the virtual timer as INTID 20, and SGIs all work
+without any secure-side help. Still to check from XNU: the other cores' interface
+bits (expected 0x02..0x80), and IPIs between cores.

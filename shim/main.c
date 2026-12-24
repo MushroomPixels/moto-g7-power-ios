@@ -16,6 +16,7 @@
 #include "emmc.h"
 #include "pstore.h"
 #include "mmu.h"
+#include "gic.h"
 
 /* ---- ocean constants (device-info/ocean.dts) ---- */
 #define MDSS_BASE	0x01a00000UL
@@ -362,6 +363,18 @@ void shim_main(uintptr_t dtb)
 	}
 	con_puts("\n");
 
+	STAGE("gicv2");
+	struct gic_result g;
+	gic_test(&g);
+	con_kv2("GIC", "dctlr=", g.ctlr_d, "cctlr=", g.ctlr_c);
+	con_kv2("GIC", "cpu_if=", g.cpu_if, "en0=", g.enabled);
+	con_kv2("VTIMER", "pend0=", g.pend, "hppir=", g.hppir);
+	con_kv2("VTIMER", "iar=", g.iar_timer, "want=", 20);
+	con_kv2("SGI", "iar=", g.iar_sgi, "want=", 1);
+	con_kv2("IRQ", "taken=", g.irqs, "last=", g.irq_last);
+	con_kv("IRQ other", g.irq_other);
+	con_puts("\n");
+
 	emmc_test();
 	con_puts("\n");
 
@@ -370,7 +383,7 @@ void shim_main(uintptr_t dtb)
 	 * Heartbeat every 10 s so pstore shows how long we survived. */
 	uint32_t row = con_row();
 	uint64_t t0 = now();
-	for (int s = 0; s < 90; s++) {
+	for (int s = 0; s < 20; s++) {
 		uint64_t end = now() + TIMER_HZ;
 		while (now() < end) time_mem();
 		if (s % 10 == 9) {

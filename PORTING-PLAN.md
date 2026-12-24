@@ -58,6 +58,9 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - topaz hard-codes Redmi screen addresses (early console at 0x9c000000, 1080×2400). First XNU boot
   (2026-12-24): shim hand-off fine (photo `device-info/photos/2026-12-24-xnu-boot1-handoff.jpg`),
   then nothing visible, because XNU drew into its own RAM. Patch 2004 retargets it to ocean and mirrors it to pstore.
+- Second boot: XNU's stage-0 band appeared (Gold core runs XNU), then a hang before `arm_init`.
+  Cause: xnu's physical base must be 32 MB aligned on the 16 KB build (start.s maps with 32 MB
+  blocks); 0x91400000 put every kernel VA 20 MB off. Base is now 0x92000000.
 
 ## Ground rules
 - Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.

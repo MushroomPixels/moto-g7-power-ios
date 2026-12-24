@@ -12,7 +12,8 @@ PORTING-PLAN.md). Serialisation: tools/third_party/ios-sweet/adt.py (MIT).
 Memory: xnu gets ONE contiguous range with no reserved region inside it, as
 sweet/topaz do. On ocean the largest clean range lies between the splash
 buffer (0x90001000-0x91400000) and the TZ-log / wdog / ramoops carve-outs
-(0xeefa1000-0xef0c0000): 0x91400000-0xeee00000, about 1.46 GB. Everything
+(0xeefa1000-0xef0c0000): 0x91400000-0xeee00000, about 1.46 GB; xnu starts
+at the first 32 MB boundary in it, 0x92000000 (about 1.45 GB). Everything
 the device tree marks no-map (TZ, hypervisor, modem, ADSP, WCNSS firmware)
 lies outside it, so xnu can never map, or speculate into, those regions.
 """
@@ -25,7 +26,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'thi
 import adt  # noqa: E402
 
 # ---- memory ----
-PHYS_BASE = 0x91400000           # 2 MB aligned, first byte after cont_splash_mem
+PHYS_BASE = 0x92000000           # 32 MB aligned (16K-granule L2 block): start.s maps the
+                                 # kernel with 32 MB blocks that drop the PA's low bits, so an
+                                 # unaligned base shifts every KVA (first boot died there).
+                                 # 0x91400000-0x92000000 (above the splash buffer) stays unused.
 PHYS_END = 0xeee00000            # 2 MB aligned, below tzlog_dump_mem_region (0xeefa2000)
 PANIC_LOG_SIZE = 0x100000        # carved from the top, exposed as /pram
 

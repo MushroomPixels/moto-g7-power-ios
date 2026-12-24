@@ -6,3 +6,4 @@ device-info/*
 refs/
 build/
 xnu/out/
+xnu/out.prev/

@@ -46,7 +46,8 @@ env:
   CCACHE_WRAP: ${{ github.workspace }}/ccache-bin
 jobs:
   build:
-    runs-on: macos-14
+    # macos-14/15 runners are retired (2026-12): only macos-26 (Xcode 26.x) is offered.
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -73,8 +74,9 @@ jobs:
           brew install jq gum bash cmake ninja ccache
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
-          # Xcode 15.x: Xcode 16+ iig emits IORPC.kernelContent, which xnu-8796 lacks
-          XC=$(ls -d /Applications/Xcode_15*.app | sort -V | tail -1)
+          # xnu-8796 was built with Xcode 15 by the other ports; macos-26 only has
+          # Xcode 26.x. Use the oldest 26.x; our patches fix what newer iig/clang need.
+          XC=$(ls -d /Applications/Xcode_26*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version

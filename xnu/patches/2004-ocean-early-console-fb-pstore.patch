@@ -1,0 +1,224 @@
+ocean: point topaz's early screen console at ocean's framebuffer and mirror it to pstore
+
+topaz hard-codes the Redmi splash buffer (0x9c000000 / 0x5c000000, 1080x2400).
+On ocean that is plain xnu RAM: the stage-0 band and every breadcrumb were
+drawn into memory nobody sees (and later reused by the VM). Ocean's buffer is
+0x90001000, 720x1520, stride 2880, in the same 32 MB block as the kernel, so it
+gets its own TTBR0 slot (VA 0x80000000) instead of VA=PA. Breadcrumbs and early
+panics are also appended to Linux's ramoops console zone (Device-mapped block).
+16K-page (non-TOPAZ_4K) build only.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index b926886..fd1929b 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1881,10 +1881,17 @@ sweet_early_map_final(void)
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+ 	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	*slot = OCEAN_FB_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	/* ocean: pstore block in the next 32 MB slot, Device memory */
++	assert(va + 2 * ARM_TT_L2_SIZE <= gVirtBase);
++	assert(slot[1] == ARM_TTE_EMPTY);
++	slot[1] = OCEAN_PSTORE_BLOCK_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
+@@ -2234,8 +2241,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		sweet_early_disable();
+ 	}
+ #elif defined(SWEET)
+-	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
+-	sweet_early_relocate(SWEET_EARLY_FB_VA);
++	/* The final TTBR1 is live; leave the outgoing TTBR0 framebuffer alias. */
++	sweet_early_relocate(SWEET_EARLY_FB_VA + (OCEAN_FB_PA - OCEAN_FB_BLOCK_PA));
+ #endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9fd1cb9..06d522a 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -515,14 +515,11 @@ LEXT(start_first_cpu)
+ 
+ #if defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-#if defined(TOPAZ_4K)
+-	MOV64	x0, (0x5c000000 + 2368 * 4320)	/* topaz splash framebuffer */
+-#else
+-	MOV64	x0, (0x9c000000 + 2368 * 4320)
+-#endif
++	/* ocean: bottom 32 lines of the shim's XRGB8888 splash buffer */
++	MOV64	x0, (OCEAN_FB_PA + (OCEAN_FB_HEIGHT - 32) * OCEAN_FB_STRIDE)
+ 	mov		w1, #-1
+ 	mov		x2, #32
+-	mov		x4, #4320
++	mov		x4, #OCEAN_FB_STRIDE
+ Lsweet_mark_row:
+ 	mov		x3, #64
+ 	mov		x5, x0
+@@ -712,13 +709,33 @@ Ltopaz_fb_block:
+ 	 * SWEET uses 16K pages and all bring-up RAM is below 4GB, so the first
+ 	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
+ 	 */
+-	MOV64	x10, 0x9c000000
++	/*
++	 * ocean: the splash block (PA 0x90000000) shares its L2 slot with the
++	 * kernel's V=P mapping, so map it at OCEAN_EARLY_FB_BOOT_VA instead,
++	 * and only if that slot is still empty.
++	 */
++	MOV64	x10, OCEAN_EARLY_FB_BOOT_VA
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+-	orr		x11, x11, x10
++	MOV64	x14, OCEAN_FB_BLOCK_PA
++	orr		x11, x11, x14
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
++	ldr		x14, [x13, x12, lsl #TTE_SHIFT]
++	cbnz	x14, Locean_fb_slot_busy
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++Locean_fb_slot_busy:
++	/* ocean pstore block, Device memory, same L2 table */
++	MOV64	x10, OCEAN_EARLY_PSTORE_BOOT_VA
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	MOV64	x14, OCEAN_PSTORE_BLOCK_PA
++	orr		x11, x11, x14
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	ldr		x14, [x13, x12, lsl #TTE_SHIFT]
++	cbnz	x14, Locean_pstore_slot_busy
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++Locean_pstore_slot_busy:
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9429767..783ddee 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -10,16 +10,45 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <arm64/proc_reg.h>
+ 
+-#if defined(TOPAZ_4K)
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
+-#else
+-static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
+-#endif
++/* ocean splash buffer through start.s's TTBR0 alias (SWEET.h) */
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)
++    (OCEAN_EARLY_FB_BOOT_VA + (OCEAN_FB_PA - OCEAN_FB_BLOCK_PA));
+ #define EARLY_FB early_fb
+-#define EARLY_WIDTH 1080u
+-#define EARLY_HEIGHT 2400u
+-#define EARLY_STRIDE (4320u / 4)
++
++/* ocean: Linux ramoops console zone through start.s's Device alias */
++#define OCEAN_PSTORE_SIG 0x43474244u            /* 'DBGC' */
++#define OCEAN_PSTORE_HDR 12u
++static volatile uint8_t *early_pstore = (volatile uint8_t *)(uintptr_t)
++    (OCEAN_EARLY_PSTORE_BOOT_VA + (OCEAN_PSTORE_PA - OCEAN_PSTORE_BLOCK_PA));
++static unsigned int early_pstore_ready;
++
++static void
++ocean_early_pstore_putc(char c)
++{
++	volatile uint32_t *h = (volatile uint32_t *)early_pstore;
++	const uint32_t cap = OCEAN_PSTORE_SIZE - OCEAN_PSTORE_HDR;
++	if (!early_pstore_ready) {
++		/* append after the shim's log, as patch 2003 does */
++		if (h[0] != OCEAN_PSTORE_SIG || h[2] > cap || h[1] != h[2]) {
++			h[1] = 0;
++			h[2] = 0;
++			h[0] = OCEAN_PSTORE_SIG;
++		}
++		early_pstore_ready = 1;
++	}
++	uint32_t n = h[2];
++	if (n >= cap) {
++		return;
++	}
++	early_pstore[OCEAN_PSTORE_HDR + n] = (uint8_t)c;
++	h[1] = n + 1;
++	h[2] = n + 1;
++}
++#define EARLY_WIDTH ((unsigned)OCEAN_FB_WIDTH)
++#define EARLY_HEIGHT ((unsigned)OCEAN_FB_HEIGHT)
++#define EARLY_STRIDE ((unsigned)OCEAN_FB_STRIDE / 4)
+ #define EARLY_SCALE 2u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+@@ -49,6 +78,7 @@ sweet_early_putc(char c)
+ 	if (early_disabled) {
+ 		return;
+ 	}
++	ocean_early_pstore_putc(c);
+ 	if (!early_started) {
+ 		early_started = 1;
+ 		sweet_early_clear_row();
+@@ -98,7 +128,7 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 	}
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ 	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+-		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
++		for (unsigned int x = stage * 32; x < (stage + 1) * 32; x++) {
+ 			EARLY_FB[y * EARLY_STRIDE + x] = color;
+ 		}
+ 	}
+@@ -134,6 +164,9 @@ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	/* arm_vm_init maps the pstore block in the 32 MB slot after the fb */
++	early_pstore = (volatile uint8_t *)(uintptr_t)(base - (OCEAN_FB_PA - OCEAN_FB_BLOCK_PA) +
++	    ARM_TT_L2_SIZE + (OCEAN_PSTORE_PA - OCEAN_PSTORE_BLOCK_PA));
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index cfeb976..d28e05f 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -60,6 +60,32 @@
+ #define SWEET_VTIMER_INTID        19
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
++/*
++ * ocean (Moto G7 Power, SDM632): the early screen console draws into LK's
++ * splash buffer, which the ocean shim switches to XRGB8888 before boot.
++ * 720x1520, 2880 bytes per line, at 0x90001000; it lies just below xnu's RAM
++ * (0x91400000), in the same 32 MB block as the kernel. Before the final
++ * TTBR1 it is reached through its own TTBR0 slot at OCEAN_EARLY_FB_BOOT_VA
++ * (not VA=PA: that L2 slot holds the kernel's own V=P mapping).
++ */
++#define OCEAN_FB_PA               0x90001000
++#define OCEAN_FB_BLOCK_PA         0x90000000   /* 32 MB L2 block holding it */
++#define OCEAN_FB_WIDTH            720
++#define OCEAN_FB_HEIGHT           1520
++#define OCEAN_FB_STRIDE           2880
++#define OCEAN_EARLY_FB_BOOT_VA    0x80000000   /* TTBR0 alias: below xnu RAM, so
++                                                  * outside the V=P map */
++/*
++ * Early breadcrumbs and panics are mirrored into Linux's ramoops console zone
++ * (same buffer the shim and patch 2003 use) so they can be read from Android
++ * after a reset. Its 32 MB block also holds TZ-log / watchdog no-map regions,
++ * so it is mapped Device-nGnRnE: never accessed speculatively.
++ */
++#define OCEAN_PSTORE_PA           0xef020000
++#define OCEAN_PSTORE_SIZE         0x40000
++#define OCEAN_PSTORE_BLOCK_PA     0xee000000
++#define OCEAN_EARLY_PSTORE_BOOT_VA 0x82000000  /* next TTBR0 slot */
++
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 
+ #define GICR_PE_SIZE              0x20000 // Size of each redistributor region

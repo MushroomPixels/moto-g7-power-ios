@@ -1,0 +1,59 @@
+# iOS 16 on Moto G7 Power (ocean) — porting gap map
+
+Target: iOS 16 userland from **iPhone 8 firmware**, kernel **xnu-8796** with the ios-sweet patch stack, plus ARMv8.0 / 4 KB-page work from the community ports.
+Device facts: [device-info/README.md](device-info/README.md). Reference clones (git-ignored, not built or run): `refs/`.
+
+## Reference ports
+
+| Repo | Device | Patches | Why it matters for ocean |
+|---|---|---|---|
+| `refs/ios-sweet` | Redmi Note 10 Pro (SM7150) | 84 | Base everything forks from: shim loader, ADT generator (`tools/mkadt.py`), rootfs builder (`tools/mkiosroot.sh`), patches 0001–0081 |
+| `refs/ios-topaz` | Redmi Note 12 4G (SD685) | 204 | ARMv8.0 without LSE/PAN (0081), boot on a non-cpu0 cluster (0082), **4 KB pages** (0140, 0142), big.LITTLE clusters (0141), **FocalTech touch** (0083), MDP direct scanout, battery/charger |
+| `refs/ios-sailfish` | Pixel 2016 (SD821) | 187 | iPhone 8 firmware on ARMv8.0 (0080), **boot header v0 builder** (`tools/mkboot-v0.sh`), **16 KB-granule probe** (`tools/granule-probe.S`), pstore logging, **RPM-driven touch rails** (0100), RPM clock voting (0147), Adreno 5xx GPU bring-up (0119–0164) |
+
+All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT parser, xnu loader, UFS driver) and patches 0001–0078.
+
+## What carries over vs. what's new for ocean
+
+| Area | Ocean hardware | Status | Source / work |
+|---|---|---|---|
+| Boot image | Android boot header **v1**, page 2048, `fastboot boot` | Small change | Adapt `mkboot-v0.sh` to v1 (extra `recovery_dtbo`/`header_size` fields) |
+| First code + screen | Video-mode DSI panel; LK scans out **RGB0 pipe (0x1a15000)**: base `0x90001000`, **RGB888 (3 bpp), stride 2160**, 720×1520 | **Done** | Our shim reads the pipe registers at boot and draws text (milestone 2) |
+| Logs | No accessible UART; **ramoops console zone at `0xef020000`** (DT record-size 0x3f800 is rounded down to 0x20000 by Linux 4.9) | **Done** | `shim/pstore.c` mirrors all output there; after the reset, `adb shell cat /sys/fs/pstore/console-ramoops` returns it. RAM survives PS_HOLD reset |
+| CPU baseline | ARMv8.0, no LSE/PAN/PAC | Reuse | sailfish 0080 + topaz 0081 |
+| Page size | **Mixed:** Silver cpu0–3 have **no** 16 KB granule (MMFR0 0x1122); Gold cpu4–7 **do** (MMFR0 0x101122) | **Decided: 4 KB on all 8 cores** | topaz 0140/0142/0141 (SD685 has the same A73/A53-derived core pair). Fallback if first XNU boot stalls: 16 KB kernel on the 4 Gold cores only, boot on Gold like topaz 0082 |
+| Boot CPU / SMP | LK boots on Silver cpu0 (MPIDR 0x80000000). Gold cpu4 = MPIDR 0x100, MIDR 0x51af8002. PSCI 1.0, CPU_ON **works** (shim started cpu4 and read back its registers, CPU_OFF ok) | Mostly reuse | sweet 0065/0078 PSCI SMP, topaz 0141 clusters, sailfish 0088 MPIDR matching |
+| Timer | `arm,armv8-timer`; **`CNTFRQ_EL0` = 19.2 MHz** (programmed by firmware, read by the shim) | Reuse | sweet 0017 |
+| Reset / power off | PSCI 1.0 over SMC; PS_HOLD at `0x004ab000` | **Solved (reset)** | PSCI_FEATURES reports `SYSTEM_RESET` **not supported** (-1); SMCCC_VERSION also -1 (SMCCC 1.0). Probe v3: writing 0 to PS_HOLD **reboots the phone into Android**, so the PMIC is set to hard-reset. Shim/XNU reset = PS_HOLD drop. Power-off still needs PMIC PON config over SPMI (later) |
+| **Interrupt controller** | **GICv2** confirmed: GICC_IIDR 0x20070 (arch v2, Qualcomm), GICD_TYPER 0x4ea = 352 IRQs, 8 CPUs, security ext; LK leaves GICD/GICC enabled, PMR 0xf0. Registers readable from EL1 | **New** | Every port drives GICv3 through `ICC_*` system registers. Need a memory-mapped GICv2 path (GICC_IAR/EOIR, GICD_SGIR for IPIs) in shim `test_gic()` and the kernel interrupt controller |
+| **Storage** | **eMMC** via SDHCI-MSM v4 at 0x07824900 (vendor block 0x07824000) | **Shim: done (PIO, 1-bit)** | LK hands over with SDHCI mode **off**, card **asleep**, a BUS_ON power request un-acked, and HS400 clocking in VENDOR_SPEC (0x358b1c). Working recipe (`shim/emmc.c` `emmc_reinit`): HC_MODE_EN + FF_CLK_SW_RST_DIS → SW reset all → VENDOR_SPEC = 0xa1c + 1.8 V pad bits → bus power 1.8 V (ack BUS_ON) → 1.8 V signalling (ack IO_LOW) → ~400 kHz → CMD0/1/2/3(RCA 2)/7 → base/16. GPT and boot_b read correctly with MMU + caches on; 128 KB in 81 ms. Still to do: 8-bit/HS, multi-block + ADMA, then an IOKit block driver in xnu |
+| **Regulators / power** | RPM over **SMD** | **Partly new** | Sailfish talks RPM over GLINK (0100, 0147). Message format is the same; transport differs (SMD FIFOs in SMEM) |
+| Display identity | 720×1520 | Adapt | iPhone 8 canvas (750×1334) scaled, cf. sailfish 0087 |
+| Touch | **Novatek NT36xxx**, i2c bus 3 addr 0x62, IRQ GPIO 65 | **New driver** | Pattern from topaz 0083 (FocalTech) / sailfish 0096 (RMI4); port logic from Linux `nt36xxx`. Bus: BLSP I2C (QUP), not GENI as on sweet (0063) |
+| Buttons | PON power key, `gpio_keys` volume, ABOV cap keys | Adapt | sweet 0060, sailfish 0089 |
+| USB networking | DWC3 (`qcom,dwc-usb3-msm` + `snps,dwc3`) | Mostly reuse | sweet 0072–0077 also drive DWC3; PHY and clocks differ |
+| GPU | Adreno 506 | Later | Sailfish Adreno 530 work is the closest (both a5xx) |
+| Wi-Fi | Integrated WCNSS (pronto), talks over SMD | Later | Different from all ports |
+| Battery / charger | PMI632 | Later | sailfish 0114/0118, topaz 0091/0148 as patterns |
+
+## Milestones
+
+1. ~~**Granule probe**~~ — done 2026-12-24. Image accepted by `fastboot boot`, our code ran at EL1, splash framebuffer at 0x90001000 confirmed, **no 16 KB pages → 4 KB kernel**. PSCI reset is ignored by the firmware; **PS_HOLD reset works** (probe v3).
+2. ~~**Shim on screen**~~ — done 2026-12-24 (`shim/`). Text console from the MDP pipe, CPU/DTB/PSCI/GICv2 facts, Gold core started via CPU_ON, **MMU + caches on** with a DT-driven map that leaves no-map carve-outs unmapped (memory loop ~8 ms → ~0.35 ms), PS_HOLD reset. Not yet: taking an interrupt through the GICv2.
+3. ~~**eMMC read in shim**~~ — done 2026-12-24. Full controller + card re-init from our code, GPT parsed (64 partitions, matches Linux), `boot_b` sector 0 = `ANDROID!`. Read-only: no write commands exist in the shim.
+4. **XNU to first log line** — sweet stack + ARMv8.0 + 4 KB pages (topaz) + GICv2 + ocean ADT, ramdisk root.
+5. **launchd / SpringBoard on ramdisk**, then eMMC root.
+6. **Touch, buttons, display power** → usable lock screen.
+7. GPU, Wi-Fi, battery, USB networking.
+
+## Lessons so far
+- **Never map no-map reserved RAM as Normal memory.** With the shim's first MMU map (all DRAM cacheable) the phone hard-reset at random moments a few seconds in, with no fault: a speculative access into a TZ/hypervisor carve-out (e.g. 0x84300000-0x86800000) is an XPU violation. **Fixed 2026-12-24** (`shim/mmu.c`): the map is built at boot from `/memory` minus every `no-map` child of `/reserved-memory` (8 regions, 167 MB unmapped), framebuffer + ramoops non-cacheable. Host test (`shim/mmu_test.c`) matches Linux's `/proc/iomem` System RAM on all 786,432 pages; on the phone 4 runs × 90 s MMU-on memory soak, 0 resets. XNU's ADT memory map must follow the same rule.
+- With caches on, eMMC CMD1 must be paced (10 ms between polls); unpaced it sent ~2000/s and the card never left busy.
+- PSCI `SYSTEM_RESET`/`SYSTEM_OFF` are not supported by this firmware; reset = PS_HOLD.
+- Gold cores have 16 KB pages, Silver don't.
+
+## Ground rules
+- Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.
+- Partition backups are in `backups/` with `SHA256SUMS`; keep a copy off this PC.
+- Apple firmware is downloaded by the user from Apple and never committed.
+- Code in `refs/` is third-party and unreviewed: read it, don't run its scripts blindly.

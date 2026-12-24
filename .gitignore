@@ -1,0 +1,8 @@
+backups/
+# raw dumps contain serial number, MAC addresses and device UID
+device-info/*
+!device-info/README.md
+!device-info/photos/
+refs/
+build/
+xnu/out/

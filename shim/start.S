@@ -1,0 +1,99 @@
+/*
+ * ocean shim entry. The Motorola bootloader (LK) jumps here at EL1 with the
+ * MMU and D-cache off and x0 = physical address of the DTB.
+ *
+ * Everything is PC-relative: the image runs wherever LK put it.
+ */
+	.section .text.head, "ax"
+	.globl	_head
+_head:
+	b	_start			/* code0 */
+	.long	0			/* code1 */
+	.quad	0x80000			/* text_offset */
+	.quad	_end - _head		/* image_size (includes .bss + stacks) */
+	.quad	0xa			/* flags: LE, 4K pages, place anywhere */
+	.quad	0, 0, 0
+	.ascii	"ARM\x64"
+	.long	0
+
+	.text
+_start:
+	msr	daifset, #0xf
+	mov	x19, x0			/* keep DTB pointer */
+
+	adr	x1, _stack_top
+	mov	sp, x1
+
+	adr	x1, vectors
+	msr	vbar_el1, x1
+	isb
+
+	/* zero .bss (MMU off: Device memory, so aligned 8-byte stores only) */
+	adr	x1, _bss_start
+	adr	x2, _bss_end
+1:	cmp	x1, x2
+	b.hs	2f
+	str	xzr, [x1], #8
+	b	1b
+2:
+	mov	x0, x19
+	bl	shim_main
+3:	wfe
+	b	3b
+
+/*
+ * Secondary-core probe, started with PSCI CPU_ON. x0 = mailbox (physical).
+ * Records MIDR, MPIDR and ID_AA64MMFR0, then a magic word, then turns
+ * itself off. No stack, no C: the core runs with MMU and caches off.
+ */
+	.globl	sec_probe_entry
+sec_probe_entry:
+	mrs	x1, midr_el1
+	mrs	x2, mpidr_el1
+	mrs	x3, id_aa64mmfr0_el1
+	stp	x1, x2, [x0]
+	str	x3, [x0, #16]
+	dsb	sy
+	ldr	x1, =0x5ec0de5ec0de
+	str	x1, [x0, #24]
+	dsb	sy
+	ldr	w0, =0x84000002		/* PSCI CPU_OFF */
+	smc	#0
+4:	wfe
+	b	4b
+
+	.globl	smc_call
+smc_call:				/* x0 = fn, x1..x3 = args -> x0 */
+	smc	#0
+	ret
+
+/* Exception vectors: report and stop, so a fault shows on screen. */
+	.macro	vent, kind
+	.balign	0x80
+	mov	x0, #\kind
+	mrs	x1, esr_el1
+	mrs	x2, far_el1
+	mrs	x3, elr_el1
+	b	shim_exception
+	.endm
+
+	.balign	0x800
+vectors:
+	vent	0
+	vent	1
+	vent	2
+	vent	3
+	vent	4
+	vent	5
+	vent	6
+	vent	7
+	vent	8
+	vent	9
+	vent	10
+	vent	11
+	vent	12
+	vent	13
+	vent	14
+	vent	15
+
+	.ltorg

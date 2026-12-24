@@ -66,6 +66,9 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   `sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0` keep other default-on SD685 code off.
 - **Fourth boot (2026-12-24): XNU boots to the root-device wait** (`Waiting on IOMedia Apple_HFS`),
   no panic. AppleCLCD 720x1520 on the boot framebuffer. Next: a root filesystem.
+- Fifth boot: **XNU reads the eMMC** (patch 2006, `rd=emmcroot0 emmcroot=boot_b`): card up after
+  3 CMD1, GPT partition 42 `boot_b` at LBA 897024 (matches Linux), sector 0 `ANDROID!`, HFS tried
+  it as root (signature 0, expected). Still slow: 1-bit bus, base/16 clock, PIO CMD17.
 
 ## Storage decision (2026-12-24)
 - The iOS root (iPhone X `iPhone10,3` 16.7.16 20H392, HFS+ image built from the IPSW) lives on the

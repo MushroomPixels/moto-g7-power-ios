@@ -7,3 +7,4 @@ refs/
 build/
 xnu/out/
 xnu/out.prev/
+__pycache__/

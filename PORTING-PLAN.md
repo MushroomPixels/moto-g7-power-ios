@@ -54,6 +54,10 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - With caches on, eMMC CMD1 must be paced (10 ms between polls); unpaced it sent ~2000/s and the card never left busy.
 - PSCI `SYSTEM_RESET`/`SYSTEM_OFF` are not supported by this firmware; reset = PS_HOLD.
 - Gold cores have 16 KB pages, Silver don't.
+- The CI kernel is the 16 KB-page build (no `TOPAZ_4K=1`): fine while xnu runs on Gold only (`cpus=1`).
+- topaz hard-codes Redmi screen addresses (early console at 0x9c000000, 1080×2400). First XNU boot
+  (2026-12-24): shim hand-off fine (photo `device-info/photos/2026-12-24-xnu-boot1-handoff.jpg`),
+  then nothing visible, because XNU drew into its own RAM. Patch 2004 retargets it to ocean and mirrors it to pstore.
 
 ## Ground rules
 - Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.

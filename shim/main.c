@@ -132,6 +132,31 @@ static int find_fb(struct fb *fb, uint32_t *pipe_off, uint32_t *fmt)
 	return 0;
 }
 
+/* Switch the pipe LK scans out from RGB888 to XRGB8888 in place (same buffer,
+ * same component order, X byte added): the XNU framebuffer console and iOS
+ * want 32 bpp. Values follow the MDP5 SSPP format encoding (Linux msm
+ * mdp_format.c: XRGB8888 = elements 1,0,2,3, cpp 4, 4 components, tight). */
+#define MDP_CTL0	(MDSS_BASE + 0x2000)	/* qcom,mdss-ctl-off <0x2000 0x2200 0x2400> */
+#define CTL_FLUSH	0x18
+static int mdp_to_xrgb(struct fb *fb, uint32_t pipe_off)
+{
+	if (!pipe_off || fb->cpp == 4) return 0;
+	uintptr_t b = MDSS_BASE + pipe_off;
+	uint32_t stride = fb->width * 4;
+	if ((uint64_t)stride * fb->height > 0x13ff000) return -1;	/* splash region size */
+	wr32(b + 0x24, (rd32(b + 0x24) & 0xffff0000u) | stride);	/* SRC_YSTRIDE0 */
+	wr32(b + 0x30, 0x000236ffu);	/* A/R/G/B 8 bpc, cpp 4, 4 components, tight */
+	wr32(b + 0x34, 0x03020001u);	/* unpack: C1 C0 C2 C3 (as RGB888's 0x20001 + X) */
+	/* flush bit for this pipe: VIG0 0, RGB0 3, RGB1 4, DMA0 11 */
+	uint32_t bit = pipe_off == 0x05000 ? 0 : pipe_off == 0x15000 ? 3 : pipe_off == 0x17000 ? 4 : 11;
+	for (int c = 0; c < 3; c++)
+		wr32(MDP_CTL0 + 0x200 * c + CTL_FLUSH, 1u << bit);
+	delay_ms(50);					/* applied at the next vsync */
+	fb->cpp = 4;
+	fb->stride = stride;
+	return 1;
+}
+
 /* ---- 5. Gold core probe ---- */
 
 static volatile uint64_t mailbox[4] __attribute__((aligned(64)));
@@ -324,6 +349,9 @@ void shim_main(uintptr_t dtb)
 	pstore_puts("ocean shim: pstore console log\n");
 	STAGE("find fb");
 	int found = find_fb(&fb, &pipe_off, &fmt);
+	uint32_t fmt_was = fmt, stride_was = fb.stride;
+	STAGE("mdp xrgb");
+	int xrgb = mdp_to_xrgb(&fb, pipe_off);
 	con_init(&fb);
 	con_clear();
 	(void)fmt;
@@ -331,6 +359,20 @@ void shim_main(uintptr_t dtb)
 	con_line("SHIM", "ocean milestone 3: eMMC");
 	con_kv2("FB", found ? "pipe=" : "FALLBACK=", MDSS_BASE + pipe_off, "base=", fb.base);
 	con_kv2("FB", "stride=", fb.stride, "cpp=", fb.cpp);
+	con_kv2("XRGB", "rc=", (uint64_t)(int64_t)xrgb, "fmt now=", rd32(MDSS_BASE + pipe_off + 0x30));
+	con_kv2("XRGB", "fmt was=", fmt_was, "stride was=", stride_was);
+	con_line("XRGB", "if you can read this, 32 bpp works");
+	/* Hold this screen 5 minutes so someone can look at it. */
+	{
+		uint32_t r = con_row();
+		for (int t = 300; t > 0; t -= 5) {
+			con_goto(r);
+			con_puts("LOOK     32 bpp test screen, ");
+			con_dec((uint64_t)t);
+			con_puts(" s left\n");
+			delay_ms(5000);
+		}
+	}
 
 	STAGE("cpu regs");
 	con_kv2("CPU", "midr=", rsr(midr_el1), "el=", rsr(CurrentEL) >> 2);
@@ -383,7 +425,7 @@ void shim_main(uintptr_t dtb)
 	 * Heartbeat every 10 s so pstore shows how long we survived. */
 	uint32_t row = con_row();
 	uint64_t t0 = now();
-	for (int s = 0; s < 20; s++) {
+	for (int s = 0; s < 60; s++) {
 		uint64_t end = now() + TIMER_HZ;
 		while (now() < end) time_mem();
 		if (s % 10 == 9) {

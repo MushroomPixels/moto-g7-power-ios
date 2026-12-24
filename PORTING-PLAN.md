@@ -18,7 +18,7 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 | Area | Ocean hardware | Status | Source / work |
 |---|---|---|---|
 | Boot image | Android boot header **v1**, page 2048, `fastboot boot` | Small change | Adapt `mkboot-v0.sh` to v1 (extra `recovery_dtbo`/`header_size` fields) |
-| First code + screen | Video-mode DSI panel; LK scans out **RGB0 pipe (0x1a15000)**: base `0x90001000`, **RGB888 (3 bpp), stride 2160**, 720×1520 | **Done** | Our shim reads the pipe registers at boot and draws text (milestone 2) |
+| First code + screen | Video-mode DSI panel; LK scans out **RGB0 pipe (0x1a15000)**: base `0x90001000`, **RGB888 (3 bpp), stride 2160**, 720×1520 | **Done** | Shim reads the pipe registers and draws text. It can also switch the pipe in place to **XRGB8888** (SRC_FORMAT 0x236ff, UNPACK 0x03020001, YSTRIDE 2880, CTL_FLUSH bit 3): verified on screen 2026-12-24. XNU's fbcon (32 bpp only) then needs no patch |
 | Logs | No accessible UART; **ramoops console zone at `0xef020000`** (DT record-size 0x3f800 is rounded down to 0x20000 by Linux 4.9) | **Done** | `shim/pstore.c` mirrors all output there; after the reset, `adb shell cat /sys/fs/pstore/console-ramoops` returns it. RAM survives PS_HOLD reset |
 | CPU baseline | ARMv8.0, no LSE/PAN/PAC | Reuse | sailfish 0080 + topaz 0081 |
 | Page size | **Mixed:** Silver cpu0–3 have **no** 16 KB granule (MMFR0 0x1122); Gold cpu4–7 **do** (MMFR0 0x101122) | **Decided: 4 KB on all 8 cores** | topaz 0140/0142/0141 (SD685 has the same A73/A53-derived core pair). Fallback if first XNU boot stalls: 16 KB kernel on the 4 Gold cores only, boot on Gold like topaz 0082 |

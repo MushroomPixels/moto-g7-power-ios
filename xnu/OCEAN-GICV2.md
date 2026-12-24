@@ -20,7 +20,12 @@ GICD_CTLR = 1 and GICC_CTLR = 1, PMR 0xf0, all readable from non-secure EL1.
 | Send IPI | `ICC_SGI1R_EL1` with MPIDR affinity | `GICD_SGIR` 0xf00 = target-list<<16 \| INTID; target list is the **CPU interface bitmask**, not the MPIDR |
 | Spurious | 1020-1023 | 1022-1023 |
 
-## Changes, all under a new `OCEAN_GICV2` switch in our patch
+## Changes (implemented in `patches/2002-ocean-gicv2.patch`)
+
+The switch is chosen at run time, not compile time: the boot CPU reads `/arm-io/gic`
+`compatible`; `arm,gic-v2` selects this path, anything else keeps sweet's GICv3 code.
+
+Original plan:
 
 1. **`pexpert/pexpert/arm64/SWEET.h`**: `OCEAN_GICV2 1`, `HAS_GIC_V3 0`; GICD/GICC bases
    come from the ADT, as the GICv3 bases do now.

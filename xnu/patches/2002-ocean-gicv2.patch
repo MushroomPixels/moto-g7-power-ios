@@ -1,0 +1,228 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 96c557b..60327e0 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -210,6 +210,11 @@ SweetCPU::initCPU(bool boot)
+ 	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+ }
+ 
++extern "C" {
++extern int sweet_gic_v2;
++void sweet_gicv2_sgi(unsigned int logical_cpu, unsigned int sgi);
++}
++
+ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
+@@ -218,6 +223,13 @@ SweetCPU::signalCPU(IOCPU *target)
+ 	if (logical >= topology->num_cpus) {
+ 		panic("SWEET CPU: invalid SGI target %u", logical);
+ 	}
++	if (sweet_gic_v2) {
++		/* ocean GICv2: GICD_SGIR with the target's CPU interface bit */
++		__builtin_arm_dsb(DSB_ISHST);
++		sweet_gicv2_sgi(logical, SWEET_IPI_SGI);
++		__builtin_arm_isb(ISB_SY);
++		return;
++	}
+ 	/* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
+ 	uint64_t mpidr = topology->cpus[logical].phys_id;
+ 	unsigned int aff0 = mpidr & 0xff;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index a2a8c1b..7216150 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1939,8 +1939,16 @@ sleh_irq(arm_saved_state_t *state)
+ 	 * sweet: TrustZone owns GIC Group 0, so the timer and IPIs that other
+ 	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
+ 	 */
+-	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+-	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++	/* ocean: GICv2 has no ICC_* registers; acknowledge/EOI through GICC MMIO. */
++	extern int sweet_gic_v2;
++	extern uint32_t sweet_gicv2_ack(void);
++	extern void sweet_gicv2_eoi(uint32_t iar);
++#define SWEET_GIC_EOI(v) do { \
++	if (sweet_gic_v2) { sweet_gicv2_eoi((uint32_t)(v)); } \
++	else { __builtin_arm_wsr64("ICC_EOIR1_EL1", (v)); } \
++} while (0)
++	uint64_t iar = sweet_gic_v2 ? (uint64_t)sweet_gicv2_ack() : __builtin_arm_rsr64("ICC_IAR1_EL1");
++	uint32_t intid = (uint32_t)(iar & (sweet_gic_v2 ? 0x3FF : 0xFFFFFF));
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+@@ -1951,11 +1959,11 @@ sleh_irq(arm_saved_state_t *state)
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_GIC_EOI(iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+ 		/* Ack before handling so an IPI raised meanwhile is not lost */
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_GIC_EOI(iar);
+ 		__builtin_arm_isb(ISB_SY);
+ 		cpu_signal_handler();
+ 	} else {
+@@ -1966,9 +1974,10 @@ sleh_irq(arm_saved_state_t *state)
+ 			    cdp->interrupt_nub,
+ 			    intid);
+ 		}
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_GIC_EOI(iar);
+ 	}
+ 	__builtin_arm_isb(ISB_SY);
++#undef SWEET_GIC_EOI
+ #else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 6089db9..65a9bd8 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <string.h>
+ #include <libkern/section_keywords.h>
+ #include <arm64/proc_reg.h>
+ #include <kern/clock.h>
+@@ -26,6 +27,99 @@ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
+ 
++#if defined(SWEET)
++/*
++ * ocean (Moto G7 Power, SDM632): a GICv2 (qcom,msm-qgic2) instead of a GICv3.
++ * Chosen at boot from the ADT: /arm-io/gic compatible "arm,gic-v2", reg =
++ * <GICD base, size, GICC base, size>. A GICv2 has no ICC_* system registers
++ * (accessing them is UNDEFINED), so every acknowledge / EOI / SGI goes through
++ * MMIO. See xnu/OCEAN-GICV2.md in the ocean port.
++ */
++SECURITY_READ_ONLY_LATE(int) sweet_gic_v2 = 0;
++static vm_offset_t gicc_base;
++/* CPU interface bit of each logical CPU (banked GICD_ITARGETSR0), for SGIs. */
++static volatile uint8_t sweet_gicv2_cpu_if[8];
++
++#define GICV2_D_CTLR            0x000
++#define GICV2_D_ISENABLER0      0x100
++#define GICV2_D_IPRIORITYR0     0x400
++#define GICV2_D_ITARGETSR0      0x800
++#define GICV2_D_SGIR            0xf00
++#define GICV2_C_CTLR            0x00
++#define GICV2_C_PMR             0x04
++#define GICV2_C_BPR             0x08
++#define GICV2_C_IAR             0x0c
++#define GICV2_C_EOIR            0x10
++#define GICV2_C_CTLR_EOIMODENS  (1U << 9)
++
++uint32_t
++sweet_gicv2_ack(void)
++{
++	return *((volatile uint32_t *)(gicc_base + GICV2_C_IAR));
++}
++
++void
++sweet_gicv2_eoi(uint32_t iar)
++{
++	*((volatile uint32_t *)(gicc_base + GICV2_C_EOIR)) = iar;
++}
++
++void
++sweet_gicv2_sgi(unsigned int logical_cpu, unsigned int sgi)
++{
++	if (logical_cpu >= sizeof(sweet_gicv2_cpu_if) || !sweet_gicv2_cpu_if[logical_cpu]) {
++		panic("SWEET GICv2: no CPU interface known for cpu %u", logical_cpu);
++	}
++	/* TargetListFilter 0 (use the list), CPUTargetList = that CPU's interface bit */
++	*((volatile uint32_t *)(gicd_base + GICV2_D_SGIR)) =
++	    ((uint32_t)sweet_gicv2_cpu_if[logical_cpu] << 16) | (sgi & 0xf);
++}
++
++static int
++sweet_dt_has_compat(DTEntry entry, const char *want)
++{
++	void const *prop;
++	unsigned int size;
++	if (SecureDTGetProperty(entry, "compatible", &prop, &size) != kSuccess) {
++		return 0;
++	}
++	const char *c = (const char *)prop, *end = c + size;
++	while (c < end) {
++		if (strcmp(c, want) == 0) {
++			return 1;
++		}
++		c += strnlen(c, (size_t)(end - c)) + 1;
++	}
++	return 0;
++}
++
++/* Per-CPU GICv2 setup: banked SGI/PPI registers + this CPU's interface. */
++static void
++sweet_gicv2_init_cpu(void)
++{
++	for (unsigned int i = 0; i < 32; i += 4) {
++		gicd_write32(GICV2_D_IPRIORITYR0 + i, 0xA0A0A0A0);
++	}
++	gicd_write32(GICV2_D_ISENABLER0, (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI));
++
++	*((volatile uint32_t *)(gicc_base + GICV2_C_BPR)) = 0;
++	*((volatile uint32_t *)(gicc_base + GICV2_C_PMR)) = 0xFF;
++	uint32_t cctlr = *((volatile uint32_t *)(gicc_base + GICV2_C_CTLR));
++	cctlr &= ~GICV2_C_CTLR_EOIMODENS;	/* EOIR both drops priority and deactivates */
++	cctlr |= 1;				/* non-secure view: EnableGrp1 */
++	*((volatile uint32_t *)(gicc_base + GICV2_C_CTLR)) = cctlr;
++	gicd_write32(GICV2_D_CTLR, gicd_read32(GICV2_D_CTLR) | 1);
++
++	unsigned int cpu = ml_get_cpu_number_local();
++	uint8_t mask = (uint8_t)(gicd_read32(GICV2_D_ITARGETSR0) & 0xff);
++	if (cpu < sizeof(sweet_gicv2_cpu_if)) {
++		sweet_gicv2_cpu_if[cpu] = mask;
++	}
++	__builtin_arm_dsb(DSB_SY);
++	kprintf("SWEET GICv2: cpu %u interface 0x%02x, vtimer INTID %u\n", cpu, mask, sweet_vtimer_intid);
++}
++#endif /* SWEET */
++
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+ {
+@@ -121,6 +215,36 @@ pe_init_fiq()
+ 
+ 		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
+ 
++#if defined(SWEET)
++		if (sweet_dt_has_compat(entry, "arm,gic-v2")) {
++			uint64_t const d_base = ((uint64_t const *) prop)[0];
++			uint64_t const d_size = ((uint64_t const *) prop)[1];
++			uint64_t const c_base = ((uint64_t const *) prop)[2];
++			uint64_t const c_size = ((uint64_t const *) prop)[3];
++			gicd_base = ml_io_map(soc_base_phys + d_base, d_size);
++			gicc_base = ml_io_map(soc_base_phys + c_base, c_size);
++			if (!gicd_base || !gicc_base) {
++				panic("%s: cannot map GICv2 GICD/GICC", __func__);
++			}
++			sweet_gic_v2 = 1;
++			kprintf("SWEET GICv2: GICD 0x%llx GICC 0x%llx\n",
++			    (unsigned long long)(soc_base_phys + d_base), (unsigned long long)(soc_base_phys + c_base));
++		}
++	}
++	if (sweet_gic_v2) {
++		sweet_gicv2_init_cpu();
++		return;
++	}
++	if (!gicr_base) {
++		void const *prop;
++		unsigned int prop_size;
++		DTEntry gentry;
++		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
++		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &gentry) != kSuccess ||
++		    SecureDTGetProperty(gentry, "reg", &prop, &prop_size) != kSuccess) {
++			panic("%s: cannot find GIC MMIO regions in DT", __func__);
++		}
++#endif /* SWEET */
+ 		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
+ 		uint64_t const gicd_size_prop = ((uint64_t const *) prop)[1];
+ 		uint64_t const gicr_base_prop = ((uint64_t const *) prop)[2];

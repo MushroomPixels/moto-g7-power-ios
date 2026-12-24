@@ -17,6 +17,7 @@
 #include "pstore.h"
 #include "mmu.h"
 #include "gic.h"
+#include "xnu_boot.h"
 
 /* ---- ocean constants (device-info/ocean.dts) ---- */
 #define MDSS_BASE	0x01a00000UL
@@ -362,6 +363,17 @@ void shim_main(uintptr_t dtb)
 	con_kv2("XRGB", "rc=", (uint64_t)(int64_t)xrgb, "fmt now=", rd32(MDSS_BASE + pipe_off + 0x30));
 	con_kv2("XRGB", "fmt was=", fmt_was, "stride was=", stride_was);
 	con_line("XRGB", "if you can read this, 32 bpp works");
+
+	/* Boot image carries an xnu payload: hand over (MMU still off). */
+	if (xnu_payload_present(dtb)) {
+		STAGE("xnu boot");
+		con_line("XNU", "payload found, loading");
+		const char *why = xnu_boot(dtb, &fb);
+		con_line("XNU FAIL", why);
+		pstore_puts(">> xnu boot failed\n");
+		delay_ms(60000);
+		pshold_reset();
+	}
 	/* Hold this screen 5 minutes so someone can look at it. */
 	{
 		uint32_t r = con_row();

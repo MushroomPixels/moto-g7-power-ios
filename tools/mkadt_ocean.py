@@ -40,6 +40,9 @@ TIMEBASE = 19200000
 FB, FB_SIZE = 0x90001000, 0x13ff000
 FB_W, FB_H, FB_STRIDE = 720, 1520, 720 * 4
 
+# ---- Linux ramoops console zone (same address the shim logs to) ----
+PSTORE_CONSOLE, PSTORE_SIZE = 0xef020000, 0x40000
+
 # ---- CPUs: xnu boots on Gold cpu4 (MPIDR 0x100), as topaz's kernel requires ----
 GOLD_MPIDRS = (0x100, 0x101, 0x102, 0x103)
 GOLD_HZ = 1800000000
@@ -151,6 +154,9 @@ def build(seed=None):
         ('home-button-type', u32(0)),        # iPhone 8 class: Home-button UI
     ])
     pram = node('pram', [ph(), ('reg', u64(panic_base, PANIC_LOG_SIZE))])
+    # xnu patch 2003: console mirrored into Linux's ramoops console zone, so the
+    # log can be read from Android after the next reset (shim/pstore.h).
+    pstore = node('ocean-pstore', [ph(), ('reg', u64(PSTORE_CONSOLE, PSTORE_SIZE))])
 
     # 'xiaomi,sweet' stays only for SweetPlatformExpert's IONameMatch; no
     # 'xiaomi,topaz' / 'qcom,khaje': nothing SD685-specific may match ocean.
@@ -164,7 +170,7 @@ def build(seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram])
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore])
 
 
 if __name__ == '__main__':

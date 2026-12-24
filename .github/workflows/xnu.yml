@@ -67,6 +67,12 @@ jobs:
           grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
           sed -i '' 's|export CC="$(xcrun -find clang)"|export CC="$CCACHE_WRAP/clang"|; s|export CXX="$(xcrun -find clang++)"|export CXX="$CCACHE_WRAP/clang++"|' dxb/build.sh
           grep -c 'export CC="$CCACHE_WRAP/clang"' dxb/build.sh
+          # Xcode 26 exports a deployment target for every platform into build-phase
+          # scripts; clang (inside mig) then fails with "conflicting deployment targets".
+          # Blank all but macOS on every xcodebuild install/installhdrs line.
+          BLANK='IPHONEOS_DEPLOYMENT_TARGET= TVOS_DEPLOYMENT_TARGET= WATCHOS_DEPLOYMENT_TARGET= XROS_DEPLOYMENT_TARGET= DRIVERKIT_DEPLOYMENT_TARGET='
+          sed -i '' -E "s/xcodebuild (install|installhdrs) /xcodebuild \1 $BLANK /" dxb/build.sh
+          grep -c 'XROS_DEPLOYMENT_TARGET= ' dxb/build.sh
           ls dxb/patches | tee patch-list.txt | wc -l
 
       - name: Deps
@@ -104,7 +110,8 @@ jobs:
           bash build.sh 2>&1 | tee ../build.log
           ccache -s
           # build.sh only warns when a patch fails to apply: never ship a stale kernel
-          if grep -E 'Skipping patch' ../build.log; then echo "::error::patches not applied"; exit 1; fi
+          # (blacktop's own patches for other macOS versions are expected to skip)
+          if grep -E 'Skipping patch .*/[0-9]{4}-' ../build.log; then echo "::error::port patches not applied"; exit 1; fi
           ls fakeroot/System/Library/Kernels/kernel.* >/dev/null
 
       - name: Collect

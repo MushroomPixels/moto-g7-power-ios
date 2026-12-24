@@ -42,6 +42,9 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 2. ~~**Shim on screen**~~ — done 2026-12-24 (`shim/`). Text console from the MDP pipe, CPU/DTB/PSCI/GICv2 facts, Gold core started via CPU_ON, **MMU + caches on** with a DT-driven map that leaves no-map carve-outs unmapped (memory loop ~8 ms → ~0.35 ms), PS_HOLD reset. Not yet: taking an interrupt through the GICv2.
 3. ~~**eMMC read in shim**~~ — done 2026-12-24. Full controller + card re-init from our code, GPT parsed (64 partitions, matches Linux), `boot_b` sector 0 = `ANDROID!`. Read-only: no write commands exist in the shim.
 4. **XNU to first log line** — sweet stack + ARMv8.0 + 4 KB pages (topaz) + GICv2 + ocean ADT, ramdisk root.
+   - ~~4a. **Kernel builds in CI**~~ — done 2026-12-24 ([run 51658129037](https://github.com/MushroomPixels/moto-g7-power-ios/actions/runs/51658129037)). `kernel.development.sweet`, 17.5 MB, Mach-O arm64 (not arm64e), xnu-8796.141.3, topaz@e477291 (216 patches) + ours 2000/2001. Disassembly: no LSE / RCpc / non-hint PAC instructions (one `ldumaxah` match is the SHA-256 `K256` constant table, i.e. data). Getting there on macos-26 / Xcode 26.0.1 took: blanking non-macOS deployment targets on `xcodebuild` lines, unsetting them in libsyscall's mig script (2000), and backporting `IORPC.kernelContent` for Xcode 16+ iig (2001). GitHub often has no macOS arm64 runner free: 3 of 7 runs were cancelled before starting and had to be re-run.
+   - 4b. ocean patches: GICv2 (`xnu/OCEAN-GICV2.md`), virtual timer INTID 20, CPU interface bits for IPIs.
+   - 4c. ocean ADT from `ocean.dtb` (memory minus no-map, CPUs, GIC, timer, framebuffer) and the shim hand-off (load XNU from the ramdisk, jump).
 5. **launchd / SpringBoard on ramdisk**, then eMMC root.
 6. **Touch, buttons, display power** → usable lock screen.
 7. GPU, Wi-Fi, battery, USB networking.

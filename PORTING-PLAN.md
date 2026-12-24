@@ -67,6 +67,13 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - **Fourth boot (2026-12-24): XNU boots to the root-device wait** (`Waiting on IOMedia Apple_HFS`),
   no panic. AppleCLCD 720x1520 on the boot framebuffer. Next: a root filesystem.
 
+## Storage decision (2026-12-24)
+- The iOS root (iPhone X `iPhone10,3` 16.7.16 20H392, HFS+ image built from the IPSW) lives on the
+  internal eMMC. `userdata` (p64, 21.6 GB, last partition) is split: ~5 GB stays a fresh Android
+  userdata (keeps adb + pstore log reading), ~16 GB becomes a new iOS partition after it.
+- All Android data is erased at that step. Nothing is written before the XNU eMMC driver works
+  read-only, and the exact new GPT is confirmed with the user first. Original GPT: `device-info/gpt-primary.bin`.
+
 ## Ground rules
 - Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.
 - Partition backups are in `backups/` with `SHA256SUMS`; keep a copy off this PC.

@@ -51,6 +51,9 @@ PSTORE_CONSOLE, PSTORE_SIZE = 0xef020000, 0x40000
 GOLD_MPIDRS = (0x100, 0x101, 0x102, 0x103)
 GOLD_HZ = 1800000000
 
+# Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
+D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
+
 OCEAN_ECID = 0x4f4345414e000001  # 'OCEAN' + 1, synthetic (not the phone's)
 BOOT_MANIFEST_HASH = hashlib.sha384(b'ocean boot manifest').digest()
 
@@ -84,9 +87,9 @@ def build(seed=None):
         ('system-firmware-version', cstr('ocean-shim')),
         ('boot-manifest-hash', BOOT_MANIFEST_HASH),
         ('crypto-hash-method', cstr('sha2-384')),
-        ('display-scale', u32(2)),       # 720x1520 @2x = 360x760 points
+        ('display-scale', u32(3)),       # presented as the iPhone X panel, 1125x2436 @3x
         ('unique-chip-id', u64(OCEAN_ECID)),
-        ('chip-id', u32(0x8015)),        # A11, as the iPhone 8 userland expects
+        ('chip-id', u32(0x8015)),        # A11, as the iPhone X userland expects
         ('certificate-production-status', u32(0)),
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
@@ -155,7 +158,7 @@ def build(seed=None):
     buttons = node('buttons', [
         ph(),
         ('button-names', cstr('volup') + cstr('voldown') + cstr('hold')),
-        ('home-button-type', u32(0)),        # iPhone 8 class: Home-button UI
+        ('home-button-type', u32(2)),        # iPhone X (D22AP): no Home button, gesture UI
     ])
     pram = node('pram', [ph(), ('reg', u64(panic_base, PANIC_LOG_SIZE))])
     # xnu patch 2003: console mirrored into Linux's ramoops console zone, so the
@@ -164,17 +167,33 @@ def build(seed=None):
 
     # 'xiaomi,sweet' stays only for SweetPlatformExpert's IONameMatch; no
     # 'xiaomi,topaz' / 'qcom,khaje': nothing SD685-specific may match ocean.
+    # /product of the real D22AP device tree (MobileGestalt: device class,
+    # artwork, ...), when it has been extracted from the user's IPSW into
+    # build/ (Apple firmware, never committed). Optional.
+    product = []
+    if os.path.exists(D22AP_ADT):
+        r, _ = adt.parse(open(D22AP_ADT, 'rb').read())
+        for c in r.children:
+            if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
+                product = [node('product', [ph()] + [(k, v) for k, f, v in c.props
+                                                    if not f and k not in ('name', 'AAPL,phandle')])]
+    else:
+        print(f'note: {D22AP_ADT} missing, no /product node', file=sys.stderr)
+
+    # iPhone X identity (iPhone10,3 / D22AP): the userland is the iPhone X
+    # 16.7.16 IPSW, and topaz's kernel (kern_mib.c, SweetPlatformExpert)
+    # expects it.
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D201AP') + cstr('iPhone10,1') + cstr('motorola,ocean') +
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('motorola,ocean') +
          cstr('xiaomi,sweet') + cstr('qcom,sdm632') + cstr('AppleARM')),
-        ('model', cstr('iPhone10,1')),
-        ('target-type', cstr('D20')),
-        ('target-sub-type', cstr('D201AP')),
+        ('model', cstr('iPhone10,3')),
+        ('target-type', cstr('D22')),
+        ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore])
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product)
 
 
 if __name__ == '__main__':

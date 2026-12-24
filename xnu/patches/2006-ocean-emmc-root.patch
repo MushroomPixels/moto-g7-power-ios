@@ -1,0 +1,652 @@
+ocean: read-only root on a GPT partition of the internal eMMC (rd=emmcroot0)
+
+bsd/dev/ocean_emmc.c: SDHCI-MSM sdhc_1 brought up with the ocean shim's
+verified recipe (PIO, CMD17, 1-bit), the GPT partition named by boot-arg
+emmcroot= (default iosroot) as BSD disk emmcroot0. Writes return EROFS.
+Hooked into IOFindBSDRoot like topaz's ufsroot0.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c2864ab..7fd6d00 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/ocean_emmc.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+new file mode 100644
+index 0000000..41a2820
+--- /dev/null
++++ b/bsd/dev/ocean_emmc.c
+@@ -0,0 +1,601 @@
++/*
++ * ocean (Moto G7 Power, SDM632): root on a GPT partition of the internal
++ * eMMC, through the SDHCI-MSM v4 controller sdhc_1 (core 0x07824000,
++ * SDHCI registers at +0x900).
++ *
++ * Read-only. Started only by rd=emmcroot0 (iokit/bsddev/IOKitBSDInit.cpp):
++ * finds the GPT partition named by boot-arg emmcroot= (default "iosroot")
++ * and exposes it as the BSD disk emmcroot0 / remmcroot0, 512-byte sectors.
++ *
++ * Controller bring-up is the ocean shim's, verified on the phone
++ * (shim/emmc.c): LK's target_uninit() leaves the card asleep, SDHCI mode
++ * off, a BUS_ON power request pending and HS400 clocking selected. So:
++ * SDHCI mode on, reset all, LK's default vendor clocking, 1.8 V bus power
++ * and signalling (acknowledging each Qualcomm power request), ~400 kHz
++ * identification (CMD0, CMD1 paced 10 ms, CMD2, CMD3 RCA 2, CMD7), then a
++ * base/16 data clock, 1-bit bus. Data moves by PIO, CMD17 per sector, no
++ * DMA and no interrupts. None of these commands writes card data.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define OE_PA           0x07824000UL    /* sdhc_1 "core_mem"; "hc_mem" at +0x900 */
++#define OE_HC           0x900u
++#define OE_SECTOR       512u
++#define OE_RCA          2u
++
++/* standard SDHCI registers (offsets from hc_mem) */
++#define R_BLKSIZE       0x04
++#define R_ARG           0x08
++#define R_XFER_CMD      0x0c
++#define R_RESP0         0x10
++#define R_DATA          0x20
++#define R_PRESENT       0x24
++#define R_HOSTCTL       0x28
++#define R_CLKCTL        0x2c
++#define R_INTSTAT       0x30
++#define R_INTEN         0x34
++#define R_INTSIG        0x38
++#define R_HOSTCTL2      0x3c
++#define R_VENDOR_SPEC   0x10c
++/* Qualcomm core registers (offsets from core_mem) */
++#define CORE_HC_MODE            0x78
++#define HC_MODE_EN              (1u << 0)
++#define FF_CLK_SW_RST_DIS       (1u << 13)
++#define CORE_PWRCTL_STATUS      0xdc
++#define CORE_PWRCTL_MASK        0xe0
++#define CORE_PWRCTL_CLEAR       0xe4
++#define CORE_PWRCTL_CTL         0xe8
++#define VS_LK_DEFAULT           0xa1cu
++#define VS_IO_PAD_PWR_SWITCH_EN (1u << 15)
++#define VS_IO_PAD_PWR_SWITCH    (1u << 16)
++#define PWR_BUS_OFF     (1u << 0)
++#define PWR_BUS_ON      (1u << 1)
++#define PWR_IO_LOW      (1u << 2)
++#define PWR_IO_HIGH     (1u << 3)
++#define PWR_BUS_SUCCESS (1u << 0)
++#define PWR_IO_SUCCESS  (1u << 2)
++#define INT_CMD_DONE    (1u << 0)
++#define INT_XFER_DONE   (1u << 1)
++#define INT_BUF_RD      (1u << 5)
++#define INT_ERR         (1u << 15)
++#define PRES_INHIBIT    3u
++
++static struct {
++	vm_offset_t base;
++	bool        ready;
++	uint64_t    first;          /* partition start, 512-byte sectors */
++	uint64_t    nsect;          /* partition length */
++	uint32_t    secsize;        /* logical block size the BSD layer uses */
++	int         bmajor, cmajor;
++	dev_t       bdev;
++	uint8_t     sec[OE_SECTOR];
++} oe;
++
++static LCK_GRP_DECLARE(ocean_emmc_grp, "ocean_emmc");
++static LCK_MTX_DECLARE(ocean_emmc_lock, &ocean_emmc_grp);
++
++static inline uint32_t rd(uint32_t off) { return *(volatile uint32_t *)(oe.base + OE_HC + off); }
++static inline void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(oe.base + OE_HC + off) = v; }
++static inline uint32_t crd(uint32_t off) { return *(volatile uint32_t *)(oe.base + off); }
++static inline void cwr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(oe.base + off) = v; }
++
++static uint64_t
++deadline_us(uint64_t us)
++{
++	uint64_t abs;
++	nanoseconds_to_absolutetime(us * 1000, &abs);
++	return mach_absolute_time() + abs;
++}
++#define EXPIRED(d)      (mach_absolute_time() >= (d))
++
++/* Qualcomm power handshake: acknowledge whatever the controller asks for. */
++static uint32_t
++pwrctl_service(void)
++{
++	uint32_t st = crd(CORE_PWRCTL_STATUS) & 0xf;
++	if (!st) {
++		return 0;
++	}
++	cwr(CORE_PWRCTL_CLEAR, st);
++	for (int i = 0; i < 10 && (crd(CORE_PWRCTL_STATUS) & st); i++) {
++		cwr(CORE_PWRCTL_CLEAR, st);
++	}
++	uint32_t ack = 0;
++	if (st & (PWR_BUS_OFF | PWR_BUS_ON)) {
++		ack |= PWR_BUS_SUCCESS;
++	}
++	if (st & (PWR_IO_LOW | PWR_IO_HIGH)) {
++		ack |= PWR_IO_SUCCESS;
++	}
++	cwr(CORE_PWRCTL_CTL, ack);
++	return st;
++}
++
++static uint32_t
++pwrctl_wait(uint32_t ms)
++{
++	uint64_t end = deadline_us(ms * 1000ull);
++	uint32_t seen = 0;
++	do {
++		seen |= pwrctl_service();
++	} while (!seen && !EXPIRED(end));
++	return seen;
++}
++
++static int
++wait_int(uint32_t mask, uint32_t *st)
++{
++	uint64_t end = deadline_us(100000);
++	uint32_t s;
++	do {
++		s = rd(R_INTSTAT);
++		if (s & INT_ERR) {
++			*st = s;
++			return -1;
++		}
++		if (s & mask) {
++			*st = s;
++			return 0;
++		}
++	} while (!EXPIRED(end));
++	*st = s;
++	return -2;
++}
++
++static void
++reset_lines(void)
++{
++	wr(R_CLKCTL, rd(R_CLKCTL) | (3u << 25));
++	uint64_t end = deadline_us(100000);
++	while ((rd(R_CLKCTL) & (3u << 25)) && !EXPIRED(end)) {
++	}
++}
++
++static void
++prep(void)
++{
++	uint64_t end = deadline_us(100000);
++	while ((rd(R_PRESENT) & PRES_INHIBIT) && !EXPIRED(end)) {
++	}
++	if (rd(R_PRESENT) & PRES_INHIBIT) {
++		reset_lines();
++	}
++	wr(R_INTSTAT, 0xffffffff);
++	wr(R_INTEN, 0xffff0033);
++	wr(R_INTSIG, 0);
++}
++
++/* Non-data command; flags as the SDHCI command register (0x1a R1, 0x1b R1b). */
++static uint32_t
++emmc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *status)
++{
++	uint32_t st;
++	prep();
++	wr(R_ARG, arg);
++	wr(R_XFER_CMD, (uint32_t)((idx << 8) | flags) << 16);
++	if (wait_int(INT_CMD_DONE, &st)) {
++		*status = st;
++		wr(R_INTSTAT, 0xffffffff);
++		reset_lines();
++		return 0xffffffff;
++	}
++	wr(R_INTSTAT, INT_CMD_DONE);
++	uint32_t r = rd(R_RESP0);
++	if ((flags & 3) == 3) {
++		uint32_t s2;
++		if (!wait_int(INT_XFER_DONE, &s2)) {
++			wr(R_INTSTAT, INT_XFER_DONE);
++		}
++		st |= s2;
++	}
++	*status = st;
++	return r;
++}
++
++static void
++set_clock(uint32_t n)           /* SD clock = base / (2n) */
++{
++	uint32_t c = rd(R_CLKCTL) & ~0xffffu;
++	wr(R_CLKCTL, c);
++	c |= (n & 0xff) << 8 | ((n >> 8) & 3) << 6 | 1;
++	c = (c & ~0xf0000u) | 0xe0000u;
++	wr(R_CLKCTL, c);
++	uint64_t end = deadline_us(10000);
++	while (!(rd(R_CLKCTL) & 2) && !EXPIRED(end)) {
++	}
++	wr(R_CLKCTL, rd(R_CLKCTL) | 4);
++	delay(2000);
++}
++
++static int
++emmc_init_card(void)
++{
++	uint32_t st, r;
++
++	/* SDHCI mode back on (LK's sdhci_mode_disable), power requests visible */
++	uint32_t m = crd(CORE_HC_MODE);
++	if ((m & (HC_MODE_EN | FF_CLK_SW_RST_DIS)) != (HC_MODE_EN | FF_CLK_SW_RST_DIS)) {
++		cwr(CORE_HC_MODE, m | HC_MODE_EN);
++		cwr(CORE_HC_MODE, crd(CORE_HC_MODE) | FF_CLK_SW_RST_DIS);
++		delay(10000);
++	}
++	cwr(CORE_PWRCTL_MASK, 0xf);
++	pwrctl_service();
++
++	/* reset all; LK's default vendor clocking, keeping the 1.8 V pad bits */
++	uint32_t vs = rd(R_VENDOR_SPEC);
++	wr(R_CLKCTL, rd(R_CLKCTL) | (1u << 24));
++	uint64_t end = deadline_us(100000);
++	while ((rd(R_CLKCTL) & (1u << 24)) && !EXPIRED(end)) {
++	}
++	pwrctl_wait(50);
++	wr(R_VENDOR_SPEC, VS_LK_DEFAULT | (vs & (VS_IO_PAD_PWR_SWITCH_EN | VS_IO_PAD_PWR_SWITCH)));
++
++	/* bus power on at 1.8 V, 1-bit legacy, then 1.8 V signalling */
++	uint32_t h = (rd(R_HOSTCTL) & ~0xffffu) | (0x0bu << 8);
++	wr(R_HOSTCTL, h);
++	pwrctl_wait(50);
++	wr(R_HOSTCTL2, rd(R_HOSTCTL2) | (1u << 19));
++	if (pwrctl_wait(50) & PWR_IO_LOW) {
++		wr(R_VENDOR_SPEC, rd(R_VENDOR_SPEC) | VS_IO_PAD_PWR_SWITCH_EN | VS_IO_PAD_PWR_SWITCH);
++	}
++
++	/* identification at ~400 kHz */
++	set_clock(500);
++	emmc_cmd(0, 0, 0x00, &st);
++	delay(10000);
++	uint32_t tries = 0;
++	end = deadline_us(2000000);
++	do {
++		if (tries++) {
++			delay(10000);   /* paced: an unpaced loop keeps the card busy */
++		}
++		r = emmc_cmd(1, 0x40ff8080, 0x02, &st);
++	} while ((r == 0xffffffff || !(r & 0x80000000u)) && !EXPIRED(end));
++	if (r == 0xffffffff || !(r & 0x80000000u)) {
++		printf("OCEAN EMMC: CMD1 never ready (ocr %#x, %u tries)\n", r, tries);
++		return -1;
++	}
++	if (emmc_cmd(2, 0, 0x09, &st) == 0xffffffff) {
++		return -2;
++	}
++	if (emmc_cmd(3, OE_RCA << 16, 0x1a, &st) == 0xffffffff) {
++		return -3;
++	}
++	if (emmc_cmd(7, OE_RCA << 16, 0x1b, &st) == 0xffffffff) {
++		return -4;
++	}
++	set_clock(8);
++	r = emmc_cmd(13, OE_RCA << 16, 0x1a, &st);
++	printf("OCEAN EMMC: card up (ocr %#x after %u CMD1, status %#x)\n", r, tries, r);
++	return r == 0xffffffff ? -5 : 0;
++}
++
++/* PIO CMD17 of one 512-byte sector (absolute LBA) into dst. */
++static int
++emmc_read_sector(uint32_t lba, void *dst)
++{
++	for (int attempt = 0; attempt < 3; attempt++) {
++		uint32_t st;
++		prep();
++		wr(R_BLKSIZE, (1u << 16) | OE_SECTOR);
++		wr(R_ARG, lba);
++		wr(R_XFER_CMD, (uint32_t)((17u << 8) | 0x3a) << 16 | 0x12);
++		if (wait_int(INT_CMD_DONE, &st) == 0) {
++			wr(R_INTSTAT, INT_CMD_DONE);
++			if (wait_int(INT_BUF_RD, &st) == 0) {
++				wr(R_INTSTAT, INT_BUF_RD);
++				uint32_t *out = (uint32_t *)dst;
++				for (int i = 0; i < OE_SECTOR / 4; i++) {
++					out[i] = rd(R_DATA);
++				}
++				if (wait_int(INT_XFER_DONE, &st) == 0) {
++					wr(R_INTSTAT, INT_XFER_DONE);
++					return 0;
++				}
++			}
++		}
++		printf("OCEAN EMMC: read lba %u failed (int %#x), retry %d\n", lba, st, attempt);
++		wr(R_INTSTAT, 0xffffffff);
++		reset_lines();
++	}
++	return EIO;
++}
++
++static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
++
++static int
++find_partition(const char *want)
++{
++	if (emmc_read_sector(1, oe.sec)) {
++		return EIO;
++	}
++	if (memcmp(oe.sec, "EFI PART", 8) != 0) {
++		printf("OCEAN EMMC: no GPT at LBA 1\n");
++		return ENXIO;
++	}
++	uint64_t elba = le64(oe.sec + 72);
++	uint32_t n = le32(oe.sec + 80), esize = le32(oe.sec + 84);
++	if (esize < 128 || esize > OE_SECTOR || (OE_SECTOR % esize) || n > 256) {
++		return ENXIO;
++	}
++	uint32_t per = OE_SECTOR / esize, found = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		if ((i % per) == 0 && emmc_read_sector((uint32_t)(elba + i / per), oe.sec)) {
++			return EIO;
++		}
++		const uint8_t *e = oe.sec + (i % per) * esize;
++		uint64_t first = le64(e + 32), last = le64(e + 40);
++		if (first == 0 && last == 0) {
++			continue;
++		}
++		char name[37];
++		unsigned k = 0;
++		for (; k < 36; k++) {
++			uint16_t c = e[56 + 2 * k] | e[57 + 2 * k] << 8;
++			if (!c) {
++				break;
++			}
++			name[k] = c < 0x80 ? (char)c : '?';
++		}
++		name[k] = 0;
++		found++;
++		if (strcmp(name, want) == 0 && last >= first) {
++			oe.first = first;
++			oe.nsect = last - first + 1;
++			printf("OCEAN EMMC: partition %u \"%s\": LBA %llu, %llu MiB (%u GPT entries in use so far)\n",
++			    i + 1, name, first, oe.nsect >> 11, found);
++			return 0;
++		}
++	}
++	printf("OCEAN EMMC: no partition named \"%s\" (%u in use)\n", want, found);
++	return ENOENT;
++}
++
++static int
++oe_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!oe.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++oe_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++oe_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * oe.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = oe.nsect * OE_SECTOR;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&ocean_emmc_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % OE_SECTOR);
++		uint32_t want = MIN(count - done, OE_SECTOR - skip);
++		uint32_t lba = (uint32_t)(oe.first + pos / OE_SECTOR);
++		if (skip == 0 && want == OE_SECTOR && (((uintptr_t)(vaddr + done)) & 3) == 0) {
++			error = emmc_read_sector(lba, vaddr + done);
++		} else {
++			error = emmc_read_sector(lba, oe.sec);
++			if (!error) {
++				memcpy(vaddr + done, oe.sec + skip, want);
++			}
++		}
++		if (error) {
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&ocean_emmc_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++oe_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = oe.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > 65536 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		oe.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = OE_SECTOR;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = oe.nsect * OE_SECTOR / oe.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = 128 * 1024 / oe.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++oe_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return oe_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++oe_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return oe_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++oe_psize(__unused dev_t dev)
++{
++	return oe.ready ? (int)MIN(oe.nsect * OE_SECTOR / oe.secsize, INT_MAX) : -1;
++}
++
++static int
++oe_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(oe_strategy, NULL, dev, B_READ, minphys, uio, (int)oe.secsize);
++}
++
++static int
++oe_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw oe_bdevsw = {
++	.d_open     = oe_open,
++	.d_close    = oe_close,
++	.d_strategy = oe_strategy,
++	.d_ioctl    = oe_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = oe_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw oe_cdevsw = {
++	.d_open       = oe_open,
++	.d_close      = oe_close,
++	.d_read       = oe_read,
++	.d_write      = oe_write,
++	.d_ioctl      = oe_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++ocean_emmc_init(void)
++{
++	char want[37] = "iosroot";
++	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++
++	oe.base = ml_io_map(OE_PA, 0x1000);
++	if (oe.base == 0) {
++		return ENOMEM;
++	}
++	oe.secsize = OE_SECTOR;
++	lck_mtx_lock(&ocean_emmc_lock);
++	int error = emmc_init_card() ? EIO : 0;
++	if (!error) {
++		error = find_partition(want);
++	}
++	if (!error && emmc_read_sector((uint32_t)oe.first, oe.sec) == 0) {
++		printf("OCEAN EMMC: \"%s\" sector 0: %02x %02x %02x %02x %02x %02x %02x %02x\n", want,
++		    oe.sec[0], oe.sec[1], oe.sec[2], oe.sec[3], oe.sec[4], oe.sec[5], oe.sec[6], oe.sec[7]);
++	}
++	lck_mtx_unlock(&ocean_emmc_lock);
++	if (error) {
++		return error;
++	}
++	oe.bmajor = bdevsw_add(-1, &oe_bdevsw);
++	if (oe.bmajor < 0) {
++		return ENXIO;
++	}
++	oe.cmajor = cdevsw_add_with_bdev(-1, &oe_cdevsw, oe.bmajor);
++	if (oe.cmajor < 0) {
++		return ENXIO;
++	}
++	oe.bdev = makedev(oe.bmajor, 0);
++	devfs_make_node(oe.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	devfs_make_node(makedev(oe.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	oe.ready = true;
++	return 0;
++}
++
++/* Root device for rd=emmcroot0 (IOFindBSDRoot). */
++int ocean_emmc_rootdev(dev_t *dev);
++
++int
++ocean_emmc_rootdev(dev_t *dev)
++{
++	if (!oe.ready) {
++		int error = ocean_emmc_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = oe.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..74c0149 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -782,6 +782,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		*oflags = 0;
+ 		goto iofrootx;
+ 	}
++//
++//	ocean: root on a GPT partition of the internal eMMC (bsd/dev/ocean_emmc.c)
++//
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int ocean_emmc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = ocean_emmc_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: ocean eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
+ #endif
+ 
+ //

@@ -61,6 +61,9 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - Second boot: XNU's stage-0 band appeared (Gold core runs XNU), then a hang before `arm_init`.
   Cause: xnu's physical base must be 32 MB aligned on the 16 KB build (start.s maps with 32 MB
   blocks); 0x91400000 put every kernel VA 20 MB off. Base is now 0x92000000.
+- Third boot: XNU reached IOKit (full console, panic + stackshot). SError in `AppleCLCD::start`,
+  reading SD685's DSI0 register. Patch 2005 skips SD685 MDP/DSI on ocean; boot-args
+  `sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0` keep other default-on SD685 code off.
 
 ## Ground rules
 - Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.

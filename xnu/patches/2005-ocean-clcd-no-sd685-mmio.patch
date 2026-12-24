@@ -1,0 +1,82 @@
+ocean: AppleCLCD must not touch SD685's MDP/DSI registers
+
+Third XNU boot on ocean reached IOKit and panicked with an SError in
+AppleCLCD::start: the IOLog that reads SD685's DSI0 control register
+(0x05e94004). On ocean (root compatible motorola,ocean) VIG0/CTL0/DSI0/INTF1
+stay unmapped, so the driver CPU-copies into the boot framebuffer.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1d3ee17..977210d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -100,6 +100,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <kern/thread_call.h>
++#include <pexpert/device_tree.h>
++#include <string.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -304,6 +306,33 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/*
++ * ocean (Moto G7 Power, SDM632): the MDP/DSI registers below are SD685's
++ * (topaz). On ocean those addresses are not the display (MDSS is at
++ * 0x1a00000) and a read raises an SError, so none is mapped there: the
++ * driver then CPU-copies frames into the boot framebuffer, which LK's
++ * video-mode pipe scans out by itself.
++ */
++static bool
++ocean_board(void)
++{
++	DTEntry root;
++	char const *compat;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", (void const **)&compat, &size) != kSuccess) {
++		return false;
++	}
++	for (unsigned int off = 0; off < size;) {
++		if (strncmp(compat + off, "motorola,ocean", size - off) == 0) {
++			return true;
++		}
++		off += (unsigned int)strnlen(compat + off, size - off) + 1;
++	}
++	return false;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -352,11 +381,15 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+-	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
++	const bool ocean = ocean_board();
++	fVig0 = ocean ? NULL : (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
++	fCtl0 = ocean ? NULL : (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+ 	topaz_adreno_init();
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
+-	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
++	fDsi = ocean ? NULL : (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
++	if (ocean) {
++		IOLog("SWEET FB: ocean, no SD685 MDP/DSI access; CPU copies into the boot framebuffer\n");
++	}
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+@@ -399,7 +432,7 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
+-	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
++	fIntf1 = ocean ? NULL : (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */

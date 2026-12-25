@@ -1,0 +1,31 @@
+ocean: eMMC waits look at the status once more after the deadline
+
+Boot 11: CMD18 failed with INTSTAT 0, and the register dump right after
+showed BUF_RD (0x20) set with 94 of 96 blocks left; recovery found the
+card in tran. The wait loop reads the status, then sleeps or is
+preempted, and quit on the deadline without reading again, so a thread
+kept off the single CPU for a second failed a transfer that was fine.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 09fbcdc..f9727df 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -199,8 +199,17 @@ wait_int_us(uint32_t mask, uint32_t *st, uint64_t us)
+ 		}
+ 		poll_pace(t0);
+ 	} while (!EXPIRED(end));
++	/*
++	 * The deadline can pass while this thread is off the CPU (one core,
++	 * busy userland): look once more before calling it a timeout. Boot 11
++	 * failed a CMD18 with int 0 whose data-ready bit was set by the dump.
++	 */
++	s = rd(R_INTSTAT);
+ 	*st = s;
+-	return -2;
++	if (s & INT_ERR) {
++		return -1;
++	}
++	return (s & mask) ? 0 : -2;
+ }
+ 
+ static int

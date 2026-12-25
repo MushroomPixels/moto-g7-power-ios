@@ -1,0 +1,97 @@
+ocean: kernel console through a cached shadow, CPU copy at vsync
+
+topaz double-buffers the console only when it can flip the SD685 MDP, so
+on ocean the console drew straight into the write-combined boot
+framebuffer and every scroll read 4 MB back from it (the log crawled).
+AppleCLCD now retargets the console to a cached shadow and copies it into
+the framebuffer at each vsync; a panic copies the rows it draws at once.
+oceanfb_direct=1 keeps the old direct drawing.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 977210d..9296109 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,7 @@ extern "C" void topaz_audio_init(void);
+ extern "C" void sweet_amfi_service_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" vm_offset_t sweet_console_mirror_va;     /* osfmk/console/video_console.c */
+ extern "C" void topaz_adreno_init(void);           /* iokit/Kernel/arm/TopazAdreno.cpp (boot-arg gpu=1) */
+ bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* RedwoodGPU.cpp */
+ 
+@@ -480,6 +481,27 @@ AppleCLCD::start(IOService *provider)
+ 			OSSafeReleaseNULL(fCons);
+ 		}
+ 	}
++	uint32_t oceanDirect = 0;
++	(void)PE_parse_boot_argn("oceanfb_direct", &oceanDirect, sizeof(oceanDirect));
++	if (ocean && !oceanDirect) {
++		/*
++		 * ocean: the console draws into a cached shadow and each vsync copies
++		 * it into the boot framebuffer. Drawing straight into the
++		 * write-combined framebuffer read 4 MB back from it on every scroll.
++		 * oceanfb_direct=1 keeps the old direct drawing (a hard hang that
++		 * stops the vsync timer then still shows its last lines).
++		 */
++		vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++		fCons = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
++		if (fCons != NULL) {
++			uint8_t *c = (uint8_t *)fCons->getBytesNoCopy();
++			memcpy(c, (const void *)fPixels, fsz);  /* one slow read: what the console drew */
++			sweet_console_mirror_va = (vm_offset_t)fPixels;
++			sweet_console_retarget((vm_offset_t)c);
++			fConsShown = true;
++			IOLog("SWEET FB: ocean console shadowed, CPU copy at vsync\n");
++		}
++	}
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+@@ -619,7 +641,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	bzero(fb->fRetireHold, sizeof(fb->fRetireHold));
+ 	IOLockUnlock(fb->fLock);
+ 	sweet_hold_set(retire, false);
+-	if (fb->fConsShown && sweet_console_copy_dirty(fb->backBuffer())) {
++	if (fb->fConsShown && fb->fFlip[0] == NULL) {
++		(void)sweet_console_copy_dirty((void *)fb->fPixels);      /* ocean */
++	} else if (fb->fConsShown && sweet_console_copy_dirty(fb->backBuffer())) {
+ 		fb->flipBack();
+ 	}
+ 	if (rec != NULL) {
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 4193f57..b4f57e0 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -3325,6 +3325,14 @@ vc_set_progressmeter(int new_value)
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * ocean: no MDP to flip, so the shadow is copied by the CPU into this
++ * write-combined mapping of the boot framebuffer (AppleCLCD's vsync, or
++ * straight away while panicking). Drawing and scrolling stay in cached
++ * memory; the panel memory is only ever written.
++ */
++vm_offset_t sweet_console_mirror_va;
++
+ static void
+ sweet_flush_rows(unsigned int top, unsigned int bottom)
+ {
+@@ -3335,6 +3343,17 @@ sweet_flush_rows(unsigned int top, unsigned int bottom)
+ 	if (bottom > vinfo.v_rows) {
+ 		bottom = vinfo.v_rows;
+ 	}
++	if (sweet_console_mirror_va != 0 && sweet_shadow_va != 0 && panic_active()) {
++		static bool whole;
++		if (!whole) {           /* rows the vsync had not copied yet */
++			whole = true;
++			top = 0;
++			bottom = vinfo.v_rows;
++		}
++		memcpy((void *)(sweet_console_mirror_va + top * band),
++		    (const void *)(sweet_shadow_va + top * band), (size_t)((bottom - top) * band));
++		return;
++	}
+ 	if (!panic_active()) {
+ 		/* batched: AppleCLCD cleans the dirty rows once per vsync */
+ 		if (sweet_dirty_top > top) {

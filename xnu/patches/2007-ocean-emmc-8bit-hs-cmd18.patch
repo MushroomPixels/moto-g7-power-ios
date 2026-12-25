@@ -1,0 +1,174 @@
+ocean: eMMC 8-bit bus, High Speed timing and CMD18 multi-block reads
+
+CMD6 HS_TIMING=1 and BUS_WIDTH=8-bit (EXT_CSD settings, reset at power-up),
+base/8 clock (25-48 MHz), checked by re-reading the GPT header, with a fall
+back to 1-bit base/16. Reads go 64 KiB per CMD18 (auto CMD12), CMD17 retry.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 41a2820..116b503 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -12,9 +12,13 @@
+  * off, a BUS_ON power request pending and HS400 clocking selected. So:
+  * SDHCI mode on, reset all, LK's default vendor clocking, 1.8 V bus power
+  * and signalling (acknowledging each Qualcomm power request), ~400 kHz
+- * identification (CMD0, CMD1 paced 10 ms, CMD2, CMD3 RCA 2, CMD7), then a
+- * base/16 data clock, 1-bit bus. Data moves by PIO, CMD17 per sector, no
+- * DMA and no interrupts. None of these commands writes card data.
++ * identification (CMD0, CMD1 paced 10 ms, CMD2, CMD3 RCA 2, CMD7). Then
++ * High Speed timing and the 8-bit bus (CMD6 SWITCH of EXT_CSD HS_TIMING /
++ * BUS_WIDTH: card settings that reset at power-up, not data) at base/8
++ * (25-48 MHz), checked by re-reading the GPT header; on any failure it falls
++ * back to 1-bit at base/16. Data moves by PIO, CMD18 (auto CMD12) up to
++ * 64 KiB a command, no DMA and no interrupts. None of these commands writes
++ * card data.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -76,6 +80,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define INT_XFER_DONE   (1u << 1)
+ #define INT_BUF_RD      (1u << 5)
+ #define INT_ERR         (1u << 15)
++#define HOSTCTL_4BIT    (1u << 1)
++#define HOSTCTL_HS      (1u << 2)
++#define HOSTCTL_8BIT    (1u << 5)
++#define OE_MAX_BLOCKS   128u            /* 64 KiB a CMD18 */
+ #define PRES_INHIBIT    3u
+ 
+ static struct {
+@@ -84,6 +92,7 @@ static struct {
+ 	uint64_t    first;          /* partition start, 512-byte sectors */
+ 	uint64_t    nsect;          /* partition length */
+ 	uint32_t    secsize;        /* logical block size the BSD layer uses */
++	bool        wide;           /* 8-bit bus, High Speed timing */
+ 	int         bmajor, cmajor;
+ 	dev_t       bdev;
+ 	uint8_t     sec[OE_SECTOR];
+@@ -320,6 +329,107 @@ emmc_read_sector(uint32_t lba, void *dst)
+ 	return EIO;
+ }
+ 
++/* PIO CMD18 of n sectors (n <= OE_MAX_BLOCKS) into dst (4-byte aligned), auto CMD12. */
++static int
++emmc_read_blocks(uint32_t lba, uint32_t n, void *dst)
++{
++	uint32_t st;
++	prep();
++	wr(R_BLKSIZE, (n << 16) | OE_SECTOR);
++	wr(R_ARG, lba);
++	/* xfer: multi (5), read (4), auto CMD12 (3:2 = 01), block count enable (1) */
++	wr(R_XFER_CMD, (uint32_t)((18u << 8) | 0x3a) << 16 | 0x36);
++	if (wait_int(INT_CMD_DONE, &st)) {
++		goto fail;
++	}
++	wr(R_INTSTAT, INT_CMD_DONE);
++	uint32_t *out = (uint32_t *)dst;
++	for (uint32_t b = 0; b < n; b++) {
++		if (wait_int(INT_BUF_RD, &st)) {
++			goto fail;
++		}
++		wr(R_INTSTAT, INT_BUF_RD);
++		for (int i = 0; i < OE_SECTOR / 4; i++) {
++			*out++ = rd(R_DATA);
++		}
++	}
++	if (wait_int(INT_XFER_DONE, &st)) {
++		goto fail;
++	}
++	wr(R_INTSTAT, INT_XFER_DONE);
++	return 0;
++fail:
++	printf("OCEAN EMMC: CMD18 lba %u x%u failed (int %#x)\n", lba, n, st);
++	wr(R_INTSTAT, 0xffffffff);
++	reset_lines();
++	return EIO;
++}
++
++/* n sectors: CMD18, and sector by sector with CMD17 if that fails. */
++static int
++emmc_read(uint32_t lba, uint32_t n, void *dst)
++{
++	if (n > 1 && emmc_read_blocks(lba, n, dst) == 0) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		int error = emmc_read_sector(lba + i, (uint8_t *)dst + i * OE_SECTOR);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++/* EXT_CSD write-byte through CMD6 (R1b), then CMD13: 0 if the card took it. */
++static int
++emmc_switch(uint32_t index, uint32_t value)
++{
++	uint32_t st;
++	if (emmc_cmd(6, (3u << 24) | (index << 16) | (value << 8), 0x1b, &st) == 0xffffffff) {
++		return -1;
++	}
++	uint64_t end = deadline_us(500000);
++	uint32_t r;
++	do {
++		r = emmc_cmd(13, OE_RCA << 16, 0x1a, &st);
++	} while (r != 0xffffffff && ((r >> 9) & 0xf) == 7 && !EXPIRED(end)); /* prg */
++	if (r == 0xffffffff || (r & (1u << 7))) {   /* SWITCH_ERROR */
++		printf("OCEAN EMMC: switch [%u]=%u refused (status %#x)\n", index, value, r);
++		return -1;
++	}
++	return 0;
++}
++
++static bool
++gpt_header_ok(void)
++{
++	return emmc_read_sector(1, oe.sec) == 0 && memcmp(oe.sec, "EFI PART", 8) == 0;
++}
++
++/* High Speed + 8-bit; back to 1-bit legacy at base/16 if the check read fails. */
++static void
++emmc_go_wide(void)
++{
++	if (emmc_switch(185, 1) == 0) {                         /* HS_TIMING = High Speed */
++		wr(R_HOSTCTL, rd(R_HOSTCTL) | HOSTCTL_HS);
++		set_clock(4);                                       /* base/8: 25-48 MHz */
++		if (emmc_switch(183, 2) == 0) {                     /* BUS_WIDTH = 8-bit SDR */
++			wr(R_HOSTCTL, (rd(R_HOSTCTL) & ~HOSTCTL_4BIT) | HOSTCTL_8BIT);
++			if (gpt_header_ok()) {
++				oe.wide = true;
++				printf("OCEAN EMMC: 8-bit bus, High Speed, base/8\n");
++				return;
++			}
++		}
++	}
++	printf("OCEAN EMMC: 8-bit/HS failed, staying 1-bit at base/16\n");
++	emmc_switch(183, 0);
++	emmc_switch(185, 0);
++	wr(R_HOSTCTL, rd(R_HOSTCTL) & ~(HOSTCTL_HS | HOSTCTL_8BIT | HOSTCTL_4BIT));
++	set_clock(8);
++}
++
+ static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+ static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
+ 
+@@ -418,7 +528,10 @@ oe_strategy(buf_t bp)
+ 		uint32_t want = MIN(count - done, OE_SECTOR - skip);
+ 		uint32_t lba = (uint32_t)(oe.first + pos / OE_SECTOR);
+ 		if (skip == 0 && want == OE_SECTOR && (((uintptr_t)(vaddr + done)) & 3) == 0) {
+-			error = emmc_read_sector(lba, vaddr + done);
++			/* as many whole sectors as are left, up to 64 KiB, straight in */
++			uint32_t n = MIN((count - done) / OE_SECTOR, OE_MAX_BLOCKS);
++			want = n * OE_SECTOR;
++			error = emmc_read(lba, n, vaddr + done);
+ 		} else {
+ 			error = emmc_read_sector(lba, oe.sec);
+ 			if (!error) {
+@@ -558,6 +671,7 @@ ocean_emmc_init(void)
+ 	lck_mtx_lock(&ocean_emmc_lock);
+ 	int error = emmc_init_card() ? EIO : 0;
+ 	if (!error) {
++		emmc_go_wide();
+ 		error = find_partition(want);
+ 	}
+ 	if (!error && emmc_read_sector((uint32_t)oe.first, oe.sec) == 0) {

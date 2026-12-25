@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Adjust a mounted iOS root (from tools/mkiosroot-ocean.sh) for ocean.
+
+    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run]
+
+Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
+-o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
+home screen on its Redmi with this set of changes (documented in its
+notes); this is an independent implementation of them:
+
+  launchd.plist   jobs marked _PanicOnCrash no longer panic the kernel when
+                  they crash (key renamed); CommCenter removed (no modem: it
+                  crash-loops and Setup waits on CoreTelephony)
+  containers      /private/var/containers/... skeleton (normally on the data
+                  volume, which this single-volume root does not have)
+  migration       LastSystemVersion set, so DataMigration does not run (for
+                  up to an hour) on every boot
+  activation      mobileactivationd data ark marked activated / migrated,
+                  when its system container exists (created on first boot)
+  audio           VirtualAudio HAL plug-in moved aside, MediaToolbox
+                  recorder server off (both crash mediaserverd without a GPU)
+  SpringBoard     no watchdogs (one slow CPU), no cloud-configuration UI
+  Setup           marked done, mini-buddies off
+
+The image contains Apple's software: keep it in build/, never publish it.
+"""
+import glob
+import os
+import plistlib
+import shutil
+import sys
+
+BUILD = '20H392'
+VERSION = '16.7.16'
+MOBILE = 501            # mobile uid/gid
+INSTALLD = 33           # _installd
+
+DRY = '--dry-run' in sys.argv
+
+
+def log(*a):
+    print(('[dry] ' if DRY else '') + ' '.join(str(x) for x in a))
+
+
+def read_plist(path):
+    with open(path, 'rb') as f:
+        return plistlib.load(f)
+
+
+def write_plist(path, value, uid, gid, mode, fmt=plistlib.FMT_BINARY):
+    if DRY:
+        return
+    tmp = path + '.ocean-tmp'
+    with open(tmp, 'wb') as f:
+        plistlib.dump(value, f, fmt=fmt)
+    os.chown(tmp, uid, gid)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def rewrite_in_place(path, change, fmt=plistlib.FMT_BINARY):
+    """Load PATH, let CHANGE edit it, write it back with the same owner/mode."""
+    st = os.stat(path)
+    value = read_plist(path)
+    note = change(value)
+    write_plist(path, value, st.st_uid, st.st_gid, st.st_mode & 0o7777, fmt)
+    return note
+
+
+def launch_daemons(root):
+    def change(plist):
+        jobs = plist['LaunchDaemons']
+        panics = 0
+        for job in jobs.values():
+            if '_PanicOnCrash' in job:
+                job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
+                panics += 1
+        gone = [name for name, job in jobs.items() if job.get('Label') == 'com.apple.CommCenter']
+        for name in gone:
+            del jobs[name]
+        return f'{panics} panic-on-crash jobs defused, {len(gone)} CommCenter job(s) removed'
+    log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
+
+
+def container_skeleton(root):
+    for rel, owner in (('Bundle', INSTALLD), ('Data/System', 0),
+                       ('Shared/SystemGroup', 0), ('Temp', 0)):
+        d = os.path.join(root, 'private/var/containers', rel)
+        if os.path.isdir(d):
+            continue
+        log('mkdir', os.path.relpath(d, root))
+        if not DRY:
+            os.makedirs(d)
+            os.chown(d, owner, owner)
+            os.chmod(d, 0o755)
+
+
+def system_container(root, identifier):
+    pattern = os.path.join(root, 'private/var/containers/Data/System/*',
+                           '.com.apple.mobile_container_manager.metadata.plist')
+    for meta in glob.glob(pattern):
+        if read_plist(meta).get('MCMMetadataIdentifier') == identifier:
+            return os.path.dirname(meta)
+    return None
+
+
+def activation_ark(root):
+    c = system_container(root, 'com.apple.mobileactivationd')
+    if c is None:
+        log('activation: no mobileactivationd container yet (first boot makes it); skipped')
+        return
+    d = os.path.join(c, 'Library/internal')
+    if not DRY:
+        os.makedirs(d, exist_ok=True)
+        os.chown(d, MOBILE, MOBILE)
+        os.chmod(d, 0o755)
+    write_plist(os.path.join(d, 'data_ark.plist'), {
+        '-ActivationState': 'Activated',
+        '-BrickState': False,
+        '-BuildVersion': BUILD,
+        '-ProductVersion': VERSION,
+        '-DataMigrationCompleted': True,
+        '-PreSydroDataMigrationCompleted': True,
+    }, MOBILE, MOBILE, 0o600)
+    log('activation: data ark in', os.path.relpath(d, root))
+
+
+def audio(root):
+    plugin = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
+    if os.path.exists(plugin):
+        aside = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled')
+        log('audio: VirtualAudio.plugin moved to HAL.disabled')
+        if not DRY:
+            os.makedirs(aside, exist_ok=True)
+            shutil.move(plugin, aside)
+    for conf in glob.glob(os.path.join(root, 'System/Library/Frameworks/MediaToolbox.framework',
+                                       '*/SubServerConfiguration.plist')):
+        rewrite_in_place(conf, lambda v: v.__setitem__('StartRecorderServer', False), plistlib.FMT_XML)
+        log('audio: recorder server off in', os.path.relpath(conf, root))
+
+
+def mobile_prefs(root, domain, values):
+    path = os.path.join(root, 'private/var/mobile/Library/Preferences', domain + '.plist')
+    current = read_plist(path) if os.path.exists(path) else {}
+    current.update(values)
+    write_plist(path, current, MOBILE, MOBILE, 0o600)
+    log('prefs', domain + ':', ', '.join(sorted(values)))
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != '--dry-run']
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
+        sys.exit(__doc__)
+    root = args[0]
+    if not DRY and os.geteuid() != 0:
+        sys.exit('run as root (files are owned by root, mobile and _installd)')
+    launch_daemons(root)
+    container_skeleton(root)
+    activation_ark(root)
+    audio(root)
+    mobile_prefs(root, 'com.apple.migration', {
+        'LastSystemVersion': BUILD,
+        'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD},
+    })
+    mobile_prefs(root, 'com.apple.springboard', {
+        'BKNoWatchdogs': True,
+        'FBLaunchWatchdogExceptions': {'com.apple.purplebuddy': 100.0},
+        'MCForceShowCloudConfigurationUI': False,
+    })
+    mobile_prefs(root, 'com.apple.purplebuddy', {
+        'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 11,
+        'daemonizeNeedsToRun': False,
+    })
+    mobile_prefs(root, 'com.apple.purplebuddy.notbackedup', dict.fromkeys((
+        'ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy', 'ShouldRunKeychainSyncMiniBuddy',
+        'ShouldRunMesaMiniBuddy', 'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
+        'SilentICDPUpgrade'), False))
+    mobile_prefs(root, 'com.apple.managedconfiguration.notbackedup', {
+        'LockdownActivationIndicatesCloudConfigurationAvailable': False,
+    })
+
+
+if __name__ == '__main__':
+    main()

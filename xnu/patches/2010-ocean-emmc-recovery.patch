@@ -1,0 +1,164 @@
+ocean: eMMC error recovery (stop the card, retry, re-init)
+
+Boot 8 reached SpringBoard, then one transfer failed and every later
+command timed out (int 0x18000): the error path reset only the host's
+CMD/DAT lines and left the card in data/rcv state. A failed transfer now
+sends CMD12 (abort) and polls CMD13 until the card is in tran again,
+re-initialising it (CMD0 onwards, 8-bit/HS) if it never gets there; the
+strategy retries a failed chunk up to 3 times. Block waits go from
+100 ms to 1 s, and the busy wait before a command from 100 ms to 1 s.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 25bb46f..46e192f 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -201,7 +201,7 @@ reset_lines(void)
+ static void
+ prep(void)
+ {
+-	uint64_t end = deadline_us(100000);
++	uint64_t end = deadline_us(1000000);    /* DAT0 busy after a write can be long */
+ 	while ((rd(R_PRESENT) & PRES_INHIBIT) && !EXPIRED(end)) {
+ 	}
+ 	if (rd(R_PRESENT) & PRES_INHIBIT) {
+@@ -239,6 +239,34 @@ emmc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *status)
+ 	return r;
+ }
+ 
++/*
++ * After a failed transfer: the card may still be in data/rcv state (its stop
++ * never came) or programming. CMD12 (abort type) and CMD13 until it is back
++ * in tran; true when it is. Resetting only the host's lines left the card
++ * refusing every later command (command timeouts, int 0x18000).
++ */
++static bool
++emmc_stop(void)
++{
++	uint32_t st, r;
++	wr(R_INTSTAT, 0xffffffff);
++	reset_lines();
++	uint64_t end = deadline_us(2000000);
++	do {
++		r = emmc_cmd(13, OE_RCA << 16, 0x1a, &st);
++		uint32_t state = r == 0xffffffff ? 0xf : (r >> 9) & 0xf;
++		if (state == 4) {                       /* tran */
++			return true;
++		}
++		if (state == 5 || state == 6 || state == 0xf) {     /* data, rcv, no answer */
++			(void)emmc_cmd(12, 0, 0xdb, &st);
++		} else {
++			delay(1000);                        /* prg: wait out the busy */
++		}
++	} while (!EXPIRED(end));
++	return false;
++}
++
+ static void
+ set_clock(uint32_t n)           /* SD clock = base / (2n) */
+ {
+@@ -330,21 +358,20 @@ emmc_read_sector(uint32_t lba, void *dst)
+ 		wr(R_XFER_CMD, (uint32_t)((17u << 8) | 0x3a) << 16 | 0x12);
+ 		if (wait_int(INT_CMD_DONE, &st) == 0) {
+ 			wr(R_INTSTAT, INT_CMD_DONE);
+-			if (wait_int(INT_BUF_RD, &st) == 0) {
++			if (wait_int_us(INT_BUF_RD, &st, 1000000) == 0) {
+ 				wr(R_INTSTAT, INT_BUF_RD);
+ 				uint32_t *out = (uint32_t *)dst;
+ 				for (int i = 0; i < OE_SECTOR / 4; i++) {
+ 					out[i] = rd(R_DATA);
+ 				}
+-				if (wait_int(INT_XFER_DONE, &st) == 0) {
++				if (wait_int_us(INT_XFER_DONE, &st, 1000000) == 0) {
+ 					wr(R_INTSTAT, INT_XFER_DONE);
+ 					return 0;
+ 				}
+ 			}
+ 		}
+ 		printf("OCEAN EMMC: read lba %u failed (int %#x), retry %d\n", lba, st, attempt);
+-		wr(R_INTSTAT, 0xffffffff);
+-		reset_lines();
++		(void)emmc_stop();
+ 	}
+ 	return EIO;
+ }
+@@ -365,7 +392,7 @@ emmc_read_blocks(uint32_t lba, uint32_t n, void *dst)
+ 	wr(R_INTSTAT, INT_CMD_DONE);
+ 	uint32_t *out = (uint32_t *)dst;
+ 	for (uint32_t b = 0; b < n; b++) {
+-		if (wait_int(INT_BUF_RD, &st)) {
++		if (wait_int_us(INT_BUF_RD, &st, 1000000)) {
+ 			goto fail;
+ 		}
+ 		wr(R_INTSTAT, INT_BUF_RD);
+@@ -373,15 +400,14 @@ emmc_read_blocks(uint32_t lba, uint32_t n, void *dst)
+ 			*out++ = rd(R_DATA);
+ 		}
+ 	}
+-	if (wait_int(INT_XFER_DONE, &st)) {
++	if (wait_int_us(INT_XFER_DONE, &st, 1000000)) {
+ 		goto fail;
+ 	}
+ 	wr(R_INTSTAT, INT_XFER_DONE);
+ 	return 0;
+ fail:
+ 	printf("OCEAN EMMC: CMD18 lba %u x%u failed (int %#x)\n", lba, n, st);
+-	wr(R_INTSTAT, 0xffffffff);
+-	reset_lines();
++	(void)emmc_stop();
+ 	return EIO;
+ }
+ 
+@@ -439,8 +465,7 @@ emmc_write(uint32_t lba, uint32_t n, const void *src)
+ 	return 0;
+ fail:
+ 	printf("OCEAN EMMC: write lba %u x%u failed (int %#x)\n", lba, n, st);
+-	wr(R_INTSTAT, 0xffffffff);
+-	reset_lines();
++	(void)emmc_stop();
+ 	return EIO;
+ }
+ 
+@@ -493,6 +518,21 @@ emmc_go_wide(void)
+ 	set_clock(8);
+ }
+ 
++/* Strategy-level: stop the transfer; if the card still is not in tran, start it over. */
++static void
++emmc_recover(void)
++{
++	if (emmc_stop()) {
++		return;
++	}
++	printf("OCEAN EMMC: card not back in tran, re-initialising\n");
++	if (emmc_init_card() == 0) {
++		emmc_go_wide();
++	} else {
++		printf("OCEAN EMMC: re-initialisation failed\n");
++	}
++}
++
+ static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+ static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
+ 
+@@ -663,6 +703,8 @@ oe_strategy(buf_t bp)
+ 		uint32_t lba = map_sector(pos / OE_SECTOR, &run);
+ 		uint32_t want;
+ 		caddr_t p = vaddr + done;
++		int tries = 0;
++again:
+ 		if (skip == 0 && count - done >= OE_SECTOR && ((uintptr_t)p & 3) == 0) {
+ 			/* whole sectors, straight in or out, within one extent, up to 64 KiB */
+ 			uint32_t n = (uint32_t)MIN(MIN((uint64_t)(count - done) / OE_SECTOR, run), OE_MAX_BLOCKS);
+@@ -681,6 +723,12 @@ oe_strategy(buf_t bp)
+ 				}
+ 			}
+ 		}
++		if (error && ++tries <= 3) {
++			printf("OCEAN EMMC: %s at lba %u failed (%d), recovering, try %d\n",
++			    rd ? "read" : "write", lba, error, tries);
++			emmc_recover();
++			goto again;
++		}
+ 		if (error) {
+ 			break;
+ 		}

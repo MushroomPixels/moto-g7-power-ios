@@ -1,0 +1,43 @@
+ocean: log the first frame copies to the panel
+
+Boot 19 (sweetfb_native=1, 720x1520): backboardd presented 9 swaps
+through the copy path but the panel kept showing the console. The first
+24 copies now say whether the copy ran or was skipped, the surface's
+kernel address, offset, length and bounds, and how much of the source's
+middle row is non-zero.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9296109..1145bf8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1479,6 +1479,30 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
++		/*
++		 * ocean: boot 19 presented 9 swaps but the panel kept the console.
++		 * Say for the first copies whether the copy ran and what the source
++		 * holds (non-zero words and an XOR of the middle row).
++		 */
++		static uint32_t sweet_fb_copies_logged;
++		if (sweet_fb_copies_logged < 24) {
++			sweet_fb_copies_logged++;
++			uint32_t nz = 0, x = 0;
++			if (src != 0 && bpe == 4 && h > 0 && w > 0) {
++				const uint32_t *row = (const uint32_t *)(src + s->offset +
++				    (uint64_t)(sy + h / 2) * s->bytesPerRow + (uint64_t)sx * 4);
++				for (int32_t i = 0; i < w; i++) {
++					nz += row[i] != 0;
++					x ^= row[i];
++				}
++			}
++			IOLog("SWEET FB: copy %s surf %u kva %#lx off %u len %llu last %llu elem %ux%u bpe %u "
++			    "%dx%d at %d,%d mid-row nonzero %u/%d xor %08x dst %#lx\n",
++			    (src != 0 && bpe == 4) ? "RUN" : "SKIPPED", s->id, (unsigned long)s->kernelAddress(),
++			    (unsigned)s->offset, s->memory ? (unsigned long long)s->memory->getLength() : 0ULL,
++			    (unsigned long long)last, s->elementWidth, s->elementHeight, bpe, w, h, dx, dy, nz, w, x,
++			    (unsigned long)dst);
++		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),

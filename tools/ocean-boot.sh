@@ -6,8 +6,9 @@
 #   fastboot   -> fastboot boot IMAGE
 #   Android    -> adb reboot bootloader, then the above
 #   XNU (with patch 2019 and the USB live log) -> "fastboot" to UDP
-#                 192.168.7.2:5141: the kernel sets the restart reason and
-#                 drops PS_HOLD, then the above
+#                 192.168.7.2:5141: the kernel drops PS_HOLD; the phone comes
+#                 back in Android (the restart reason does not survive), then
+#                 the above
 # Anything else (hung, no USB log): hold Power + Volume Down.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,8 +27,18 @@ if ! in_fastboot; then
 	else
 		echo "== phone not reachable: hold Power + Volume Down"
 	fi
-	for _ in $(seq 90); do in_fastboot && break; sleep 1; done
-	in_fastboot || { echo "no fastboot device after 90 s" >&2; exit 1; }
+	# An XNU reboot request lands in Android (the PS_HOLD reset clears the
+	# IMEM restart reason): from there, adb reboot bootloader.
+	for _ in $(seq 180); do
+		in_fastboot && break
+		if adb get-state 2>/dev/null | grep -q device; then
+			echo "== Android: adb reboot bootloader"
+			adb reboot bootloader
+			sleep 5
+		fi
+		sleep 1
+	done
+	in_fastboot || { echo "no fastboot device after 3 min" >&2; exit 1; }
 fi
 echo "== fastboot boot $(basename "$img")"
 fastboot boot "$img"

@@ -1,0 +1,236 @@
+ocean: live console over USB Ethernet (topaz sweet_usb.c with ocean addresses)
+
+topaz's sweet_usb.c restarts the DWC3 that ABL leaves running after
+fastboot, presents a CDC-ECM USB Ethernet function and sends the console
+ring as UDP to 192.168.7.1:5140. Its addresses were the Redmi's; the
+board is now picked from the ADT: ocean (SDM632) has the DWC3 at
+0x07000000 (QSCRATCH +0xf8800), the QUSB2 v1 PHY at 0x79000 (not dumped)
+and GCC at 0x01800000 with the USB30 GDSC 0x3f078 and clocks 0x3f000/
+0x3f004/0x3f008/0x3f038/0x3f080 (gcc-msm8953). The DWC3 is only touched
+when the GDSC, master and PCNOC-AXI clocks read on. On ocean the stream
+starts at the beginning of the 4 MiB ring. ocean_emmc starts it once the
+root device is ready, with boot-arg sweetusb=2.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 52fb4bf..6b1a9d3 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -905,6 +905,7 @@ static const struct cdevsw oe_cdevsw = {
+ };
+ 
+ extern void sweet_sample_start(void);    /* bsd/dev/sweet_sample.c */
++extern void sweet_usb_probe(void);       /* bsd/dev/sweet_usb.c */
+ 
+ static int
+ ocean_emmc_init(void)
+@@ -979,6 +980,15 @@ ocean_emmc_init(void)
+ 	 * heartbeat on the console.
+ 	 */
+ 	sweet_sample_start();
++	/*
++	 * Live console over USB Ethernet (topaz's sweet_usb.c, ocean addresses):
++	 * boot-arg sweetusb=2. The phone is 192.168.7.2 and sends the console
++	 * as UDP to 192.168.7.1:5140 (tools/ocean-usblog.sh on the PC).
++	 */
++	int usb = 0;
++	if (PE_parse_boot_argn("sweetusb", &usb, sizeof(usb)) && usb != 0) {
++		sweet_usb_probe();
++	}
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 9c42e45..d0da71f 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -21,6 +21,8 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
+ #include <kern/locks.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
+@@ -39,28 +41,71 @@ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+-#define GCC_PA                  0x00100000
+-#define GCC_SIZE                0x00090000
+-#define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
++#define DWC3_SIZE               0x0000d000
++#define QUSB2_SIZE              0x00000400
++#define USB_NCBCR               7
+ 
+-static const struct {
+-	const char *name;
+-	uint32_t    off;
+-} usb_cbcr[] = {
+-	{ "master", 0x0f010 },
+-	{ "sleep", 0x0f014 },
+-	{ "utmi", 0x0f018 },
+-	{ "cfg-noc-axi", 0x0502c },
+-	{ "aggre-axi", 0x8201c },
+-	{ "ahb2phy", 0x6a004 },
+-	{ "clkref", 0x8c010 },
++/*
++ * Per-board addresses. ocean (Moto G7 Power, SDM632 = msm8953 family):
++ * DWC3 at 0x07000000 (DT ssusb@7000000, QSCRATCH at core + 0xf8800), QUSB2
++ * v1 PHY at 0x79000 (other register layout: not dumped), GCC at 0x01800000
++ * with the USB30 GDSC and clocks at 0x3f0xx (Linux gcc-msm8953.c). Like the
++ * Redmi, ocean's ABL runs fastboot on this controller and leaves it on.
++ */
++struct usb_board {
++	uint32_t    gcc_pa, gcc_size, gdscr;
++	struct { const char *name; uint32_t off; } cbcr[USB_NCBCR];
++	int         master, noc, phy_ahb;   /* cbcr[] indices the register blocks need */
++	uint32_t    dwc_pa, qusb_pa, qscratch_pa;
++	bool        dump_qusb2_v2;
++	bool        log_whole_ring;
+ };
+ 
+-#define DWC3_PA                 0x0a600000
+-#define DWC3_SIZE               0x0000d000
+-#define QUSB2_PA                0x088e2000
+-#define QUSB2_SIZE              0x00000400
++static const struct usb_board usb_board_sweet = {
++	.gcc_pa = 0x00100000, .gcc_size = 0x00090000, .gdscr = 0x0f004,
++	.cbcr = {
++		{ "master", 0x0f010 }, { "sleep", 0x0f014 }, { "utmi", 0x0f018 },
++		{ "cfg-noc-axi", 0x0502c }, { "aggre-axi", 0x8201c }, { "ahb2phy", 0x6a004 },
++		{ "clkref", 0x8c010 },
++	},
++	.master = 0, .noc = 3, .phy_ahb = 5,
++	.dwc_pa = 0x0a600000, .qusb_pa = 0x088e2000, .qscratch_pa = 0x0a6f8800,
++	.dump_qusb2_v2 = true,
++};
++
++static const struct usb_board usb_board_ocean = {
++	.gcc_pa = 0x01800000, .gcc_size = 0x00080000, .gdscr = 0x3f078,
++	.cbcr = {
++		{ "master", 0x3f000 }, { "sleep", 0x3f004 }, { "mock-utmi", 0x3f008 },
++		{ "pcnoc-axi", 0x3f038 }, { "phy-cfg-ahb", 0x3f080 },
++	},
++	.master = 0, .noc = 3, .phy_ahb = 4,
++	.dwc_pa = 0x07000000, .qusb_pa = 0x00079000, .qscratch_pa = 0x070f8800,
++	.dump_qusb2_v2 = false,
++	.log_whole_ring = true,
++};
++
++static const struct usb_board *ub = &usb_board_sweet;
++
++static bool
++usb_is_ocean(void)
++{
++	DTEntry root;
++	const char *compat;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", (const void **)&compat, &size) != kSuccess) {
++		return false;
++	}
++	for (unsigned int off = 0; off < size;) {
++		if (strncmp(compat + off, "motorola,ocean", size - off) == 0) {
++			return true;
++		}
++		off += (unsigned int)strnlen(compat + off, size - off) + 1;
++	}
++	return false;
++}
+ 
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+@@ -74,33 +119,39 @@ void
+ sweet_usb_probe(void)
+ {
+ 	int enabled = 1;
+-	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
++	uint32_t gdscr, cbcr[USB_NCBCR] = { 0 };
+ 	bool clocks_on = true;
+ 
++	if (usb_is_ocean()) {
++		ub = &usb_board_ocean;
++	}
++
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		return;
+ 	}
+-	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	printf("SWEET USB: board %s\n", ub == &usb_board_ocean ? "ocean (SDM632)" : "sweet");
++	vm_offset_t gcc = ml_io_map(ub->gcc_pa, ub->gcc_size);
+ 	if (gcc == 0) {
+ 		printf("SWEET USB: GCC map failed\n");
+ 		return;
+ 	}
+-	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
++	gdscr = usb_rd(gcc, ub->gdscr);
+ 	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
+-	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
+-		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
+-		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
++	for (unsigned i = 0; i < USB_NCBCR && ub->cbcr[i].name != NULL; i++) {
++		cbcr[i] = usb_rd(gcc, ub->cbcr[i].off);
++		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", ub->cbcr[i].name, cbcr[i],
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++	clocks_on = (gdscr & (1u << 31)) && !(cbcr[ub->master] & CBCR_CLK_OFF) &&
++	    !(cbcr[ub->noc] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		return;
+ 	}
+-	vm_offset_t dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
++	vm_offset_t dwc = ml_io_map(ub->dwc_pa, DWC3_SIZE);
+ 	if (dwc == 0) {
+ 		printf("SWEET USB: DWC3 map failed\n");
+ 		return;
+@@ -116,11 +167,14 @@ sweet_usb_probe(void)
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
+-	if (cbcr[5] & CBCR_CLK_OFF) {
++	if (!ub->dump_qusb2_v2) {
++		return;
++	}
++	if (cbcr[ub->phy_ahb] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+ 	}
+-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	vm_offset_t phy = ml_io_map(ub->qusb_pa, QUSB2_SIZE);
+ 	if (phy == 0) {
+ 		return;
+ 	}
+@@ -164,7 +218,6 @@ sweet_usb_probe(void)
+  * session; Linux dwc3-qcom forces that in software when the charger
+  * reports a cable (dwc3_qcom_vbus_override_enable).
+  */
+-#define QSCRATCH_PA             0x0a6f8800
+ #define QSCRATCH_HS_PHY_CTRL    0x10
+ #define   UTMI_OTG_VBUS_VALID   (1u << 20)
+ #define   SW_SESSVLD_SEL        (1u << 28)
+@@ -782,7 +835,8 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
+ 
+-	pos = pos > 65536 ? pos - 65536 : 0;
++	/* ocean: everything still in the 4 MiB ring, i.e. the whole boot so far */
++	pos = ub->log_whole_ring ? 0 : (pos > 65536 ? pos - 65536 : 0);
+ 	bzero(&to, sizeof(to));
+ 	to.sin_len = sizeof(to);
+ 	to.sin_family = AF_INET;
+@@ -866,7 +920,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+-	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++	vm_offset_t qs = ml_io_map(ub->qscratch_pa, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",

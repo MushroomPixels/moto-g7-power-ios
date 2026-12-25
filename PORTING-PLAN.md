@@ -104,3 +104,25 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - Partition backups are in `backups/` with `SHA256SUMS`; keep a copy off this PC.
 - Apple firmware is downloaded by the user from Apple and never committed.
 - Code in `refs/` is third-party and unreviewed: read it, don't run its scripts blindly.
+
+## Boots 8-22 (2026-12-24/25): userland, display, live log, SMP
+- eMMC: CMD12/CMD13 recovery + re-init (2010), register dump (2011), yielding waits (2012) and a
+  final status check after a deadline (2013: "timeouts" were the thread being off the CPU).
+- Console: cached shadow copied at vsync (2009); topaz's sampler started from ocean_emmc (2014).
+- Live log over USB Ethernet (2015-2018): topaz's sweet_usb.c on ocean's DWC3 (0x07000000,
+  QSCRATCH +0xf8800, GCC 0x01800000 USB30 clocks 0x3f0xx). PC: `tools/ocean-usblog.sh` (ufw rule
+  for UDP 5140 on the phone's interface). The phone streams its whole 4 MiB console ring when the
+  PC asks on UDP 5141.
+- `cpus=4` works (Gold 0x100-0x103, GICv2 per-CPU setup from 2002): display on 5 min after boot,
+  was 20+ min on one core.
+- Hands-free loop (2019, `tools/ocean-boot.sh`): "fastboot" on UDP 5141 or 60 s after a panic
+  the kernel drops PS_HOLD. The IMEM restart reason does not survive that reset, so the phone
+  comes back in Android; the script continues with adb reboot bootloader.
+- Display: with the presented size 1125x2436 CoreAnimation needed the iPhone scaler
+  (AppleM2ScalerCSCDriver) for the 720x1520 panel and never swapped. `sweetfb_native=1` presents
+  720x1520: backboardd swaps and the copy into the panel works (2020 logs it), but its frames
+  are still the boot console (SpringBoard has not drawn).
+- Blocker now (decoded with blacktop's ipsw from the IPSW's shared cache): SpringBoard waits on
+  lsd; lsd waits for its database to finish seeding, which waits on a reply from cfprefsd
+  ("_CFPREFERENCES_IS_WAITING_FOR_USER_CFPREFSD"). usermanagerd also fails
+  host_set_multiuser_config_flags (KERN_NOT_SUPPORTED on the macOS-flavoured XNU).

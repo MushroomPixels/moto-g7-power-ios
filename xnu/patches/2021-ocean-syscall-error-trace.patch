@@ -1,0 +1,72 @@
+ocean: trace failing system calls of named processes
+
+Boot 23: lsd waits on cfprefsd, which stays busy (a new spot in every
+sample, often writing a preferences file) but never answers. Boot-arg
+sweetsyserr=name,name prints "SYSERR name[pid] sys N err E args ..." for
+each failing system call of those processes (ERESTART/EJUSTRETURN
+excluded), 400 lines at most.
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..4fefab2 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -44,6 +44,47 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+ extern void
+ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
+ 
++#if defined(SWEET)
++/*
++ * ocean: failing system calls of the processes named in boot-arg
++ * sweetsyserr (comma separated) go to the console as
++ * "SYSERR name[pid] sys N err E args a0 a1 a2", 400 lines at most, to see
++ * what a daemon that never answers keeps failing at.
++ */
++#include <pexpert/pexpert.h>
++static char sweet_syserr_names[128];
++static int sweet_syserr_state;          /* 0 unparsed, 1 off, 2 on */
++static uint32_t sweet_syserr_lines;
++
++static void
++sweet_syserr_note(struct proc *p, int code, int error, syscall_arg_t *args)
++{
++	if (sweet_syserr_state == 0) {
++		sweet_syserr_state = PE_parse_boot_argn("sweetsyserr", sweet_syserr_names,
++		    sizeof(sweet_syserr_names)) ? 2 : 1;
++	}
++	if (sweet_syserr_state != 2 || sweet_syserr_lines >= 400) {
++		return;
++	}
++	const char *name = p->p_comm;
++	size_t n = strnlen(name, sizeof(p->p_comm));
++	for (const char *t = sweet_syserr_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && strncmp(t, name, n) == 0) {
++			sweet_syserr_lines++;
++			printf("SYSERR %s[%d] sys %d err %d args %llx %llx %llx\n", name, proc_pid(p), code, error,
++			    (unsigned long long)args[0], (unsigned long long)args[1], (unsigned long long)args[2]);
++			return;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++}
++#endif
++
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+ static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
+ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
+@@ -180,6 +221,11 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(SWEET)
++	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
++		sweet_syserr_note(proc, code, error, &uthread->uu_arg[0]);
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:

@@ -54,6 +54,32 @@ GOLD_HZ = 1800000000
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
 
+# iOS root: extent map of the pinned file /data/iosroot.img in userdata, as
+# printed by tools/pinfile ("EXT logical physical length flags", bytes).
+IOSROOT_EXTENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'iosroot.extents')
+IOSROOT_PARTITION = 'userdata'
+
+
+def iosroot_node(path=IOSROOT_EXTENTS):
+    """/ocean-emmcroot for xnu patch 2008, or None without an extent map."""
+    if not os.path.exists(path):
+        return None
+    pairs, logical = [], 0
+    for line in open(path):
+        f = line.split()
+        if not f or f[0] != 'EXT':
+            continue
+        lo, ph, ln = int(f[1]), int(f[2]), int(f[3])
+        if lo != logical or ph % 512 or ln % 512:
+            raise SystemExit(f'{path}: extents not contiguous/aligned at {line.strip()}')
+        pairs += [ph // 512, ln // 512]
+        logical += ln
+    if not pairs:
+        raise SystemExit(f'{path}: no extents')
+    print(f'iosroot: {len(pairs) // 2} extents, {logical >> 20} MiB in {IOSROOT_PARTITION}', file=sys.stderr)
+    return node('ocean-emmcroot', [('partition', cstr(IOSROOT_PARTITION)), ('extents', u64(*pairs))])
+
+
 OCEAN_ECID = 0x4f4345414e000001  # 'OCEAN' + 1, synthetic (not the phone's)
 BOOT_MANIFEST_HASH = hashlib.sha384(b'ocean boot manifest').digest()
 
@@ -180,6 +206,9 @@ def build(seed=None):
     else:
         print(f'note: {D22AP_ADT} missing, no /product node', file=sys.stderr)
 
+    r = iosroot_node()
+    root = [r] if r is not None else []
+
     # iPhone X identity (iPhone10,3 / D22AP): the userland is the iPhone X
     # 16.7.16 IPSW, and topaz's kernel (kern_mib.c, SweetPlatformExpert)
     # expects it.
@@ -193,7 +222,7 @@ def build(seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product)
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product + root)
 
 
 if __name__ == '__main__':

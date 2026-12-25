@@ -1,0 +1,116 @@
+ocean: eMMC waits yield the CPU; pstore console as a ring
+
+Boot 9 froze right after a CMD18 failure message: the driver's waits
+spin at the caller's priority on the single CPU, starving the vsync
+thread that copies the console shadow to the panel (patch 2009), so
+nothing after the failure was shown. Waits now spin for 1 ms and then
+sleep 200 us between polls.
+
+The pstore mirror stopped once its 256 KB were full, keeping only the
+start of a long boot; it now wraps like Linux's ramoops console
+(start = next write, size = bytes held) and keeps the newest output.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 37070e3..09fbcdc 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -163,9 +163,28 @@ pwrctl_wait(uint32_t ms)
+ 	return seen;
+ }
+ 
++/*
++ * Poll pacing: spin for the first millisecond (normal transfers), then sleep
++ * between polls. A long wait used to spin at the caller's priority and
++ * starve everything else on the one CPU, the console's vsync copy included,
++ * so a stalled transfer froze the screen before its messages showed.
++ */
++static void
++poll_pace(uint64_t start)
++{
++	static uint64_t spin_abs;
++	if (spin_abs == 0) {
++		nanoseconds_to_absolutetime(1000000, &spin_abs);
++	}
++	if (mach_absolute_time() - start > spin_abs) {
++		delay(200);
++	}
++}
++
+ static int
+ wait_int_us(uint32_t mask, uint32_t *st, uint64_t us)
+ {
++	uint64_t t0 = mach_absolute_time();
+ 	uint64_t end = deadline_us(us);
+ 	uint32_t s;
+ 	do {
+@@ -178,6 +197,7 @@ wait_int_us(uint32_t mask, uint32_t *st, uint64_t us)
+ 			*st = s;
+ 			return 0;
+ 		}
++		poll_pace(t0);
+ 	} while (!EXPIRED(end));
+ 	*st = s;
+ 	return -2;
+@@ -193,8 +213,10 @@ static void
+ reset_lines(void)
+ {
+ 	wr(R_CLKCTL, rd(R_CLKCTL) | (3u << 25));
++	uint64_t t0 = mach_absolute_time();
+ 	uint64_t end = deadline_us(100000);
+ 	while ((rd(R_CLKCTL) & (3u << 25)) && !EXPIRED(end)) {
++		poll_pace(t0);
+ 	}
+ }
+ 
+@@ -214,8 +236,10 @@ prep(void)
+ 	if (pwrctl_service()) {
+ 		printf("OCEAN EMMC: power request acknowledged before a command\n");
+ 	}
++	uint64_t t0 = mach_absolute_time();
+ 	uint64_t end = deadline_us(1000000);    /* DAT0 busy after a write can be long */
+ 	while ((rd(R_PRESENT) & PRES_INHIBIT) && !EXPIRED(end)) {
++		poll_pace(t0);
+ 	}
+ 	if (rd(R_PRESENT) & PRES_INHIBIT) {
+ 		reset_lines();
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index ee366a9..c9e5666 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -789,7 +789,9 @@ ocean_pstore_probe(void)
+ 	}
+ 	volatile uint32_t *h = (volatile uint32_t *)p;
+ 	uint32_t cap = (uint32_t)reg[1] - OCEAN_PSTORE_HDR;
+-	if (h[0] != OCEAN_PSTORE_SIG || h[2] > cap || h[1] != h[2]) {
++	/* valid: a linear log (start == size) or a full ring (size == cap) */
++	if (h[0] != OCEAN_PSTORE_SIG || h[2] > cap || h[1] >= cap + (h[2] < cap) ||
++	    (h[2] < cap && h[1] != h[2])) {
+ 		h[1] = 0;
+ 		h[2] = 0;
+ 		h[0] = OCEAN_PSTORE_SIG;
+@@ -804,14 +806,19 @@ ocean_pstore_putc(uint8_t c)
+ 	if (ocean_pstore == NULL) {
+ 		return;
+ 	}
++	/* ring, as Linux's ramoops console: start = next write, size = bytes held;
++	 * once full the newest output overwrites the oldest (the end of a long
++	 * boot is what matters) */
+ 	volatile uint32_t *h = (volatile uint32_t *)ocean_pstore;
+-	uint32_t n = h[2];
+-	if (n >= ocean_pstore_cap) {
+-		return;
++	uint32_t start = h[1], size = h[2];
++	if (start >= ocean_pstore_cap) {
++		start = 0;
++	}
++	ocean_pstore[OCEAN_PSTORE_HDR + start] = c;
++	h[1] = start + 1 == ocean_pstore_cap ? 0 : start + 1;
++	if (size < ocean_pstore_cap) {
++		h[2] = size + 1;
+ 	}
+-	ocean_pstore[OCEAN_PSTORE_HDR + n] = c;
+-	h[1] = n + 1;
+-	h[2] = n + 1;
+ }
+ 
+ static void

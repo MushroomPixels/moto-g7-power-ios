@@ -12,7 +12,7 @@ out=${2:-$root/build/ocean-xnu-boot.img}
 # Root: the pinned /data/iosroot.img in userdata (ADT /ocean-emmcroot from
 # build/iosroot.extents), writable. The userland args are topaz's (launchd
 # without AMFI's cache loader, no user watchdog check-in).
-args=${3:-"debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard -v"}
+args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 -v"}
 mkdir -p "$root/build"
 python3 -I "$root/tools/mkadt_ocean.py" "$root/build/ocean.adt"
 python3 -I "$root/tools/third_party/ios-sweet/mkpayload.py" "$kernel" "$root/build/ocean.adt" \

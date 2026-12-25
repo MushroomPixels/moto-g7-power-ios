@@ -1,0 +1,35 @@
+ocean: start topaz's process sampler from the eMMC root driver
+
+topaz starts sweet_sample (SMP lines: per-thread user pc/lr/backtrace of
+SpringBoard and backboardd, 90 s after start then every 120 s) from its
+UFS driver, which never runs on ocean, so boot 13 showed no samples and
+no sign of life after backboardd went quiet. Start it once emmcroot0 is
+ready.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index f9727df..52fb4bf 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -904,6 +904,8 @@ static const struct cdevsw oe_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++extern void sweet_sample_start(void);    /* bsd/dev/sweet_sample.c */
++
+ static int
+ ocean_emmc_init(void)
+ {
+@@ -970,6 +972,13 @@ ocean_emmc_init(void)
+ 	devfs_make_node(oe.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
+ 	devfs_make_node(makedev(oe.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
+ 	oe.ready = true;
++	/*
++	 * topaz starts its process sampler ("SMP name[pid] tN pc .. bt ..",
++	 * 90 s after start then every 120 s; boot-arg sweetsample) from its UFS
++	 * root driver, which ocean does not use: start it here. It doubles as a
++	 * heartbeat on the console.
++	 */
++	sweet_sample_start();
+ 	return 0;
+ }
+ 

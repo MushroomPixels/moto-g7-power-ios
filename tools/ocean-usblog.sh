@@ -5,8 +5,9 @@
 #
 # The phone enumerates as a CDC-ECM USB Ethernet adapter (VID 1209, the
 # pid.codes test ID) and hands the PC the MAC 02:00:5e:77:ee:01. It is
-# 192.168.7.2 and sends its console as UDP datagrams to 192.168.7.1:5140,
-# starting with everything still in its 4 MiB log ring. This script waits
+# 192.168.7.2 and, once asked (a datagram to its port 5141), sends its
+# console as UDP datagrams to 192.168.7.1:5140, starting with everything
+# still in its 4 MiB log ring. This script waits
 # for that interface, gives it 192.168.7.1/24 (sudo ip), and prints and
 # saves what arrives. Start it before or after `fastboot boot`; Ctrl-C ends.
 # ufw drops the stream unless allowed once:
@@ -47,5 +48,14 @@ sudo ip link set "$ifc" up
 done ) &
 fixer=$!
 echo "== logging to $log (Ctrl-C to stop)"
+touch "$log"
+# The phone (patch 2018) streams only after a request to its UDP port 5141,
+# from the start of its log ring: ask every 2 s until data arrives.
+( sleep 1; while [[ ! -s $log ]]; do
+	echo go | socat -u - UDP-SENDTO:192.168.7.2:5141 2>/dev/null || true
+	sleep 2
+done ) &
+asker=$!
+trap 'kill $keeper $fixer $asker 2>/dev/null' EXIT
 # -u: UDP; fork-free receive of every datagram into stdout
 socat -u UDP-RECV:5140,bind=192.168.7.1,reuseaddr - | tee -a "$log"

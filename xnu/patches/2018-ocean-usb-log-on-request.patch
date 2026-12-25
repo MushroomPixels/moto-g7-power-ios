@@ -1,0 +1,57 @@
+ocean: USB live log starts when the PC asks
+
+Boots 16-17 lost the start of the log: while the PC had no address yet,
+UDP sends returned success but ARP kept only the last queued packet. The
+stream now waits for any datagram to the phone's UDP port 5141
+(tools/ocean-usblog.sh sends one once it listens) and each request
+starts over from the beginning of the 4 MiB ring.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 4c9251a..275097a 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -878,6 +878,44 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 			so = NULL;
+ 			continue;
+ 		}
++		if (ub->log_whole_ring) {
++			/*
++			 * ocean: stream only once the PC asks (any datagram to port 5141,
++			 * sent by tools/ocean-usblog.sh when it is listening). Before its
++			 * address is up, sends "succeed" while ARP silently drops all but
++			 * one queued packet, which lost the start of every boot. Each
++			 * request starts over from the beginning of the ring.
++			 */
++			static socket_t go;
++			if (go == NULL) {
++				struct sockaddr_in me;
++				bzero(&me, sizeof(me));
++				me.sin_len = sizeof(me);
++				me.sin_family = AF_INET;
++				me.sin_port = htons(5141);
++				if (sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &go) != 0) {
++					go = NULL;
++					continue;
++				}
++				if (sock_bind(go, (struct sockaddr *)&me) != 0) {
++					sock_close(go);
++					go = NULL;
++					continue;
++				}
++			}
++			char req[16];
++			struct iovec riov = { .iov_base = req, .iov_len = sizeof(req) };
++			struct msghdr rmsg = { .msg_iov = &riov, .msg_iovlen = 1 };
++			size_t got = 0;
++			static bool streaming;
++			if (sock_receive(go, &rmsg, MSG_DONTWAIT, &got) == 0) {
++				streaming = true;
++				pos = 0;
++			}
++			if (!streaming) {
++				continue;
++			}
++		}
+ 		uint32_t n;
+ 		uint64_t at = pos;
+ 		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {

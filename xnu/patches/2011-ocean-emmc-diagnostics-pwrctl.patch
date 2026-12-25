@@ -1,0 +1,78 @@
+ocean: eMMC failure register dump, power requests acknowledged per command
+
+Boot 9: CMD18 timed out after 1 s with nothing in INTSTAT (no error, no
+command timeout), i.e. the controller itself stalled. A failed transfer
+now prints PRESENT/CLKCTL/HOSTCTL/INTSTAT/command/block count/PWRCTL/
+VENDOR_SPEC, and recovery says whether the card came back to tran. Every
+command first acknowledges any pending Qualcomm power-control request
+(only init did), as an unanswered one stalls the controller.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 46e192f..37070e3 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -198,9 +198,22 @@ reset_lines(void)
+ 	}
+ }
+ 
++/* Host state when a transfer fails (which wait, what the controller shows). */
++static void
++dump_regs(const char *what, uint32_t lba)
++{
++	printf("OCEAN EMMC: %s lba %u: present %#x clk %#x host %#x int %#x cmd %#x blk %#x pwr %#x vend %#x\n",
++	    what, lba, rd(R_PRESENT), rd(R_CLKCTL), rd(R_HOSTCTL), rd(R_INTSTAT), rd(R_XFER_CMD),
++	    rd(R_BLKSIZE), crd(CORE_PWRCTL_STATUS), rd(R_VENDOR_SPEC));
++}
++
+ static void
+ prep(void)
+ {
++	/* a power request nobody acknowledged would stall the controller */
++	if (pwrctl_service()) {
++		printf("OCEAN EMMC: power request acknowledged before a command\n");
++	}
+ 	uint64_t end = deadline_us(1000000);    /* DAT0 busy after a write can be long */
+ 	while ((rd(R_PRESENT) & PRES_INHIBIT) && !EXPIRED(end)) {
+ 	}
+@@ -256,6 +269,7 @@ emmc_stop(void)
+ 		r = emmc_cmd(13, OE_RCA << 16, 0x1a, &st);
+ 		uint32_t state = r == 0xffffffff ? 0xf : (r >> 9) & 0xf;
+ 		if (state == 4) {                       /* tran */
++			printf("OCEAN EMMC: card back in tran (status %#x)\n", r);
+ 			return true;
+ 		}
+ 		if (state == 5 || state == 6 || state == 0xf) {     /* data, rcv, no answer */
+@@ -264,6 +278,7 @@ emmc_stop(void)
+ 			delay(1000);                        /* prg: wait out the busy */
+ 		}
+ 	} while (!EXPIRED(end));
++	printf("OCEAN EMMC: card stuck (last status %#x)\n", r);
+ 	return false;
+ }
+ 
+@@ -371,6 +386,9 @@ emmc_read_sector(uint32_t lba, void *dst)
+ 			}
+ 		}
+ 		printf("OCEAN EMMC: read lba %u failed (int %#x), retry %d\n", lba, st, attempt);
++		if (attempt == 0) {
++			dump_regs("CMD17", lba);
++		}
+ 		(void)emmc_stop();
+ 	}
+ 	return EIO;
+@@ -407,6 +425,7 @@ emmc_read_blocks(uint32_t lba, uint32_t n, void *dst)
+ 	return 0;
+ fail:
+ 	printf("OCEAN EMMC: CMD18 lba %u x%u failed (int %#x)\n", lba, n, st);
++	dump_regs("CMD18", lba);
+ 	(void)emmc_stop();
+ 	return EIO;
+ }
+@@ -465,6 +484,7 @@ emmc_write(uint32_t lba, uint32_t n, const void *src)
+ 	return 0;
+ fail:
+ 	printf("OCEAN EMMC: write lba %u x%u failed (int %#x)\n", lba, n, st);
++	dump_regs("write", lba);
+ 	(void)emmc_stop();
+ 	return EIO;
+ }

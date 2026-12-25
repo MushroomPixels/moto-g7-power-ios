@@ -71,11 +71,33 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   it as root (signature 0, expected). Still slow: 1-bit bus, base/16 clock, PIO CMD17.
 
 ## Storage decision (2026-12-24)
-- The iOS root (iPhone X `iPhone10,3` 16.7.16 20H392, HFS+ image built from the IPSW) lives on the
-  internal eMMC. `userdata` (p64, 21.6 GB, last partition) is split: ~5 GB stays a fresh Android
-  userdata (keeps adb + pstore log reading), ~16 GB becomes a new iOS partition after it.
-- All Android data is erased at that step. Nothing is written before the XNU eMMC driver works
-  read-only, and the exact new GPT is confirmed with the user first. Original GPT: `device-info/gpt-primary.bin`.
+- The iOS root (iPhone X `iPhone10,3` 16.7.16 20H392, HFS+ image built from the IPSW by
+  `tools/mkiosroot-ocean.sh`) lives on the internal eMMC as a **pinned f2fs file**,
+  `/data/iosroot.img` (16 GiB), inside an otherwise normal Android `userdata`. Android, adb and
+  pstore log reading keep working.
+- Why not a partition: Motorola's bootloader rejects a non-stock GPT. A 128-entry table with
+  `userdata` shrunk and a new `iosroot` entry was rewritten back to its own 64-entry table at the
+  next boot, and the slot switched to `_a` (recovery). `fastboot --set-active=b` recovered it, with
+  no data lost. **Don't edit this phone's GPT, and don't use `fastboot -w`.**
+- How: `tools/pinfile` (static aarch64) pins and preallocates the file (`F2FS_IOC_SET_PIN_FILE` +
+  fallocate) and prints its FIEMAP extents into `build/iosroot.extents`. A pinned file is updated
+  in place and never moved by GC, and it sits in a top-level, unencrypted /data directory, so its
+  sectors on disk are the image as is. `tools/mkadt_ocean.py` puts the extents in ADT
+  `/ocean-emmcroot`, and the XNU eMMC driver (patch 2008) maps root sectors through them.
+- Run f2fs urgent GC first (`echo 1 > /sys/fs/f2fs/mmcblk0p64/gc_urgent` for ~1 min, then back to
+  0): without it the file came out in 13,635 extents, and with it 58 (driver limit 256).
+- Load it with `gzip -1 -c img | adb shell 'gzip -dc | dd of=/data/iosroot.img bs=4M conv=notrunc'`
+  (`adb exec-in` passes no stdin here, and toybox dd has no `conv=fsync`). Check by sha256 of the
+  raw extents read from `/dev/block/mmcblk0p64`.
+
+## Boots 6-7 (2026-12-24): iOS root mounted, Apple launchd executed
+- Boot 6 (read-only): 8-bit HS bus, 58 extents, volume signature `HX`. The HFS mount stopped at the
+  journal header write (EROFS from the read-only driver).
+- Boot 7 (`emmcrw=1`): eMMC writes work, the root mounts, and **launchd executes**. It was then
+  killed: `unexpected SIGKILL of launchd (CS_KILLED) ... namespace 9 code 0xe ... handshake
+  structure not initialized`. topaz's userland boot-args (`rootrw=1 unentitled_ios_sim_launch=1
+  ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1`) are now the default in
+  `tools/mkboot-xnu.sh`.
 
 ## Ground rules
 - Every early test is `fastboot boot` (RAM only). Nothing flashed until milestone 5.

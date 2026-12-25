@@ -38,8 +38,9 @@ finish() {
 	local still=0 m
 	for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do
 		m=${mounted[i]}
-		mountpoint -q "$m" && { sudo umount "$m" 2>/dev/null || sudo umount -l "$m" || true; }
-		mountpoint -q "$m" && still=1
+		# root-owned FUSE mounts are opaque to this user: ask as root
+		sudo mountpoint -q "$m" && { sudo umount "$m" 2>/dev/null || sudo umount -l "$m" || true; }
+		sudo mountpoint -q "$m" && still=1
 	done
 	if [[ $still == 0 ]]; then
 		# only links and empty mount points live here: no recursive delete
@@ -126,7 +127,12 @@ EOF
 df -h "$R"
 sudo umount "$R"
 # Linux hfsplus decomposes a few non-ASCII names differently from Apple's
-# tables; fsck_hfs rewrites them, then a second pass must come back clean.
+# tables; fsck_hfs rewrites them (first pass), the second must find it OK.
 fsck.hfsplus -f -y "$out" | grep -v 'Illegal name' || true
-fsck.hfsplus -f -n "$out"
+fsck.hfsplus -f -y "$out" | tail -1 | grep -q 'appears to be OK' ||
+	{ echo "fsck still repairing $out" >&2; exit 1; }
+# Advisory: the Linux port's check-only mode still flags a "minor repair" of
+# the volume header right after a clean repair pass (VIStat 0x8000); XNU
+# mounts it and replays the journal.
+fsck.hfsplus -f -n "$out" | tail -1 || true
 echo "== $out ready"

@@ -13,6 +13,8 @@ notes); this is an independent implementation of them:
                   crash-loops and Setup waits on CoreTelephony)
   containers      /private/var/containers/... skeleton (normally on the data
                   volume, which this single-volume root does not have)
+  preferences     Preferences/ByHost for mobile and root (cfprefsd cannot
+                  write per-host preferences without it, see boot 24)
   migration       LastSystemVersion set, so DataMigration does not run (for
                   up to an hour) on every boot
   activation      mobileactivationd data ark marked activated / migrated,
@@ -95,6 +97,23 @@ def container_skeleton(root):
             os.chmod(d, 0o755)
 
 
+def preference_dirs(root):
+    """ByHost preference directories. cfprefsd writes per-host preferences
+    there through a temporary file; without the directory mkstemp fails with
+    ENOENT, the domain stays dirty, cfprefsd retries forever and lsd (waiting
+    on it) never finishes seeding its database, so SpringBoard never draws."""
+    for rel, owner in (('private/var/mobile/Library/Preferences/ByHost', MOBILE),
+                       ('private/var/root/Library/Preferences/ByHost', 0)):
+        d = os.path.join(root, rel)
+        if os.path.isdir(d):
+            continue
+        log('mkdir', rel)
+        if not DRY:
+            os.makedirs(d)
+            os.chown(d, owner, owner)
+            os.chmod(d, 0o755)
+
+
 def system_container(root, identifier):
     pattern = os.path.join(root, 'private/var/containers/Data/System/*',
                            '.com.apple.mobile_container_manager.metadata.plist')
@@ -156,6 +175,7 @@ def main():
         sys.exit('run as root (files are owned by root, mobile and _installd)')
     launch_daemons(root)
     container_skeleton(root)
+    preference_dirs(root)
     activation_ark(root)
     audio(root)
     mobile_prefs(root, 'com.apple.migration', {

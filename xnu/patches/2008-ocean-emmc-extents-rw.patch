@@ -1,0 +1,375 @@
+ocean: eMMC root as an extent list inside a partition, optional writes
+
+ADT /ocean-emmcroot {partition, extents} describes the pinned file
+/data/iosroot.img in Android's userdata (Motorola's bootloader rejects new
+GPT entries). Every transfer is mapped through the list and bounded to the
+partition. emmcrw=1 enables CMD24/CMD25 writes.
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 116b503..25bb46f 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -3,9 +3,16 @@
+  * eMMC, through the SDHCI-MSM v4 controller sdhc_1 (core 0x07824000,
+  * SDHCI registers at +0x900).
+  *
+- * Read-only. Started only by rd=emmcroot0 (iokit/bsddev/IOKitBSDInit.cpp):
+- * finds the GPT partition named by boot-arg emmcroot= (default "iosroot")
+- * and exposes it as the BSD disk emmcroot0 / remmcroot0, 512-byte sectors.
++ * Started only by rd=emmcroot0 (iokit/bsddev/IOKitBSDInit.cpp); exposes the
++ * BSD disk emmcroot0 / remmcroot0, 512-byte sectors. Its sectors are either
++ *  - a whole GPT partition, named by boot-arg emmcroot= (default "iosroot"), or
++ *  - with an ADT node /ocean-emmcroot: an extent list inside one partition
++ *    ("partition" = name, "extents" = u64 pairs of partition-relative start
++ *    sector and count, in disk order). On ocean that is the pinned file
++ *    /data/iosroot.img in Android's userdata (Motorola's bootloader rejects
++ *    any GPT but its own, so iOS cannot get a partition of its own).
++ * Read-only unless boot-arg emmcrw=1. Every transfer is mapped through the
++ * extent list and checked to lie inside the partition.
+  *
+  * Controller bring-up is the ocean shim's, verified on the phone
+  * (shim/emmc.c): LK's target_uninit() leaves the card asleep, SDHCI mode
+@@ -37,6 +44,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++#include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+@@ -78,19 +86,25 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define PWR_IO_SUCCESS  (1u << 2)
+ #define INT_CMD_DONE    (1u << 0)
+ #define INT_XFER_DONE   (1u << 1)
++#define INT_BUF_WR      (1u << 4)
+ #define INT_BUF_RD      (1u << 5)
+ #define INT_ERR         (1u << 15)
+ #define HOSTCTL_4BIT    (1u << 1)
+ #define HOSTCTL_HS      (1u << 2)
+ #define HOSTCTL_8BIT    (1u << 5)
+-#define OE_MAX_BLOCKS   128u            /* 64 KiB a CMD18 */
++#define OE_MAX_BLOCKS   128u            /* 64 KiB a CMD18 / CMD25 */
++#define OE_MAX_EXT      256u
+ #define PRES_INHIBIT    3u
+ 
+ static struct {
+ 	vm_offset_t base;
+ 	bool        ready;
+-	uint64_t    first;          /* partition start, 512-byte sectors */
+-	uint64_t    nsect;          /* partition length */
++	uint64_t    first;          /* host partition: start and length, sectors */
++	uint64_t    plen;
++	uint64_t    nsect;          /* disk length (sum of the extents) */
++	uint32_t    next;
++	struct { uint64_t lstart, pstart, count; } ext[OE_MAX_EXT];  /* pstart absolute */
++	bool        writable;
+ 	uint32_t    secsize;        /* logical block size the BSD layer uses */
+ 	bool        wide;           /* 8-bit bus, High Speed timing */
+ 	int         bmajor, cmajor;
+@@ -150,9 +164,9 @@ pwrctl_wait(uint32_t ms)
+ }
+ 
+ static int
+-wait_int(uint32_t mask, uint32_t *st)
++wait_int_us(uint32_t mask, uint32_t *st, uint64_t us)
+ {
+-	uint64_t end = deadline_us(100000);
++	uint64_t end = deadline_us(us);
+ 	uint32_t s;
+ 	do {
+ 		s = rd(R_INTSTAT);
+@@ -169,6 +183,12 @@ wait_int(uint32_t mask, uint32_t *st)
+ 	return -2;
+ }
+ 
++static int
++wait_int(uint32_t mask, uint32_t *st)
++{
++	return wait_int_us(mask, st, 100000);
++}
++
+ static void
+ reset_lines(void)
+ {
+@@ -381,6 +401,49 @@ emmc_read(uint32_t lba, uint32_t n, void *dst)
+ 	return 0;
+ }
+ 
++/*
++ * PIO write of n sectors (n <= OE_MAX_BLOCKS) at absolute lba: CMD24, or CMD25
++ * with auto CMD12. Callers have mapped lba through the extent list.
++ */
++static int
++emmc_write(uint32_t lba, uint32_t n, const void *src)
++{
++	uint32_t st;
++	prep();
++	wr(R_BLKSIZE, (n << 16) | OE_SECTOR);
++	wr(R_ARG, lba);
++	if (n == 1) {
++		wr(R_XFER_CMD, (uint32_t)((24u << 8) | 0x3a) << 16 | 0x02);
++	} else {
++		/* xfer: multi (5), write, auto CMD12 (3:2 = 01), block count enable (1) */
++		wr(R_XFER_CMD, (uint32_t)((25u << 8) | 0x3a) << 16 | 0x26);
++	}
++	if (wait_int(INT_CMD_DONE, &st)) {
++		goto fail;
++	}
++	wr(R_INTSTAT, INT_CMD_DONE);
++	const uint32_t *in = (const uint32_t *)src;
++	for (uint32_t b = 0; b < n; b++) {
++		if (wait_int_us(INT_BUF_WR, &st, 1000000)) {
++			goto fail;
++		}
++		wr(R_INTSTAT, INT_BUF_WR);
++		for (int i = 0; i < OE_SECTOR / 4; i++) {
++			wr(R_DATA, *in++);
++		}
++	}
++	if (wait_int_us(INT_XFER_DONE, &st, 3000000)) {     /* includes busy on DAT0 */
++		goto fail;
++	}
++	wr(R_INTSTAT, INT_XFER_DONE);
++	return 0;
++fail:
++	printf("OCEAN EMMC: write lba %u x%u failed (int %#x)\n", lba, n, st);
++	wr(R_INTSTAT, 0xffffffff);
++	reset_lines();
++	return EIO;
++}
++
+ /* EXT_CSD write-byte through CMD6 (R1b), then CMD13: 0 if the card took it. */
+ static int
+ emmc_switch(uint32_t index, uint32_t value)
+@@ -471,9 +534,9 @@ find_partition(const char *want)
+ 		found++;
+ 		if (strcmp(name, want) == 0 && last >= first) {
+ 			oe.first = first;
+-			oe.nsect = last - first + 1;
++			oe.plen = last - first + 1;
+ 			printf("OCEAN EMMC: partition %u \"%s\": LBA %llu, %llu MiB (%u GPT entries in use so far)\n",
+-			    i + 1, name, first, oe.nsect >> 11, found);
++			    i + 1, name, first, oe.plen >> 11, found);
+ 			return 0;
+ 		}
+ 	}
+@@ -481,13 +544,83 @@ find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++/* Disk layout: the ADT's extent list, else the whole partition. */
++static int
++setup_extents(const char **part)
++{
++	DTEntry node;
++	void const *prop;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/ocean-emmcroot", &node) != kSuccess) {
++		return 1;       /* no list: whole partition */
++	}
++	if (SecureDTGetProperty(node, "partition", &prop, &size) == kSuccess && size > 1) {
++		*part = (const char *)prop;
++	}
++	if (SecureDTGetProperty(node, "extents", &prop, &size) != kSuccess ||
++	    size == 0 || (size % 16) || size / 16 > OE_MAX_EXT) {
++		printf("OCEAN EMMC: /ocean-emmcroot has no usable extents\n");
++		return -1;
++	}
++	return 0;
++}
++
++static int
++load_extents(void)
++{
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/ocean-emmcroot", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "extents", (void const **)&v, &size) != kSuccess) {
++		return EINVAL;
++	}
++	uint64_t l = 0;
++	oe.next = 0;
++	for (unsigned int i = 0; i < size / 16; i++) {
++		uint64_t start = v[2 * i], count = v[2 * i + 1];
++		if (count == 0 || start >= oe.plen || count > oe.plen - start) {
++			printf("OCEAN EMMC: extent %u (%llu+%llu) outside the partition\n", i, start, count);
++			return EINVAL;
++		}
++		oe.ext[oe.next].lstart = l;
++		oe.ext[oe.next].pstart = oe.first + start;
++		oe.ext[oe.next].count = count;
++		oe.next++;
++		l += count;
++	}
++	oe.nsect = l;
++	printf("OCEAN EMMC: %u extents, %llu MiB, first at LBA %llu\n", oe.next, l >> 11, oe.ext[0].pstart);
++	return 0;
++}
++
++/* absolute LBA of disk sector ls, and how many sectors follow it in its extent */
++static uint32_t
++map_sector(uint64_t ls, uint64_t *run)
++{
++	uint32_t lo = 0, hi = oe.next;
++	while (hi - lo > 1) {
++		uint32_t mid = (lo + hi) / 2;
++		if (oe.ext[mid].lstart <= ls) {
++			lo = mid;
++		} else {
++			hi = mid;
++		}
++	}
++	uint64_t in = ls - oe.ext[lo].lstart;
++	*run = oe.ext[lo].count - in;
++	return (uint32_t)(oe.ext[lo].pstart + in);
++}
++
+ static int
+ oe_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+ 	if (!oe.ready) {
+ 		return ENXIO;
+ 	}
+-	return (flags & FWRITE) ? EROFS : 0;
++	return ((flags & FWRITE) && !oe.writable) ? EROFS : 0;
+ }
+ 
+ static int
+@@ -503,14 +636,15 @@ oe_strategy(buf_t bp)
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * oe.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = oe.nsect * OE_SECTOR;
++	uint64_t disk_bytes = oe.nsect * OE_SECTOR;
++	bool rd = buf_flags(bp) & B_READ;
+ 
+ 	buf_setresid(bp, count);
+-	if (!(buf_flags(bp) & B_READ)) {
++	if (!rd && !oe.writable) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+-	if (off > part_bytes || count > part_bytes - off) {
++	if (off > disk_bytes || count > disk_bytes - off) {
+ 		error = EINVAL;
+ 		goto done;
+ 	}
+@@ -525,17 +659,26 @@ oe_strategy(buf_t bp)
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint32_t skip = (uint32_t)(pos % OE_SECTOR);
+-		uint32_t want = MIN(count - done, OE_SECTOR - skip);
+-		uint32_t lba = (uint32_t)(oe.first + pos / OE_SECTOR);
+-		if (skip == 0 && want == OE_SECTOR && (((uintptr_t)(vaddr + done)) & 3) == 0) {
+-			/* as many whole sectors as are left, up to 64 KiB, straight in */
+-			uint32_t n = MIN((count - done) / OE_SECTOR, OE_MAX_BLOCKS);
++		uint64_t run;
++		uint32_t lba = map_sector(pos / OE_SECTOR, &run);
++		uint32_t want;
++		caddr_t p = vaddr + done;
++		if (skip == 0 && count - done >= OE_SECTOR && ((uintptr_t)p & 3) == 0) {
++			/* whole sectors, straight in or out, within one extent, up to 64 KiB */
++			uint32_t n = (uint32_t)MIN(MIN((uint64_t)(count - done) / OE_SECTOR, run), OE_MAX_BLOCKS);
+ 			want = n * OE_SECTOR;
+-			error = emmc_read(lba, n, vaddr + done);
++			error = rd ? emmc_read(lba, n, p) : emmc_write(lba, n, p);
+ 		} else {
++			/* partial sector: bounce (read-merge-write for writes) */
++			want = MIN(count - done, OE_SECTOR - skip);
+ 			error = emmc_read_sector(lba, oe.sec);
+ 			if (!error) {
+-				memcpy(vaddr + done, oe.sec + skip, want);
++				if (rd) {
++					memcpy(p, oe.sec + skip, want);
++				} else {
++					memcpy(oe.sec + skip, p, want);
++					error = emmc_write(lba, 1, oe.sec);
++				}
+ 			}
+ 		}
+ 		if (error) {
+@@ -580,7 +723,7 @@ oe_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = oe.nsect * OE_SECTOR / oe.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+-		*f = 0;
++		*f = oe.writable;
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE:
+@@ -589,7 +732,7 @@ oe_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = 128 * 1024 / oe.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = 0;
++		*o = oe.writable ? 128 * 1024 / oe.secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -625,9 +768,12 @@ oe_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ }
+ 
+ static int
+-oe_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++oe_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return EROFS;
++	if (!oe.writable) {
++		return EROFS;
++	}
++	return physio(oe_strategy, NULL, dev, B_WRITE, minphys, uio, (int)oe.secsize);
+ }
+ 
+ static const struct bdevsw oe_bdevsw = {
+@@ -662,6 +808,16 @@ ocean_emmc_init(void)
+ {
+ 	char want[37] = "iosroot";
+ 	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	const char *adt_part = NULL;
++	int layout = setup_extents(&adt_part);
++	if (layout < 0) {
++		return EINVAL;
++	}
++	if (adt_part != NULL) {
++		strlcpy(want, adt_part, sizeof(want));
++	}
++	uint32_t rw = 0;
++	PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
+ 
+ 	oe.base = ml_io_map(OE_PA, 0x1000);
+ 	if (oe.base == 0) {
+@@ -674,9 +830,28 @@ ocean_emmc_init(void)
+ 		emmc_go_wide();
+ 		error = find_partition(want);
+ 	}
+-	if (!error && emmc_read_sector((uint32_t)oe.first, oe.sec) == 0) {
+-		printf("OCEAN EMMC: \"%s\" sector 0: %02x %02x %02x %02x %02x %02x %02x %02x\n", want,
+-		    oe.sec[0], oe.sec[1], oe.sec[2], oe.sec[3], oe.sec[4], oe.sec[5], oe.sec[6], oe.sec[7]);
++	if (!error) {
++		if (layout == 0) {
++			error = load_extents();
++		} else {
++			oe.next = 1;
++			oe.ext[0].lstart = 0;
++			oe.ext[0].pstart = oe.first;
++			oe.ext[0].count = oe.nsect = oe.plen;
++		}
++	}
++	if (!error) {
++		uint64_t run;
++		if (emmc_read_sector(map_sector(0, &run), oe.sec) == 0) {
++			printf("OCEAN EMMC: disk sector 0: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    oe.sec[0], oe.sec[1], oe.sec[2], oe.sec[3], oe.sec[4], oe.sec[5], oe.sec[6], oe.sec[7]);
++		}
++		if (oe.nsect > 2 && emmc_read_sector(map_sector(2, &run), oe.sec) == 0) {
++			printf("OCEAN EMMC: volume signature at 1024: '%c%c' (%s)\n", oe.sec[0], oe.sec[1],
++			    (oe.sec[0] == 'H' && (oe.sec[1] == '+' || oe.sec[1] == 'X')) ? "HFS+" : "not HFS+");
++		}
++		oe.writable = (rw == 1);
++		printf("OCEAN EMMC: %s\n", oe.writable ? "read-write (emmcrw=1)" : "read-only");
+ 	}
+ 	lck_mtx_unlock(&ocean_emmc_lock);
+ 	if (error) {

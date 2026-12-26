@@ -1,0 +1,82 @@
+ocean: touch, swipe logging and a synthetic swipe
+
+Boot 37: taps land, a swipe up did not unlock. Log each finger's start,
+end and number of moves when it lifts, report the last position on lift,
+and boot-arg oceanswipe=SECONDS sends a synthetic 400 ms swipe up from the
+bottom centre then and every 60 s, to test the gesture path unattended.
+
+diff --git a/bsd/dev/ocean_touch.c b/bsd/dev/ocean_touch.c
+index c1623ae..cdf5251 100644
+--- a/bsd/dev/ocean_touch.c
++++ b/bsd/dev/ocean_touch.c
+@@ -305,10 +305,40 @@ ot_report(int f, bool down, int x, int y, int last[10][3])
+ 	if (last[f][0] == (int)down && (!down || (last[f][1] == sx && last[f][2] == sy))) {
+ 		return;
+ 	}
++	static int moves[10], sx0[10], sy0[10];
++	if (down && !last[f][0]) {
++		moves[f] = 0;
++		sx0[f] = sx;
++		sy0[f] = sy;
++	} else if (down) {
++		moves[f]++;
++	} else {
++		printf("OCEAN TOUCH: finger %d up: %d,%d -> %d,%d after %d moves\n",
++		    f, sx0[f], sy0[f], last[f][1], last[f][2], moves[f]);
++	}
+ 	last[f][0] = down;
+-	last[f][1] = sx;
+-	last[f][2] = sy;
+-	sweet_hid_touch(f, down, sx, sy);
++	if (down) {
++		last[f][1] = sx;
++		last[f][2] = sy;
++	}
++	sweet_hid_touch(f, down, down ? sx : last[f][1], down ? sy : last[f][2]);
++}
++
++/*
++ * boot-arg oceanswipe=SECONDS: a synthetic swipe up from the bottom centre
++ * (finger 9, 400 ms, 10 ms steps) that many seconds after the touch thread
++ * starts and again every 60 s, to test the gesture path without hands.
++ */
++static void
++ot_synthetic_swipe(void)
++{
++	int last[10][3] = {};
++	printf("OCEAN TOUCH: synthetic swipe up\n");
++	for (int i = 0; i <= 40; i++) {
++		ot_report(9, true, 360, 1515 - i * 25, last);   /* panel y 1515 -> 515 */
++		ot_sleep_ms(10);
++	}
++	ot_report(9, false, 0, 0, last);
+ }
+ 
+ static void
+@@ -360,6 +390,13 @@ ot_thread(void *arg __unused, wait_result_t wr __unused)
+ 
+ 	int last[10][3] = {};
+ 	unsigned errors = 0, logged = 0;
++	uint32_t swipe_secs = 0;
++	uint64_t swipe_at = 0;
++	if (PE_parse_boot_argn("oceanswipe", &swipe_secs, sizeof(swipe_secs)) && swipe_secs) {
++		uint64_t iv;
++		nanoseconds_to_absolutetime((uint64_t)swipe_secs * NSEC_PER_SEC, &iv);
++		swipe_at = mach_absolute_time() + iv;
++	}
+ 	for (;;) {
+ 		bool ok = false;
+ 		if (chip == OT_NOVATEK) {
+@@ -423,6 +460,12 @@ ot_thread(void *arg __unused, wait_result_t wr __unused)
+ 			printf("OCEAN TOUCH: report %02x %02x %02x %02x %02x %02x %02x\n",
+ 			    b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+ 		}
++		if (swipe_at && mach_absolute_time() >= swipe_at) {
++			ot_synthetic_swipe();
++			uint64_t iv;
++			nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &iv);
++			swipe_at = mach_absolute_time() + iv;
++		}
+ 		ot_sleep_ms(10);
+ 	}
+ }

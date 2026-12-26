@@ -1,0 +1,49 @@
+ocean: Gold cores from XO to GPLL0 (boot-arg oceangold=400|800)
+
+Boot 32's probe: the Gold cores run at 19 MHz. ABL never clocks the
+cluster it does not use, so its RCG (0xb011050) still selects XO. The
+downstream SDM632 clock driver moves it to GPLL0 (src 4, cfg 0x401) at
+boot before any voltage vote; oceangold=800 does the same, 400 divides
+by 2. Also prints the Silver RCG and the CCI SAW4 voltage registers.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 0043c80..b971611 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -94,6 +94,36 @@ ocean_cpu_probe(void)
+ 	if (cpr) {
+ 		printf("OCEAN CPU: CPR4 version %#x\n", *(volatile uint32_t *)cpr);
+ 	}
++	vm_offset_t c0 = ml_io_map(0x0b111000, 0x1000);
++	vm_offset_t saw = ml_io_map(0x0b1d2000, 0x1000);
++	if (c0 && saw) {
++		printf("OCEAN CPU: c0 RCG cmd %#x cfg %#x; CCI SAW4 VCTL %#x PMIC_STS %#x\n",
++		    *(volatile uint32_t *)(c0 + 0x50), *(volatile uint32_t *)(c0 + 0x54),
++		    *(volatile uint32_t *)(saw + 0x900), *(volatile uint32_t *)(saw + 0xc18));
++	}
++	/*
++	 * boot-arg oceangold=400|800: move the Gold RCG from XO (19.2 MHz, how
++	 * ABL leaves the cluster it never runs) to GPLL0 (800 MHz, already on:
++	 * the CCI runs from it) divided by 2 or 1. 400 MHz is below the lowest
++	 * Gold CPR corner (633.6 MHz), so the rail needs no change; 800 MHz is
++	 * below corner 2 (902.4 MHz).
++	 */
++	uint32_t gold = 0;
++	PE_parse_boot_argn("oceangold", &gold, sizeof(gold));
++	if (rcg && (gold == 400 || gold == 800)) {
++		uint32_t cfg = (4u << 8) | (gold == 400 ? 3u : 1u)   /* half-divider field: 1 = /1, 3 = /2 (Linux writes 0x401) */;
++		*(volatile uint32_t *)(rcg + 0x54) = cfg;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(rcg + 0x50) = *(volatile uint32_t *)(rcg + 0x50) | 1u;   /* UPDATE */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		int i;
++		for (i = 0; i < 1000 && (*(volatile uint32_t *)(rcg + 0x50) & 1u); i++) {
++			delay(1);
++		}
++		printf("OCEAN CPU: Gold RCG -> GPLL0/%u: cmd %#x cfg %#x after %d us; core clock now %u MHz\n",
++		    gold == 400 ? 2u : 1u, *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54),
++		    i, ocean_cpu_mhz());
++	}
+ 	/* the cluster PLLs (0xb016000 c1, 0xb116000 c0) are not in the DT: read last */
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+ 	if (pll) {

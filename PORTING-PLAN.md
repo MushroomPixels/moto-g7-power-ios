@@ -219,3 +219,22 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - Milestones: M0 read-only GCC clocks/GDSCs (2034) -> M1 power on, VBIF_VERSION reads, always-on
   counter ticks -> M2 SCM/PAS, zap authenticated -> M3 SMMU CB0 + CP start, NOP IB fence ->
   M4 Mesa triangle into an IOSurface -> M5 CoreAnimation on the GPU -> M6 clocks/IRQ/scanout.
+
+## Boots 38-41 (2026-12-26): 1.4 GHz, and why the lock screen does not react
+- 2033 probe: VDD_APC = PM8953 S5/S6 FTS2.5 (type 0x1c, subtype 9, range 0) vset 0x9e =
+  870 mV; APM on MX; mem-acc all zero (corner 2); CPR disabled; SAW4 id 0x2018006f.
+  Fuses: a4124 0x624, a4238 0x2baebb2c, a423c 0x4610c6, a4250 0x3b8c0b31.
+- **Boot 39: Gold at 1401.6 MHz** (2035, `oceangold=1401`, now the default): PLL L 73 locked,
+  mux 0x501, measured 1401 MHz, voltage untouched (870 mV >= the 865 mV corner-4 ceiling).
+- GPU M0 (2034): gfx3d RCG off (0x80000000), GX GDSC 0x8225801, CX GDSC 0x222801.
+- The lock screen does not react: the synthetic swipe (2032, `oceanswipe=S`) reaches the HID
+  service cleanly, iOS's display-off request comes ~1 min in (ignored by sweetfb_stayon), and
+  only ~21 frames are ever presented (2035 frame counter). SpringBoard's main thread is blocked
+  in a synchronous XPC call to mediaserverd (FigRoutingSessionManager long-form video manager);
+  refusing mediaserverd stops SpringBoard at the Apple logo. mediaserverd's main thread was
+  still in dyld startup after 5 minutes while the eMMC read ~1 GB per 2 minutes.
+- Suspect: memory pressure. XNU is given 0x92000000-0xeee00000 (1.45 GB) of ~2.9 GB; the rest
+  (0x40000000-0x842fffff, 0xef0c0000-0xffffffff, ...) sits around no-map firmware carve-outs.
+  2036 adds "TOP mem" to confirm. Fixes to weigh: free the RAM below the kernel into the VM
+  (it must stay out of the physical aperture where carve-outs are), and a faster eMMC (today
+  1-bit PIO).

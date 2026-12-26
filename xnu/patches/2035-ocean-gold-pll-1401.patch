@@ -1,0 +1,147 @@
+ocean: Gold PLL at 1401.6 MHz (oceangold=1401), frame counter
+
+Boot 38 read VDD_APC = 870 mV (PM8953 S5 FTS2.5 vset 0x9e), above the
+stock ceiling of Gold corner 4 (1401.6 MHz, 865 mV), with the APM on MX
+and mem-acc at corner 2 as that corner needs. oceangold=1401 re-checks
+all of that, starts the cluster PLL at L 73 (downstream init and enable
+sequence) and moves the Gold mux to it (0x501). No voltage is written;
+any mismatch or no lock stays on GPLL0. Also logs the presented frame
+count every ~30 s (boot 38: is the lock screen still redrawn?).
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 81bc0bf..63076cf 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -176,6 +176,87 @@ ocean_gpu_probe(void)
+ 	printf("OCEAN GPU: GX GDSC %#x CX GDSC %#x GX clamp %#x\n", r[0x1c / 4], r[0x4c / 4], r[0x200c / 4]);
+ }
+ 
++/*
++ * oceangold=1401: the Gold cluster PLL (0xb016000) at 19.2 MHz x 73 =
++ * 1401.6 MHz, then the Gold mux on it (0x501). No voltage is written:
++ * boot 38 read VDD_APC (PM8953 S5, FTS2.5, range 0) at vset 0x9e = 870 mV,
++ * above the stock DT ceiling of Gold corner 4 (1401.6 MHz, 865 mV); APM on
++ * MX and mem-acc at corner 2 (all zero) are what that corner uses. Each of
++ * those is re-checked here; any mismatch, or a PLL that does not lock,
++ * leaves the cluster on GPLL0 at 800 MHz. Init values and the enable
++ * sequence as the downstream SDM632 clock driver (variable-rate PLL).
++ */
++static void
++ocean_gold_pll(vm_offset_t rcg, uint32_t l)
++{
++	uint8_t vset = 0, range = 0xff, type = 0, sub = 0;
++	bool ok = ocean_spmi_read(0x120, 0x41, &vset) && ocean_spmi_read(0x120, 0x40, &range) &&
++	    ocean_spmi_read(0x120, 0x04, &type) && ocean_spmi_read(0x120, 0x05, &sub);
++	uint32_t mv = 80 + 5u * vset;
++	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
++	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
++	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
++	bool state_ok = apm && cci && (*(volatile uint32_t *)(apm + 0x2b0) & 0x1f) == 0;
++	for (uint32_t o = 0x360; state_ok && o <= 0x370; o += 4) {
++		state_ok = *(volatile uint32_t *)(cci + o) == 0;
++	}
++	if (!ok || type != 0x1c || sub != 0x09 || range != 0 || mv < 865 || mv > 990 || !state_ok || !rcg || !pll) {
++		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d\\n",
++		    ok, type, sub, range, mv, state_ok);
++		return;
++	}
++	volatile uint32_t *p = (volatile uint32_t *)pll;
++	/* first make sure the cluster runs from GPLL0 (not from this PLL) */
++	*(volatile uint32_t *)(rcg + 0x54) = 0x401;
++	*(volatile uint32_t *)(rcg + 0x50) |= 1u;
++	for (int i = 0; i < 1000 && (*(volatile uint32_t *)(rcg + 0x50) & 1u); i++) {
++		delay(1);
++	}
++	p[0x00 / 4] = 0;                        /* MODE: off */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	p[0x18 / 4] |= 0x9u;                    /* USER_CTL: main + early outputs */
++	p[0x10 / 4] = 0;                        /* ALPHA */
++	p[0x20 / 4] = 0x200d4828u;              /* CONFIG_CTL */
++	p[0x24 / 4] = 0x6u;                     /* CONFIG_CTL_HI */
++	p[0x30 / 4] = 0x1c000000u;              /* TEST_CTL_LO */
++	p[0x34 / 4] = 0x4000u;                  /* TEST_CTL_HI */
++	p[0x08 / 4] = l;                        /* L_VAL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	p[0x00 / 4] |= 1u << 1;                 /* BYPASSNL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(10);
++	p[0x00 / 4] |= 1u << 2;                 /* RESET_N */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(200);
++	int locked = 0;
++	for (int i = 0; i < 200; i++) {
++		if (p[0] & (1u << 31)) {
++			delay(1);
++			if (p[0] & (1u << 31)) {
++				locked = 1;
++				break;
++			}
++		}
++		delay(1);
++	}
++	if (!locked) {
++		p[0x00 / 4] = 0;
++		printf("OCEAN CPU: Gold PLL L %u did not lock (mode %#x); staying on GPLL0\\n", l, p[0]);
++		return;
++	}
++	p[0x00 / 4] |= 1u;                      /* OUTCTRL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(rcg + 0x54) = 0x501;     /* source 5 = cluster PLL, /1 */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(rcg + 0x50) |= 1u;
++	int i;
++	for (i = 0; i < 1000 && (*(volatile uint32_t *)(rcg + 0x50) & 1u); i++) {
++		delay(1);
++	}
++	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz\\n",
++	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_cpu_mhz());
++}
++
+ static void
+ ocean_cpu_probe(void)
+ {
+@@ -208,6 +289,10 @@ ocean_cpu_probe(void)
+ 	 */
+ 	uint32_t gold = 0;
+ 	PE_parse_boot_argn("oceangold", &gold, sizeof(gold));
++	if (gold == 1401) {
++		ocean_gold_pll(rcg, 73);
++		gold = 0;
++	}
+ 	if (rcg && (gold == 400 || gold == 800)) {
+ 		uint32_t cfg = (4u << 8) | (gold == 400 ? 3u : 1u)   /* half-divider field: 1 = /1, 3 = /2 (Linux writes 0x401) */;
+ 		*(volatile uint32_t *)(rcg + 0x54) = cfg;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d555163..288c9cf 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -60,6 +60,7 @@ bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* Red
+  * one vsync after the next frame replaced it on the panel.
+  */
+ static uint64_t sweet_fps_tick;         /* mach time of the last vsync tick (SWEET FPS) */
++static uint64_t sweet_fb_swap_count;    /* frames presented (logged every 30 s on ocean) */
+ 
+ /* boot-arg sweetfb_nohold=1 (a test): frames on the panel are not marked in use */
+ static bool
+@@ -632,6 +633,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
++	if ((count % 1800) == 0) {      /* ocean: every ~30 s, how many frames came */
++		static uint64_t last_swaps;
++		if (sweet_fb_swap_count != last_swaps) {
++			IOLog("SWEET FB: %llu swaps so far (+%llu)\n", sweet_fb_swap_count, sweet_fb_swap_count - last_swaps);
++			last_swaps = sweet_fb_swap_count;
++		}
++	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+@@ -801,7 +809,6 @@ get32(const uint8_t *p, uint32_t off)
+ }
+ 
+ static uint32_t sweet_fb_swaps_logged;
+-static uint64_t sweet_fb_swap_count;
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*

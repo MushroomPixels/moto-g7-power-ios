@@ -1,0 +1,70 @@
+ocean: lean list keeps the data migration's daemons; oceanleanallow
+
+Boot 43 (oceanlean=1): 1.35 GB available and nothing compressed, but
+SpringBoard waited in BYSetupAssistant -> waitForMigration, and the
+migrator kept asking for healthd (287 refusals), suggestd and
+familycircled. They leave the list; boot-arg oceanleanallow=NAMES exempts
+more without a rebuild.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4b88b2d..53a439a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2642,14 +2642,16 @@ static TUNABLE_STR(exec_sweet_noexec, 128, "sweetnoexec", "");
+  * on) crawled through page faults. None of these has hardware or use on
+  * ocean yet: Siri and speech, Health/Fitness, photo/media analysis,
+  * suggestions and on-device intelligence, iCloud/messaging/FaceTime, stores,
++ * (not healthd, suggestd, familycircled: boot 43's data migration waited on
++ * them, and SpringBoard on it),
+  * Find My, Continuity/Watch, accessory and OTA updaters, analytics.
+  */
+ static const char *const exec_ocean_lean[] = {
+ 	"assistantd", "siriknowledged", "siriinferenced", "siriactionsd",
+ 	"com.apple.siri.embeddedspeech", "corespeechd", "SiriTTSSynthesizerAU",
+ 	"com.apple.SiriTTSService.TrialPr", "KonaSynthesizer", "MacinTalkAUSP", "voiced",
+-	"healthd", "fitcored", "fitnesscoachingd", "sleepd",
+-	"mediaanalysisd", "photoanalysisd", "suggestd", "peopled", "parsecd", "parsec-fbf",
++	"fitcored", "fitnesscoachingd", "sleepd",
++	"mediaanalysisd", "photoanalysisd", "peopled", "parsecd", "parsec-fbf",
+ 	"duetexpertd", "intelligenceplatformd", "ospredictiond", "triald", "biomed",
+ 	"contextstored", "knowledgeconstructiond", "searchd", "spotlightknowledged",
+ 	"cloudd", "ckdiscretionaryd", "imagent", "IMDPersistenceAgent",
+@@ -2662,16 +2664,36 @@ static const char *const exec_ocean_lean[] = {
+ 	"UARPUpdaterServiceUSBPD", "UARPUpdaterServiceLegacyAudio", "UARPUpdaterServiceHID",
+ 	"UARPUpdaterServiceAFU", "accessoryupdaterd", "OTACrashCopier", "OTATaskingAgent",
+ 	"softwareupdated", "awdd", "analyticsd", "rtcreportingd", "aggregated",
+-	"syncdefaultsd", "backupd", "familycircled", "familynotificationd", "coreidvd",
++	"syncdefaultsd", "backupd", "familynotificationd", "coreidvd",
+ 	"ScreenTimeAgent", "UsageTrackingAgent", "ManagedSettingsAgent",
+ };
+ static TUNABLE(uint32_t, exec_ocean_lean_on, "oceanlean", 0);
++/* boot-arg oceanleanallow=NAME[,NAME]: run these although they are in the list */
++static TUNABLE_STR(exec_ocean_lean_allow, 128, "oceanleanallow", "");
++
++static bool
++exec_name_in_list(const char *list, const char *name)
++{
++	size_t n = strlen(name);
++	for (const char *t = list; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
+ 
+ static bool
+ exec_sweet_noexec_match(const char *name)
+ {
+ 	size_t n = strlen(name);
+-	if (exec_ocean_lean_on) {
++	if (exec_ocean_lean_on && !exec_name_in_list(exec_ocean_lean_allow, name)) {
+ 		for (size_t i = 0; i < sizeof(exec_ocean_lean) / sizeof(exec_ocean_lean[0]); i++) {
+ 			if (strcmp(exec_ocean_lean[i], name) == 0) {
+ 				return true;

@@ -189,3 +189,33 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   0x01 (firmware 7, event page 0x11a00); 2030 fixed byte offsets, 2031 reads the ten records in
   one 60-byte transfer (split reads tore). Taps land at the right places; a swipe up on the
   lock screen did not unlock yet (to check: move events, swipe speed at 100 Hz polling).
+
+## Next: Gold cores to 1.8 GHz (DVFS), and the GPU
+**DVFS plan** (downstream LineageOS motorola_sdm632 clock-cpu-sdm632.c, clock-pll.c,
+cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
+- VDD_APC = PM8953 S5+S6 ganged (SPMI SID 1, 0x2000/0x2300), one rail for Silver, Gold and
+  CCI (CPR4 threads 0 and 1, votes combined with max). Linux sets it through the CCI SAW4
+  (0xb1d2000: VCTL 0x900, PMIC_STS 0xc18); unused since reset on ocean.
+- Gold PLL 0xb016000: rate = 19.2 MHz x L (1804.8 MHz = L 94); init USER_CTL |= 9,
+  CONFIG_CTL 0x200d4828/6, TEST_CTL 0x1c000000/0x4000; enable BYPASSNL, RESET_N (200 us), lock =
+  MODE bit 31, OUTCTRL. Mux 0x501 = PLL/1 (0x401 = GPLL0/1). Park on GPLL0 while relocking.
+- Order going up: voltage (via exactly 875 mV and the APM switch APCC at 0xb1112a8 when
+  crossing it), then mem-acc (0xb1d1360..70), then the clock. Going down: the reverse.
+- Never above the stock DT ceiling for the corner (1401.6 MHz 865 mV, 1804.8 MHz 990 mV), and
+  always enough for the Silver and CCI corners too. Open-loop voltages come from fuses
+  (0xa4238/0xa4250, speed bin 0xa4124, revision 0xa423c).
+- Step 1 (2033, read only): fuses, APM, mem-acc, SAW ID, CPR enable, S5/S6 type/range/vset.
+
+**GPU plan** (Adreno 506, chipid 0x05000600; Mesa 25 freedreno supports it):
+- Reusable with attribution: RedwoodGPU.cpp and the userland (eagl, Mesa patches, redwood-drm)
+  from HackiOS (APSL 2.0 / MIT); topaz-woa TopazGpuW (BSD-2-Clause-Patent) for patterns.
+  topaz-only code (TopazAdreno.cpp, injector, SweetSurface changes) must be written anew;
+  Qualcomm firmware never goes into the repo (load a530_pm4/pfp and a506_zap from the phone).
+- Never boot ocean with gpu=1: the compiled topaz Adreno 610 driver writes SM6225 addresses.
+- Differences from topaz: the GPU SMMU is TrustZone-owned (restore_sec_cfg SCM call, then only
+  context bank 0, LPAE); zap PAS 13 needs the crypto clocks voted and a reserved region
+  (0x81800000); A5xx CP start (PM4/PFP microcode, ME_INIT dword 6 = 0x0b for A506); GPU on
+  VDD_CX (stay <= 200 MHz until there is an RPM CX vote). All RAM is below 4 GiB.
+- Milestones: M0 read-only GCC clocks/GDSCs (2034) -> M1 power on, VBIF_VERSION reads, always-on
+  counter ticks -> M2 SCM/PAS, zap authenticated -> M3 SMMU CB0 + CP start, NOP IB fence ->
+  M4 Mesa triangle into an IOSurface -> M5 CoreAnimation on the GPU -> M6 clocks/IRQ/scanout.

@@ -1,0 +1,222 @@
+ocean: power and volume keys
+
+Polled every 20 ms: power and volume down from the PM8953 PON RT_STS
+through an SPMI arbiter v2 observer channel (read only), volume up from
+TLMM GPIO 85. Events go to SweetHIDButtons; started from its start().
+Boot-arg oceankeys=0 turns it off.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7fd6d00..4e15974 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/redwood_apple80211.c	standard
+ bsd/dev/topaz_sta.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
++bsd/dev/ocean_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+diff --git a/bsd/dev/ocean_keys.c b/bsd/dev/ocean_keys.c
+new file mode 100644
+index 0000000..a468244
+--- /dev/null
++++ b/bsd/dev/ocean_keys.c
+@@ -0,0 +1,177 @@
++/*
++ * ocean (Moto G7 Power, SDM632): power and volume keys, polled every 20 ms.
++ *
++ *   power        PM8953 PON (SID 0, peripheral 0x08) RT_STS 0x810 bit 0 (KPDPWR_N)
++ *   volume down  the same register, bit 1 (RESIN_N)
++ *   volume up    TLMM GPIO 85 (stock DT gpio-keys, active low)
++ *
++ * The PMIC is read through an observer channel of the SPMI PMIC arbiter
++ * v2 (stock DT spmi@200f000: core 0x200f000, obsrvr 0x2c00000, cnfg
++ * 0x200a000; Linux spmi-pmic-arb.c v2 layout: APID map at core 0x800 + 4n,
++ * PPID in bits 19:8; observer channel at 0x8000 * APID; EXT_READL command).
++ * Read only: no PMIC or pin configuration is written. Events go to
++ * SweetHIDButtons (iokit/Kernel/arm/hid/SweetHID.cpp) through sweet_hid_key().
++ * Boot-arg oceankeys=0 turns it off.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_key(int key, int down);
++void ocean_keys_init(void);
++
++#define OK_CORE_PA      0x0200f000u
++#define OK_OBS_PA       0x02c00000u
++#define OK_CNFG_PA      0x0200a000u
++#define OK_TLMM_PA      0x01000000u
++#define OK_VOLUP_GPIO   85u
++#define OK_PON_PPID     0x008u
++#define OK_PON_RT       0x10u           /* 0x810, low byte */
++#define OK_MAX_APID     512u
++#define OK_NO_APID      0xffffu
++
++static vm_offset_t ok_core, ok_cnfg, ok_obs, ok_gpio;
++static uint16_t ok_apid = OK_NO_APID;
++static uint32_t ok_status;
++static int ok_chan;
++
++static bool
++ok_is_ocean(void)
++{
++	DTEntry root;
++	char const *compat;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", (void const **)&compat, &size) != kSuccess) {
++		return false;
++	}
++	for (unsigned int off = 0; off < size;) {
++		if (strncmp(compat + off, "motorola,ocean", size - off) == 0) {
++			return true;
++		}
++		off += (unsigned int)strnlen(compat + off, size - off) + 1;
++	}
++	return false;
++}
++
++static uint32_t
++ok_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++/* the PON peripheral's APID; prefer the one the apps EE (0) owns */
++static uint16_t
++ok_find_apid(uint16_t ppid)
++{
++	uint16_t found = OK_NO_APID;
++	for (uint32_t n = 0; n < OK_MAX_APID; n++) {
++		uint32_t map = ok_rd(ok_core, 0x800u + 4u * n);
++		if (((map >> 8) & 0xfffu) != ppid) {
++			continue;
++		}
++		uint32_t owner = ok_rd(ok_cnfg, 0x700u + 4u * n) & 7u;
++		if (found == OK_NO_APID || owner == 0) {
++			found = (uint16_t)n;
++		}
++	}
++	return found;
++}
++
++static bool
++ok_read(uint8_t addr, uint8_t *out)
++{
++	if (ok_obs == 0) {
++		return false;
++	}
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)ok_obs = (1u << 27) | ((uint32_t)addr << 4);    /* EXT_READL, 1 byte */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; i++) {
++		ok_status = ok_rd(ok_obs, 0x08);
++		if (ok_status & 1u) {
++			if (ok_status & 0x0eu) {
++				return false;
++			}
++			*out = (uint8_t)ok_rd(ok_obs, 0x18);
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++ok_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	int state[3] = { 0, 0, 0 };
++	unsigned errors = 0;
++	for (;;) {
++		uint8_t pon = 0;
++		bool pok = ok_read(OK_PON_RT, &pon);
++		bool volup = !(ok_rd(ok_gpio, 4) & 1u);         /* GPIO_IN_OUT bit 0, active low */
++		int now[3] = { !!(pon & 1u), volup, !!(pon & 2u) };
++		if (!pok && (errors++ % 250u) == 0) {
++			printf("OCEAN KEYS: PON read failed, arbiter status %#x\n", ok_status);
++		}
++		for (int k = 0; k < 3; k++) {
++			if ((k == 1 || pok) && now[k] != state[k]) {
++				state[k] = now[k];
++				printf("OCEAN KEYS: %s %s\n", k == 0 ? "power" : k == 1 ? "volume up" : "volume down",
++				    state[k] ? "down" : "up");
++				sweet_hid_key(k, state[k]);
++			}
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&ok_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++ocean_keys_init(void)
++{
++	static bool started;
++	int on = 1;
++	thread_t thread;
++
++	if (started || !ok_is_ocean()) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("oceankeys", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	ok_core = ml_io_map(OK_CORE_PA, 0x1000);
++	ok_cnfg = ml_io_map(OK_CNFG_PA, 0x1000);
++	ok_gpio = ml_io_map(OK_TLMM_PA + OK_VOLUP_GPIO * 0x1000u, 0x1000);
++	if (!ok_core || !ok_cnfg || !ok_gpio) {
++		printf("OCEAN KEYS: MMIO mapping failed\n");
++		return;
++	}
++	uint32_t version = ok_rd(ok_core, 0);
++	ok_apid = ok_find_apid(OK_PON_PPID);
++	if (ok_apid != OK_NO_APID) {
++		ok_obs = ml_io_map(OK_OBS_PA + 0x8000u * ok_apid, 0x1000);
++	}
++	uint8_t pon = 0, sub = 0;
++	bool pok = ok_read(OK_PON_RT, &pon);
++	bool sok = ok_read(0x05, &sub);                  /* PON subtype: proves the channel */
++	printf("OCEAN KEYS: arbiter %#x, PON apid %u: rt %#x/%d subtype %#x/%d; vol-up gpio cfg %#x in %#x\n",
++	    version, ok_apid, pon, pok, sub, sok, ok_rd(ok_gpio, 0), ok_rd(ok_gpio, 4));
++	if (kernel_thread_start(ok_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index d2f4fa1..20c573a 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -30,6 +30,7 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void ocean_keys_init(void);
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -392,6 +393,7 @@ SweetHIDButtons::start(IOService *provider)
+ 	}
+ 	gSweetButtons = this;
+ 	registerService();
++	ocean_keys_init();      /* bsd/dev/ocean_keys.c (does nothing on other boards) */
+ 	IOLog("SWEET HID: buttons registered (test every %u s)\n", fTestSecs);
+ 	return true;
+ }

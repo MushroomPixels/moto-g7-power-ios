@@ -1,0 +1,103 @@
+ocean: read-only DVFS probe
+
+Before any voltage change: print the CPR4 fuse words (open-loop
+fields, speed bin, revision), the APM mode/status, the mem-acc registers,
+the CCI SAW4 ID, the CPR enable bit, and PM8953 S5/S6 (VDD_APC) type,
+subtype, range, voltage set point and mode over SPMI. Writes nothing.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index b971611..6059cca 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -78,6 +78,83 @@ ocean_cpu_mhz(void)
+ 	return ns ? (uint32_t)((c1 - c0) * 1000 / ns) : 0;
+ }
+ 
++/* read-only SPMI (PMIC arbiter v2, as bsd/dev/ocean_keys.c): one byte of PPID's register */
++static bool
++ocean_spmi_read(uint16_t ppid, uint8_t reg, uint8_t *out)
++{
++	static vm_offset_t core;
++	if (core == 0) {
++		core = ml_io_map(0x0200f000, 0x1000);
++	}
++	if (core == 0) {
++		return false;
++	}
++	uint32_t apid = 0xffff;
++	for (uint32_t n = 0; n < 512; n++) {
++		if (((*(volatile uint32_t *)(core + 0x800 + 4 * n) >> 8) & 0xfffu) == ppid) {
++			apid = n;
++			break;
++		}
++	}
++	if (apid == 0xffff) {
++		return false;
++	}
++	vm_offset_t obs = ml_io_map(0x02c00000 + 0x8000 * apid, 0x1000);
++	if (obs == 0) {
++		return false;
++	}
++	*(volatile uint32_t *)obs = (1u << 27) | ((uint32_t)reg << 4);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (int i = 0; i < 1000; i++) {
++		uint32_t st = *(volatile uint32_t *)(obs + 8);
++		if (st & 1u) {
++			if (st & 0x0eu) {
++				return false;
++			}
++			*out = (uint8_t)*(volatile uint32_t *)(obs + 0x18);
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++ocean_dvfs_probe(void)
++{
++	/* fuses (CPR4 open-loop, speed bin, revision) */
++	vm_offset_t fz = ml_io_map(0x000a4000, 0x1000);
++	if (fz) {
++		printf("OCEAN DVFS: fuse a4124 %08x a4128 %08x a4238 %08x a423c %08x a4250 %08x a4254 %08x\n",
++		    *(volatile uint32_t *)(fz + 0x124), *(volatile uint32_t *)(fz + 0x128),
++		    *(volatile uint32_t *)(fz + 0x238), *(volatile uint32_t *)(fz + 0x23c),
++		    *(volatile uint32_t *)(fz + 0x250), *(volatile uint32_t *)(fz + 0x254));
++	}
++	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
++	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
++	vm_offset_t saw = ml_io_map(0x0b1d2000, 0x1000);
++	vm_offset_t cpr = ml_io_map(0x0b018000, 0x1000);
++	if (apm && cci && saw && cpr) {
++		printf("OCEAN DVFS: APM mode %#x delay %#x status %#x; mem-acc %#x %#x %#x %#x %#x; SAW id %#x; CPR ctl %#x\n",
++		    *(volatile uint32_t *)(apm + 0x2a8), *(volatile uint32_t *)(apm + 0x2ac), *(volatile uint32_t *)(apm + 0x2b0),
++		    *(volatile uint32_t *)(cci + 0x360), *(volatile uint32_t *)(cci + 0x364), *(volatile uint32_t *)(cci + 0x368),
++		    *(volatile uint32_t *)(cci + 0x36c), *(volatile uint32_t *)(cci + 0x370),
++		    *(volatile uint32_t *)(saw + 0xc04), *(volatile uint32_t *)(cpr + 0x004));
++	}
++	/* PM8953 S5 / S6 (VDD_APC, SID 1, 0x2000 / 0x2300): type, subtype, range, vset, mode */
++	static const uint16_t ppids[2] = { 0x120, 0x123 };
++	static const uint8_t regs[6] = { 0x04, 0x05, 0x40, 0x41, 0x45, 0x46 };
++	for (int r = 0; r < 2; r++) {
++		uint8_t v[6] = {};
++		bool ok[6];
++		for (int i = 0; i < 6; i++) {
++			ok[i] = ocean_spmi_read(ppids[r], regs[i], &v[i]);
++		}
++		printf("OCEAN DVFS: S%d type %#x/%d subtype %#x/%d range %#x/%d vset %#x/%d mode %#x/%d en %#x/%d\n",
++		    5 + r, v[0], ok[0], v[1], ok[1], v[2], ok[2], v[3], ok[3], v[4], ok[4], v[5], ok[5]);
++	}
++}
++
+ static void
+ ocean_cpu_probe(void)
+ {
+@@ -124,6 +201,7 @@ ocean_cpu_probe(void)
+ 		    gold == 400 ? 2u : 1u, *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54),
+ 		    i, ocean_cpu_mhz());
+ 	}
++	ocean_dvfs_probe();     /* read only */
+ 	/* the cluster PLLs (0xb016000 c1, 0xb116000 c0) are not in the DT: read last */
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+ 	if (pll) {

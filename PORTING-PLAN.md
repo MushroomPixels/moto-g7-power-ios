@@ -149,3 +149,26 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - Open: CPU frequency (sweetcpufreq=0 leaves the cores at the bootloader's clock) to cut the
   first-boot seeding time; the fairplayd/bluetoothd jobs (remove from launchd.plist instead of
   refusing each exec); widget extensions crashing.
+
+## Boot 31 and next (2026-12-26): screenshots, CPU clock, Bluetooth, GPU
+- **Screenshots over USB** (2025): `tools/ocean-screenshot.py [OUT.png] [--scale N] [--every S]`
+  sends "shotN" to UDP 5141; the kernel replies to the request's port with the panel memory as
+  RGB (720x1520 panel, half size in ~12 s). Boot 31's first one showed the boot console.
+- Crash loops seen in boot 30: CollectionsPoster (lock-screen wallpaper extension) and the
+  widget extensions are killed with "extension check-in timeout" (too slow to check in), not
+  crashes; "Too many corpses" is the kernel skipping crash copies while ReportCrash is refused.
+- **CPU clock** (2026, read-only probe first): SDM632 has no cpufreq-hw. Gold (cluster 1) =
+  RCG at 0xb011050 fed by a cluster PLL (0xb016000, not in the DT), voltage from the CPR4
+  hardware closed loop at 0xb018000 (corners 1-7 up to 1.8048 GHz / ceiling 1.065 V, APM switch
+  at 875 mV, mem-acc). Raising the clock needs the voltage raised first (CPR corner, APM,
+  mem-acc) -- never write a voltage above the stock DT ceiling for the corner.
+- **Bluetooth**: bluetoothd/BlueTool look for Apple's IOKit transport (`AppleBTHci`,
+  `AppleBTMgmt`, `AppleBluetoothModule`; BlueTool also boots Broadcom chips over UART/PCIe).
+  Ocean's Bluetooth is inside the WCNSS/Pronto subsystem (pronto@a21b000, firmware "wcnss" from
+  the phone's own partition): needs PIL boot through TrustZone (PAS), SMD channels to Pronto, then
+  an `AppleBTHci`-compatible service carrying HCI over SMD. Wi-Fi uses the same subsystem.
+- **GPU**: Adreno 506 (chipid 0x05000600, up to 725 MHz), behind an ARM SMMU v2
+  (kgsl smmu@1c40000), zap shader "a506_zap" (phone's own firmware). ios-topaz draws the UI on
+  its Adreno 610 through Mesa freedreno behind CoreAnimation's OpenGL ES renderer, using HackiOS
+  code (kernel APSL 2.0, userland MIT: usable with attribution). Freedreno supports a5xx; the
+  kernel side needs A506 power (GCC/GDSC, RPM votes), the SMMU, zap + PM4/PFP microcode.

@@ -142,5 +142,10 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   CPU it asks for (~0.4 core, waiting on usermanagerd/containermanagerd in between).
 - Unattended runs: `tools/ocean-root-helper.sh` (started once with sudo) creates directories in
   `build/iosroot-next.img` on request; nothing else needs root.
-- Open: CPU frequency (sweetcpufreq=0 leaves the cores at the bootloader's clock); whether lsd
-  finishes seeding and SpringBoard draws.
+- **Boot 30: SpringBoard drew.** lsd finished seeding about 1 h 45 min after boot (23:25 ->
+  01:10). SpringBoard then built its layers, set up the cover sheet (lock screen,
+  SBCoverSheetPrimarySlidingViewController), started widget extensions, and backboardd presented
+  frames that are no longer the boot console.
+- Open: CPU frequency (sweetcpufreq=0 leaves the cores at the bootloader's clock) to cut the
+  first-boot seeding time; the fairplayd/bluetoothd jobs (remove from launchd.plist instead of
+  refusing each exec); widget extensions crashing.

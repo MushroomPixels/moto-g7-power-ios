@@ -172,3 +172,15 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   its Adreno 610 through Mesa freedreno behind CoreAnimation's OpenGL ES renderer, using HackiOS
   code (kernel APSL 2.0, userland MIT: usable with attribution). Freedreno supports a5xx; the
   kernel side needs A506 power (GCC/GDSC, RPM votes), the SMMU, zap + PM4/PFP microcode.
+- **Boot 32: the Gold cores ran at 19 MHz.** The read-only probe (2026) measured 19 MHz: ABL
+  never clocks the cluster it does not use, so the Gold RCG (0xb011050) still selected XO.
+  2027 (`oceangold=800`) moves it to GPLL0 like the downstream driver's boot code (cfg 0x401;
+  the Silver RCG reads 0x401 too). Measured 800 MHz afterwards.
+- **Boot 34: the iOS lock screen in 5 minutes** (oceangold=800, sweetfb_stayon=1,
+  sweetfb_noconsole=1): Apple logo after ~2 min, then the lock screen (clock, date, home
+  indicator) drawn by SpringBoard. Red clock and an "rdar:45025538" banner: SpringBoard's
+  fallback while the poster (wallpaper) extension fails; date 1969/12/31 (no RTC driver).
+  Display-off requests must be ignored (sweetfb_stayon=1) until there is input to wake it.
+- Keys (2028): PM8953 PON over SPMI arbiter v2 (version 0x20010000, PON APID 40) and TLMM GPIO
+  85 read correctly; presses not tested yet. Touch (2029): QUP3 I2C + Novatek/Ilitek/FocalTech
+  probe, not tested yet.

@@ -1,0 +1,46 @@
+ocean: read-only GPU clock and power-domain probe
+
+Adreno 506 milestone 0: print the gfx3d RCG, the graphics clock branches
+and the GX/CX GDSCs from GCC. The GPU registers themselves are not read.
+Note: never boot ocean with gpu=1 (topaz's SM6225 Adreno 610 driver).
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 6059cca..81bc0bf 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -155,6 +155,27 @@ ocean_dvfs_probe(void)
+ 	}
+ }
+ 
++/*
++ * ocean GPU (Adreno 506) milestone 0: read-only GCC state of the graphics
++ * clocks and power domains (gcc-msm8953: gfx3d RCG 0x59000, branches
++ * 0x59020..0x59044, GX GDSC 0x5901c, CX GDSC 0x5904c, GX clamp 0x5b00c).
++ * The GPU's own registers (0x1c00000) are not touched: unpowered, a read
++ * there could hang the bus.
++ */
++static void
++ocean_gpu_probe(void)
++{
++	vm_offset_t g = ml_io_map(0x01859000, 0x3000);
++	if (g == 0) {
++		return;
++	}
++	volatile uint32_t *r = (volatile uint32_t *)g;
++	printf("OCEAN GPU: gfx3d rcg %#x/%#x; branches 20:%#x 24:%#x 28:%#x 2c:%#x 30:%#x 34:%#x 38:%#x 3c:%#x 40:%#x 44:%#x\n",
++	    r[0x00 / 4], r[0x04 / 4], r[0x20 / 4], r[0x24 / 4], r[0x28 / 4], r[0x2c / 4], r[0x30 / 4],
++	    r[0x34 / 4], r[0x38 / 4], r[0x3c / 4], r[0x40 / 4], r[0x44 / 4]);
++	printf("OCEAN GPU: GX GDSC %#x CX GDSC %#x GX clamp %#x\n", r[0x1c / 4], r[0x4c / 4], r[0x200c / 4]);
++}
++
+ static void
+ ocean_cpu_probe(void)
+ {
+@@ -202,6 +223,7 @@ ocean_cpu_probe(void)
+ 		    i, ocean_cpu_mhz());
+ 	}
+ 	ocean_dvfs_probe();     /* read only */
++	ocean_gpu_probe();      /* read only */
+ 	/* the cluster PLLs (0xb016000 c1, 0xb116000 c0) are not in the DT: read last */
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+ 	if (pll) {

@@ -126,3 +126,21 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
   lsd; lsd waits for its database to finish seeding, which waits on a reply from cfprefsd
   ("_CFPREFERENCES_IS_WAITING_FOR_USER_CFPREFSD"). usermanagerd also fails
   host_set_multiuser_config_flags (KERN_NOT_SUPPORTED on the macOS-flavoured XNU).
+
+## Boots 23-30 (2026-12-25/26): cfprefsd fixed, lsd seeding is CPU-bound
+- Syscall error trace (2021, boot-arg `sweetsyserr=NAMES`; 2022 adds the path): cfprefsd failed
+  `mkstemp` with ENOENT forever because the image had no `Preferences/ByHost`.
+  `tools/ocean-root-tweaks.py` now creates it for mobile and root; cfprefsd's remaining failures
+  are ordinary reads of preferences that do not exist yet.
+- lsd then seeds its database (localization prewarm, then registering every built-in app:
+  containers, personas, signatures, MobileGestalt), slowly but steadily.
+- Load counters (2023: "TOP" lines each sample, eMMC ops/bytes/busy time): the CPU was 97% busy
+  and the eMMC nearly idle. ReportCrash took a whole core (corpses of crash-looping daemons),
+  fairplayd.H2 and bluetoothd restarted every ~10 s. Boot-arg `sweetnoexec=NAMES` (2023, 2024
+  fixes the exit reason) refuses to run them: with
+  `sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash` the system is ~70% idle and lsd gets the
+  CPU it asks for (~0.4 core, waiting on usermanagerd/containermanagerd in between).
+- Unattended runs: `tools/ocean-root-helper.sh` (started once with sudo) creates directories in
+  `build/iosroot-next.img` on request; nothing else needs root.
+- Open: CPU frequency (sweetcpufreq=0 leaves the cores at the bootloader's clock); whether lsd
+  finishes seeding and SpringBoard draws.

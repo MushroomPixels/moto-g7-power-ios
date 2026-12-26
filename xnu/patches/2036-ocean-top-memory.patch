@@ -1,0 +1,66 @@
+ocean: memory numbers in the load counters
+
+Boot 41: SpringBoard waits on mediaserverd, whose main thread was still in
+dyld after 5 minutes while the eMMC read ~1 GB every 2 minutes and XNU has
+1.45 GB. Each sample now adds "TOP mem": free, active, inactive,
+speculative, wired, file-backed, compressed and memorystatus-available MB.
+Also fixes a literal \\n in two cpufreq messages.
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 63076cf..990fed4 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -201,7 +201,7 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 		state_ok = *(volatile uint32_t *)(cci + o) == 0;
+ 	}
+ 	if (!ok || type != 0x1c || sub != 0x09 || range != 0 || mv < 865 || mv > 990 || !state_ok || !rcg || !pll) {
+-		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d\\n",
++		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d\n",
+ 		    ok, type, sub, range, mv, state_ok);
+ 		return;
+ 	}
+@@ -241,7 +241,7 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 	}
+ 	if (!locked) {
+ 		p[0x00 / 4] = 0;
+-		printf("OCEAN CPU: Gold PLL L %u did not lock (mode %#x); staying on GPLL0\\n", l, p[0]);
++		printf("OCEAN CPU: Gold PLL L %u did not lock (mode %#x); staying on GPLL0\n", l, p[0]);
+ 		return;
+ 	}
+ 	p[0x00 / 4] |= 1u;                      /* OUTCTRL */
+@@ -253,7 +253,7 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 	for (i = 0; i < 1000 && (*(volatile uint32_t *)(rcg + 0x50) & 1u); i++) {
+ 		delay(1);
+ 	}
+-	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz\\n",
++	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz\n",
+ 	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_cpu_mhz());
+ }
+ 
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 6b16889..de6e4d7 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -29,6 +29,10 @@
+ 
+ extern unsigned int processor_count;
+ extern uint64_t ocean_emmc_stat[5];
++extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count,
++    vm_page_speculative_count, vm_page_wire_count, vm_page_pageable_external_count;
++extern uint32_t c_segment_pages_compressed;
++extern unsigned int memorystatus_available_pages;
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -165,6 +169,11 @@ sweet_top(void)
+ 	absolutetime_to_nanoseconds(e[4] - last_emmc[4], &busy);
+ 	printf("TOP emmc rd %llu (%llu KB) wr %llu (%llu KB) busy %llu ms\n", e[0] - last_emmc[0],
+ 	    (e[1] - last_emmc[1]) / 1024, e[2] - last_emmc[2], (e[3] - last_emmc[3]) / 1024, busy / 1000000);
++	/* memory, in MB (4 KB pages): is the system short of RAM and re-reading files? */
++	printf("TOP mem free %u active %u inactive %u spec %u wired %u file %u compressed %u avail %u MB\n",
++	    vm_page_free_count / 256, vm_page_active_count / 256, vm_page_inactive_count / 256,
++	    vm_page_speculative_count / 256, vm_page_wire_count / 256, vm_page_pageable_external_count / 256,
++	    c_segment_pages_compressed / 256, memorystatus_available_pages / 256);
+ 	memcpy(last_emmc, e, sizeof(e));
+ 	last_t = now;
+ }

@@ -1,0 +1,48 @@
+ocean: print the path in the syscall error trace
+
+Boot 25: with Preferences/ByHost in place cfprefsd still fails openat
+with ENOENT 150 times; the trace only had pointers. File system calls
+(open, open_nocancel, access, mkdir, getattrlist, stat64, lstat64 with
+the path first; openat, openat_nocancel, faccessat, fstatat, fstatat64,
+mkdirat with it second) now add the path, copied from user space.
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 4fefab2..4476374 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -48,7 +48,7 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
+ /*
+  * ocean: failing system calls of the processes named in boot-arg
+  * sweetsyserr (comma separated) go to the console as
+- * "SYSERR name[pid] sys N err E args a0 a1 a2", 400 lines at most, to see
++ * "SYSERR name[pid] sys N err E args a0 a1 a2 [path]", 400 lines at most, to see
+  * what a daemon that never answers keeps failing at.
+  */
+ #include <pexpert/pexpert.h>
+@@ -72,9 +72,24 @@ sweet_syserr_note(struct proc *p, int code, int error, syscall_arg_t *args)
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);
+ 		if (tl == n && strncmp(t, name, n) == 0) {
++			/* path argument of the file system calls seen failing */
++			int pa = -1;
++			switch (code) {
++			case 5: case 33: case 136: case 220: case 338: case 340: case 398:
++				pa = 0;
++				break;
++			case 463: case 464: case 466: case 469: case 470: case 475:
++				pa = 1;
++				break;
++			}
++			char path[160] = "";
++			size_t got = 0;
++			if (pa >= 0 && copyinstr((user_addr_t)args[pa], path, sizeof(path), &got) != 0) {
++				strlcpy(path, "?", sizeof(path));
++			}
+ 			sweet_syserr_lines++;
+-			printf("SYSERR %s[%d] sys %d err %d args %llx %llx %llx\n", name, proc_pid(p), code, error,
+-			    (unsigned long long)args[0], (unsigned long long)args[1], (unsigned long long)args[2]);
++			printf("SYSERR %s[%d] sys %d err %d args %llx %llx %llx %s\n", name, proc_pid(p), code, error,
++			    (unsigned long long)args[0], (unsigned long long)args[1], (unsigned long long)args[2], path);
+ 			return;
+ 		}
+ 		if (!end) {

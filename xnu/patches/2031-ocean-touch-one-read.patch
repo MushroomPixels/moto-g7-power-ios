@@ -1,0 +1,39 @@
+ocean: touch, one read per report
+
+Boot 36: taps arrive, but the report read in three pieces tore (points
+on the panel edge, wrong fingers). Read the ten 6-byte records in one
+60-byte transfer (the input FIFO holds 64 bytes with the 2 tag bytes)
+and drop points outside the 720x1520 panel.
+
+diff --git a/bsd/dev/ocean_touch.c b/bsd/dev/ocean_touch.c
+index 986f2b1..c1623ae 100644
+--- a/bsd/dev/ocean_touch.c
++++ b/bsd/dev/ocean_touch.c
+@@ -81,7 +81,7 @@ void ocean_touch_init(void);
+ #define TAG_DATAWR_STOP 0x83
+ #define TAG_DATARD_STOP 0x87
+ 
+-#define OT_CHUNK        24u             /* bytes per read: stays inside small FIFOs */
++#define OT_CHUNK        62u             /* bytes per read: + 2 tag bytes = the 64-byte input FIFO (io_mode 0xa5) */
+ 
+ static vm_offset_t ot_qup, ot_gcc, ot_irq_pin;
+ static uint32_t ot_last_status, ot_last_err;
+@@ -298,6 +298,9 @@ ot_report(int f, bool down, int x, int y, int last[10][3])
+ 	if (f < 0 || f >= 10) {
+ 		return;
+ 	}
++	if (down && (x < 0 || x >= 720 || y < 0 || y >= 1520)) {
++		return;         /* not a finger on the panel */
++	}
+ 	int sx = x * 1080 / 720, sy = y * 2400 / 1520;  /* SweetHIDTouch's frame */
+ 	if (last[f][0] == (int)down && (!down || (last[f][1] == sx && last[f][2] == sy))) {
+ 		return;
+@@ -360,7 +363,7 @@ ot_thread(void *arg __unused, wait_result_t wr __unused)
+ 	for (;;) {
+ 		bool ok = false;
+ 		if (chip == OT_NOVATEK) {
+-			ok = ot_read_reg(addr, 0x00, b, 65);
++			ok = ot_read_reg(addr, 0x00, b, 60);     /* all 10 records in one transfer (boot 36: split reads tore) */
+ 			if (ok && b[0] == 0x77 && b[1] == 0x77 && b[2] == 0x77) {
+ 				ok = false;     /* the chip wants recovery: leave it be */
+ 			}

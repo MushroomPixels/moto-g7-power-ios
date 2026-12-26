@@ -184,3 +184,8 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 - Keys (2028): PM8953 PON over SPMI arbiter v2 (version 0x20010000, PON APID 40) and TLMM GPIO
   85 read correctly; presses not tested yet. Touch (2029): QUP3 I2C + Novatek/Ilitek/FocalTech
   probe, not tested yet.
+- **Boot 34-37: buttons and touch work.** Power and volume presses reach iOS (a long power
+  press opened the "Turn On Siri" sheet). Touch: the panel's Novatek controller answers at I2C
+  0x01 (firmware 7, event page 0x11a00); 2030 fixed byte offsets, 2031 reads the ten records in
+  one 60-byte transfer (split reads tore). Taps land at the right places; a swipe up on the
+  lock screen did not unlock yet (to check: move events, swipe speed at 100 Hz polling).

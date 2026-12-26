@@ -238,3 +238,15 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   2036 adds "TOP mem" to confirm. Fixes to weigh: free the RAM below the kernel into the VM
   (it must stay out of the physical aperture where carve-outs are), and a faster eMMC (today
   1-bit PIO).
+- **Memory was the stall.** The VM page is 16 KB (2038 fixes the TOP mem units). With every
+  daemon running, the 1.45 GB filled up (boot 44: 218 MB available, 460 MB compressed, wired
+  1.1 GB) and mediaserverd, which SpringBoard waits on, crawled through page faults. Swap stays
+  off: vnode_open of the swap file fails with ENOENT both in /private/var/vm (which exists in
+  the image) and in /private/var (2039); cause not found yet.
+- `oceanlean=1` (2037/2040) refuses ~80 daemons with no use here yet. The data migration needs
+  healthd, suggestd and familycircled (removed from the list), and SpringBoard's backlight
+  services need biomed (`oceanleanallow=biomed`, now a default). With that, 1.3 GB stays
+  available.
+- **Boot 46: the home screen.** The lock screen kept redrawing (the clock ticked), and the
+  synthetic swipe (`oceanswipe=S`) unlocked it: the iOS 16 home screen with Photos, App Store,
+  Settings, Search and the dock (Phone, Safari, Messages), about 7 minutes after boot.

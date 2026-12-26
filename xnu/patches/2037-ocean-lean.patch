@@ -1,0 +1,62 @@
+ocean: oceanlean=1 refuses daemons with no use here yet
+
+Boot 42: 1.45 GB, no swap, ~190 MB available and ~500 MB compressed a
+few minutes in; mediaserverd (SpringBoard waits on it) crawled through
+page faults. A built-in list (the boot line has no room) of Siri/speech,
+Health, analysis/intelligence, iCloud/messaging, stores, Find My,
+Continuity, updaters and analytics daemons, refused like sweetnoexec.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4905bde..4b88b2d 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2635,10 +2635,49 @@ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+ /* ocean: programs not to run at all (crash-looping ones that only cost CPU) */
+ static TUNABLE_STR(exec_sweet_noexec, 128, "sweetnoexec", "");
+ 
++/*
++ * ocean: boot-arg oceanlean=1 also refuses these daemons. XNU has 1.45 GB
++ * here (no swap); with everything running, boot 42 had ~190 MB available
++ * and ~500 MB in the compressor, and mediaserverd (which SpringBoard waits
++ * on) crawled through page faults. None of these has hardware or use on
++ * ocean yet: Siri and speech, Health/Fitness, photo/media analysis,
++ * suggestions and on-device intelligence, iCloud/messaging/FaceTime, stores,
++ * Find My, Continuity/Watch, accessory and OTA updaters, analytics.
++ */
++static const char *const exec_ocean_lean[] = {
++	"assistantd", "siriknowledged", "siriinferenced", "siriactionsd",
++	"com.apple.siri.embeddedspeech", "corespeechd", "SiriTTSSynthesizerAU",
++	"com.apple.SiriTTSService.TrialPr", "KonaSynthesizer", "MacinTalkAUSP", "voiced",
++	"healthd", "fitcored", "fitnesscoachingd", "sleepd",
++	"mediaanalysisd", "photoanalysisd", "suggestd", "peopled", "parsecd", "parsec-fbf",
++	"duetexpertd", "intelligenceplatformd", "ospredictiond", "triald", "biomed",
++	"contextstored", "knowledgeconstructiond", "searchd", "spotlightknowledged",
++	"cloudd", "ckdiscretionaryd", "imagent", "IMDPersistenceAgent",
++	"IMDMessageServicesAgent", "identityservicesd", "maild", "homed", "gamed",
++	"itunesstored", "itunescloudd", "appstored", "amsengagementd", "amsaccountsd",
++	"promotedcontentd", "financed", "navd", "mapspushd",
++	"findmydeviced", "fmfd", "fmflocatord", "searchpartyd", "nearbyd", "rapportd",
++	"sharingd", "carkitd", "nanoregistryd", "nanoregistrylaunchd", "nanoprefsyncd",
++	"wcd", "announced", "sociallayerd", "watchlistd", "safetyalertsd",
++	"UARPUpdaterServiceUSBPD", "UARPUpdaterServiceLegacyAudio", "UARPUpdaterServiceHID",
++	"UARPUpdaterServiceAFU", "accessoryupdaterd", "OTACrashCopier", "OTATaskingAgent",
++	"softwareupdated", "awdd", "analyticsd", "rtcreportingd", "aggregated",
++	"syncdefaultsd", "backupd", "familycircled", "familynotificationd", "coreidvd",
++	"ScreenTimeAgent", "UsageTrackingAgent", "ManagedSettingsAgent",
++};
++static TUNABLE(uint32_t, exec_ocean_lean_on, "oceanlean", 0);
++
+ static bool
+ exec_sweet_noexec_match(const char *name)
+ {
+ 	size_t n = strlen(name);
++	if (exec_ocean_lean_on) {
++		for (size_t i = 0; i < sizeof(exec_ocean_lean) / sizeof(exec_ocean_lean[0]); i++) {
++			if (strcmp(exec_ocean_lean[i], name) == 0) {
++				return true;
++			}
++		}
++	}
+ 	for (const char *t = exec_sweet_noexec; *t;) {
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);

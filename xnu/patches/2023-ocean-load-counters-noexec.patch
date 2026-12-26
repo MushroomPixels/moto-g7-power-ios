@@ -1,0 +1,247 @@
+ocean: CPU and eMMC load in the sampler; sweetnoexec boot-arg
+
+Boots 26-27: cfprefsd is fixed (Preferences/ByHost), lsd keeps working
+(localization prewarm, threads move between samples) but never finishes
+seeding, so SpringBoard waits. To see whether lsd is short of CPU or of
+disk:
+
+  bsd/dev/sweet_sample.c  each sample prints the 10 biggest CPU users
+                          since the last one ("TOP name[pid] cpu MS ms
+                          (usr MS) pageins N syscalls N"), the total, and
+                          the eMMC load ("TOP emmc rd N (KB) wr N (KB)
+                          busy MS ms")
+  bsd/dev/ocean_emmc.c    counts operations, bytes and busy time
+  bsd/kern/kern_exec.c    boot-arg sweetnoexec=NAME[,NAME] refuses to run
+                          those programs (EPERM): fairplayd.H2 and
+                          bluetoothd crash and restart every ~10 s
+
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 0c99e94..92ccf21 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -44,6 +44,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++#include <os/atomic_private.h>
+ #include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -722,6 +723,9 @@ oe_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
+ 	return 0;
+ }
+ 
++extern uint64_t ocean_emmc_stat[5];
++uint64_t ocean_emmc_stat[5];     /* reads, read bytes, writes, written bytes, busy abs time */
++
+ static void
+ oe_strategy(buf_t bp)
+ {
+@@ -748,6 +752,7 @@ oe_strategy(buf_t bp)
+ 		error = EIO;
+ 		goto done;
+ 	}
++	uint64_t t0 = mach_absolute_time();
+ 	lck_mtx_lock(&ocean_emmc_lock);
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+@@ -790,6 +795,10 @@ again:
+ 	}
+ 	lck_mtx_unlock(&ocean_emmc_lock);
+ 	buf_unmap(bp);
++	/* for the sampler (bsd/dev/sweet_sample.c): ops, bytes, time incl. lock wait */
++	os_atomic_inc(rd ? &ocean_emmc_stat[0] : &ocean_emmc_stat[2], relaxed);
++	os_atomic_add(rd ? &ocean_emmc_stat[1] : &ocean_emmc_stat[3], count, relaxed);
++	os_atomic_add(&ocean_emmc_stat[4], mach_absolute_time() - t0, relaxed);
+ done:
+ 	if (error) {
+ 		buf_seterror(bp, error);
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index b40eccd..6b16889 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -11,6 +11,11 @@
+  * syscall stub in pc and its caller in lr/bt.
+  *
+  * First sample 90 s after start, then every 120 s, 40 samples at most.
++ *
++ * Each sample also prints the CPU time used since the previous one:
++ * "TOP name[pid] cpu MS ms (usr MS) pageins N syscalls N" for the 10 biggest
++ * users, "TOP all cpu MS ms of MS" for the whole system, and the eMMC load:
++ * "TOP emmc rd N (KB) wr N (KB) busy MS ms".
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -19,6 +24,11 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <sys/bsdtask_info.h>
++#include <kern/clock.h>
++
++extern unsigned int processor_count;
++extern uint64_t ocean_emmc_stat[5];
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -60,6 +70,105 @@ sweet_sample_proc(proc_t p, __unused void *arg)
+ 	return PROC_RETURNED;
+ }
+ 
++/* CPU accounting between samples, by pid */
++#define TOP_SLOTS 640
++struct top_slot {
++	int pid;
++	uint32_t seen;
++	uint64_t cpu, usr;      /* ns at the previous sample */
++	int32_t pageins, sys;
++	char name[20];
++};
++static struct top_slot top_slots[TOP_SLOTS];
++static struct top_slot top_best[10];
++static uint64_t top_delta[10], top_dusr[10];
++static int32_t top_dpg[10], top_dsys[10];
++static uint64_t top_total;
++static uint32_t top_gen;
++
++static struct top_slot *
++top_slot_for(int pid)
++{
++	struct top_slot *free = NULL;
++	for (int i = 0; i < TOP_SLOTS; i++) {
++		if (top_slots[i].seen && top_slots[i].pid == pid) {
++			return &top_slots[i];
++		}
++		if (!free && (top_slots[i].seen == 0 || top_slots[i].seen + 1 < top_gen)) {
++			free = &top_slots[i];
++		}
++	}
++	if (free) {
++		bzero(free, sizeof(*free));
++		free->pid = pid;
++	}
++	return free;
++}
++
++static int
++sweet_top_proc(proc_t p, __unused void *arg)
++{
++	task_t task = proc_task(p);
++	if (task == TASK_NULL) {
++		return PROC_RETURNED;
++	}
++	struct proc_taskinfo_internal ti;
++	bzero(&ti, sizeof(ti));
++	fill_taskprocinfo(task, &ti);
++	uint64_t usr, sys;
++	absolutetime_to_nanoseconds(ti.pti_total_user, &usr);
++	absolutetime_to_nanoseconds(ti.pti_total_system, &sys);
++	uint64_t cpu = usr + sys;
++	struct top_slot *s = top_slot_for(proc_pid(p));
++	if (s == NULL) {
++		return PROC_RETURNED;
++	}
++	bool fresh = s->seen == 0;
++	uint64_t d = fresh ? cpu : cpu - s->cpu, du = fresh ? usr : usr - s->usr;
++	int32_t dpg = ti.pti_pageins - (fresh ? 0 : s->pageins), dsy = ti.pti_syscalls_unix - (fresh ? 0 : s->sys);
++	s->cpu = cpu; s->usr = usr; s->pageins = ti.pti_pageins; s->sys = ti.pti_syscalls_unix;
++	s->seen = top_gen;
++	proc_name(proc_pid(p), s->name, sizeof(s->name));
++	top_total += d;
++	for (int i = 0; i < 10; i++) {
++		if (d > top_delta[i]) {
++			for (int j = 9; j > i; j--) {
++				top_best[j] = top_best[j - 1]; top_delta[j] = top_delta[j - 1];
++				top_dusr[j] = top_dusr[j - 1]; top_dpg[j] = top_dpg[j - 1]; top_dsys[j] = top_dsys[j - 1];
++			}
++			top_best[i] = *s; top_delta[i] = d; top_dusr[i] = du; top_dpg[i] = dpg; top_dsys[i] = dsy;
++			break;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static void
++sweet_top(void)
++{
++	static uint64_t last_t, last_emmc[5];
++	uint64_t now = mach_absolute_time(), wall;
++	top_gen++;
++	top_total = 0;
++	bzero(top_delta, sizeof(top_delta));
++	proc_iterate(PROC_ALLPROCLIST, sweet_top_proc, NULL, NULL, NULL);
++	absolutetime_to_nanoseconds(now - last_t, &wall);
++	for (int i = 0; i < 10 && top_delta[i]; i++) {
++		printf("TOP %s[%d] cpu %llu ms (usr %llu) pageins %d syscalls %d\n", top_best[i].name, top_best[i].pid,
++		    top_delta[i] / 1000000, top_dusr[i] / 1000000, top_dpg[i], top_dsys[i]);
++	}
++	printf("TOP all cpu %llu ms of %llu ms x %u cpus\n", top_total / 1000000, last_t ? wall / 1000000 : 0, processor_count);
++	uint64_t e[5], busy;
++	for (int i = 0; i < 5; i++) {
++		e[i] = ocean_emmc_stat[i];
++	}
++	absolutetime_to_nanoseconds(e[4] - last_emmc[4], &busy);
++	printf("TOP emmc rd %llu (%llu KB) wr %llu (%llu KB) busy %llu ms\n", e[0] - last_emmc[0],
++	    (e[1] - last_emmc[1]) / 1024, e[2] - last_emmc[2], (e[3] - last_emmc[3]) / 1024, busy / 1000000);
++	memcpy(last_emmc, e, sizeof(e));
++	last_t = now;
++}
++
+ static void
+ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -74,6 +183,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		sweet_top();
+ 		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
+ 	}
+ }
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4710f0b..f14950c 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2631,6 +2631,29 @@ done:
+ static TUNABLE(uint32_t, exec_applog, "applog", 0);
+ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* ocean: programs not to run at all (crash-looping ones that only cost CPU) */
++static TUNABLE_STR(exec_sweet_noexec, 128, "sweetnoexec", "");
++
++static bool
++exec_sweet_noexec_match(const char *name)
++{
++	size_t n = strlen(name);
++	for (const char *t = exec_sweet_noexec; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++#endif
++
+ static bool
+ exec_applog_oslog(struct image_params *imgp)
+ {
+@@ -7570,6 +7593,12 @@ process_signature(proc_t p, struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			/* SWEET runs every iOS binary this way: one short line per exec. */
+ 			printf("exec %s\n", p->p_name);
++			/* ocean: boot-arg sweetnoexec=NAME[,NAME] refuses to run those programs (EPERM) */
++			if (exec_sweet_noexec_match(p->p_name)) {
++				printf("exec %s refused (sweetnoexec)\n", p->p_name);
++				error = EPERM;
++				goto done;
++			}
+ 			/* topaz: does the window server get our library (GPU's OpenGL ES)? */
+ 			if (strcmp(p->p_name, "backboardd") == 0 && imgp->ip_endargv != NULL && imgp->ip_endenvv != NULL) {
+ 				const char *e = imgp->ip_endargv, *end = imgp->ip_endenvv;

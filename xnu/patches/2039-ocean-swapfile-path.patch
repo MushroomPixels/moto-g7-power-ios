@@ -1,0 +1,24 @@
+ocean: swap files in /private/var
+
+The restored image has no /private/var/vm, so the compressor could never
+create a swap file ("Failed to open swap file 2") and memory pressure
+evicted code pages instead. Swap files go to /private/var/swapfileN.
+
+diff --git a/osfmk/vm/vm_compressor_backing_store.h b/osfmk/vm/vm_compressor_backing_store.h
+index 8f176da..aaabe77 100644
+--- a/osfmk/vm/vm_compressor_backing_store.h
++++ b/osfmk/vm/vm_compressor_backing_store.h
+@@ -58,8 +58,13 @@
+ #define SWAP_FILE_NAME          SWAP_VOLUME_NAME "/VM/swapfile"
+ #else
+ #define SWAP_VOLUME_NAME        "/private/var"
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* ocean: the restored image has no /private/var/vm ("Failed to open swap file 2") */
++#define SWAP_FILE_NAME          SWAP_VOLUME_NAME "/swapfile"
++#else
+ #define SWAP_FILE_NAME          SWAP_VOLUME_NAME "/vm/swapfile"
+ #endif
++#endif
+ 
+ #define SWAPFILENAME_LEN        (int)(strlen(SWAP_FILE_NAME))
+ 

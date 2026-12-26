@@ -1,0 +1,23 @@
+ocean: TOP mem in the real page size
+
+The VM page here is 16 KB, not 4 KB: 2036 printed a quarter of each value.
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index de6e4d7..72dabba 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -170,10 +170,11 @@ sweet_top(void)
+ 	printf("TOP emmc rd %llu (%llu KB) wr %llu (%llu KB) busy %llu ms\n", e[0] - last_emmc[0],
+ 	    (e[1] - last_emmc[1]) / 1024, e[2] - last_emmc[2], (e[3] - last_emmc[3]) / 1024, busy / 1000000);
+ 	/* memory, in MB (4 KB pages): is the system short of RAM and re-reading files? */
++#define TOP_MB(n) ((unsigned)(((uint64_t)(n) * PAGE_SIZE) >> 20))
+ 	printf("TOP mem free %u active %u inactive %u spec %u wired %u file %u compressed %u avail %u MB\n",
+-	    vm_page_free_count / 256, vm_page_active_count / 256, vm_page_inactive_count / 256,
+-	    vm_page_speculative_count / 256, vm_page_wire_count / 256, vm_page_pageable_external_count / 256,
+-	    c_segment_pages_compressed / 256, memorystatus_available_pages / 256);
++	    TOP_MB(vm_page_free_count), TOP_MB(vm_page_active_count), TOP_MB(vm_page_inactive_count),
++	    TOP_MB(vm_page_speculative_count), TOP_MB(vm_page_wire_count), TOP_MB(vm_page_pageable_external_count),
++	    TOP_MB(c_segment_pages_compressed), TOP_MB(memorystatus_available_pages));
+ 	memcpy(last_emmc, e, sizeof(e));
+ 	last_t = now;
+ }

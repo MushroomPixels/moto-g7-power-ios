@@ -1,0 +1,144 @@
+ocean: screenshot over USB
+
+"shot" or "shotN" (N = 1..4, pixel step) to UDP 5141 sends the panel
+memory back to the sender as RGB datagrams; tools/ocean-screenshot.py
+saves it as a PNG. Replies go to the request's own port, so the PC's
+stateful firewall needs no new rule. The log stream is not restarted.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 2c7dca1..18f4e4f 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -854,6 +854,80 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern uint64_t sweet_log_position(void);
+ 
++/*
++ * ocean: screenshot over USB. "shot" or "shotN" (N = 1..4, every Nth pixel
++ * in each direction; default 2) to UDP 5141 sends the panel memory back to
++ * the sender's address and port as RGB in datagrams of 16-byte header
++ * ("SHOT", u16 id, u8 scale, u8 0 = data / 1 = end, u16 width, u16 height,
++ * u32 byte offset) plus up to 1404 bytes. Replying to the request's own
++ * port passes the PC's stateful firewall without a new rule.
++ * tools/ocean-screenshot.py is the PC side.
++ */
++extern vm_offset_t sweet_shot_va;
++extern uint32_t sweet_shot_w, sweet_shot_h, sweet_shot_stride;
++
++static void
++ud_shot_put(socket_t so, struct sockaddr_in *to, uint8_t *pkt, size_t len)
++{
++	struct iovec iov = { .iov_base = pkt, .iov_len = len };
++	struct msghdr msg = {
++		.msg_name = to, .msg_namelen = sizeof(*to),
++		.msg_iov = &iov, .msg_iovlen = 1,
++	};
++	for (int t = 0; t < 100; t++) {
++		/* the interface drops frames when its queue is full: pace them */
++		while (ud.txq_count >= UD_TXQ - 4 && ud.configured) {
++			ud_sleep_ms(1);
++		}
++		size_t sent = 0;
++		if (sock_send(so, &msg, 0, &sent) == 0) {
++			return;
++		}
++		ud_sleep_ms(2);
++	}
++}
++
++static void
++ud_send_shot(socket_t so, struct sockaddr_in *to, unsigned sc)
++{
++	static uint8_t pkt[16 + 1404];
++	static uint16_t id;
++	uint32_t w = 0, h = 0;
++	if (sweet_shot_va != 0) {
++		w = sweet_shot_w / sc;
++		h = sweet_shot_h / sc;
++	}
++	id++;
++	memcpy(pkt, "SHOT", 4);
++	memcpy(pkt + 4, &id, 2);
++	pkt[6] = (uint8_t)sc;
++	uint16_t w16 = (uint16_t)w, h16 = (uint16_t)h;
++	memcpy(pkt + 8, &w16, 2);
++	memcpy(pkt + 10, &h16, 2);
++	uint32_t npix = w * h, p = 0;
++	pkt[7] = 0;
++	while (p < npix) {
++		uint32_t n = npix - p < 468 ? npix - p : 468;
++		uint32_t off = p * 3;
++		memcpy(pkt + 12, &off, 4);
++		uint8_t *d = pkt + 16;
++		for (uint32_t i = 0; i < n; i++, p++) {
++			uint32_t x = (p % w) * sc, y = (p / w) * sc;
++			uint32_t v = *(volatile uint32_t *)(sweet_shot_va + (vm_offset_t)y * sweet_shot_stride + (vm_offset_t)x * 4);
++			*d++ = (uint8_t)(v >> 16);      /* BGRA in memory */
++			*d++ = (uint8_t)(v >> 8);
++			*d++ = (uint8_t)v;
++		}
++		ud_shot_put(so, to, pkt, 16 + (size_t)n * 3);
++	}
++	pkt[7] = 1;
++	uint32_t total = npix * 3;
++	memcpy(pkt + 12, &total, 4);
++	for (int i = 0; i < 3; i++) {   /* the end marker, a few times */
++		ud_shot_put(so, to, pkt, 16);
++	}
++}
++
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -904,11 +978,23 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 				}
+ 			}
+ 			char req[16];
++			struct sockaddr_in from;
++			bzero(&from, sizeof(from));
+ 			struct iovec riov = { .iov_base = req, .iov_len = sizeof(req) };
+-			struct msghdr rmsg = { .msg_iov = &riov, .msg_iovlen = 1 };
++			struct msghdr rmsg = {
++				.msg_name = &from, .msg_namelen = sizeof(from),
++				.msg_iov = &riov, .msg_iovlen = 1,
++			};
+ 			size_t got = 0;
+ 			static bool streaming;
+ 			if (sock_receive(go, &rmsg, MSG_DONTWAIT, &got) == 0) {
++				if (got >= 4 && memcmp(req, "shot", 4) == 0) {
++					unsigned sc = (got >= 5 && req[4] >= '1' && req[4] <= '4') ? (unsigned)(req[4] - '0') : 2;
++					if (from.sin_family == AF_INET && from.sin_port != 0) {
++						ud_send_shot(go, &from, sc);
++					}
++					continue;       /* (the log stream carries on unchanged) */
++				}
+ 				if (got >= 8 && memcmp(req, "fastboot", 8) == 0) {
+ 					extern void ocean_reboot_bootloader(void);
+ 					printf("SWEET USB: reboot into fastboot requested\n");
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1145bf8..d555163 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -45,6 +45,11 @@ extern "C" void sweet_amfi_service_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
+ extern "C" vm_offset_t sweet_console_mirror_va;     /* osfmk/console/video_console.c */
++/* ocean: the panel memory, for screenshots over USB (bsd/dev/sweet_usb.c "shot") */
++extern "C" {
++vm_offset_t sweet_shot_va;
++uint32_t sweet_shot_w, sweet_shot_h, sweet_shot_stride;
++}
+ extern "C" void topaz_adreno_init(void);           /* iokit/Kernel/arm/TopazAdreno.cpp (boot-arg gpu=1) */
+ bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* RedwoodGPU.cpp */
+ 
+@@ -370,6 +375,10 @@ AppleCLCD::start(IOService *provider)
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	sweet_shot_w = fWidth;
++	sweet_shot_h = fHeight;
++	sweet_shot_stride = fRowBytes;
++	sweet_shot_va = (vm_offset_t)fPixels;    /* (the copy path draws here on ocean) */
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");

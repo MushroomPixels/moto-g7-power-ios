@@ -369,3 +369,14 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   empty libSystem stub for dyld, ad-hoc signed by ld64.lld). `tools/ocean-root-tweaks.py
   --ogpu-test=BIN` installs it with a run-once launchd job. Not run on the phone yet: it needs
   the iOS root image changed and rewritten to `/data/iosroot.img`.
+- Installed (2026-12-27): the phone's `/data/iosroot.img` was pulled (`build/iosroot-phone.img`,
+  SHA-256 equal to the phone's), copied, and `sudo tools/ocean-ogpu-install.sh` added the client
+  with `--ogpu-only`. `tools/ocean-image-sync.py` wrote only the 320 changed 4 KiB blocks
+  (16 ranges, 1.25 MiB) back in place; the whole phone file then hashed equal to the copy, and
+  the changed ranges read from the raw eMMC extents matched too.
+- **Boot 76: M4 done from user space.** launchd ran `ogpu-test` (output to /dev/console reaches
+  the USB log): INFO chip 0x5000600 / GMEM 0x22000 / ready, ALLOC at 0x95854000, WRITE, SUBMIT
+  (seq 2, RBBM_STATUS 0x1), READ: all 256 dwords written by the CP correct, FREE.
+- Next (M5): a first triangle: GMEM/bypass render state, a hand-built PM4 draw with
+  pre-compiled shaders (or Mesa freedreno's ir3 compiler run on the PC), into a buffer read
+  back and later shown on the panel; then SMMU translation so buffers stop being physical.

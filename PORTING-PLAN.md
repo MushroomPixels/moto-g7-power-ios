@@ -296,7 +296,7 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   auth (Linux unmaps it), and the GPU is not yet at a CP-ready state when auth runs (kgsl loads
   the zap from a5xx_rb_start, after writing the PM4/PFP instruction bases).
 
-## Boots 61-63 (2026-12-27): the three auth fixes
+## Boots 61-71 (2026-12-27): the three auth fixes, and M2 done
 - Fix 1 (2055): unmap the zap region in xnu before auth_and_reset, as Linux does.
 - Fix 2 (2056): put the CP in kgsl's pre-zap state: *_ADDR_MODE_CNTL = 1 (64-bit mode) on the
   CP and the other blocks, and the PM4/PFP instruction bases pointing at the microcode.
@@ -307,3 +307,25 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   last second, so 2057 pauses one second before each step.
 - Boot 62 (2057): reset during the CP setup (fix 2), before any zap call. 2058 pauses before
   every register read and write there, to find the access that resets the phone.
+- Boot 63 (2058, `oceanrpm=1`): the RPM channel opened in 1 ms and all 10 votes were ACKed; every
+  *_ADDR_MODE_CNTL write passed. Boots 63-68 then reset at a different step each time.
+- The cause of those resets (and boot 61's) was ours: `ml_io_map()` takes a permanent io_submap
+  range, and `ml_io_unmap()` frees it from kernel_map. Every reset fell at such an unmap (microcode,
+  metadata, zap region). Fixes: the microcode (2059) and the zap metadata (2060) live in
+  `kmem_alloc_contig` memory, cleaned to the PoC; the zap region is mapped with
+  `ml_io_map_unmappable()` (2063). Boot 68 (no RPM votes) reset at the same place, so the RPM
+  client was not the cause. 2061 dropped the 200 MHz switch; 2062 made the pauses 3 s, because
+  the USB log loses the last lines before a reset after a 1 s pause.
+- Boot 69 (2063): no reset; auth_and_reset -2 / -15 again with fixes 1-3 in.
+- 2064: Linux resumes an interrupted SCM call with x0 = 1 (QCOM_SCM_INTERRUPTED), the original
+  x1..x5 and x6 from the previous answer; 2054 used x0 = the returned x1. With that fixed (boot 70),
+  init_image is the call that gets interrupted (33 resumes); auth still -2 / -15 at once. Only
+  V2_EBUSY (-12) is retried now, as Linux.
+- **2065, boot 71: M2 done.** The missing step was the GPU IOMMU secure page table pool that
+  Android's IOMMU driver hands TrustZone at probe: MP IOMMU_SECURE_PTBL_SIZE (12/3) answered
+  0x21000; IOMMU_SECURE_PTBL_INIT (12/4) took 0x8f000000 + 0x21000 (physical RAM outside xnu's
+  DRAM, never mapped). Then auth_and_reset(13) returned 0 / 0: TrustZone accepted the zap shader,
+  and iOS kept running.
+- Next, M3: SMMU context bank 0, start the CP (CP_ME_CNTL), run a NOP indirect buffer and wait for
+  a fence. Whether fixes 2 (CP state) and 3 (RPM votes) were needed for auth is not tested; the
+  200 MHz switch reset the phone on boot 65 and needs a look before raising the GPU clock.

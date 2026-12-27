@@ -54,6 +54,10 @@ GOLD_HZ = 1800000000
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
 
+# Qualcomm firmware from the phone (see build()); not in git.
+FIRMWARE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'firmware')
+FIRMWARE_FILES = ('a506_zap.mdt', 'a506_zap.b00', 'a506_zap.b01', 'a506_zap.b02', 'a530_pm4.fw', 'a530_pfp.fw')
+
 # iOS root: extent map of the pinned file /data/iosroot.img in userdata, as
 # printed by tools/pinfile ("EXT logical physical length flags", bytes).
 IOSROOT_EXTENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'iosroot.extents')
@@ -209,6 +213,18 @@ def build(seed=None):
     r = iosroot_node()
     root = [r] if r is not None else []
 
+    # Qualcomm firmware copied from the phone's own /vendor partitions into
+    # build/firmware (git-ignored, never committed): the GPU zap shader
+    # (TrustZone PAS 13) and the A5xx CP microcode. xnu reads them from
+    # /ocean-firmware (bsd/dev/ocean_gpu.c). Optional.
+    fw = []
+    fw_files = [f for f in FIRMWARE_FILES if os.path.exists(os.path.join(FIRMWARE_DIR, f))]
+    if fw_files:
+        fw = [node('ocean-firmware', [ph()] + [(f, open(os.path.join(FIRMWARE_DIR, f), 'rb').read())
+                                                for f in fw_files])]
+    else:
+        print(f'note: no firmware in {FIRMWARE_DIR}, no /ocean-firmware node', file=sys.stderr)
+
     # iPhone X identity (iPhone10,3 / D22AP): the userland is the iPhone X
     # 16.7.16 IPSW, and topaz's kernel (kern_mib.c, SweetPlatformExpert)
     # expects it.
@@ -222,7 +238,7 @@ def build(seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product + root)
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product + fw + root)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,229 @@
+ocean: GPU M2, the zap shader through TrustZone PAS (oceangpu=3)
+
+Boot 52: M1 done (restore_sec_cfg, then VBIF_VERSION 0x200d0000 and the
+always-on counter ticking), and TrustZone reports PAS peripheral 13
+supported. With oceangpu=3, after M1: vote the GCC crypto clocks (crypto
+RCG at 80 MHz), pass the a506_zap.mdt metadata (ELF headers + hash) at
+0x81900000 to init_image(13), mem_setup the relocatable segment range at
+0x81800000, copy the PT_LOAD segments there, then auth_and_reset(13).
+Both addresses are RAM xnu is not given. The firmware comes from the ADT
+node /ocean-firmware, which tools/mkadt_ocean.py builds from the phone's
+own files in build/firmware (never committed). Formats and order as the
+Linux qcom_mdt_loader/qcom_scm drivers document them. The read-only SCM
+probe no longer runs a second time after M1.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c14dc0d..cc8805f 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -5,8 +5,9 @@
+  * answers: VBIF_VERSION, RBBM_STATUS and the always-on counter, read twice.
+  * Nothing is written to the GPU itself yet. It runs in its own thread 60 s
+  * after start, one step per second, so the USB live log is up and shows how far it got if a step
+- * stalls. Without the boot-arg nothing happens. oceangpu=2 then asks
+- * TrustZone which SCM calls exist (bsd/dev/ocean_scm.c; read only).
++ * stalls. Without the boot-arg nothing happens. oceangpu=2 also asks
++ * TrustZone which SCM calls exist (bsd/dev/ocean_scm.c; read only);
++ * oceangpu=3 then loads the zap shader (M2, below).
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -30,11 +31,15 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <mach/vm_param.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
++extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
++    uint64_t res[3]);
+ static uint32_t og_stage;
+ 
+ #define OG_GCC_PA       0x01859000u     /* GCC + 0x59000 */
+@@ -156,6 +161,170 @@ og_ldo_bhs_mode(void)
+ 	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
+ }
+ 
++/*
++ * M2 (oceangpu=3): the GPU zap shader through TrustZone PAS (peripheral 13).
++ * Firmware: /ocean-firmware in the ADT (tools/mkadt_ocean.py packs the
++ * phone's own a506_zap.mdt/.b0N from build/firmware; never in git). The
++ * sequence and formats as documented by the Linux qcom_mdt_loader and
++ * qcom_scm drivers and the downstream pil-tz (facts, not code):
++ *   - vote the GCC crypto clocks (APCS vote 0x1845004 bits 0-2: crypto,
++ *     axi, ahb; crypto RCG CMD 0x1816004 / CFG 0x1816008 at GPLL0/10 =
++ *     80 MHz), which TrustZone uses to check the signature;
++ *   - init_image(13, metadata): the ELF header, program headers and the
++ *     hash segment, physically contiguous (here: the whole .mdt, which is
++ *     exactly that, at 0x81900000);
++ *   - mem_setup(13, base, size) for the relocatable segments;
++ *   - copy each PT_LOAD segment (not the hash) to base + paddr - min paddr;
++ *   - auth_and_reset(13).
++ * Memory: 0x81800000 (mainline msm8953's zap region, 1 MB aligned as the
++ * segment asks) and 0x81900000, both in RAM xnu is not given (its DRAM
++ * starts at 0x92000000). The boot image's ramdisk was loaded there by the
++ * bootloader, but the shim copied what xnu needs out of it before start.
++ */
++#define OG_ZAP_PAS      13
++#define OG_ZAP_BASE     0x81800000u
++#define OG_ZAP_META     0x81900000u
++#define OG_ZAP_MAX      0x100000u
++
++static bool
++og_fw(const char *name, const uint8_t **data, unsigned int *size)
++{
++	DTEntry fw;
++	if (SecureDTLookupEntry(NULL, "/ocean-firmware", &fw) != kSuccess) {
++		return false;
++	}
++	return SecureDTGetProperty(fw, name, (void const **)data, size) == kSuccess;
++}
++
++/* 32-bit stores only: the target is mapped as device memory */
++static void
++og_copy(vm_offset_t dst, const uint8_t *src, uint32_t len, uint32_t clear_to)
++{
++	uint32_t i;
++	for (i = 0; i + 4 <= len; i += 4) {
++		uint32_t w = (uint32_t)src[i] | (uint32_t)src[i + 1] << 8 | (uint32_t)src[i + 2] << 16 |
++		    (uint32_t)src[i + 3] << 24;
++		*(volatile uint32_t *)(dst + i) = w;
++	}
++	if (i < len) {
++		uint32_t w = 0;
++		for (uint32_t k = 0; i + k < len; k++) {
++			w |= (uint32_t)src[i + k] << (8 * k);
++		}
++		*(volatile uint32_t *)(dst + i) = w;
++		i += 4;
++	}
++	for (; i < clear_to; i += 4) {
++		*(volatile uint32_t *)(dst + i) = 0;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static bool
++og_crypto_clocks(void)
++{
++	vm_offset_t c = ml_io_map(0x01816000u, 0x1000);
++	vm_offset_t v = ml_io_map(0x01845000u, 0x1000);
++	if (!c || !v) {
++		return false;
++	}
++	og_w(c, 0x08, (1u << 8) | 19u);                 /* GPLL0 / 10 = 80 MHz */
++	og_w(c, 0x04, og_r(c, 0x04) | 1u);              /* UPDATE */
++	for (int i = 0; i < 1000 && (og_r(c, 0x04) & 1u); i++) {
++		delay(1);
++	}
++	og_w(v, 0x04, og_r(v, 0x04) | 7u);
++	bool on = true;
++	static const uint32_t halt[3] = { 0x1c, 0x20, 0x24 };   /* crypto, axi, ahb CBCRs */
++	for (int k = 0; k < 3; k++) {
++		int i;
++		for (i = 0; i < 1000 && (og_r(c, halt[k]) & (1u << 31)); i++) {
++			delay(1);
++		}
++		on &= (og_r(c, halt[k]) & (1u << 31)) == 0;
++	}
++	printf("OCEAN GPU: crypto clocks %s: rcg %#x/%#x vote %#x cbcr %#x %#x %#x\n", on ? "on" : "NOT on",
++	    og_r(c, 0x04), og_r(c, 0x08), og_r(v, 0x04), og_r(c, 0x1c), og_r(c, 0x20), og_r(c, 0x24));
++	return on;
++}
++
++static void
++og_zap_load(void)
++{
++	const uint8_t *mdt, *seg;
++	unsigned int mdt_len, seg_len;
++	if (!og_fw("a506_zap.mdt", &mdt, &mdt_len) || mdt_len < 0x34 || mdt[0] != 0x7f || mdt[4] != 1) {
++		printf("OCEAN GPU: zap: no a506_zap.mdt in /ocean-firmware (build/firmware empty?)\n");
++		return;
++	}
++	uint32_t phoff = *(const uint32_t *)(mdt + 0x1c);
++	uint16_t phent = *(const uint16_t *)(mdt + 0x2a), phnum = *(const uint16_t *)(mdt + 0x2c);
++	if (phent != 32 || phnum == 0 || phnum > 16 || phoff + (uint32_t)phent * phnum > mdt_len) {
++		printf("OCEAN GPU: zap: odd ELF header (phoff %#x phent %u phnum %u)\n", phoff, phent, phnum);
++		return;
++	}
++	/* loadable = PT_LOAD and not the hash segment (flags bits 26:24 == 2) */
++	uint32_t min_pa = ~0u, max_pa = 0;
++	for (unsigned i = 0; i < phnum; i++) {
++		const uint32_t *ph = (const uint32_t *)(mdt + phoff + i * 32u);
++		if (ph[0] != 1 || ((ph[6] >> 24) & 7u) == 2 || ph[5] == 0) {
++			continue;
++		}
++		min_pa = MIN(min_pa, ph[3]);
++		max_pa = MAX(max_pa, ph[3] + ph[5]);
++	}
++	if (min_pa >= max_pa || max_pa - min_pa > OG_ZAP_MAX || mdt_len > OG_ZAP_MAX) {
++		printf("OCEAN GPU: zap: segment range %#x-%#x does not fit\n", min_pa, max_pa);
++		return;
++	}
++	uint32_t size = max_pa - min_pa;
++	if (!og_crypto_clocks()) {
++		return;
++	}
++	vm_offset_t meta = ml_io_map(OG_ZAP_META, round_page(mdt_len));
++	vm_offset_t base = ml_io_map(OG_ZAP_BASE, round_page(size));
++	if (!meta || !base) {
++		printf("OCEAN GPU: zap: mapping failed\n");
++		return;
++	}
++	og_copy(meta, mdt, mdt_len, 0);
++
++	uint64_t res[3] = { 0, 0, 0 };
++	uint64_t a_init[2] = { OG_ZAP_PAS, OG_ZAP_META };
++	int st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);     /* (val, rw buffer) */
++	printf("OCEAN GPU: zap init_image(%u bytes of metadata): status %d result %#llx\n", mdt_len, st, res[0]);
++	if (st != 0 || res[0] != 0) {
++		return;
++	}
++	uint64_t a_mem[3] = { OG_ZAP_PAS, OG_ZAP_BASE, size };
++	res[0] = 0;
++	st = ocean_scm_call(2, 2, 3, a_mem, 3, res);
++	printf("OCEAN GPU: zap mem_setup(%#x + %#x): status %d result %#llx\n", OG_ZAP_BASE, size, st, res[0]);
++	if (st != 0 || res[0] != 0) {
++		return;
++	}
++	for (unsigned i = 0; i < phnum; i++) {
++		const uint32_t *ph = (const uint32_t *)(mdt + phoff + i * 32u);
++		if (ph[0] != 1 || ((ph[6] >> 24) & 7u) == 2 || ph[5] == 0) {
++			continue;
++		}
++		char name[16];
++		snprintf(name, sizeof(name), "a506_zap.b%02u", i);
++		if (ph[4] != 0 && (!og_fw(name, &seg, &seg_len) || seg_len < ph[4])) {
++			printf("OCEAN GPU: zap: %s missing or short\n", name);
++			return;
++		}
++		og_copy(base + (ph[3] - min_pa), seg, ph[4], (ph[5] + 3u) & ~3u);
++		printf("OCEAN GPU: zap: %s -> %#x (%#x bytes, %#x in memory)\n", name, OG_ZAP_BASE + (ph[3] - min_pa),
++		    ph[4], ph[5]);
++	}
++	uint64_t a_auth = OG_ZAP_PAS;
++	res[0] = 0;
++	st = ocean_scm_call(2, 5, 1, &a_auth, 1, res);
++	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx%s\n", st, res[0],
++	    st == 0 && res[0] == 0 ? ": TrustZone accepted the zap shader (M2 done)" : "");
++}
++
+ /* one second between steps, so the live log shows the last step before a stall */
+ static void
+ og_pause(const char *next)
+@@ -289,8 +458,9 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	delay(100000);
+ 	og_read_gpu("100 ms later");
+ 	printf("OCEAN GPU: M1 done; the GPU stays powered\n");
+-	if (og_stage >= 2) {
+-		ocean_scm_probe();      /* M2, step 1: read-only TrustZone queries */
++	if (og_stage >= 3) {
++		og_pause("M2: zap shader next");
++		og_zap_load();
+ 	}
+ }
+ 

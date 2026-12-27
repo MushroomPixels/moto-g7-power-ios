@@ -1,0 +1,43 @@
+ocean: GPU M1 narrows down which read resets the phone
+
+Boot 50 (2045): the GX head switch had LDO_CLAMP_IO set (PWRSWITCH_CTRL
+0x80000038); in BHS mode it acknowledged (status 0x3). The first GPU read
+(RBBM always-on counter) then reset the phone into Android. Before the
+GPU core is read: log GCC 0x59018/0x59024 and the GX clamp (stop if bit 0
+of 0x59018 is set), read the GPU SMMU's non-secure context bank 0
+(0x1c48000, CX side), then VBIF_VERSION, then RBBM, one second apart.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c93344b..124433e 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -244,7 +244,28 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 		}
+ 		return;
+ 	}
+-	og_pause("first GPU register read next");
++	/*
++	 * Boot 50: with every clock, both GDSCs and the head switch on, the first
++	 * GPU read (RBBM always-on counter) reset the phone into Android. Narrow
++	 * it down: the block reset and clamp registers first, then the GPU SMMU's
++	 * non-secure context bank (CX side, 0x1c48000), then VBIF, then RBBM.
++	 */
++	uint32_t bcr = og_r(og_gcc, 0x18);
++	printf("OCEAN GPU: GCC 0x59018 (BCR?) %#x 0x59024 %#x GX clamp %#x\n", bcr, og_r(og_gcc, 0x24),
++	    og_r(og_gcc, OG_GX_CLAMP));
++	if (bcr & 1u) {
++		printf("OCEAN GPU: block reset asserted; not reading the GPU\n");
++		return;
++	}
++	og_pause("GPU SMMU context bank 0 read next (0x1c48000)");
++	vm_offset_t smmu = ml_io_map(0x01c48000u, 0x1000);
++	if (smmu) {
++		printf("OCEAN GPU: SMMU CB0 SCTLR %#x TTBR0 %#x FSR %#x\n", og_r(smmu, 0x0), og_r(smmu, 0x20),
++		    og_r(smmu, 0x58));
++	}
++	og_pause("VBIF_VERSION read next");
++	printf("OCEAN GPU: VBIF_VERSION %#x\n", og_r(og_gpu, 0x3000u * 4));
++	og_pause("RBBM read next");
+ 	og_read_gpu("powered at 19.2 MHz");
+ 	delay(100000);
+ 	og_read_gpu("100 ms later");

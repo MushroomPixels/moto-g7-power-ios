@@ -437,3 +437,24 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   ogpu-test from user space) completed "signalled by the CACHE_FLUSH_TS interrupt" in 77 us to
   3.7 ms, one GPU interrupt each, no storms. The fault test's write was reported by the SMMU
   interrupt: FSR 0x2, FAR 0x95df0100 (the unmapped address), FSYNR0 0x13 (write), memory unchanged.
+
+## Boot 82 (2026-12-27): GPU hang recovery
+- 2075 (`oceanrecover=1`): a submit timeout or error interrupt no longer marks the GPU hung for
+  good. `og_recover()` soft-resets it as mainline a5xx_recover / kgsl do (RBBM_SW_RESET_CMD 0x43
+  = 1, read back, = 0) and runs the M3 start again (64-bit address mode, PM4/PFP bases with the
+  microcode kept, the a5xx_hw_init registers now shared as `og_cp_regs`, ring with WPTR 0,
+  interrupt mask, CP_PFP_ME_CNTL = 0, CP_ME_INIT, CP_SET_SECURE_MODE 0, a SCRATCH2 marker). The
+  zap shader is not loaded again and was not needed. `oceanrecover=3` runs two broken IBs, each
+  followed by the self-test.
+- **Boot 82 (`oceangpu=6 oceansmmu=3 oceanirq=1 oceanrecover=3`): both broken IBs recovered.**
+  Everything from boots 80/81 passed first. Test 1, CP_WAIT_REG_MEM on a word that never
+  matches: timeout after 528 ms (RBBM_STATUS 0x800001c1, CP stuck), soft reset (ME_CNTL back to
+  0x303), CP restarted (SCRATCH2 0xcafe0001), then the self-test passed (fence by interrupt). Test
+  2, a dword with packet type 0xd: CP_HW_ERROR interrupt (INT_0 0x200) after 28 ms, soft reset,
+  restart (0xcafe0002), self-test passed. ogpu-test from user space passed afterwards. The SMMU
+  context bank is untouched by the reset (SCTLR stayed 0x1167).
+- Open: CP_INTERRUPT_STATUS / CP_HW_FAULT read 0 in the error handler (the cause of the
+  CP error is not decoded yet); RBBM_STATUS stays 0x800001c1 after a reset until the next submit.
+  All three steps are still behind boot-args; next would be making them the default with
+  `oceangpu=6`, per-process GPU address spaces (more context banks or TTBR switching), and
+  user-space mapping of buffers.

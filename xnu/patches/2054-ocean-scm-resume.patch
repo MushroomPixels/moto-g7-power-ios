@@ -1,0 +1,109 @@
+ocean: SCM calls resume an interrupt the way TrustZone expects
+
+Boot 59 (2053): init_image and mem_setup 0/0, the zap read back
+identical, then auth_and_reset and shutdown got -13 (x1 untouched), as
+init_image did on boots 54-57: the -13 starts somewhere within a boot
+and then stays. An interrupted standard SCM call returns x0 = 1 with a
+resume token in x1 and a session value in x6, and must be continued with
+x0 = that x1 and x6 = that x6 (Linux qcom_scm-smc.c __scm_smc_do_quirk).
+ocean_scm_call resumed with x0 = 1 and x6 = 0, leaving the call open.
+It now keeps both, and counts resumes (shown with the auth result).
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index b02a055..fd51475 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -38,6 +38,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
++extern unsigned ocean_scm_interrupted;
+ extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
+     uint64_t res[3]);
+ static uint32_t og_stage;
+@@ -393,7 +394,8 @@ og_zap_load(void)
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+ 	st = og_pas(5, 1, &a_auth, 1, res);
+-	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx%s\n", st, res[0],
++	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx (SCM calls resumed so far: %u)%s\n", st, res[0],
++	    ocean_scm_interrupted,
+ 	    st == 0 && res[0] == 0 ? ": TrustZone accepted the zap shader (M2 done)" : "");
+ 	if (st != 0 || res[0] != 0) {
+ 		og_pas_down();
+diff --git a/bsd/dev/ocean_scm.c b/bsd/dev/ocean_scm.c
+index 90976ad..fa34b65 100644
+--- a/bsd/dev/ocean_scm.c
++++ b/bsd/dev/ocean_scm.c
+@@ -6,8 +6,9 @@
+  *   x0 = 0x42000000 | svc << 8 | cmd    (SMCCC 64-bit, SiP owner, standard call)
+  *   x1 = argument info: count | type_i << (4 + 2 i)   (0 value, 1 ro, 2 rw buffer)
+  *   x2..x5 = arguments, x6 = 0
+- *   returns x0 = status (0 = success, 1 = interrupted: call again with x0 = 1,
+- *   negative = error), x1..x3 = results.
++ *   returns x0 = status (0 = success, 1 = interrupted: call again with
++ *   x0 = the returned x1 and x6 = the returned x6; negative = error),
++ *   x1..x3 = results.
+  * Used by the GPU bring-up (bsd/dev/ocean_gpu.c) for the zap shader (PAS
+  * peripheral 13), and later by WCNSS.
+  */
+@@ -25,6 +26,9 @@ int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+ #define OS_FNID(svc, cmd)       (0x42000000u | (((svc) & 0xffu) << 8) | ((cmd) & 0xffu))
+ #define OS_INTERRUPTED          1
+ 
++unsigned ocean_scm_interrupted;  /* how often a call was resumed */
++#define os_interrupted ocean_scm_interrupted
++
+ int
+ ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
+     uint64_t res[3])
+@@ -34,20 +38,33 @@ ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *arg
+ 		a[i] = args[i];
+ 	}
+ 	uint64_t fn = OS_FNID(svc, cmd);
+-	for (int tries = 0; tries < 1000; tries++) {
++	uint64_t session = 0;
++	/*
++	 * An interrupted standard call: TrustZone returns x0 = 1 (interrupted),
++	 * the resume token in x1 and a session value in x6. The caller takes the
++	 * interrupt, then calls again with x0 = that x1, the original x1..x5 and
++	 * that x6 (Linux qcom_scm-smc.c __scm_smc_do_quirk: a0 = res->a1, a6
++	 * from the quirk state). Kernel 2041-2053 resumed with x0 = 1 and
++	 * x6 = 0, which leaves the call open: from then on PAS calls got -13
++	 * (boots 54-57, 59). Interrupts stay enabled, as in Linux.
++	 */
++	int ret = -1000;
++	for (int tries = 0; tries < 100000; tries++) {
+ 		register uint64_t x0 __asm__("x0") = fn;
+ 		register uint64_t x1 __asm__("x1") = arginfo;
+ 		register uint64_t x2 __asm__("x2") = a[0];
+ 		register uint64_t x3 __asm__("x3") = a[1];
+ 		register uint64_t x4 __asm__("x4") = a[2];
+ 		register uint64_t x5 __asm__("x5") = a[3];
+-		register uint64_t x6 __asm__("x6") = 0;
++		register uint64_t x6 __asm__("x6") = session;
+ 		__asm__ volatile ("smc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
+                     :
+                     : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+ 		if (x0 == OS_INTERRUPTED) {
+-			fn = OS_INTERRUPTED;
++			fn = x1;
++			session = x6;
++			os_interrupted++;
+ 			continue;
+ 		}
+ 		if (res != NULL) {
+@@ -55,9 +72,10 @@ ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *arg
+ 			res[1] = x2;
+ 			res[2] = x3;
+ 		}
+-		return (int)(int64_t)x0;
++		ret = (int)(int64_t)x0;
++		break;
+ 	}
+-	return -1000;
++	return ret;
+ }
+ 
+ /* SCM_SVC_INFO (6) / IS_CALL_AVAIL (1): does TrustZone implement svc/cmd? */

@@ -1,0 +1,244 @@
+ocean: GPU M5 draw the triangle on the panel
+
+After the 256x256 check (boot 78: 32768 orange, 32768 untouched, 0
+other), od_panel_tri() renders the same triangle with the GPU straight
+into the continuous-splash framebuffer the display scans out (720x1520
+BGRA, stride 2880, from PE_current_console): a 720x720 target from row
+384 (4 KB aligned), color swap WXYZ (Mesa's B8G8R8A8_UNORM) so the bytes
+are B, G, R, A. gen-tri.py now emits both streams (ot_ and op_). The
+orange pixels are counted through an uncached mapping afterwards. iOS
+presents frames into the same memory by CPU copy, so the triangle stays
+until the next swap covers it.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 72541e7..de40b9f 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -16,7 +16,8 @@
+  *                its fence (ocean_gpu_submit in ocean_gpu.c)
+  * Buffers left at close are freed. With oceangpu=5 a self-test runs the
+  * same calls from the kernel once the device exists; oceangpu=6 also draws
+- * the first triangle (M5, od_tritest below).
++ * the first triangle (M5, od_tritest below), then again on the panel
++ * (od_panel_tri).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -39,6 +40,7 @@
+ #include "ocean_tri_stream.h"     /* tools/oceangpu/gen-tri.py */
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern bool ocean_gpu_ready(void);
+ extern int ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out,
+     uint32_t *status_out);
+@@ -413,6 +415,72 @@ od_tritest(void)
+ 	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
+ }
+ 
++/*
++ * M5 on the panel: the same triangle, rendered by the GPU straight into the
++ * bootloader's continuous-splash framebuffer that the display scans out
++ * (720 x 1520 BGRA, stride 2880, from PE_current_console): op_stream draws a
++ * 720 x 720 target starting at row 384 (a 4 KB-aligned address), color
++ * swap WXYZ so the bytes land as B, G, R, A. iOS presents frames into the
++ * same memory by CPU copy (about one every 30 s on a still screen), so the
++ * triangle stays until the next swap covers it. The pixels are counted
++ * through an uncached mapping afterwards.
++ */
++#define OP_ROW0         384u
++
++static void
++od_panel_tri(void)
++{
++	PE_Video video;
++	PE_current_console(&video);
++	uint64_t fb = video.v_baseAddr;
++	if (fb == 0 || video.v_width != OP_W || video.v_rowBytes != OP_PITCH || video.v_height < OP_ROW0 + OP_H) {
++		printf("OCEAN GPU: M5 panel: unexpected framebuffer %#llx %lux%lu stride %lu\n", fb,
++		    (unsigned long)video.v_width, (unsigned long)video.v_height, (unsigned long)video.v_rowBytes);
++		return;
++	}
++	uint64_t rt_pa = fb + (uint64_t)OP_ROW0 * OP_PITCH;
++	struct ogpu_alloc a = { .size = 0x10000 };
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++	if (err != 0) {
++		printf("OCEAN GPU: M5 panel: alloc failed (%d)\n", err);
++		return;
++	}
++	vm_offset_t va = od_buf[a.handle - 1].va;
++	uint64_t pa = a.gpu_addr;
++	const uint64_t at[4] = { rt_pa, pa + OT_VS_OFF, pa + OT_FS_OFF, pa + OT_SCR_OFF };
++	uint32_t *ib = (uint32_t *)(va + OT_IB_OFF);
++	for (unsigned i = 0; i < sizeof(op_stream) / 4; i++) {
++		uint32_t w = op_stream[i];
++		if ((w >> 16) == 0xadd0u) {
++			uint64_t addr = at[(w >> 12) & 3u] + (w & 0x7ffu);
++			w = (w & (1u << 11)) ? (uint32_t)(addr >> 32) : (uint32_t)addr;
++		}
++		ib[i] = w;
++	}
++	memcpy((void *)(va + OT_VS_OFF), ot_vs, sizeof(ot_vs));
++	memcpy((void *)(va + OT_FS_OFF), ot_fs, sizeof(ot_fs));
++	clean_dcache64((addr64_t)pa, 0x10000, TRUE);
++	struct ogpu_submit s = { .handle = a.handle, .offset = OT_IB_OFF, .ndw = sizeof(op_stream) / 4,
++		                 .timeout_ms = 2000 };
++	err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++	unsigned orange = 0;
++	vm_offset_t m = ml_io_map((vm_offset_t)rt_pa, (vm_size_t)OP_PITCH * OP_H);
++	if (m != 0) {
++		for (unsigned i = 0; i < OP_PITCH / 4 * OP_H; i++) {
++			uint32_t p = *(volatile uint32_t *)(m + 4u * i);
++			if ((p & 0xffff00ffu) == 0xffff0000u && ((p >> 8) & 0xffu) >= 0x7eu && ((p >> 8) & 0xffu) <= 0x81u) {
++				orange++;
++			}
++		}
++	}
++	printf("OCEAN GPU: M5 panel: submit %d (seq %u, RBBM_STATUS %#x) into %#llx (rows %u..%u): %u of %u pixels "
++	    "orange%s\n", err, s.seq, s.rbbm_status, rt_pa, OP_ROW0, OP_ROW0 + OP_H - 1, orange, OP_W * OP_H,
++	    err == 0 && orange > OP_W * OP_H * 2 / 5 && orange < OP_W * OP_H * 3 / 5 ?
++	    ": the triangle is on the panel" : "");
++	uint32_t h = a.handle;
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++}
++
+ void
+ ocean_gpudev_init(void)
+ {
+@@ -432,6 +500,9 @@ ocean_gpudev_init(void)
+ 	od_selftest();
+ 	if (stage >= 6 && ocean_gpu_ready()) {
+ 		od_tritest();
++		if (ocean_gpu_ready()) {
++			od_panel_tri();
++		}
+ 	}
+ 	lck_mtx_unlock(&od_lock);
+ }
+diff --git a/bsd/dev/ocean_tri_stream.h b/bsd/dev/ocean_tri_stream.h
+index 68b48d3..fe1775c 100644
+--- a/bsd/dev/ocean_tri_stream.h
++++ b/bsd/dev/ocean_tri_stream.h
+@@ -1,10 +1,10 @@
+ /* generated by tools/oceangpu/gen-tri.py from Mesa a5xx.xml / freedreno a5xx (MIT); do not edit */
+-#define OT_W 256
+-#define OT_H 256
+-#define OT_PITCH 1024
+ /* placeholder: 0xadd0 | buffer << 12 | hi << 11 | byte offset (< 2048) */
+ #define OT_A(buf, hi, off) (0xadd00000u | (buf) << 12 | (hi) << 11 | (off))
+ enum { OT_RT, OT_VS, OT_FS, OT_SCRATCH };
++#define OT_W 256
++#define OT_H 256
++#define OT_PITCH 1024
+ static const uint32_t ot_stream[575] = {
+ 	0x400b7e01, 0x00000001, 0x70ec8005, 0x00000001, 0x00000000, 0x00000000,
+ 	0x00000000, 0x00000000, 0x480e9185, 0x00000000, 0x00000000, 0x00000000,
+@@ -103,6 +103,107 @@ static const uint32_t ot_stream[575] = {
+ 	OT_A(3, 0, 0), OT_A(3, 1, 0), 0x00000000, 0x70460004, 0x4000001c, OT_A(3, 0, 8),
+ 	OT_A(3, 1, 8), 0x00000000, 0x70268000, 0x400b7e01, 0x00000007,
+ };
++#define OP_W 720
++#define OP_H 720
++#define OP_PITCH 2880
++static const uint32_t op_stream[575] = {
++	0x400b7e01, 0x00000001, 0x70ec8005, 0x00000001, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x480e9185, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000012, 0x70268000, 0x40e78a01, 0x000fffff, 0x48e38c01,
++	0xffffffff, 0x40e38801, 0x00000012, 0x48e09102, 0xffc00010, 0x00000008,
++	0x40e09901, 0x00000000, 0x48e0a401, 0x00000000, 0x48e58a01, 0x00000000,
++	0x40e58b01, 0x00000000, 0x40e29202, 0x00000000, 0x00000000, 0x480cc601,
++	0x00000042, 0x400cc401, 0x00100200, 0x400e4201, 0x00000000, 0x480d0201,
++	0x0000001f, 0x480ec201, 0x0000001c, 0x400ec001, 0x00000800, 0x400f0201,
++	0x000004c4, 0x400e0002, 0x00000080, 0x00000000, 0x400e6001, 0x00800400,
++	0x400e0601, 0x00000001, 0x480e6201, 0x00000000, 0x70438003, 0x00040000,
++	0x00000000, 0x00000000, 0x40e09901, 0x00000000, 0x48e0a101, 0x00000000,
++	0x48e2a001, 0x000000ff, 0x40e2a201, 0x00000001, 0x40e2a783, 0x00000000,
++	0x00000000, 0x00000000, 0x48e2ac02, 0x00000000, 0x00000000, 0x40e38e01,
++	0x00000000, 0x48e38f01, 0x00000000, 0x40e76401, 0x00000000, 0x48e00401,
++	0x00000000, 0x40e09301, 0x00000000, 0x40e2a101, 0x00000000, 0x40e2ab01,
++	0x00000000, 0x40e38d01, 0x00000000, 0x48e5ab01, 0x00000000, 0x48e5c201,
++	0x00000000, 0x40e2ae83, 0x00000000, 0x00000000, 0x00000000, 0x40e2b583,
++	0x00000000, 0x00000000, 0x00000000, 0x40e2bc83, 0x00000000, 0x00000000,
++	0x00000000, 0x40e5db01, 0x00000000, 0x40e60001, 0x00000000, 0x48e64001,
++	0x00000000, 0x48e70004, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x48e75002, 0x00000000, 0x00000000, 0x48e7c083, 0x00000000, 0x00000000,
++	0x00000000, 0x48e7c583, 0x00000000, 0x00000000, 0x00000000, 0x48e7ca83,
++	0x00000000, 0x00000000, 0x00000000, 0x48e7cf83, 0x00000000, 0x00000000,
++	0x00000000, 0x48e7d483, 0x00000000, 0x00000000, 0x00000000, 0x40e7d983,
++	0x00000000, 0x00000000, 0x00000000, 0x40e21c01, 0x00000000, 0x400b7e01,
++	0x00000002, 0x48e10001, 0x00000001, 0x70460001, 0x00000026, 0x48e10001,
++	0x00000000, 0x709d0001, 0x00000000, 0x70460001, 0x00000019, 0x48e3b001,
++	0x00000000, 0x48e4f001, 0x00000000, 0x70268000, 0x400cc701, 0x04000000,
++	0x40e14001, 0x00020000, 0x48e0ea02, 0x00000000, 0x02cf02cf, 0x48e21102,
++	0x00000000, 0x02cf02cf, 0x40e1d001, 0x00000000, 0x40e2a201, 0x00000000,
++	0x70640001, 0x00000001, 0x48e1b285, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x48e09801, 0x00000000, 0x40e24083, 0x00000000,
++	0x00000000, 0x00000000, 0x40e1c101, 0x00000000, 0x40e15285, 0x00002030,
++	0x0000002d, 0x00007e90, OT_A(0, 0, 0), OT_A(0, 1, 0), 0x48e5d301, 0x00000030,
++	0x40e24304, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x48e15985,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x40e5d401,
++	0x00000000, 0x48e24704, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x48e16085, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x48e5d501, 0x00000000, 0x48e24b04, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x40e16785, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x48e5d601, 0x00000000, 0x40e24f04, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x40e16e85, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x40e5d701, 0x00000000, 0x48e25304, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x40e17585, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x40e5d801, 0x00000000, 0x40e25704,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x40e17c85, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x48e5d901, 0x00000000,
++	0x40e25b04, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x40e18385,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x48e5da01,
++	0x00000000, 0x48e25f04, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x40e70402, 0x00000000, 0x00000004, 0x48e14202, 0x00000000, 0x00000004,
++	0x48e0a202, 0x00000000, 0x00000004, 0x400b7e01, 0x00000003, 0x48e14701,
++	0x0000000f, 0x40e1a801, 0x00000000, 0x48e1c001, 0x00000000, 0x48e1c602,
++	0x00000000, 0x00000000, 0x48e1b101, 0x00000000, 0x40e1b001, 0x00000000,
++	0x48e09401, 0x00000000, 0x40e0aa02, 0x00000000, 0x02cf02cf, 0x70268000,
++	0x48e01086, 0x43b40000, 0x43b40000, 0x43b40000, 0xc3b40000, 0x3f000000,
++	0x3f000000, 0x40e0ca02, 0x00000000, 0x02cf02cf, 0x48e78b85, 0x00000001,
++	0x00003f01, 0x00003f00, 0x00003f00, 0x00003f00, 0x48e79001, 0x00000000,
++	0x40e79185, 0x00000002, 0x00000002, 0x00000000, 0x00000000, 0x00000000,
++	0x40e58485, 0x00000001, 0x00003f01, 0x00003f00, 0x00003f00, 0x00003f00,
++	0x48e58901, 0x00000000, 0x48e7c302, 0x00000000, 0x00000001, 0x48e7d702,
++	0x00000000, 0x00000001, 0x40e7c802, 0x00000000, 0x00000000, 0x40e7cd02,
++	0x00000000, 0x00000000, 0x48e7d202, 0x00000000, 0x00000000, 0x40e7dc02,
++	0x00000000, 0x00000000, 0x40e59001, 0x00000806, 0x40e29404, 0xffffffff,
++	0xffffffff, 0xffffffff, 0xffffffff, 0x40e59301, 0x00000f00, 0x40e5a301,
++	0x00000000, 0x40e5ac86, OT_A(1, 0, 0), OT_A(1, 1, 0), 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x70b08003, 0x00620000, OT_A(1, 0, 0), OT_A(1, 1, 0),
++	0x48e38501, 0x00000000, 0x48e59201, 0x00000001, 0x40e28001, 0x00010004,
++	0x40e5c386, OT_A(2, 0, 0), OT_A(2, 1, 0), 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x48e78485, 0x00000880, 0x0000003f, 0xfcfcfcfc, 0xfcfcfcfc,
++	0xfcfcfcfc, 0x40e5c001, 0x00040406, 0x40e78a01, 0x020fffff, 0x40e29801,
++	0x0000ffff, 0x48e58001, 0x00000010, 0x40e00501, 0x00000000, 0x48e14402,
++	0x00000000, 0x00000000, 0x48e5cb08, 0x00000000, 0x000000fc, 0x000000fc,
++	0x000000fc, 0x000000fc, 0x000000fc, 0x000000fc, 0x000000fc, 0x40e29d01,
++	0x0000ff00, 0x48e28208, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x40e28a08, 0x00000000,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x48e00101, 0x00000000, 0x48e29a01, 0x00ffff00, 0x48e38901,
++	0x00000000, 0x70b08003, 0x00720000, OT_A(2, 0, 0), OT_A(2, 1, 0), 0x40e40185,
++	0x00fcfc04, 0x0000fcfc, 0x0000fcfc, 0x000000fc, 0x00000000, 0x400b7e01,
++	0x00000004, 0x40e09001, 0x00000010, 0x48e09102, 0xffc00010, 0x00000008,
++	0x40e09583, 0x00000000, 0x00000000, 0x00000000, 0x40e38801, 0x00000012,
++	0x40e38401, 0x00000404, 0x40e00001, 0x00000000, 0x40e00601, 0x00000000,
++	0x40e14601, 0x00000001, 0x40e5ca01, 0x001f9f81, 0x48e15002, 0x000007e0,
++	0x00010001, 0x40e15702, 0x000007e0, 0x00010001, 0x40e15e02, 0x000007e0,
++	0x00010001, 0x48e16502, 0x000007e0, 0x00010001, 0x48e16c02, 0x000007e0,
++	0x00010001, 0x40e17302, 0x000007e0, 0x00010001, 0x40e17a02, 0x000007e0,
++	0x00010001, 0x48e18102, 0x000007e0, 0x00010001, 0x40e5c901, 0x00000100,
++	0x48e1a901, 0xffff0000, 0x48e75002, 0x00000000, 0x00000000, 0x48e70001,
++	0x00000000, 0x48e40001, 0x00000000, 0x40e40802, 0x00000000, 0x00000000,
++	0x48e38c01, 0xffffffff, 0x48e14101, 0x00000008, 0x40e0a001, 0x00000008,
++	0x400b7e01, 0x00000005, 0x70388003, 0x00000884, 0x00000001, 0x00000003,
++	0x400b7e01, 0x00000006, 0x709d0001, 0x00000000, 0x48e10001, 0x00000001,
++	0x70460001, 0x00000026, 0x48e10001, 0x00000000, 0x70460004, 0x4000001d,
++	OT_A(3, 0, 0), OT_A(3, 1, 0), 0x00000000, 0x70460004, 0x4000001c, OT_A(3, 0, 8),
++	OT_A(3, 1, 8), 0x00000000, 0x70268000, 0x400b7e01, 0x00000007,
++};
+ static const uint32_t ot_vs[32] = {
+ 	0x3f800000, 0x20444005, 0xc0000000, 0x20444006, 0x00000004, 0x200c4007, 0x00000000, 0x20444002,
+ 	0x3f800000, 0x20444003, 0x00000000, 0x00000000, 0x40050007, 0x40100000, 0x00000000, 0x00000000,

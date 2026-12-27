@@ -1,0 +1,62 @@
+ocean: GPU M3 separate fence slots; wait for idle
+
+Boot 73 (2067): the CP started and ran the ring (ME_INIT, SET_SECURE_MODE
+0, SCRATCH2 = 0xcafe, RPTR 13) and an indirect buffer from memory
+(SCRATCH3 = 0xbeef), with no CP interrupt, HW fault or SMMU fault. The
+fences read 0x4f20f8ba and 0: the CACHE_FLUSH_TS event had bit 30
+(TIMESTAMP), which writes the 64-bit always-on counter 8-byte aligned,
+over both fences at +0. Give each fence its own slot (MEM_WRITE +0,
+CACHE_FLUSH_TS value +8, timestamp +0x10), mark them 0xdead.. first,
+end with CP_WAIT_FOR_IDLE and log RBBM_STATUS and INT_0 after it.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index d32eda2..8963904 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -646,7 +646,12 @@ og_m3(void)
+ 	}
+ 	uint64_t ring_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)ring));
+ 	uint64_t buf_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)buf));
+-	/* buf: +0 MEM_WRITE fence, +4 CACHE_FLUSH_TS fence, +0x100 the indirect buffer */
++	/*
++	 * buf: +0x00 MEM_WRITE fence, +0x08 CACHE_FLUSH_TS fence, +0x10 the
++	 * 64-bit GPU timestamp (EVENT_WRITE with bit 30 writes the always-on
++	 * counter, 8-byte aligned: boot 73 put it over both fences at +0),
++	 * +0x100 the indirect buffer. 0xdead... marks "not written".
++	 */
+ 	printf("OCEAN GPU: M3: ring %#llx, fences and IB %#llx\n", ring_pa, buf_pa);
+ 
+ 	og_pause("M3 GPU setup registers next");
+@@ -693,19 +698,27 @@ og_m3(void)
+ 	for (unsigned i = 0; i < sizeof(ibw) / 4; i++) {
+ 		*(volatile uint32_t *)(ib + 4u * i) = ibw[i];
+ 	}
++	for (unsigned i = 0; i < 6; i++) {
++		*(volatile uint32_t *)(buf + 4u * i) = 0xdead0000u | i;
++	}
+ 	clean_dcache64((addr64_t)buf_pa, PAGE_SIZE, TRUE);
+ 	const uint32_t run[] = {
+ 		og_pkt7(0x3f, 3), (uint32_t)ib_pa, (uint32_t)(ib_pa >> 32), sizeof(ibw) / 4,
+ 		og_pkt7(0x3d, 3), (uint32_t)buf_pa, (uint32_t)(buf_pa >> 32), 0x1234,
+-		og_pkt7(0x46, 4), 0x4u | (1u << 30), (uint32_t)(buf_pa + 4), (uint32_t)((buf_pa + 4) >> 32), 0x5678,
++		og_pkt7(0x46, 4), 0x4u, (uint32_t)(buf_pa + 8), (uint32_t)((buf_pa + 8) >> 32), 0x5678,
++		og_pkt7(0x46, 4), 0x4u | (1u << 30), (uint32_t)(buf_pa + 16), (uint32_t)((buf_pa + 16) >> 32), 0,
++		og_pkt7(0x26, 0),                               /* CP_WAIT_FOR_IDLE */
+ 	};
+ 	og_pause("M3 indirect buffer + MEM_WRITE + CACHE_FLUSH_TS next");
+ 	bool ok = og_ring_submit(ring, ring_pa, &wptr, run, sizeof(run) / 4, "IB and fences");
+ 	delay(10000);
+ 	flush_dcache64((addr64_t)buf_pa, PAGE_SIZE, TRUE);
+-	uint32_t f0 = *(volatile uint32_t *)buf, f1 = *(volatile uint32_t *)(buf + 4);
+-	printf("OCEAN GPU: M3: SCRATCH3 %#x (IB), MEM_WRITE fence %#x, CACHE_FLUSH_TS fence %#x%s\n",
+-	    og_r(og_gpu, 0xb7bu * 4), f0, f1,
++	uint32_t f0 = *(volatile uint32_t *)buf, f1 = *(volatile uint32_t *)(buf + 8);
++	uint32_t tlo = *(volatile uint32_t *)(buf + 16), thi = *(volatile uint32_t *)(buf + 20);
++	uint32_t idle = og_r(og_gpu, 0x4f5u * 4);
++	printf("OCEAN GPU: M3: SCRATCH3 %#x (IB), MEM_WRITE fence %#x, CACHE_FLUSH_TS fence %#x, GPU timestamp "
++	    "%#x:%08x (always-on now %#x), RBBM_STATUS %#x, INT_0 %#x%s\n",
++	    og_r(og_gpu, 0xb7bu * 4), f0, f1, thi, tlo, og_r(og_gpu, 0x4d2u * 4), idle, og_r(og_gpu, 0x4e1u * 4),
+ 	    ok && og_r(og_gpu, 0xb7bu * 4) == 0xbeef && f0 == 0x1234 && f1 == 0x5678 ?
+ 	    ": the GPU runs commands and writes memory (M3 done)" : "");
+ 	og_pause("after M3");

@@ -1,0 +1,101 @@
+ocean: GPU M2 CP microcode in xnu-allocated memory
+
+Boot 63: the RPM channel opened and all 10 crypto votes were ACKed, and
+every *_ADDR_MODE_CNTL read and write passed; the phone reset at the
+first microcode copy into 0x8f900000. That RAM is below xnu's DRAM but is
+where Android's dynamic pools can land, so an access there can be
+forbidden. Allocate the microcode with kmem_alloc_contig, clean it to
+the PoC and point the instruction bases at its physical address, with a
+pause before the copy and before the base write.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 11a45d8..86b7515 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -33,6 +33,9 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <mach/vm_param.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
+@@ -284,11 +287,8 @@ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uin
+  * RBBM_SECVID_TSB 0xf810); CP_PM4_INSTR_BASE_LO/HI 0x838/0x839,
+  * CP_PFP_INSTR_BASE_LO/HI 0x835/0x836. The microcode is the firmware file
+  * minus its first dword, in physically contiguous memory; the GPU SMMU is
+- * in bypass (context bank 0 SCTLR 0), so the GPU address is physical:
+- * 0x8f900000 (PM4) and 0x8f940000 (PFP), free RAM below the splash buffer.
++ * in bypass (context bank 0 SCTLR 0), so the GPU address is physical.
+  */
+-#define OG_PM4_PA       0x8f900000u
+-#define OG_PFP_PA       0x8f940000u
+ 
+ static void
+ og_gpu_w(uint32_t dw, uint32_t v)
+@@ -296,25 +296,42 @@ og_gpu_w(uint32_t dw, uint32_t v)
+ 	og_w(og_gpu, dw * 4u, v);
+ }
+ 
++/*
++ * Boot 63 reset the phone at the first microcode copy into 0x8f900000:
++ * that "free" RAM is not ours once Android has placed its dynamic
++ * (CMA/secure) pools there, and an access the XPU or hypervisor forbids
++ * resets the phone. The microcode now goes into memory xnu allocates itself
++ * (physically contiguous, cleaned to the point of coherency for the GPU).
++ */
+ static bool
+-og_ucode(const char *name, uint32_t pa, uint32_t lo, uint32_t hi)
++og_ucode(const char *name, uint32_t lo, uint32_t hi)
+ {
+ 	const uint8_t *fw;
+ 	unsigned int len;
++	char msg[64];
+ 	if (!og_fw(name, &fw, &len) || len <= 8 || len - 4 > 0x40000) {
+ 		printf("OCEAN GPU: %s missing from /ocean-firmware\n", name);
+ 		return false;
+ 	}
+-	vm_offset_t m = ml_io_map(pa, round_page(len - 4));
+-	if (!m) {
++	vm_size_t size = round_page(len - 4);
++	vm_offset_t m = 0;
++	if (kmem_alloc_contig(kernel_map, &m, size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("OCEAN GPU: %s: no contiguous memory\n", name);
+ 		return false;
+ 	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)m);
++	uint64_t pa = ptoa_64(pn);
++	snprintf(msg, sizeof(msg), "%s copy to %#llx next", name, pa);
++	og_pause(msg);
+ 	og_copy(m, fw + 4, len - 4, 0);
+-	ml_io_unmap(m, round_page(len - 4));
+-	og_gpu_w(lo, pa);
+-	og_gpu_w(hi, 0);
+-	printf("OCEAN GPU: %s: %u bytes at %#x, version %#x; instr base %#x:%#x\n", name, len - 4, pa,
+-	    *(const uint32_t *)(fw + 4), og_r(og_gpu, hi * 4u), og_r(og_gpu, lo * 4u));
++	clean_dcache64((addr64_t)pa, (unsigned int)size, TRUE);
++	og_pause("instruction base write next");
++	og_gpu_w(lo, (uint32_t)pa);
++	og_gpu_w(hi, (uint32_t)(pa >> 32));
++	printf("OCEAN GPU: %s: %u bytes at %#llx, version %#x; instr base %#x:%#x\n", name, len - 4, pa,
++	    (uint32_t)fw[4] | (uint32_t)fw[5] << 8 | (uint32_t)fw[6] << 16 | (uint32_t)fw[7] << 24,
++	    og_r(og_gpu, hi * 4u), og_r(og_gpu, lo * 4u));
+ 	return true;
+ }
+ 
+@@ -340,9 +357,9 @@ og_cp_prepare(void)
+ 	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
+ 	    og_r(og_gpu, 0xf810u * 4), og_r(og_gpu, 0x832 * 4));
+ 	og_pause("PM4 microcode next");
+-	(void)og_ucode("a530_pm4.fw", OG_PM4_PA, 0x838, 0x839);
++	(void)og_ucode("a530_pm4.fw", 0x838, 0x839);
+ 	og_pause("PFP microcode next");
+-	(void)og_ucode("a530_pfp.fw", OG_PFP_PA, 0x835, 0x836);
++	(void)og_ucode("a530_pfp.fw", 0x835, 0x836);
+ }
+ 
+ /*

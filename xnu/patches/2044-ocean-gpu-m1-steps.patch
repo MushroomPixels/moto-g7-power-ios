@@ -1,0 +1,100 @@
+ocean: GPU M1 back to the boot-47 order, one step per second
+
+Boot 48 (2043: CX GDSC first, then oxili_ahb/bimc_gfx) froze the phone
+before the USB live log came up (20 s after start), so its last step is
+unknown. Back to boot 47's order, which did not hang (clocks, CX GDSC),
+then wait for oxili_ahb and bimc_gfx to report running with CX on. M1 now
+starts 60 s after boot and pauses 1 s before each step, logging what comes
+next, so a stall shows in the live log.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 03b892c..f756a7e 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -3,8 +3,8 @@
+  *
+  * Boot-arg oceangpu=1 powers the GPU on at 19.2 MHz (XO) and checks that it
+  * answers: VBIF_VERSION, RBBM_STATUS and the always-on counter, read twice.
+- * Nothing is written to the GPU itself yet. It runs in its own thread 20 s
+- * after start, so the USB live log is up and shows how far it got if a step
++ * Nothing is written to the GPU itself yet. It runs in its own thread 60 s
++ * after start, one step per second, so the USB live log is up and shows how far it got if a step
+  * stalls. Without the boot-arg nothing happens. oceangpu=2 then asks
+  * TrustZone which SCM calls exist (bsd/dev/ocean_scm.c; read only).
+  *
+@@ -112,11 +112,22 @@ og_read_gpu(const char *when)
+ 	    when, og_r(og_gpu, 0x3000u * 4), og_r(og_gpu, 0x4f5u * 4), hi1, lo1, hi2, lo2, lo2 - lo1);
+ }
+ 
++/* one second between steps, so the live log shows the last step before a stall */
++static void
++og_pause(const char *next)
++{
++	uint64_t deadline;
++	printf("OCEAN GPU: (%s)\n", next);
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&og_gpu, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ og_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint64_t deadline;
+-	clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);
++	clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+ 	(void)assert_wait_deadline(&og_gcc, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+@@ -126,13 +137,23 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	    og_r(og_gcc, OG_BIMC_GPU), og_r(og_gcc, OG_BIMC_GFX));
+ 
+ 	/*
+-	 * 1. the CX power domain, then the bus and register clocks inside it
+-	 * (boot 47: oxili_ahb and bimc_gfx do not report running while CX is off)
++	 * 1. bus and register clocks, then the CX power domain, then check the
++	 * clocks again. Boot 47 used this order: oxili_ahb and bimc_gfx did not
++	 * report running before CX was on, and nothing hung. Boot 48 (CX first,
++	 * then the clocks) froze the phone before the live log came up.
+ 	 */
++	og_pause("clocks next");
++	(void)og_branch_on("oxili_ahb", OG_AHB);
++	(void)og_branch_on("bimc_gfx", OG_BIMC_GFX);
++	bool ok = og_branch_on("bimc_gpu", OG_BIMC_GPU);
++	og_pause("CX GDSC next");
+ 	bool cx = og_gdsc_on("CX", OG_CX_GDSC);
+-	bool ok = og_branch_on("oxili_ahb", OG_AHB);
+-	ok &= og_branch_on("bimc_gfx", OG_BIMC_GFX);
+-	ok &= og_branch_on("bimc_gpu", OG_BIMC_GPU);
++	og_pause("clock recheck next");
++	int ahb_us = og_wait(OG_AHB, 1u << 31, 0), gfx_us = og_wait(OG_BIMC_GFX, 1u << 31, 0);
++	printf("OCEAN GPU: with CX on: oxili_ahb %#x (%d us) bimc_gfx %#x (%d us)\n",
++	    og_r(og_gcc, OG_AHB), ahb_us, og_r(og_gcc, OG_BIMC_GFX), gfx_us);
++	ok &= ahb_us >= 0 && gfx_us >= 0;
++	og_pause("gfx3d RCG next");
+ 
+ 	/* 2. gfx3d root clock from XO, forced on while GX switches (force-enable-root-clk) */
+ 	og_w(og_gcc, OG_RCG_CFG, 0);
+@@ -144,12 +165,14 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 
+ 	/* 3. the GX power domain: clamp off first */
+ 	bool gx = false;
++	og_pause("GX GDSC next");
+ 	if (cx) {
+ 		og_w(og_gcc, OG_GX_CLAMP, og_r(og_gcc, OG_GX_CLAMP) & ~1u);
+ 		gx = og_gdsc_on("GX", OG_GX_GDSC);
+ 	}
+ 
+ 	/* 4. core, timer and always-on clocks */
++	og_pause("core clocks next");
+ 	if (gx) {
+ 		ok &= og_branch_on("oxili_gfx3d", OG_GFX3D);
+ 		ok &= og_branch_on("oxili_timer", OG_TIMER);
+@@ -163,6 +186,7 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 		}
+ 		return;
+ 	}
++	og_pause("first GPU register read next");
+ 	og_read_gpu("powered at 19.2 MHz");
+ 	delay(100000);
+ 	og_read_gpu("100 ms later");

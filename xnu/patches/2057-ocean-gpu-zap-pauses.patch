@@ -1,0 +1,59 @@
+ocean: GPU M2 pauses one second before each zap step
+
+Boot 61 (2055) reset into Android after "(M2: zap shader next)"; the
+lines of the last second never reached the USB live log, so the step that
+reset it is unknown. Pause and log before each M2 step (crypto clocks,
+CP microcode setup, init_image, mem_setup, 200 MHz, auth_and_reset).
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 678aeb3..ccbef63 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -59,7 +59,8 @@ static uint32_t og_stage;
+ #define OG_CX_GDSC      0x004cu
+ #define OG_GX_CLAMP     0x200cu
+ 
+-static vm_offset_t og_gcc, og_gpu, og_ldo;   /* og_ldo: GFX LDO / power switch, 0x185f000 */
++static vm_offset_t og_gcc, og_gpu, og_ldo;
++static void og_pause(const char *next);   /* og_ldo: GFX LDO / power switch, 0x185f000 */
+ 
+ static uint32_t
+ og_r(vm_offset_t b, uint32_t off)
+@@ -374,10 +375,13 @@ og_zap_load(void)
+ 		return;
+ 	}
+ 	uint32_t size = max_pa - min_pa;
++	og_pause("crypto clocks next");
+ 	if (!og_crypto_clocks()) {
+ 		return;
+ 	}
++	og_pause("CP microcode setup next");
+ 	og_cp_prepare();
++	og_pause("init_image next");
+ 	vm_offset_t base = ml_io_map(OG_ZAP_BASE, round_page(size));
+ 	if (!base) {
+ 		printf("OCEAN GPU: zap: mapping failed\n");
+@@ -414,6 +418,7 @@ og_zap_load(void)
+ 	if (st != 0 || res[0] != 0) {
+ 		return;
+ 	}
++	og_pause("mem_setup next");
+ 	uint64_t a_mem[3] = { OG_ZAP_PAS, OG_ZAP_BASE, size };
+ 	res[0] = 0;
+ 	st = og_pas(2, 3, a_mem, 3, res);
+@@ -446,6 +451,7 @@ og_zap_load(void)
+ 		printf("OCEAN GPU: zap: %s -> %#x (%#x bytes, %#x in memory)\n", name, OG_ZAP_BASE + (ph[3] - min_pa),
+ 		    ph[4], ph[5]);
+ 	}
++	og_pause("200 MHz next");
+ 	/* boot 58: auth_and_reset -2 (first result -15) with the GPU at 19.2 MHz; give it 200 MHz (GPLL0/4) */
+ 	og_w(og_gcc, OG_RCG_CFG, (1u << 8) | 7u);
+ 	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);
+@@ -459,6 +465,7 @@ og_zap_load(void)
+ 	 */
+ 	ml_io_unmap(base, round_page(size));
+ 	printf("OCEAN GPU: zap: region unmapped before auth\n");
++	og_pause("auth_and_reset next");
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+ 	st = og_pas(5, 1, &a_auth, 1, res);

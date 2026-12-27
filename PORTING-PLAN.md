@@ -295,3 +295,15 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   the crypto master sits on PCNOC, which runs), the region is mapped writable in xnu during
   auth (Linux unmaps it), and the GPU is not yet at a CP-ready state when auth runs (kgsl loads
   the zap from a5xx_rb_start, after writing the PM4/PFP instruction bases).
+
+## Boots 61-63 (2026-12-27): the three auth fixes
+- Fix 1 (2055): unmap the zap region in xnu before auth_and_reset, as Linux does.
+- Fix 2 (2056): put the CP in kgsl's pre-zap state: *_ADDR_MODE_CNTL = 1 (64-bit mode) on the
+  CP and the other blocks, and the PM4/PFP instruction bases pointing at the microcode.
+- Fix 3 (2058, `oceanrpm=1`): an RPM-SMD client (bsd/dev/ocean_rpm.c) that opens rpm_requests
+  in SMEM and sends pil-tz's crypto bus votes ('bw' on the crypto master/slave path) plus the
+  pcnoc/snoc/bimc clock votes, checking each ACK.
+- Boot 61 (2055 + 2056) reset the phone right after "M2: zap shader next"; the USB log loses its
+  last second, so 2057 pauses one second before each step.
+- Boot 62 (2057): reset during the CP setup (fix 2), before any zap call. 2058 pauses before
+  every register read and write there, to find the access that resets the phone.

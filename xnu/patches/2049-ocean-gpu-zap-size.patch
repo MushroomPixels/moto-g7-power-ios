@@ -1,0 +1,21 @@
+ocean: GPU M2 passes a 4 KB aligned size to mem_setup
+
+Boot 53 (2048): crypto clocks on, init_image(13) with the 6684-byte
+metadata returned 0/0, then mem_setup(0x81800000, 0x1454) returned -2
+(invalid argument). The Linux mdt loader aligns the end of the loadable
+range to 4 KB, which gives 0x2000 here (mainline msm8953's zap region
+size).
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index cc8805f..cdb8a24 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -271,7 +271,7 @@ og_zap_load(void)
+ 			continue;
+ 		}
+ 		min_pa = MIN(min_pa, ph[3]);
+-		max_pa = MAX(max_pa, ph[3] + ph[5]);
++		max_pa = MAX(max_pa, (ph[3] + ph[5] + 0xfffu) & ~0xfffu);  /* 4 KB aligned end, as qcom_mdt_loader */
+ 	}
+ 	if (min_pa >= max_pa || max_pa - min_pa > OG_ZAP_MAX || mdt_len > OG_ZAP_MAX) {
+ 		printf("OCEAN GPU: zap: segment range %#x-%#x does not fit\n", min_pa, max_pa);

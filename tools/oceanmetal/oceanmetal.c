@@ -1,5 +1,9 @@
 /*
- * OceanMetal.bundle: the "logging stub" Metal driver (milestone M6, step 1).
+ * OceanMetal.bundle: the Metal driver for the Adreno 506 (milestone M6).
+ * This file: discovery, the device class, logging and the zero-stub
+ * machinery (M6 step 1). objects.c: queue, command buffer, render encoder,
+ * buffer, texture and pipeline objects on /dev/oceangpu (M6 step 2,
+ * docs/metal-m6.md).
  *
  * Metal's MTLRegisterDevices() finds the IOAcceleratorES service, reads its
  * MetalPluginName property, loads /System/Library/Extensions/<name>.bundle,
@@ -56,6 +60,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "runtime.h"
+#include "om.h"
 
 #define OM_CLASS        "OceanMTLDevice"
 #define OM_SINK         "OceanMTLNullSink"
@@ -73,7 +78,7 @@ extern char om_linked_mtldevice __asm__("_OBJC_CLASS_$__MTLDevice");
 static Class g_dev;             /* OceanMTLDevice */
 static Class g_super;           /* _MTLDevice */
 static Class g_sink_cls;        /* OceanMTLNullSink */
-static id g_sink;               /* its one instance */
+id g_sink;                      /* its one instance */
 static Protocol *g_spi;         /* MTLDeviceSPI (adopts MTLDevice, which adopts NSObject) */
 static long g_port_off = -1;
 
@@ -85,12 +90,7 @@ static int g_con = -2;          /* -2 not tried yet, -1 unavailable */
 __attribute__((section("__TEXT,__oslogstring,cstring_literals")))
 static const char om_oslog_fmt[] = "%{public}s";
 
-struct line {
-	char b[640];
-	unsigned n;
-};
-
-static int
+int
 om_streq(const char *a, const char *b)
 {
 	while (*a && *a == *b) {
@@ -100,7 +100,7 @@ om_streq(const char *a, const char *b)
 	return *a == *b;
 }
 
-static void
+void
 put_s(struct line *l, const char *s)
 {
 	if (s == NULL) {
@@ -111,7 +111,7 @@ put_s(struct line *l, const char *s)
 	}
 }
 
-static void
+void
 put_x(struct line *l, uint64_t v)
 {
 	char t[19];
@@ -130,7 +130,7 @@ put_x(struct line *l, uint64_t v)
 	put_s(l, t);
 }
 
-static void
+void
 put_u(struct line *l, uint64_t v)
 {
 	char t[21];
@@ -143,7 +143,7 @@ put_u(struct line *l, uint64_t v)
 	put_s(l, &t[i]);
 }
 
-static void
+void
 line_begin(struct line *l)
 {
 	l->n = 0;
@@ -154,7 +154,7 @@ line_begin(struct line *l)
 	put_s(l, "]: ");
 }
 
-static void
+void
 line_emit(struct line *l)
 {
 	l->b[l->n++] = '\n';
@@ -184,7 +184,7 @@ line_emit(struct line *l)
 	}
 }
 
-static void
+void
 om_log(const char *a, const char *b)
 {
 	struct line l;
@@ -494,15 +494,6 @@ classify(const char *types, uint32_t *size)
 
 /* --------------------------------------------------------- selector table */
 
-enum {
-	ORIG_IMPL = 1,          /* one of our own methods */
-	ORIG_STUB,              /* required protocol method, zero stub on the device */
-	ORIG_FWD,               /* forwarded to the null sink */
-	ORIG_ABSTRACT,          /* _MTLDevice method that called doesNotRecognizeSelector: */
-	ORIG_RESOLVE,           /* +resolveInstanceMethod: (from a call or a respondsToSelector: probe) */
-	ORIG_CLASS,             /* class method resolver */
-};
-
 static const char *const orig_name[] = {
 	"?", "impl", "STUB", "FORWARDED", "ABSTRACT", "resolve", "class-resolve",
 };
@@ -563,7 +554,7 @@ ent_set_kind(SEL sel, int orig, int kind, uint32_t size)
  * Count a call; log it when it is the first one for this selector or comes
  * from a new caller. Returns the return-kind of the entry (and its size).
  */
-static int
+int
 om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 {
 	uintptr_t who[2] = { 0, 0 };
@@ -608,11 +599,13 @@ om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 	put_s(&l, orig_name[orig]);
 	put_s(&l, " ");
 	put_s(&l, (orig == ORIG_CLASS) ? "+[" : "-[");
-	put_s(&l, OM_CLASS);
+	/* our other classes (queue, buffer, ...) are named as themselves */
+	Class own = (self && orig != ORIG_CLASS && om_is_own_class(object_getClass(self))) ? object_getClass(self) : NULL;
+	put_s(&l, own ? class_getName(own) : OM_CLASS);
 	put_s(&l, " ");
 	put_s(&l, sel ? sel_getName(sel) : "(nil)");
 	put_s(&l, "]");
-	if (self && orig != ORIG_CLASS) {
+	if (self && orig != ORIG_CLASS && !own) {
 		Class k = object_getClass(self);
 		if (k != g_dev) {
 			put_s(&l, " on ");
@@ -822,6 +815,7 @@ om_initWithAcceleratorPort(id self, SEL _cmd, uint32_t port)
 	if (g_port_off > 0) {
 		*(uint32_t *)((char *)self + g_port_off) = port;
 	}
+	om_objects_set_device(self);
 	return self;
 }
 
@@ -1036,6 +1030,9 @@ oceanmetal_init(void)
 	ok &= add(meta, "resolveInstanceMethod:", (void *)om_resolveInstanceMethod, "B24@0:8:16");
 	ok &= add(meta, "resolveClassMethod:", (void *)om_resolveClassMethod, "B24@0:8:16");
 	ok &= add(meta, "forwardingTargetForSelector:", (void *)om_forwardingTargetForSelector, "@24@0:8:16");
+	/* M6: the device's resource / queue / pipeline methods and the other
+	 * classes (objects.c) */
+	ok &= om_objects_init(c);
 	/* _MTLDevice itself adopts no protocol; MTLAddDevice asserts both. */
 	if (pdev) {
 		ok &= class_addProtocol(c, pdev);

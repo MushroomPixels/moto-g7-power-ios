@@ -1,0 +1,40 @@
+/*
+ * Shared between oceanmetal.c (device class, logging, zero stubs) and
+ * objects.c (the M6 objects). All hidden (-fvisibility=hidden).
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef OM_H
+#define OM_H
+
+struct line {
+	char b[640];
+	unsigned n;
+};
+
+enum {
+	ORIG_IMPL = 1,          /* one of our own methods */
+	ORIG_STUB,              /* required protocol method, zero stub on the device */
+	ORIG_FWD,               /* forwarded to the null sink */
+	ORIG_ABSTRACT,          /* _MTLDevice method that called doesNotRecognizeSelector: */
+	ORIG_RESOLVE,           /* +resolveInstanceMethod: (from a call or a respondsToSelector: probe) */
+	ORIG_CLASS,             /* class method resolver */
+};
+
+void put_s(struct line *l, const char *s);
+void put_x(struct line *l, uint64_t v);
+void put_u(struct line *l, uint64_t v);
+void line_begin(struct line *l);
+void line_emit(struct line *l);
+void om_log(const char *a, const char *b);
+int om_streq(const char *a, const char *b);
+/* log the first call of SEL (and new callers); returns the stub return kind */
+int om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size);
+
+extern id g_sink;               /* null sink: answers every selector with 0 */
+
+/* objects.c */
+int om_objects_init(Class device_class);
+int om_is_own_class(Class c);
+void om_objects_set_device(id dev);
+
+#endif

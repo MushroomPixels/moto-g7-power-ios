@@ -58,6 +58,9 @@ SEL sel_registerName(const char *name);
 const char *sel_getName(SEL sel);
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);
+id objc_retain(id o);
+void objc_release(id o);
+id objc_autorelease(id o);
 /* Never called through these types: always cast to the exact prototype. */
 void objc_msgSend(void);
 void objc_msgSendSuper(void);
@@ -98,6 +101,14 @@ void *dlopen(const char *path, int mode);
 const char *dlerror(void);
 #define RTLD_NOW 0x2
 int open(const char *path, int flags, ...);
+int close(int fd);
+int ioctl(int fd, unsigned long request, ...);
+void *malloc(size_t n);
+void *calloc(size_t n, size_t size);
+void free(void *p);
+void *_Block_copy(const void *block);
+void _Block_release(const void *block);
+#define O_RDWR 0x0002
 ssize_t write(int fd, const void *buf, size_t n);
 int getpid(void);
 const char *getprogname(void);

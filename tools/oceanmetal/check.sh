@@ -7,6 +7,8 @@
 #   use; all were checked against the 20H392 dyld cache exports);
 # - with the local dyld cache tools (build/metalre, git-ignored): every import
 #   exists in the export trie of the real image (check-cache.py);
+# - om_pm4.h's stream equals gen-tri.py's M5 streams word for word and its
+#   shader words equal build/oceangpu/tri-*.bin (pm4-check.py; needs build/mesa);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -52,6 +54,9 @@ if [ -f "$here/../../build/metalre/ann.py" ]; then
 else
 	echo "(build/metalre not present: skipped the dyld cache export check)"
 fi
+
+echo "== PM4 emitter (om_pm4.h) against tools/oceangpu/gen-tri.py"
+python3 -I "$here/pm4-check.py" || fail=1
 
 echo "== constructor (__init_offsets -> function)"
 off=$(llvm-objdump --macho --full-contents -j __init_offsets "$bundle" | awk '/^[0-9a-f]+\t/{print $2; exit}')

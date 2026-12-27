@@ -1,0 +1,116 @@
+ocean: GPU M1 puts the GX head switch under GDSC control first
+
+Boot 49 (2044): every clock and both GDSCs reported on, then the first
+GPU register read froze the phone. The GX rail is fed from VDD_CX through
+a head switch (BHS) in the GFX LDO block (0x185f000), which the downstream
+msm_gfx_ldo.c hands to the GDSC before use: PWRSWITCH_CTRL (0x1c) clamp
+off, EN_LDOAP_CTRL_CPR, LDO under SW control, then PWR_SRC_SEL, CPR
+bypass, BHS_EN_FEW/REST and BHS_UNDER_SW_CTL cleared (register facts from
+that driver). M1 now does that before the GX GDSC, dumps the block before
+and after, and reads the GPU only once PWRSWITCH_STATUS reports
+BHS_EN_REST_ACK.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index f756a7e..c93344b 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -51,7 +51,7 @@ static uint32_t og_stage;
+ #define OG_CX_GDSC      0x004cu
+ #define OG_GX_CLAMP     0x200cu
+ 
+-static vm_offset_t og_gcc, og_gpu;
++static vm_offset_t og_gcc, og_gpu, og_ldo;   /* og_ldo: GFX LDO / power switch, 0x185f000 */
+ 
+ static uint32_t
+ og_r(vm_offset_t b, uint32_t off)
+@@ -112,6 +112,49 @@ og_read_gpu(const char *when)
+ 	    when, og_r(og_gpu, 0x3000u * 4), og_r(og_gpu, 0x4f5u * 4), hi1, lo1, hi2, lo2, lo2 - lo1);
+ }
+ 
++/* GFX LDO block (qcom,msm8953-gfx-ldo at 0x185f000) */
++#define OG_LDO_PWRSW_CTRL       0x1cu
++#define OG_LDO_STATUS1          0x24u
++#define OG_LDO_PWRSW_STATUS     0x28u
++
++static void
++og_ldo_dump(const char *when)
++{
++	printf("OCEAN GPU: GFX power switch %s: atest %#x cfg %#x/%#x/%#x vref_test %#x vref %#x ctrl %#x status1 %#x status %#x\n",
++	    when, og_r(og_ldo, 0x00), og_r(og_ldo, 0x04), og_r(og_ldo, 0x08), og_r(og_ldo, 0x0c), og_r(og_ldo, 0x14),
++	    og_r(og_ldo, 0x18), og_r(og_ldo, OG_LDO_PWRSW_CTRL), og_r(og_ldo, OG_LDO_STATUS1), og_r(og_ldo, OG_LDO_PWRSW_STATUS));
++}
++
++/*
++ * The GX rail's head switch (BHS). The ocean DT maps no corner to LDO mode,
++ * so the GPU runs from VDD_CX through the BHS. What the downstream
++ * msm_gfx_ldo.c does for that (init, then enable in BHS mode) on
++ * PWRSWITCH_CTRL: clear LDO_CLAMP_IO (31), set EN_LDOAP_CTRL_CPR (29), set
++ * LDO_UNDER_SW_CTRL (4), clear PWR_SRC_SEL (9), CPR_BYPASS_IN_LDO_MODE (30),
++ * BHS_EN_FEW (1), BHS_EN_REST (2) and BHS_UNDER_SW_CTL (0): the BHS then
++ * follows the GX GDSC. Boot 49 froze on the first GPU read without this.
++ */
++static void
++og_ldo_bhs_mode(void)
++{
++	uint32_t c = og_r(og_ldo, OG_LDO_PWRSW_CTRL);
++	c &= ~(1u << 31);
++	c |= 1u << 29;
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c |= 1u << 4;
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c &= ~(1u << 9);
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c &= ~(1u << 30);
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c &= ~(1u << 1);
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c &= ~(1u << 2);
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++	c &= ~(1u << 0);
++	og_w(og_ldo, OG_LDO_PWRSW_CTRL, c);
++}
++
+ /* one second between steps, so the live log shows the last step before a stall */
+ static void
+ og_pause(const char *next)
+@@ -163,7 +206,11 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	printf("OCEAN GPU: gfx3d RCG on XO: cmd %#x cfg %#x (update %d us)\n",
+ 	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), us);
+ 
+-	/* 3. the GX power domain: clamp off first */
++	/* 3. the GX rail's head switch under GDSC control, then the GX power domain (clamp off first) */
++	og_ldo_dump("before");
++	og_pause("GFX power switch to BHS mode next");
++	og_ldo_bhs_mode();
++	og_ldo_dump("BHS mode");
+ 	bool gx = false;
+ 	og_pause("GX GDSC next");
+ 	if (cx) {
+@@ -178,6 +225,17 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 		ok &= og_branch_on("oxili_timer", OG_TIMER);
+ 		ok &= og_branch_on("oxili_aon", OG_AON);
+ 	}
++	/* PWRSWITCH_STATUS bit 1 = BHS_EN_REST_ACK: the head switch is closed */
++	og_ldo_dump("GX on");
++	bool rail = false;
++	for (int i = 0; i < 1000 && !rail; i++) {
++		rail = (og_r(og_ldo, OG_LDO_PWRSW_STATUS) & 2u) != 0;
++		if (!rail) {
++			delay(10);
++		}
++	}
++	printf("OCEAN GPU: GX rail head switch %s\n", rail ? "closed (BHS_EN_REST_ACK)" : "NOT acknowledged");
++	ok &= rail;
+ 	if (!(ok && cx && gx)) {
+ 		printf("OCEAN GPU: M1 stopped before touching the GPU (clocks %d CX %d GX %d): ahb %#x bimc_gfx %#x\n",
+ 		    ok, cx, gx, og_r(og_gcc, OG_AHB), og_r(og_gcc, OG_BIMC_GFX));
+@@ -214,7 +272,8 @@ ocean_gpu_start(void)
+ 	}
+ 	og_gcc = ml_io_map(OG_GCC_PA, 0x3000);
+ 	og_gpu = ml_io_map(OG_GPU_PA, 0x40000);
+-	if (!og_gcc || !og_gpu) {
++	og_ldo = ml_io_map(0x0185f000u, 0x1000);
++	if (!og_gcc || !og_gpu || !og_ldo) {
+ 		printf("OCEAN GPU: MMIO mapping failed\n");
+ 		return;
+ 	}

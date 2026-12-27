@@ -458,3 +458,14 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   All three steps are still behind boot-args; next would be making them the default with
   `oceangpu=6`, per-process GPU address spaces (more context banks or TTBR switching), and
   user-space mapping of buffers.
+
+## Boot 83 (2026-12-27): first CoreAnimation shaders on the Adreno, Metal accepts our device
+Kernel 2075, boot-args `oceangpu=6 oceansmmu=1 oceanirq=1 oceanrecover=1 oceanmetal=1`; root image with
+ogpu-pipe (M7), mtl-probe and OceanMetal.bundle (installed via tools/ocean-ogpu-install.sh, block sync verified).
+- **M7 done:** two air2ir3-compiled QuartzCore pipelinelib pipelines (gradient, textured) rendered on
+  the GPU through /dev/oceangpu with SMMU translation and IRQ fences: 1590/1590 and 1779/1779 covered
+  pixels, 0 mismatches, max error 1/255 against the LLVM-JIT CPU reference.
+- **M6 step 1:** MTLCreateSystemDefaultDevice() is nil without the kernel property (patch 2076 adds it);
+  the direct path (dlopen, initWithAcceleratorPort: on the IOAcceleratorES service, MTLAddDevice) works,
+  after which MTLCreateSystemDefaultDevice() returns OceanMTLDevice ("Adreno 506 (ocean)"). MTLAddDevice
+  only calls featureProfile and maxBufferLength. newCommandQueue / newBuffer are still nil (M6 work).

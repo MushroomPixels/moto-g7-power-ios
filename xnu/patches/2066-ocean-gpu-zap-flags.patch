@@ -1,0 +1,90 @@
+ocean: GPU M2 oceanzap test flags (leave out fixes, 200 MHz)
+
+Boot 71 passed auth with the secure page table pool and fixes 1-3 all
+in. Boot-arg oceanzap leaves pieces out to find which auth needs: 1 = no
+CP setup, 2 = no unmap of the zap region; 4 = after a good auth, switch
+gfx3d to GPLL0/4 (200 MHz) and read the GPU again (boot 65's reset came
+right after that switch, but also right before a bad ml_io_unmap).
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 84030f5..816f115 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -58,6 +58,14 @@ extern void ocean_rpm_crypto_bus_vote(void);
+ extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
+     uint64_t res[3]);
+ static uint32_t og_stage;
++/*
++ * Boot-arg oceanzap: which M2 pieces to leave out or add, to find out which
++ * ones auth_and_reset needs (boot 71 passed with all of them): 1 = no CP
++ * setup (fix 2), 2 = no unmap of the zap region before auth (fix 1),
++ * 4 = after a good auth, switch the GPU to 200 MHz and read it again.
++ * The RPM votes (fix 3) are separately off unless oceanrpm=1.
++ */
++static uint32_t og_zapflags;
+ 
+ #define OG_GCC_PA       0x01859000u     /* GCC + 0x59000 */
+ #define OG_GPU_PA       0x01c00000u
+@@ -410,8 +418,12 @@ og_zap_load(void)
+ 	/* Fix 3: the RPM bus vote Linux's pil-tz makes for the crypto engine (boot-arg oceanrpm=1) */
+ 	og_pause("RPM crypto bus vote next");
+ 	ocean_rpm_crypto_bus_vote();
+-	og_pause("CP microcode setup next");
+-	og_cp_prepare();
++	if (og_zapflags & 1u) {
++		printf("OCEAN GPU: zap: CP setup left out (oceanzap & 1)\n");
++	} else {
++		og_pause("CP microcode setup next");
++		og_cp_prepare();
++	}
+ 	og_pause("init_image next");
+ 	vm_offset_t base = ml_io_map_unmappable(OG_ZAP_BASE, round_page(size), OG_WIMG_IO);
+ 	if (!base) {
+@@ -498,8 +510,12 @@ og_zap_load(void)
+ 	 * unmaps each segment after copying it, so nothing in the kernel can
+ 	 * write the region while TrustZone checks it. Do the same.
+ 	 */
+-	ml_io_unmap(base, round_page(size));
+-	printf("OCEAN GPU: zap: region unmapped before auth\n");
++	if (og_zapflags & 2u) {
++		printf("OCEAN GPU: zap: region left mapped for auth (oceanzap & 2)\n");
++	} else {
++		ml_io_unmap(base, round_page(size));
++		printf("OCEAN GPU: zap: region unmapped before auth\n");
++	}
+ 	og_pause("auth_and_reset next");
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+@@ -510,6 +526,23 @@ og_zap_load(void)
+ 	og_pause("after auth_and_reset");
+ 	if (st != 0 || res[0] != 0) {
+ 		og_pas_down();
++		return;
++	}
++	if (og_zapflags & 4u) {
++		/*
++		 * Boot 65 reset right after the GPLL0/4 switch, but 2060 unmapped
++		 * an ml_io_map() range right after it too (the real cause of the
++		 * other resets). Try the switch again on its own.
++		 */
++		og_pause("gfx3d RCG to GPLL0/4 (200 MHz) next");
++		og_w(og_gcc, OG_RCG_CFG, (1u << 8) | 7u);
++		og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);
++		int rus = og_wait(OG_RCG_CMD, 1u, 0);
++		printf("OCEAN GPU: gfx3d RCG -> GPLL0/4: cmd %#x cfg %#x (%d us)\n", og_r(og_gcc, OG_RCG_CMD),
++		    og_r(og_gcc, OG_RCG_CFG), rus);
++		og_pause("GPU read at 200 MHz next");
++		og_read_gpu("at 200 MHz");
++		og_pause("after the 200 MHz read");
+ 	}
+ }
+ 
+@@ -716,6 +749,7 @@ ocean_gpu_start(void)
+ 	started = true;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	og_stage = stage;
++	(void)PE_parse_boot_argn("oceanzap", &og_zapflags, sizeof(og_zapflags));
+ 	if (stage < 1) {
+ 		return;
+ 	}

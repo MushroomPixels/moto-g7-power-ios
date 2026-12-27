@@ -408,3 +408,18 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   orange instead of half: the kernel text console was still drawing on this screen and its next
   lines (black-background bands) covered the triangle from about row 960 down, which leaves
   (576/720)^2 x 259200 = ~165900 pixels, matching the count.
+
+## Boot 80 (2026-12-27): GPU SMMU translation (sparse identity map)
+- 2073 (`oceansmmu=1`, after M3): context bank 0 of the GPU SMMU translates with a CPU-built
+  32-bit LPAE table (4 KB pages, tables made on demand, cleaned to the PoC; leaf PA | 0xe43,
+  Normal NC). GPU address == physical address, but only for memory mapped on purpose: ring,
+  fence page, PM4/PFP microcode, `/dev/oceangpu` buffers from ALLOC to FREE (unmap +
+  TLBIALL/TLBSYNC before the memory is freed) and the panel target of `od_panel_tri` for that
+  one draw. Polled terminate mode, SCTLR 0x1127; programming as in docs/gpu-smmu-notes.md.
+  `oceansmmu=3` adds a fault test: an IB that CP_MEM_WRITEs into an unmapped kernel page.
+- **Boot 80 (`oceangpu=6 oceansmmu=3`): translation on, everything passes.** CB0 SCTLR 0x1127,
+  TCR 0x80002000, TTBR0 0x94cf4000, TLB sync ok; 3 tables / 28 pages for the CP's own memory.
+  Self-test OK, 256x256 triangle 32768 orange / 32768 untouched, panel triangle 259200 of 518400
+  (exactly half this time). Fault test: FSR 0x2 (TF), FAR 0x95da4100 = the unmapped address,
+  FSYNR0 0x13 (write), the page unchanged, the mapped write after it landed (0x600d), and the
+  self-test passed again: in terminate mode the CP drops the faulting write and carries on.

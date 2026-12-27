@@ -353,3 +353,19 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   (turnip/gallium) built for iOS, before anything CoreAnimation-facing. Also open: SMMU
   translation (per-process GPU address spaces) instead of physical addresses, GPU interrupts
   (RBBM IRQ, SPI from the DT), and GPU clocks above 200 MHz (needs the CX vote via RPM).
+
+## Boot 75 (2026-12-27): GPU M4, /dev/oceangpu
+- 2069 (`oceangpu=5`, after M3): `ocean_gpu.c` keeps the ring and exports a locked
+  `ocean_gpu_submit()` (CP_INDIRECT_BUFFER_PFE, CACHE_FLUSH_TS fence with a sequence number,
+  CP_WAIT_FOR_IDLE, fence polled; a timeout logs the CP state and marks the GPU hung).
+  `bsd/dev/ocean_gpudev.c` adds `/dev/oceangpu`: root only (0600), one open at a time; ioctls
+  INFO, ALLOC/FREE (contiguous zeroed buffers, 16 MB each, 64 MB total), WRITE/READ (copyin /
+  copyout with cache maintenance), SUBMIT. Buffers are freed at close. GPU addresses are
+  physical (no SMMU yet): a command buffer can reach any RAM, so this is a bring-up tool only.
+- Boot 75: the node appeared (major 19) and the kernel self-test (ALLOC, WRITE an IB with a
+  CP_MEM_WRITE, SUBMIT, READ, FREE through the ioctl code) passed: seq 1, RBBM_STATUS 0x1, value
+  read back.
+- `tools/oceangpu/ogpu-test`: a user-space client built without an iOS SDK (raw syscalls, an
+  empty libSystem stub for dyld, ad-hoc signed by ld64.lld). `tools/ocean-root-tweaks.py
+  --ogpu-test=BIN` installs it with a run-once launchd job. Not run on the phone yet: it needs
+  the iOS root image changed and rewritten to `/data/iosroot.img`.

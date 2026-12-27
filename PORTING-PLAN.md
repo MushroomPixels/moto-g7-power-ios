@@ -329,3 +329,27 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - Next, M3: SMMU context bank 0, start the CP (CP_ME_CNTL), run a NOP indirect buffer and wait for
   a fence. Whether fixes 2 (CP state) and 3 (RPM votes) were needed for auth is not tested; the
   200 MHz switch reset the phone on boot 65 and needs a look before raising the GPU clock.
+
+## Boots 72-74 (2026-12-27): what M2 needs, and GPU M3 done
+- Boot 72 (2066, `oceanzap=7`, no `oceanrpm`): auth_and_reset 0 / 0 with the CP setup, the
+  unmap before auth and the RPM votes all left out. **The secure page table pool was the only
+  thing auth needed**; fixes 1-3 stay in the code (fix 2 is needed by M3 anyway) and can be
+  switched off with `oceanzap`. The same boot switched gfx3d to GPLL0/4 (200 MHz) after auth and
+  the GPU kept answering: boot 65's reset was the bad unmap right after the switch, not the clock.
+- M3 (2067-2068, `oceangpu=4`), facts from mainline drm/msm a5xx_gpu.c, the a5xx/adreno_pm4
+  register XML and downstream kgsl adreno_a5xx.c: the A506 setup registers of a5xx_hw_init, a
+  32 KB ring (CP_RB_CNTL 0x0800020c, RPTR read by MMIO), CP_PFP_ME_CNTL = 0, then CP_ME_INIT
+  (0x2f, 3, 0x20000000, 0, 0, 0xb, 0, 0), CP_SET_SECURE_MODE 0, PKT4 SCRATCH2 = 0xcafe; then an
+  indirect buffer (SCRATCH3 = 0xbeef), CP_MEM_WRITE, CACHE_FLUSH_TS events and CP_WAIT_FOR_IDLE.
+  GPU addresses are physical: the SMMU context bank 0 stays disabled and GPU reads and writes
+  of xnu memory work. Ring, IB and fences are kmem_alloc_contig memory with cache maintenance.
+- Boot 73: ring and IB ran, no faults; the timestamp event (EVENT_WRITE bit 30) writes the 64-bit
+  always-on counter 8-byte aligned and had covered both fences.
+- **Boot 74: M3 done.** RPTR 32 = WPTR, SCRATCH2 0xcafe, SCRATCH3 0xbeef, MEM_WRITE fence 0x1234,
+  CACHE_FLUSH_TS fence 0x5678, GPU timestamp 0x4f215389 (always-on 0x4f24e825 just after),
+  RBBM_STATUS 0x1 (idle) after the wait, no CP interrupt, HW fault or SMMU fault; iOS kept running.
+- Next (M4): a kernel interface for user space to submit command buffers (ring ownership,
+  fences, memory for GPU buffers), then a first triangle with hand-built PM4 or Mesa freedreno
+  (turnip/gallium) built for iOS, before anything CoreAnimation-facing. Also open: SMMU
+  translation (per-process GPU address spaces) instead of physical addresses, GPU interrupts
+  (RBBM IRQ, SPI from the DT), and GPU clocks above 200 MHz (needs the CX vote via RPM).

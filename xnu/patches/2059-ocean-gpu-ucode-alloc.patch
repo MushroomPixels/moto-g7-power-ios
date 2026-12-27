@@ -10,10 +10,10 @@ pause before the copy and before the base write.
 
 
 diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
-index 11a45d8..86b7515 100644
+index 11a45d8..ed4ad9c 100644
 --- a/bsd/dev/ocean_gpu.c
 +++ b/bsd/dev/ocean_gpu.c
-@@ -33,6 +33,9 @@
+@@ -33,8 +33,12 @@
  #include <pexpert/pexpert.h>
  #include <pexpert/device_tree.h>
  #include <mach/vm_param.h>
@@ -22,8 +22,11 @@ index 11a45d8..86b7515 100644
 +#include <arm/caches_internal.h>
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  extern void ml_io_unmap(vm_offset_t, vm_size_t);
-@@ -284,11 +287,8 @@ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uin
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+@@ -284,11 +288,8 @@ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uin
   * RBBM_SECVID_TSB 0xf810); CP_PM4_INSTR_BASE_LO/HI 0x838/0x839,
   * CP_PFP_INSTR_BASE_LO/HI 0x835/0x836. The microcode is the firmware file
   * minus its first dword, in physically contiguous memory; the GPU SMMU is
@@ -36,7 +39,7 @@ index 11a45d8..86b7515 100644
  
  static void
  og_gpu_w(uint32_t dw, uint32_t v)
-@@ -296,25 +296,42 @@ og_gpu_w(uint32_t dw, uint32_t v)
+@@ -296,25 +297,42 @@ og_gpu_w(uint32_t dw, uint32_t v)
  	og_w(og_gpu, dw * 4u, v);
  }
  
@@ -87,7 +90,7 @@ index 11a45d8..86b7515 100644
  	return true;
  }
  
-@@ -340,9 +357,9 @@ og_cp_prepare(void)
+@@ -340,9 +358,9 @@ og_cp_prepare(void)
  	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
  	    og_r(og_gpu, 0xf810u * 4), og_r(og_gpu, 0x832 * 4));
  	og_pause("PM4 microcode next");

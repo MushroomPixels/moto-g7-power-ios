@@ -1,0 +1,80 @@
+ocean: GPU M2 zap metadata in xnu-allocated memory
+
+Boot 64: both microcode files copied into xnu memory and the CP took the
+instruction bases; the phone then reset after "init_image next". The
+metadata went to fixed "free" RAM at 0x81900000, the same kind of guess
+that reset the phone for the microcode. Put it in a kmem_alloc_contig
+buffer cleaned to the PoC and freed after init, as Linux's DMA buffer, with
+pauses before is_supported, the copy and the init_image call.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index ed4ad9c..c51f76f 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -192,7 +192,6 @@ og_ldo_bhs_mode(void)
+  */
+ #define OG_ZAP_PAS      13
+ #define OG_ZAP_BASE     0x8f800000u     /* where Android's pil-tz puts a506_zap on this phone */
+-#define OG_ZAP_META     0x81900000u
+ #define OG_ZAP_MAX      0x100000u
+ 
+ static bool
+@@ -424,32 +423,37 @@ og_zap_load(void)
+ 	}
+ 	uint64_t res[3] = { 0, 0, 0 };
+ 	uint64_t a13 = OG_ZAP_PAS;
++	og_pause("is_supported(13) next");
+ 	int st = ocean_scm_call(2, 7, 1, &a13, 1, res);
+ 	printf("OCEAN GPU: zap: is_supported(13) right before: status %d result %#llx\n", st, res[0]);
+ 
+ 	/*
+-	 * Boot 53: init_image with the metadata at 0x81900000 returned 0/0;
+-	 * boots 54-56 got -13 for the same call (also straight from fastboot,
+-	 * no Android before). Try the metadata at other free RAM too, one try
+-	 * each, and keep the first that works.
++	 * Boot 64 reset the phone after "init_image next". Until 2059 the
++	 * metadata went to fixed "free" RAM (0x81900000), the same guess that
++	 * reset the phone for the microcode at 0x8f900000 (boot 63). Like
++	 * Linux's DMA buffer for it, the metadata now lives in memory xnu
++	 * allocated, cleaned to the PoC for TrustZone, freed after init.
+ 	 */
+-	static const uint32_t meta_pa[] = { OG_ZAP_META, 0x50000000u, 0x40100000u, 0x83000000u };
+-	for (unsigned m = 0; m < sizeof(meta_pa) / sizeof(meta_pa[0]); m++) {
+-		vm_offset_t meta = ml_io_map(meta_pa[m], round_page(mdt_len));
+-		if (!meta) {
+-			continue;
+-		}
+-		og_copy(meta, mdt, mdt_len, 0);
+-		uint64_t a_init[2] = { OG_ZAP_PAS, meta_pa[m] };
+-		res[0] = 0;
+-		st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);  /* (val, rw buffer) */
+-		printf("OCEAN GPU: zap init_image(%u bytes of metadata at %#x): status %d result %#llx\n", mdt_len,
+-		    meta_pa[m], st, res[0]);
+-		ml_io_unmap(meta, round_page(mdt_len));    /* Linux frees the metadata buffer after init */
+-		if (st == 0 && res[0] == 0) {
+-			break;
+-		}
++	vm_size_t meta_size = round_page(mdt_len);
++	vm_offset_t meta = 0;
++	if (kmem_alloc_contig(kernel_map, &meta, meta_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("OCEAN GPU: zap: no contiguous memory for the metadata\n");
++		return;
+ 	}
++	uint64_t meta_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)meta));
++	char msg[64];
++	snprintf(msg, sizeof(msg), "metadata copy to %#llx next", meta_pa);
++	og_pause(msg);
++	og_copy(meta, mdt, mdt_len, 0);
++	clean_dcache64((addr64_t)meta_pa, (unsigned int)meta_size, TRUE);
++	og_pause("init_image SCM call next");
++	uint64_t a_init[2] = { OG_ZAP_PAS, meta_pa };
++	res[0] = 0;
++	st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);  /* (val, rw buffer) */
++	printf("OCEAN GPU: zap init_image(%u bytes of metadata at %#llx): status %d result %#llx\n", mdt_len,
++	    meta_pa, st, res[0]);
++	kmem_free(kernel_map, meta, meta_size);    /* Linux frees the metadata buffer after init */
+ 	if (st != 0 || res[0] != 0) {
+ 		return;
+ 	}

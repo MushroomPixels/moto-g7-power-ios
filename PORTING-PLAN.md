@@ -250,3 +250,27 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - **Boot 46: the home screen.** The lock screen kept redrawing (the clock ticked), and the
   synthetic swipe (`oceanswipe=S`) unlocked it: the iOS 16 home screen with Photos, App Store,
   Settings, Search and the dock (Phone, Safari, Messages), about 7 minutes after boot.
+
+## Boots 47-52 (2026-12-26): GPU M1, the Adreno 506 answers
+- 2041 refused execs carry OS_REASON_FLAG_NO_CRASH_REPORT: the corpse storm from launchd's
+  retries (85,000 in five hours on boot 46) is gone.
+- GPU M1 (`oceangpu=1`, bsd/dev/ocean_gpu.c, 2041-2047), what each boot taught:
+  - boot 47: CX/GX GDSCs and gfx3d/timer/aon turn on at XO; oxili_ahb and bimc_gfx only report
+    running once CX is on (enable them first, check after CX).
+  - boot 48: CX first, then those clocks: the phone froze before the live log came up.
+  - boot 49: the first GPU register read froze the phone.
+  - boot 50: the GX rail's head switch (GFX LDO block 0x185f000, PWRSWITCH_CTRL 0x1c) had
+    LDO_CLAMP_IO set (0x80000038). Put in BHS mode as msm_gfx_ldo.c does, it acknowledges
+    (status 0x3). The read still reset the phone into Android.
+  - boot 51: the GPU SMMU context bank (0x1c48000) read resets it too: the whole block is
+    fenced by access control that lives in the collapsed CX domain.
+  - **boot 52: SCM MP restore_sec_cfg(18 = GPU, 0) returns 0/0, then the GPU answers:**
+    VBIF_VERSION 0x200d0000, RBBM_STATUS 0x1, always-on counter ticking (~19.2 MHz), SMMU CB0
+    SCTLR 0 / FSR 0x200. Boot continues normally.
+- Order that works: oxili_ahb, bimc_gfx, bimc_gpu -> CX GDSC -> (clocks report on) -> gfx3d RCG
+  XO + ROOT_EN -> GFX head switch to BHS mode -> GX clamp off -> GX GDSC -> gfx3d, timer, aon ->
+  BHS ack -> restore_sec_cfg(18) -> GPU registers.
+- TrustZone (`oceangpu=2`, bsd/dev/ocean_scm.c): PAS init_image/mem_setup/auth_and_reset/
+  shutdown/is_supported, MP restore_sec_cfg and iommu_secure_ptbl_size are available; PAS
+  peripherals 13 (GPU zap) and 6 (WCNSS) are supported. That opens M2 (zap shader) and the
+  WCNSS firmware load for Bluetooth/Wi-Fi.

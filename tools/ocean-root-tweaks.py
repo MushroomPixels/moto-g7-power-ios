@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Adjust a mounted iOS root (from tools/mkiosroot-ocean.sh) for ocean.
 
-    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN]
+    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN [--ogpu-only]]
 
 Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
 -o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
@@ -26,7 +26,8 @@ notes); this is an independent implementation of them:
   --ogpu-test=BIN optional: BIN (tools/oceangpu/build.sh) installed as
                   /usr/local/bin/ogpu-test and run once at boot as root by
                   launchd job com.ocean.ogpu-test; output to /dev/console
-                  (GPU milestone M4: needs boot-arg oceangpu=5)
+                  (GPU milestone M4: needs boot-arg oceangpu=5); with
+                  --ogpu-only nothing else is changed
 
 The image contains Apple's software: keep it in build/, never publish it.
 """
@@ -198,12 +199,19 @@ def ogpu_test(root, binary):
 
 def main():
     ogpu = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--ogpu-test=')]
-    args = [a for a in sys.argv[1:] if a != '--dry-run' and not a.startswith('--ogpu-test=')]
+    only = '--ogpu-only' in sys.argv
+    args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only') and not a.startswith('--ogpu-test=')]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
     if not DRY and os.geteuid() != 0:
         sys.exit('run as root (files are owned by root, mobile and _installd)')
+    if only:
+        if not ogpu:
+            sys.exit('--ogpu-only needs --ogpu-test=BIN')
+        for binary in ogpu:
+            ogpu_test(root, binary)
+        return
     launch_daemons(root)
     container_skeleton(root)
     preference_dirs(root)

@@ -1,0 +1,85 @@
+ocean: GPU M1 asks TrustZone to restore the GPU's access control
+
+Boot 51 (2046): the block reset (0x59018) is clear and the GX clamp is off
+(0x1100), yet the first read of the GPU SMMU's non-secure context bank
+(0x1c48000, CX side) reset the phone into Android, as the GPU core read
+did on boot 50. The GPU block's access control sits in the CX domain,
+collapsed since reset; Linux has TrustZone restore it on every power-up
+(SCM MP restore_sec_cfg, device 18 = "GPU", the mainline msm8953 iommu's
+qcom,iommu-secure-id). M1 now runs the read-only SCM probe, then
+restore_sec_cfg(18, 0), and reads the GPU only if it returns 0/0.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 124433e..c14dc0d 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -34,6 +34,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
++extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+ static uint32_t og_stage;
+ 
+ #define OG_GCC_PA       0x01859000u     /* GCC + 0x59000 */
+@@ -257,6 +258,24 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 		printf("OCEAN GPU: block reset asserted; not reading the GPU\n");
+ 		return;
+ 	}
++	/*
++	 * Boot 51: even the GPU SMMU's context bank (CX side) reset the phone,
++	 * so the whole GPU block is fenced off: its access control (XPU) lives
++	 * in the CX domain, which was collapsed since reset, and only TrustZone
++	 * can restore it. Linux asks for that on every SMMU power-up:
++	 * restore_sec_cfg for TZ device 18 ("GPU"; the mainline msm8953 iommu's
++	 * qcom,iommu-secure-id). Nothing is read unless it succeeds.
++	 */
++	og_pause("TrustZone queries next");
++	ocean_scm_probe();
++	og_pause("restore_sec_cfg(GPU = 18) next");
++	uint64_t sec_ret = ~0ull;
++	int sec_st = ocean_scm_restore_sec_cfg(18, &sec_ret);
++	printf("OCEAN GPU: restore_sec_cfg(18): status %d result %#llx\n", sec_st, sec_ret);
++	if (sec_st != 0 || sec_ret != 0) {
++		printf("OCEAN GPU: TrustZone did not restore the GPU access control; not reading the GPU\n");
++		return;
++	}
+ 	og_pause("GPU SMMU context bank 0 read next (0x1c48000)");
+ 	vm_offset_t smmu = ml_io_map(0x01c48000u, 0x1000);
+ 	if (smmu) {
+diff --git a/bsd/dev/ocean_scm.c b/bsd/dev/ocean_scm.c
+index d156204..90976ad 100644
+--- a/bsd/dev/ocean_scm.c
++++ b/bsd/dev/ocean_scm.c
+@@ -20,6 +20,7 @@ int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t
+     uint64_t res[3]);
+ bool ocean_scm_is_avail(uint32_t svc, uint32_t cmd);
+ void ocean_scm_probe(void);
++int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+ 
+ #define OS_FNID(svc, cmd)       (0x42000000u | (((svc) & 0xffu) << 8) | ((cmd) & 0xffu))
+ #define OS_INTERRUPTED          1
+@@ -69,6 +70,24 @@ ocean_scm_is_avail(uint32_t svc, uint32_t cmd)
+ 	return st == 0 && res[0] != 0;
+ }
+ 
++/*
++ * MP (12) / RESTORE_SEC_CFG (2): TrustZone re-programs a device's access
++ * control (XPU, SMMU secure side) after its power domain was collapsed.
++ * Arguments: device id, spare 0. Linux calls it on every power-up of a
++ * TZ-managed SMMU (qcom_iommu resume, downstream arm-smmu restore_sec_cfg).
++ */
++int
++ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret)
++{
++	uint64_t args[2] = { device, 0 };
++	uint64_t res[3] = { 0, 0, 0 };
++	int st = ocean_scm_call(12, 2, 2, args, 2, res);
++	if (ret != NULL) {
++		*ret = res[0];
++	}
++	return st;
++}
++
+ /* read only: which calls the GPU and WCNSS bring-up need are there */
+ void
+ ocean_scm_probe(void)

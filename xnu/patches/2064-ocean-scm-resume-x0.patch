@@ -1,0 +1,95 @@
+ocean: SCM resume interrupted calls with x0 = 1, as Linux
+
+Boot 69 (2063): no more resets; every M2 step ran. init_image 0/0,
+mem_setup 0/0, segment read back identical, region unmapped; then
+auth_and_reset -2 with result -15, after one resumed SCM call, and
+shutdown 0. That is boots 58/60's answer with all three fixes in.
+
+Linux __scm_smc_do_quirk resumes an interrupted call with x0 =
+QCOM_SCM_INTERRUPTED (1), the original x1..x5 and x6 from the quirk
+state. 2054 resumed with x0 = the returned x1, so an interrupted
+auth_and_reset was not resumed. Use x0 = 1 and log each interrupt.
+og_pas retries only V2_EBUSY (-12), 30 ms apart, up to 22 times, as
+Linux __scm_smc_do, instead of any negative status.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c7430a1..3565bb3 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -267,21 +267,22 @@ og_crypto_clocks(void)
+ 
+ /*
+  * A PAS call, retried: boot 53 got 0 from init_image, boot 54 got -13 for
+- * the same call. Linux retries busy answers (-12) with a short sleep; do
+- * that for any negative status, ten times, 50 ms apart.
++ * the same call (that was the SCM resume bug, fixed in 2054). Retrying
++ * other errors only buried boot 69's first answer under -1s.
+  */
+ static int
+ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uint64_t res[3])
+ {
++	/* as Linux __scm_smc_do: only V2_EBUSY (-12) is retried, 30 ms apart, 22 tries */
+ 	int st = 0;
+-	for (int t = 0; t < 10; t++) {
++	for (int t = 0; t < 22; t++) {
+ 		res[0] = 0;
+ 		st = ocean_scm_call(2, cmd, arginfo, args, nargs, res);
+-		if (st >= 0) {
++		if (st != -12) {
+ 			break;
+ 		}
+-		printf("OCEAN GPU: zap: PAS cmd %u try %d: status %d result %#llx\n", cmd, t + 1, st, res[0]);
+-		delay(50000);
++		printf("OCEAN GPU: zap: PAS cmd %u try %d: busy\n", cmd, t + 1);
++		delay(30000);
+ 	}
+ 	return st;
+ }
+diff --git a/bsd/dev/ocean_scm.c b/bsd/dev/ocean_scm.c
+index fa34b65..8921046 100644
+--- a/bsd/dev/ocean_scm.c
++++ b/bsd/dev/ocean_scm.c
+@@ -7,7 +7,7 @@
+  *   x1 = argument info: count | type_i << (4 + 2 i)   (0 value, 1 ro, 2 rw buffer)
+  *   x2..x5 = arguments, x6 = 0
+  *   returns x0 = status (0 = success, 1 = interrupted: call again with
+- *   x0 = the returned x1 and x6 = the returned x6; negative = error),
++ *   x0 = 1, the original x1..x5 and x6 = the returned x6; negative = error),
+  *   x1..x3 = results.
+  * Used by the GPU bring-up (bsd/dev/ocean_gpu.c) for the zap shader (PAS
+  * peripheral 13), and later by WCNSS.
+@@ -42,11 +42,14 @@ ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *arg
+ 	/*
+ 	 * An interrupted standard call: TrustZone returns x0 = 1 (interrupted),
+ 	 * the resume token in x1 and a session value in x6. The caller takes the
+-	 * interrupt, then calls again with x0 = that x1, the original x1..x5 and
+-	 * that x6 (Linux qcom_scm-smc.c __scm_smc_do_quirk: a0 = res->a1, a6
+-	 * from the quirk state). Kernel 2041-2053 resumed with x0 = 1 and
+-	 * x6 = 0, which leaves the call open: from then on PAS calls got -13
+-	 * (boots 54-57, 59). Interrupts stay enabled, as in Linux.
++	 * interrupt, then calls again with x0 = 1 (QCOM_SCM_INTERRUPTED), the
++	 * original x1..x5 and that x6 (Linux qcom_scm-smc.c __scm_smc_do_quirk:
++	 * "a0 = res->a0", a6 from the quirk state). Kernel 2041-2053 resumed
++	 * with x6 = 0, which leaves the call open: from then on PAS calls got
++	 * -13 (boots 54-57, 59). 2054-2063 fixed x6 but resumed with x0 = the
++	 * returned x1, so an interrupted auth_and_reset (boots 60, 69: one
++	 * resume, then -2/-15) was not resumed but answered as something else.
++	 * Interrupts stay enabled, as in Linux.
+ 	 */
+ 	int ret = -1000;
+ 	for (int tries = 0; tries < 100000; tries++) {
+@@ -62,9 +65,11 @@ ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *arg
+                     :
+                     : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+ 		if (x0 == OS_INTERRUPTED) {
+-			fn = x1;
++			if (os_interrupted++ < 8) {
++				printf("OCEAN SCM: call %u/%u interrupted (x1 %#llx x6 %#llx), resuming\n", svc, cmd, x1, x6);
++			}
++			fn = OS_INTERRUPTED;
+ 			session = x6;
+-			os_interrupted++;
+ 			continue;
+ 		}
+ 		if (res != NULL) {

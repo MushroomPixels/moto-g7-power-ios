@@ -1,0 +1,254 @@
+ocean: GPU M1 power-on (oceangpu=1); refused execs make no corpse
+
+bsd/dev/ocean_gpu.c (new): with boot-arg oceangpu=1, 20 s after start a
+thread turns on the Adreno 506 clocks and power domains at 19.2 MHz (XO):
+oxili_ahb, bimc_gfx, bimc_gpu, CX GDSC, gfx3d RCG on XO with ROOT_EN, GX
+clamp off, GX GDSC, oxili_gfx3d/timer/aon. Only if every step reports on
+does it read VBIF_VERSION, RBBM_STATUS and the always-on counter (twice).
+Register offsets from the mainline gcc-msm8953 data and the ocean DT.
+
+kern_exec.c: execs refused by sweetnoexec/oceanlean get
+OS_REASON_FLAG_NO_CRASH_REPORT, so launchd's retries (every ~10 s per
+daemon; 85,000 in five hours on boot 46) no longer try to make corpses.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1f8ddbd..a1a4ea1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/ocean_emmc.c			standard
++bsd/dev/ocean_gpu.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+new file mode 100644
+index 0000000..49cdb8a
+--- /dev/null
++++ b/bsd/dev/ocean_gpu.c
+@@ -0,0 +1,187 @@
++/*
++ * ocean (Moto G7 Power, SDM632): Adreno 506 bring-up, milestone M1.
++ *
++ * Boot-arg oceangpu=1 powers the GPU on at 19.2 MHz (XO) and checks that it
++ * answers: VBIF_VERSION, RBBM_STATUS and the always-on counter, read twice.
++ * Nothing is written to the GPU itself yet. It runs in its own thread 20 s
++ * after start, so the USB live log is up and shows how far it got if a step
++ * stalls. Without the boot-arg nothing happens.
++ *
++ * Register facts (offsets from GCC 0x1800000), from the mainline Linux
++ * gcc-msm8953.c data and the stock ocean DT (facts, not code):
++ *   gfx3d RCG CMD 0x59000 / CFG 0x59004 (source 0 = XO)
++ *   branches (bit 0 enable, bit 31 CLK_OFF): oxili_gfx3d 0x59020,
++ *     oxili_ahb 0x59028, bimc_gpu 0x59030, bimc_gfx 0x59034,
++ *     oxili_timer 0x59040, oxili_aon 0x59044
++ *   GDSCs (bit 0 SW_COLLAPSE, bit 31 PWR_ON): GX 0x5901c, CX 0x5904c;
++ *     GX CLAMP_IO 0x5b00c bit 0 (cleared before GX turns on)
++ * GPU registers at 0x1c00000 (dword offsets): RBBM_ALWAYSON_COUNTER_LO/HI
++ * 0x4d2/0x4d3 (19.2 MHz), RBBM_STATUS 0x4f5, VBIF_VERSION 0x3000.
++ * The GPU is only read when both GDSCs and the clocks report on, so a
++ * failed step cannot hang the bus. The GPU runs on VDD_CX, which needs no
++ * vote at XO.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void ocean_gpu_start(void);
++
++#define OG_GCC_PA       0x01859000u     /* GCC + 0x59000 */
++#define OG_GPU_PA       0x01c00000u
++
++#define OG_RCG_CMD      0x0000u
++#define OG_RCG_CFG      0x0004u
++#define OG_GX_GDSC      0x001cu
++#define OG_GFX3D        0x0020u
++#define OG_AHB          0x0028u
++#define OG_BIMC_GPU     0x0030u
++#define OG_BIMC_GFX     0x0034u
++#define OG_TIMER        0x0040u
++#define OG_AON          0x0044u
++#define OG_CX_GDSC      0x004cu
++#define OG_GX_CLAMP     0x200cu
++
++static vm_offset_t og_gcc, og_gpu;
++
++static uint32_t
++og_r(vm_offset_t b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++og_w(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++/* wait until (reg & mask) == want; returns microseconds waited, or -1 */
++static int
++og_wait(uint32_t off, uint32_t mask, uint32_t want)
++{
++	for (int us = 0; us < 5000; us++) {
++		if ((og_r(og_gcc, off) & mask) == want) {
++			return us;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++static bool
++og_branch_on(const char *name, uint32_t off)
++{
++	og_w(og_gcc, off, og_r(og_gcc, off) | 1u);
++	int us = og_wait(off, 1u << 31, 0);
++	printf("OCEAN GPU: %s clock %s (%#x, %d us)\n", name, us >= 0 ? "on" : "did NOT start",
++	    og_r(og_gcc, off), us);
++	return us >= 0;
++}
++
++static bool
++og_gdsc_on(const char *name, uint32_t off)
++{
++	og_w(og_gcc, off, og_r(og_gcc, off) & ~1u);
++	int us = og_wait(off, 1u << 31, 1u << 31);
++	printf("OCEAN GPU: %s GDSC %s (%#x, %d us)\n", name, us >= 0 ? "on" : "did NOT power on",
++	    og_r(og_gcc, off), us);
++	return us >= 0;
++}
++
++static void
++og_read_gpu(const char *when)
++{
++	uint32_t lo1 = og_r(og_gpu, 0x4d2u * 4), hi1 = og_r(og_gpu, 0x4d3u * 4);
++	delay(1000);
++	uint32_t lo2 = og_r(og_gpu, 0x4d2u * 4), hi2 = og_r(og_gpu, 0x4d3u * 4);
++	printf("OCEAN GPU: %s: VBIF_VERSION %#x RBBM_STATUS %#x always-on %#x:%08x -> %#x:%08x (+%u in 1 ms)\n",
++	    when, og_r(og_gpu, 0x3000u * 4), og_r(og_gpu, 0x4f5u * 4), hi1, lo1, hi2, lo2, lo2 - lo1);
++}
++
++static void
++og_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&og_gcc, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++
++	printf("OCEAN GPU: M1 start: rcg %#x/%#x GX %#x CX %#x clamp %#x ahb %#x bimc %#x/%#x\n",
++	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), og_r(og_gcc, OG_GX_GDSC),
++	    og_r(og_gcc, OG_CX_GDSC), og_r(og_gcc, OG_GX_CLAMP), og_r(og_gcc, OG_AHB),
++	    og_r(og_gcc, OG_BIMC_GPU), og_r(og_gcc, OG_BIMC_GFX));
++
++	/* 1. bus and register clocks, then the CX power domain */
++	bool ok = og_branch_on("oxili_ahb", OG_AHB);
++	ok &= og_branch_on("bimc_gfx", OG_BIMC_GFX);
++	ok &= og_branch_on("bimc_gpu", OG_BIMC_GPU);
++	bool cx = og_gdsc_on("CX", OG_CX_GDSC);
++
++	/* 2. gfx3d root clock from XO, forced on while GX switches (force-enable-root-clk) */
++	og_w(og_gcc, OG_RCG_CFG, 0);
++	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);        /* UPDATE */
++	int us = og_wait(OG_RCG_CMD, 1u, 0);
++	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 2u);        /* ROOT_EN */
++	printf("OCEAN GPU: gfx3d RCG on XO: cmd %#x cfg %#x (update %d us)\n",
++	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), us);
++
++	/* 3. the GX power domain: clamp off first */
++	bool gx = false;
++	if (cx) {
++		og_w(og_gcc, OG_GX_CLAMP, og_r(og_gcc, OG_GX_CLAMP) & ~1u);
++		gx = og_gdsc_on("GX", OG_GX_GDSC);
++	}
++
++	/* 4. core, timer and always-on clocks */
++	if (gx) {
++		ok &= og_branch_on("oxili_gfx3d", OG_GFX3D);
++		ok &= og_branch_on("oxili_timer", OG_TIMER);
++		ok &= og_branch_on("oxili_aon", OG_AON);
++	}
++	if (!(ok && cx && gx)) {
++		printf("OCEAN GPU: M1 stopped before touching the GPU (clocks %d CX %d GX %d)\n", ok, cx, gx);
++		return;
++	}
++	og_read_gpu("powered at 19.2 MHz");
++	delay(100000);
++	og_read_gpu("100 ms later");
++	printf("OCEAN GPU: M1 done; the GPU stays powered\n");
++}
++
++void
++ocean_gpu_start(void)
++{
++	static bool started;
++	uint32_t stage = 0;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
++	if (stage < 1) {
++		return;
++	}
++	og_gcc = ml_io_map(OG_GCC_PA, 0x3000);
++	og_gpu = ml_io_map(OG_GPU_PA, 0x40000);
++	if (!og_gcc || !og_gpu) {
++		printf("OCEAN GPU: MMIO mapping failed\n");
++		return;
++	}
++	if (kernel_thread_start(og_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 990fed4..0ea56cd 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -162,6 +162,8 @@ ocean_dvfs_probe(void)
+  * The GPU's own registers (0x1c00000) are not touched: unpowered, a read
+  * there could hang the bus.
+  */
++extern void ocean_gpu_start(void);
++
+ static void
+ ocean_gpu_probe(void)
+ {
+@@ -309,6 +311,7 @@ ocean_cpu_probe(void)
+ 	}
+ 	ocean_dvfs_probe();     /* read only */
+ 	ocean_gpu_probe();      /* read only */
++	ocean_gpu_start();      /* bsd/dev/ocean_gpu.c: only with boot-arg oceangpu=1 */
+ 	/* the cluster PLLs (0xb016000 c1, 0xb116000 c0) are not in the DT: read last */
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+ 	if (pll) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 53a439a..84141e7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7660,6 +7660,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ 				/* this path must leave a reason (assert at the end of exec_mach_imgact) */
+ 				signature_failure_reason = os_reason_create(OS_REASON_EXEC,
+ 				    EXEC_EXIT_REASON_SECURITY_POLICY);
++				/* refused on purpose: no corpse or crash report (launchd retries every ~10 s) */
++				if (signature_failure_reason != OS_REASON_NULL) {
++					signature_failure_reason->osr_flags |= OS_REASON_FLAG_NO_CRASH_REPORT;
++				}
+ 				error = EPERM;
+ 				goto done;
+ 			}

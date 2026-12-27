@@ -1,0 +1,39 @@
+ocean: GPU M2 checks the loaded zap and runs the GPU at 200 MHz for auth
+
+Boot 58 (2052, booted after a fully started Android): init_image 0/0,
+mem_setup(0x8f800000, 0x2000) 0/0, segment copied, then auth_and_reset
+-2 (first result -15); PAS shutdown(13) then returned 0/0. The b02 file's
+SHA-256 is in the metadata's hash table, so the file is right. Read the
+segment back after the copy and count differing bytes, and move the gfx3d
+RCG from XO to GPLL0/4 = 200 MHz (within the no-CX-vote limit) before
+auth_and_reset.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index ed36623..b02a055 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -372,9 +372,24 @@ og_zap_load(void)
+ 			return;
+ 		}
+ 		og_copy(base + (ph[3] - min_pa), seg, ph[4], (ph[5] + 3u) & ~3u);
++		uint32_t bad = 0, first_bad = ~0u;
++		for (uint32_t k = 0; k < ph[4]; k++) {
++			if (*(volatile uint8_t *)(base + (ph[3] - min_pa) + k) != seg[k]) {
++				if (bad++ == 0) {
++					first_bad = k;
++				}
++			}
++		}
++		printf("OCEAN GPU: zap: %s read back: %u bytes differ (first at %#x)\n", name, bad, first_bad);
+ 		printf("OCEAN GPU: zap: %s -> %#x (%#x bytes, %#x in memory)\n", name, OG_ZAP_BASE + (ph[3] - min_pa),
+ 		    ph[4], ph[5]);
+ 	}
++	/* boot 58: auth_and_reset -2 (first result -15) with the GPU at 19.2 MHz; give it 200 MHz (GPLL0/4) */
++	og_w(og_gcc, OG_RCG_CFG, (1u << 8) | 7u);
++	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);
++	int rus = og_wait(OG_RCG_CMD, 1u, 0);
++	printf("OCEAN GPU: gfx3d RCG -> GPLL0/4 (200 MHz): cmd %#x cfg %#x (%d us); always-on %#x\n",
++	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), rus, og_r(og_gpu, 0x4d2u * 4));
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+ 	st = og_pas(5, 1, &a_auth, 1, res);

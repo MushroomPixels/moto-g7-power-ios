@@ -1,0 +1,80 @@
+ocean: GPU M2 3 s pauses so the last lines before a reset arrive
+
+Boot 66 ended at "mem_setup next" although boot 65 had passed mem_setup:
+after a 1 s pause the lines printed before a reset reached the USB log
+only some of the time (it flushes about once a second), so boots 65 and
+66 may both have reset in auth_and_reset. Pause 3 s, also right after the
+auth result, and drop the per-register CP pauses boot 63 made unneeded.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 8ab0296..95bf993 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -308,7 +308,6 @@ og_ucode(const char *name, uint32_t lo, uint32_t hi)
+ {
+ 	const uint8_t *fw;
+ 	unsigned int len;
+-	char msg[64];
+ 	if (!og_fw(name, &fw, &len) || len <= 8 || len - 4 > 0x40000) {
+ 		printf("OCEAN GPU: %s missing from /ocean-firmware\n", name);
+ 		return false;
+@@ -322,11 +321,8 @@ og_ucode(const char *name, uint32_t lo, uint32_t hi)
+ 	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)m);
+ 	uint64_t pa = ptoa_64(pn);
+-	snprintf(msg, sizeof(msg), "%s copy to %#llx next", name, pa);
+-	og_pause(msg);
+ 	og_copy(m, fw + 4, len - 4, 0);
+ 	clean_dcache64((addr64_t)pa, (unsigned int)size, TRUE);
+-	og_pause("instruction base write next");
+ 	og_gpu_w(lo, (uint32_t)pa);
+ 	og_gpu_w(hi, (uint32_t)(pa >> 32));
+ 	printf("OCEAN GPU: %s: %u bytes at %#llx, version %#x; instr base %#x:%#x\n", name, len - 4, pa,
+@@ -340,18 +336,8 @@ og_cp_prepare(void)
+ {
+ 	static const uint32_t addr_mode[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80,
+ 		                              0xec1, 0xf01, 0xf810 };
+-	/*
+-	 * Boot 62 reset the phone somewhere in here (the log stopped at "CP
+-	 * microcode setup next"), so each register is read, then written, with a
+-	 * pause in front of both: the last line in the log names the access.
+-	 */
+-	char msg[64];
++	/* boot 63: each of these reads 0 and takes the 1 */
+ 	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
+-		snprintf(msg, sizeof(msg), "read %#x next", addr_mode[i]);
+-		og_pause(msg);
+-		uint32_t was = og_r(og_gpu, addr_mode[i] * 4u);
+-		snprintf(msg, sizeof(msg), "%#x was %#x; write 1 next", addr_mode[i], was);
+-		og_pause(msg);
+ 		og_gpu_w(addr_mode[i], 1);
+ 	}
+ 	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
+@@ -510,18 +496,24 @@ og_zap_load(void)
+ 	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx (SCM calls resumed so far: %u)%s\n", st, res[0],
+ 	    ocean_scm_interrupted,
+ 	    st == 0 && res[0] == 0 ? ": TrustZone accepted the zap shader (M2 done)" : "");
++	og_pause("after auth_and_reset");
+ 	if (st != 0 || res[0] != 0) {
+ 		og_pas_down();
+ 	}
+ }
+ 
+-/* one second between steps, so the live log shows the last step before a stall */
++/*
++ * A pause between steps, so the live log shows the last step before a
++ * stall. The USB log flushes about once a second, so with a 1 s pause the
++ * lines before a reset only sometimes arrived (boot 66 ended at "mem_setup
++ * next" after boot 65 had passed it); 3 s makes them arrive.
++ */
+ static void
+ og_pause(const char *next)
+ {
+ 	uint64_t deadline;
+ 	printf("OCEAN GPU: (%s)\n", next);
+-	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
+ 	(void)assert_wait_deadline(&og_gpu, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }

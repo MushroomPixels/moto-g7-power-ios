@@ -1,0 +1,28 @@
+ocean: Metal discovery: MetalPluginName OceanMetal on IOAcceleratorES (oceanmetal=1)
+
+With oceanmetal=1 the empty IOAcceleratorES that SweetFramebuffer publishes
+as "sgx" gets the property MetalPluginName = "OceanMetal" before it is
+attached and registered, so Metal's device discovery looks for
+OceanMetal.bundle in /System/Library/Extensions. The device class comes
+from the bundle's NSPrincipalClass; no class name property is set.
+Without the boot-arg nothing changes.
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 288c9cf..acd36a5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -436,6 +436,13 @@ AppleCLCD::start(IOService *provider)
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+ 	if (accel != NULL && accel->init()) {
+ 		accel->setName("sgx");
++		uint32_t oceanMetal = 0;
++		if (PE_parse_boot_argn("oceanmetal", &oceanMetal, sizeof(oceanMetal)) && oceanMetal != 0) {
++			/* MTLCreateSystemDefaultDevice loads <MetalPluginName>.bundle from
++			 * /System/Library/Extensions; its NSPrincipalClass is the device class */
++			accel->setProperty("MetalPluginName", "OceanMetal");
++			IOLog("SWEET FB: IOAcceleratorES MetalPluginName = OceanMetal (oceanmetal=%u)\n", oceanMetal);
++		}
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+ 			IOLog("SWEET FB: empty IOAcceleratorES published (no 30 s wait in CAMetalContextCreate)\n");

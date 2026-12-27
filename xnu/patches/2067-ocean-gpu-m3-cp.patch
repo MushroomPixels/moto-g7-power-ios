@@ -1,0 +1,324 @@
+ocean: GPU M3 start the CP, run a ring, an IB and two fences
+
+oceangpu=4, after a good zap auth: the A506 setup registers mainline's
+a5xx_hw_init writes before the CP starts (VBIF QoS, RBBM AHB/hang,
+UCHE ranges, CP queue thresholds for A505-A510, UCHE mode, CP chicken,
+secure TSB 0), a 32 KB ring (CP_RB_CNTL 0x0800020c, RPTR read by MMIO),
+CP_PFP_ME_CNTL = 0; then CP_ME_INIT (A506 ordinals), SET_SECURE_MODE(0)
+and SCRATCH2 = 0xcafe; then an indirect buffer writing SCRATCH3 = 0xbeef,
+a CP_MEM_WRITE and a CACHE_FLUSH_TS fence to memory. GPU addresses are
+physical (SMMU context bank 0 not enabled); ring, IB and fences are in
+kmem_alloc_contig memory with cache maintenance. Each step logs RPTR,
+RBBM_STATUS/STATUS3, INT_0, CP interrupt/fault and the CB0 FSR/FAR.
+
+Facts from mainline drm/msm a5xx_gpu.c, the a5xx/adreno_pm4 register
+XML and downstream kgsl adreno_a5xx.c; no code copied.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 816f115..d32eda2 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -7,7 +7,8 @@
+  * after start, one step per second, so the USB live log is up and shows how far it got if a step
+  * stalls. Without the boot-arg nothing happens. oceangpu=2 also asks
+  * TrustZone which SCM calls exist (bsd/dev/ocean_scm.c; read only);
+- * oceangpu=3 then loads the zap shader (M2, below).
++ * oceangpu=3 then loads the zap shader (M2, below); oceangpu=4 also starts
++ * the CP and runs a ring, an indirect buffer and two fences (M3).
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -83,6 +84,7 @@ static uint32_t og_zapflags;
+ #define OG_GX_CLAMP     0x200cu
+ 
+ static vm_offset_t og_gcc, og_gpu, og_ldo;
++static vm_offset_t og_smmu_cb0;     /* GPU SMMU context bank 0 (0x1c48000): FSR 0x58, FAR 0x60/0x64 */
+ static void og_pause(const char *next);   /* og_ldo: GFX LDO / power switch, 0x185f000 */
+ 
+ static uint32_t
+@@ -381,20 +383,20 @@ og_pas_down(void)
+ 	printf("OCEAN GPU: zap: PAS shutdown(13): status %d result %#llx\n", st, res[0]);
+ }
+ 
+-static void
++static bool
+ og_zap_load(void)
+ {
+ 	const uint8_t *mdt, *seg;
+ 	unsigned int mdt_len, seg_len;
+ 	if (!og_fw("a506_zap.mdt", &mdt, &mdt_len) || mdt_len < 0x34 || mdt[0] != 0x7f || mdt[4] != 1) {
+ 		printf("OCEAN GPU: zap: no a506_zap.mdt in /ocean-firmware (build/firmware empty?)\n");
+-		return;
++		return false;
+ 	}
+ 	uint32_t phoff = *(const uint32_t *)(mdt + 0x1c);
+ 	uint16_t phent = *(const uint16_t *)(mdt + 0x2a), phnum = *(const uint16_t *)(mdt + 0x2c);
+ 	if (phent != 32 || phnum == 0 || phnum > 16 || phoff + (uint32_t)phent * phnum > mdt_len) {
+ 		printf("OCEAN GPU: zap: odd ELF header (phoff %#x phent %u phnum %u)\n", phoff, phent, phnum);
+-		return;
++		return false;
+ 	}
+ 	/* loadable = PT_LOAD and not the hash segment (flags bits 26:24 == 2) */
+ 	uint32_t min_pa = ~0u, max_pa = 0;
+@@ -408,12 +410,12 @@ og_zap_load(void)
+ 	}
+ 	if (min_pa >= max_pa || max_pa - min_pa > OG_ZAP_MAX || mdt_len > OG_ZAP_MAX) {
+ 		printf("OCEAN GPU: zap: segment range %#x-%#x does not fit\n", min_pa, max_pa);
+-		return;
++		return false;
+ 	}
+ 	uint32_t size = max_pa - min_pa;
+ 	og_pause("crypto clocks next");
+ 	if (!og_crypto_clocks()) {
+-		return;
++		return false;
+ 	}
+ 	/* Fix 3: the RPM bus vote Linux's pil-tz makes for the crypto engine (boot-arg oceanrpm=1) */
+ 	og_pause("RPM crypto bus vote next");
+@@ -428,7 +430,7 @@ og_zap_load(void)
+ 	vm_offset_t base = ml_io_map_unmappable(OG_ZAP_BASE, round_page(size), OG_WIMG_IO);
+ 	if (!base) {
+ 		printf("OCEAN GPU: zap: mapping failed\n");
+-		return;
++		return false;
+ 	}
+ 	uint64_t res[3] = { 0, 0, 0 };
+ 	uint64_t a13 = OG_ZAP_PAS;
+@@ -448,7 +450,7 @@ og_zap_load(void)
+ 	if (kmem_alloc_contig(kernel_map, &meta, meta_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
+ 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("OCEAN GPU: zap: no contiguous memory for the metadata\n");
+-		return;
++		return false;
+ 	}
+ 	uint64_t meta_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)meta));
+ 	char msg[64];
+@@ -464,7 +466,7 @@ og_zap_load(void)
+ 	    meta_pa, st, res[0]);
+ 	kmem_free(kernel_map, meta, meta_size);    /* Linux frees the metadata buffer after init */
+ 	if (st != 0 || res[0] != 0) {
+-		return;
++		return false;
+ 	}
+ 	og_pause("mem_setup next");
+ 	uint64_t a_mem[3] = { OG_ZAP_PAS, OG_ZAP_BASE, size };
+@@ -473,7 +475,7 @@ og_zap_load(void)
+ 	printf("OCEAN GPU: zap mem_setup(%#x + %#x): status %d result %#llx\n", OG_ZAP_BASE, size, st, res[0]);
+ 	if (st != 0 || res[0] != 0) {
+ 		og_pas_down();
+-		return;
++		return false;
+ 	}
+ 	for (unsigned i = 0; i < phnum; i++) {
+ 		const uint32_t *ph = (const uint32_t *)(mdt + phoff + i * 32u);
+@@ -484,7 +486,7 @@ og_zap_load(void)
+ 		snprintf(name, sizeof(name), "a506_zap.b%02u", i);
+ 		if (ph[4] != 0 && (!og_fw(name, &seg, &seg_len) || seg_len < ph[4])) {
+ 			printf("OCEAN GPU: zap: %s missing or short\n", name);
+-			return;
++			return false;
+ 		}
+ 		og_copy(base + (ph[3] - min_pa), seg, ph[4], (ph[5] + 3u) & ~3u);
+ 		uint32_t bad = 0, first_bad = ~0u;
+@@ -526,7 +528,7 @@ og_zap_load(void)
+ 	og_pause("after auth_and_reset");
+ 	if (st != 0 || res[0] != 0) {
+ 		og_pas_down();
+-		return;
++		return false;
+ 	}
+ 	if (og_zapflags & 4u) {
+ 		/*
+@@ -544,6 +546,169 @@ og_zap_load(void)
+ 		og_read_gpu("at 200 MHz");
+ 		og_pause("after the 200 MHz read");
+ 	}
++	return true;
++}
++
++/*
++ * M3 (oceangpu=4, after a good zap auth): start the CP and check that it
++ * runs commands. Facts from mainline Linux drm/msm a5xx_gpu.c (hw_init,
++ * me_init), the a5xx/adreno_pm4/adreno_common register XML and downstream
++ * kgsl adreno_a5xx.c (A506 values), not code. Dword register offsets:
++ *   VBIF_ROUND_ROBIN_QOS_ARB 0x3049 = 3; RBBM_AHB_CNTL0 0x93 = 1;
++ *   RBBM_INTERFACE_HANG_INT_CNTL 0x2f = 1 << 30 | 0xffff; UCHE_CACHE_WAYS
++ *   0xe96 = 2; UCHE trap / write-through base 0xe89, 0xe87 = 0x1ffff_ffff0000;
++ *   UCHE GMEM range 0xe8b..0xe8e = 0x100000..0x121fff (GMEM 0x22000 bytes);
++ *   CP_MEQ_THRESHOLDS 0x825 = 0x20, CP_MERCIU_SIZE 0x826 = 0x400,
++ *   CP_ROQ_THRESHOLDS_2 0x820 = 0x40000030, _1 0x81f = 0x20100d0a (A505-A510);
++ *   UCHE_MODE_CNTL 0xe81 = 1 << 29; CP_CHICKEN_DBG 0x833 = 1 << 25;
++ *   RBBM_AHB_CNTL1 0x94 = 0xa6ffffff, _CNTL2 0x95 = 0x3f; SECVID_TSB_CNTL
++ *   0xf803 and TRUSTED_BASE/SIZE 0xf800..0xf802 = 0.
++ *   Ring: CP_RB_BASE 0x800/0x801, CP_RB_CNTL 0x802 = 0x0800020c (32 KB,
++ *   32-byte blocks, NO_UPDATE: read CP_RB_RPTR 0x806 by MMIO),
++ *   CP_RB_WPTR 0x807 (dwords); RBBM_INT_0_MASK 0x38; the CP runs once
++ *   CP_PFP_ME_CNTL 0x832 = 0.
++ *   PKT7 = 0x70000000 | cnt | P(cnt) << 15 | op << 16 | P(op) << 23 and
++ *   PKT4 = 0x40000000 | cnt | P(cnt) << 7 | reg << 8 | P(reg) << 27, P = odd
++ *   parity bit. CP_ME_INIT (0x48) with 8 dwords, A506: 0x2f, 3, 0x20000000,
++ *   0, 0, 0xb, 0, 0; then CP_SET_SECURE_MODE (0x66) 0 to leave secure mode
++ *   after the zap; CP_SCRATCH_REG2/3 0xb7a/0xb7b as register fences;
++ *   CP_MEM_WRITE (0x3d) addr lo, hi, data; CP_EVENT_WRITE (0x46)
++ *   CACHE_FLUSH_TS (4) | bit 30 timestamp, addr lo, hi, value;
++ *   CP_INDIRECT_BUFFER_PFE (0x3f) addr lo, hi, size in dwords.
++ * GPU addresses are physical: the SMMU context bank 0 is not enabled
++ * (SCTLR 0). Ring, IB and fence memory come from kmem_alloc_contig (cached:
++ * cleaned before the CP reads, cleaned and invalidated before the CPU
++ * reads what the GPU wrote).
++ */
++#define OG_RING_BYTES   0x8000u
++
++static uint32_t
++og_par(uint32_t v)
++{
++	return (0x9669u >> (0xfu & (v ^ v >> 4 ^ v >> 8 ^ v >> 12 ^ v >> 16 ^ v >> 20 ^ v >> 24 ^ v >> 28))) & 1u;
++}
++
++static uint32_t
++og_pkt7(uint32_t op, uint32_t cnt)
++{
++	return 0x70000000u | cnt | og_par(cnt) << 15 | (op & 0x7fu) << 16 | og_par(op) << 23;
++}
++
++static uint32_t
++og_pkt4(uint32_t reg, uint32_t cnt)
++{
++	return 0x40000000u | cnt | og_par(cnt) << 7 | (reg & 0x3ffffu) << 8 | og_par(reg) << 27;
++}
++
++static void
++og_cp_state(const char *when)
++{
++	vm_offset_t smmu = og_smmu_cb0;
++	printf("OCEAN GPU: M3 %s: RPTR %u WPTR %u RBBM_STATUS %#x STATUS3 %#x INT_0 %#x CP_INT %#x HW_FAULT %#x "
++	    "AHB_ERR %#x SCRATCH2 %#x SCRATCH3 %#x ME_CNTL %#x CB0 FSR %#x FAR %#x:%08x\n", when,
++	    og_r(og_gpu, 0x806u * 4), og_r(og_gpu, 0x807u * 4), og_r(og_gpu, 0x4f5u * 4), og_r(og_gpu, 0x530u * 4),
++	    og_r(og_gpu, 0x4e1u * 4), og_r(og_gpu, 0xb18u * 4), og_r(og_gpu, 0xb1au * 4), og_r(og_gpu, 0x4f4u * 4),
++	    og_r(og_gpu, 0xb7au * 4), og_r(og_gpu, 0xb7bu * 4), og_r(og_gpu, 0x832u * 4),
++	    smmu ? og_r(smmu, 0x58) : 0, smmu ? og_r(smmu, 0x64) : 0, smmu ? og_r(smmu, 0x60) : 0);
++}
++
++/* write n dwords at the ring's write pointer, clean them, move CP_RB_WPTR, wait for RPTR */
++static bool
++og_ring_submit(vm_offset_t ring, uint64_t ring_pa, uint32_t *wptr, const uint32_t *p, uint32_t n, const char *what)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		*(volatile uint32_t *)(ring + 4u * *wptr) = p[i];
++		*wptr = (*wptr + 1u) % (OG_RING_BYTES / 4u);
++	}
++	clean_dcache64((addr64_t)ring_pa, OG_RING_BYTES, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	og_gpu_w(0x807, *wptr);
++	int ms;
++	for (ms = 0; ms < 1000 && og_r(og_gpu, 0x806u * 4) != *wptr; ms++) {
++		delay(1000);
++	}
++	bool done = og_r(og_gpu, 0x806u * 4) == *wptr;
++	printf("OCEAN GPU: M3 %s: %s after %d ms\n", what, done ? "consumed" : "NOT consumed", ms);
++	og_cp_state(what);
++	return done;
++}
++
++static void
++og_m3(void)
++{
++	vm_offset_t ring = 0, buf = 0;
++	if (kmem_alloc_contig(kernel_map, &ring, OG_RING_BYTES, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &buf, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("OCEAN GPU: M3: no contiguous memory\n");
++		return;
++	}
++	uint64_t ring_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)ring));
++	uint64_t buf_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)buf));
++	/* buf: +0 MEM_WRITE fence, +4 CACHE_FLUSH_TS fence, +0x100 the indirect buffer */
++	printf("OCEAN GPU: M3: ring %#llx, fences and IB %#llx\n", ring_pa, buf_pa);
++
++	og_pause("M3 GPU setup registers next");
++	static const uint32_t setup[][2] = {
++		{ 0x3049, 0x3 }, { 0x93, 0x1 }, { 0x2f, (1u << 30) | 0xffffu }, { 0xe96, 0x2 },
++		{ 0xe89, 0xffff0000u }, { 0xe8a, 0x0001ffffu }, { 0xe87, 0xffff0000u }, { 0xe88, 0x0001ffffu },
++		{ 0xe8b, 0x00100000u }, { 0xe8c, 0 }, { 0xe8d, 0x00121fffu }, { 0xe8e, 0 },
++		{ 0x825, 0x20 }, { 0x826, 0x400 }, { 0x820, 0x40000030u }, { 0x81f, 0x20100d0au },
++		{ 0xe81, 1u << 29 }, { 0x833, 1u << 25 }, { 0x94, 0xa6ffffffu }, { 0x95, 0x3f },
++		{ 0xf803, 0 }, { 0xf800, 0 }, { 0xf801, 0 }, { 0xf802, 0 },
++	};
++	for (unsigned i = 0; i < sizeof(setup) / sizeof(setup[0]); i++) {
++		og_gpu_w(setup[i][0], setup[i][1]);
++	}
++	og_gpu_w(0x800, (uint32_t)ring_pa);
++	og_gpu_w(0x801, (uint32_t)(ring_pa >> 32));
++	og_gpu_w(0x802, 0x0800020cu);
++	og_gpu_w(0x38, 0x1190037eu);
++	og_cp_state("before start");
++
++	og_pause("M3 CP start (CP_PFP_ME_CNTL = 0) next");
++	og_gpu_w(0x832, 0);
++	delay(1000);
++	og_cp_state("CP started");
++
++	uint32_t wptr = 0;
++	const uint32_t init[] = {
++		og_pkt7(0x48, 8), 0x2f, 0x3, 0x20000000u, 0, 0, 0xb, 0, 0,
++		og_pkt7(0x66, 1), 0,                            /* leave secure mode (zap loaded) */
++		og_pkt4(0xb7a, 1), 0xcafe,                      /* SCRATCH2 = 0xcafe */
++	};
++	og_pause("M3 CP_ME_INIT + SET_SECURE_MODE(0) + SCRATCH2 next");
++	if (!og_ring_submit(ring, ring_pa, &wptr, init, sizeof(init) / 4, "ME_INIT")) {
++		return;
++	}
++	if (og_r(og_gpu, 0xb7au * 4) == 0xcafe) {
++		printf("OCEAN GPU: M3: the CP ran the ring (SCRATCH2 = 0xcafe)\n");
++	}
++
++	/* an indirect buffer, a memory write and a cache-flush timestamp */
++	vm_offset_t ib = buf + 0x100u;
++	uint64_t ib_pa = buf_pa + 0x100u;
++	const uint32_t ibw[] = { og_pkt4(0xb7b, 1), 0xbeef, og_pkt7(0x10, 0) };
++	for (unsigned i = 0; i < sizeof(ibw) / 4; i++) {
++		*(volatile uint32_t *)(ib + 4u * i) = ibw[i];
++	}
++	clean_dcache64((addr64_t)buf_pa, PAGE_SIZE, TRUE);
++	const uint32_t run[] = {
++		og_pkt7(0x3f, 3), (uint32_t)ib_pa, (uint32_t)(ib_pa >> 32), sizeof(ibw) / 4,
++		og_pkt7(0x3d, 3), (uint32_t)buf_pa, (uint32_t)(buf_pa >> 32), 0x1234,
++		og_pkt7(0x46, 4), 0x4u | (1u << 30), (uint32_t)(buf_pa + 4), (uint32_t)((buf_pa + 4) >> 32), 0x5678,
++	};
++	og_pause("M3 indirect buffer + MEM_WRITE + CACHE_FLUSH_TS next");
++	bool ok = og_ring_submit(ring, ring_pa, &wptr, run, sizeof(run) / 4, "IB and fences");
++	delay(10000);
++	flush_dcache64((addr64_t)buf_pa, PAGE_SIZE, TRUE);
++	uint32_t f0 = *(volatile uint32_t *)buf, f1 = *(volatile uint32_t *)(buf + 4);
++	printf("OCEAN GPU: M3: SCRATCH3 %#x (IB), MEM_WRITE fence %#x, CACHE_FLUSH_TS fence %#x%s\n",
++	    og_r(og_gpu, 0xb7bu * 4), f0, f1,
++	    ok && og_r(og_gpu, 0xb7bu * 4) == 0xbeef && f0 == 0x1234 && f1 == 0x5678 ?
++	    ": the GPU runs commands and writes memory (M3 done)" : "");
++	og_pause("after M3");
+ }
+ 
+ /*
+@@ -719,6 +884,7 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ 	og_pause("GPU SMMU context bank 0 read next (0x1c48000)");
+ 	vm_offset_t smmu = ml_io_map(0x01c48000u, 0x1000);
++	og_smmu_cb0 = smmu;
+ 	if (smmu) {
+ 		printf("OCEAN GPU: SMMU CB0 SCTLR %#x TTBR0 %#x FSR %#x\n", og_r(smmu, 0x0), og_r(smmu, 0x20),
+ 		    og_r(smmu, 0x58));
+@@ -732,7 +898,12 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	printf("OCEAN GPU: M1 done; the GPU stays powered\n");
+ 	if (og_stage >= 3) {
+ 		og_pause("M2: zap shader next");
+-		og_zap_load();
++		if (og_zap_load() && og_stage >= 4) {
++			if (og_zapflags & 1u) {
++				og_cp_prepare();        /* M3 needs the 64-bit mode and microcode */
++			}
++			og_m3();
++		}
+ 	}
+ }
+ 

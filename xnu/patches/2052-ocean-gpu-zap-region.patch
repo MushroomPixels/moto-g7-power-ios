@@ -1,0 +1,74 @@
+ocean: GPU M2 loads the zap where Android does; shutdown after failure
+
+Android's kernel log on this phone: "a506_zap: loading from 0x8f800000 to
+0x8f802000 ... Brought out of reset", so PAS works there. Boot 53's
+mem_setup at 0x81800000 got -2; the zap now goes to 0x8f800000 (free RAM
+below the splash buffer, outside xnu's DRAM). Boot 57: is_supported(13)
+answers, while init_image gets -13 whatever the metadata address. Boot 53
+was the only boot that followed a fully booted Android (which loads the
+zap itself at ~9.6 s); boot 53's half-done sequence may have left the
+peripheral locked across reboots. A failed mem_setup or auth_and_reset is
+now followed by PAS shutdown(13), as the downstream pil code does.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 5f8df1b..ed36623 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -176,13 +176,14 @@ og_ldo_bhs_mode(void)
+  *   - mem_setup(13, base, size) for the relocatable segments;
+  *   - copy each PT_LOAD segment (not the hash) to base + paddr - min paddr;
+  *   - auth_and_reset(13).
+- * Memory: 0x81800000 (mainline msm8953's zap region, 1 MB aligned as the
+- * segment asks) and 0x81900000, both in RAM xnu is not given (its DRAM
+- * starts at 0x92000000). The boot image's ramdisk was loaded there by the
++ * Memory: the zap at 0x8f800000, where Android's pil-tz loads it on this
++ * phone (TrustZone refused mem_setup at 0x81800000 with -2); the metadata
++ * at 0x81900000. Both are RAM xnu is not given (its DRAM starts at
++ * 0x92000000; the splash buffer at 0x90001000). The boot image's ramdisk was loaded there by the
+  * bootloader, but the shim copied what xnu needs out of it before start.
+  */
+ #define OG_ZAP_PAS      13
+-#define OG_ZAP_BASE     0x81800000u
++#define OG_ZAP_BASE     0x8f800000u     /* where Android's pil-tz puts a506_zap on this phone */
+ #define OG_ZAP_META     0x81900000u
+ #define OG_ZAP_MAX      0x100000u
+ 
+@@ -269,6 +270,20 @@ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uin
+ 	return st;
+ }
+ 
++/*
++ * After a failed step, shut the peripheral down again, as the downstream
++ * pil code does: boot 53's init_image was accepted and its mem_setup
++ * refused, and every later boot until Android had loaded the zap itself got
++ * -13 for init_image and shutdown.
++ */
++static void
++og_pas_down(void)
++{
++	uint64_t a = OG_ZAP_PAS, res[3] = { 0, 0, 0 };
++	int st = ocean_scm_call(2, 6, 1, &a, 1, res);
++	printf("OCEAN GPU: zap: PAS shutdown(13): status %d result %#llx\n", st, res[0]);
++}
++
+ static void
+ og_zap_load(void)
+ {
+@@ -342,6 +357,7 @@ og_zap_load(void)
+ 	st = og_pas(2, 3, a_mem, 3, res);
+ 	printf("OCEAN GPU: zap mem_setup(%#x + %#x): status %d result %#llx\n", OG_ZAP_BASE, size, st, res[0]);
+ 	if (st != 0 || res[0] != 0) {
++		og_pas_down();
+ 		return;
+ 	}
+ 	for (unsigned i = 0; i < phnum; i++) {
+@@ -364,6 +380,9 @@ og_zap_load(void)
+ 	st = og_pas(5, 1, &a_auth, 1, res);
+ 	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx%s\n", st, res[0],
+ 	    st == 0 && res[0] == 0 ? ": TrustZone accepted the zap shader (M2 done)" : "");
++	if (st != 0 || res[0] != 0) {
++		og_pas_down();
++	}
+ }
+ 
+ /* one second between steps, so the live log shows the last step before a stall */

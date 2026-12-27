@@ -1,0 +1,73 @@
+ocean: GPU M2 retries PAS calls; shutdown and re-init if init fails
+
+Boot 54 (2049): same conditions as boot 53, yet init_image(13) returned
+-13 (result 0x82) where boot 53 got 0/0. Every PAS call is now retried on
+a negative status (10 times, 50 ms apart, as Linux does for busy), and a
+failed init_image is followed by PAS shutdown(13) and one more init.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index cdb8a24..620ebde 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -248,6 +248,27 @@ og_crypto_clocks(void)
+ 	return on;
+ }
+ 
++/*
++ * A PAS call, retried: boot 53 got 0 from init_image, boot 54 got -13 for
++ * the same call. Linux retries busy answers (-12) with a short sleep; do
++ * that for any negative status, ten times, 50 ms apart.
++ */
++static int
++og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uint64_t res[3])
++{
++	int st = 0;
++	for (int t = 0; t < 10; t++) {
++		res[0] = 0;
++		st = ocean_scm_call(2, cmd, arginfo, args, nargs, res);
++		if (st >= 0) {
++			break;
++		}
++		printf("OCEAN GPU: zap: PAS cmd %u try %d: status %d result %#llx\n", cmd, t + 1, st, res[0]);
++		delay(50000);
++	}
++	return st;
++}
++
+ static void
+ og_zap_load(void)
+ {
+@@ -291,14 +312,22 @@ og_zap_load(void)
+ 
+ 	uint64_t res[3] = { 0, 0, 0 };
+ 	uint64_t a_init[2] = { OG_ZAP_PAS, OG_ZAP_META };
+-	int st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);     /* (val, rw buffer) */
++	int st = og_pas(1, 2u | (2u << 6), a_init, 2, res);                 /* (val, rw buffer) */
++	if (st != 0 || res[0] != 0) {
++		/* maybe a stale init for this peripheral: shut it down and start over */
++		uint64_t a_down = OG_ZAP_PAS;
++		int sd = og_pas(6, 1, &a_down, 1, res);
++		printf("OCEAN GPU: zap: init_image failed (%d); PAS shutdown(13): status %d result %#llx\n", st, sd,
++		    res[0]);
++		st = og_pas(1, 2u | (2u << 6), a_init, 2, res);
++	}
+ 	printf("OCEAN GPU: zap init_image(%u bytes of metadata): status %d result %#llx\n", mdt_len, st, res[0]);
+ 	if (st != 0 || res[0] != 0) {
+ 		return;
+ 	}
+ 	uint64_t a_mem[3] = { OG_ZAP_PAS, OG_ZAP_BASE, size };
+ 	res[0] = 0;
+-	st = ocean_scm_call(2, 2, 3, a_mem, 3, res);
++	st = og_pas(2, 3, a_mem, 3, res);
+ 	printf("OCEAN GPU: zap mem_setup(%#x + %#x): status %d result %#llx\n", OG_ZAP_BASE, size, st, res[0]);
+ 	if (st != 0 || res[0] != 0) {
+ 		return;
+@@ -320,7 +349,7 @@ og_zap_load(void)
+ 	}
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+-	st = ocean_scm_call(2, 5, 1, &a_auth, 1, res);
++	st = og_pas(5, 1, &a_auth, 1, res);
+ 	printf("OCEAN GPU: zap auth_and_reset: status %d result %#llx%s\n", st, res[0],
+ 	    st == 0 && res[0] == 0 ? ": TrustZone accepted the zap shader (M2 done)" : "");
+ }

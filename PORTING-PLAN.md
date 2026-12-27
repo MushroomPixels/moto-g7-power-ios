@@ -401,3 +401,10 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - Next: show it on the panel (render into, or copy to, the framebuffer and take a screenshot),
   a user-space version of the triangle, SMMU translation, GPU interrupts, then Mesa's freedreno
   gallium driver built for iOS to replace hand-built streams.
+- **Boot 79 (2072): the triangle on the panel.** The same stream, 720x720 with color swap WXYZ
+  (Mesa's B8G8R8A8_UNORM), rendered by the GPU straight into the continuous-splash framebuffer the
+  display scans out (0x90001000, 720x1520 BGRA, stride 2880; target from row 384 = 0x9010f000).
+  The screenshot over USB shows it, orange, apex at row 384. 170112 of 518400 target pixels were
+  orange instead of half: the kernel text console was still drawing on this screen and its next
+  lines (black-background bands) covered the triangle from about row 960 down, which leaves
+  (576/720)^2 x 259200 = ~165900 pixels, matching the count.

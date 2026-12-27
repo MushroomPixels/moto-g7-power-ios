@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Adjust a mounted iOS root (from tools/mkiosroot-ocean.sh) for ocean.
 
-    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run]
+    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN]
 
 Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
 -o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
@@ -23,6 +23,10 @@ notes); this is an independent implementation of them:
                   recorder server off (both crash mediaserverd without a GPU)
   SpringBoard     no watchdogs (one slow CPU), no cloud-configuration UI
   Setup           marked done, mini-buddies off
+  --ogpu-test=BIN optional: BIN (tools/oceangpu/build.sh) installed as
+                  /usr/local/bin/ogpu-test and run once at boot as root by
+                  launchd job com.ocean.ogpu-test; output to /dev/console
+                  (GPU milestone M4: needs boot-arg oceangpu=5)
 
 The image contains Apple's software: keep it in build/, never publish it.
 """
@@ -166,8 +170,35 @@ def mobile_prefs(root, domain, values):
     log('prefs', domain + ':', ', '.join(sorted(values)))
 
 
+def ogpu_test(root, binary):
+    dst_dir = os.path.join(root, 'usr/local/bin')
+    dst = os.path.join(dst_dir, 'ogpu-test')
+    log('ogpu-test:', binary, '->', '/usr/local/bin/ogpu-test')
+    if not DRY:
+        os.makedirs(dst_dir, exist_ok=True)
+        shutil.copyfile(binary, dst + '.ocean-tmp')
+        os.chown(dst + '.ocean-tmp', 0, 0)
+        os.chmod(dst + '.ocean-tmp', 0o755)
+        os.replace(dst + '.ocean-tmp', dst)
+    key = '/System/Library/LaunchDaemons/com.ocean.ogpu-test.plist'
+
+    def change(plist):
+        plist['LaunchDaemons'][key] = {
+            'Label': 'com.ocean.ogpu-test',
+            'Program': '/usr/local/bin/ogpu-test',
+            'UserName': 'root',
+            'RunAtLoad': True,
+            'LaunchOnlyOnce': True,
+            'StandardOutPath': '/dev/console',
+            'StandardErrorPath': '/dev/console',
+        }
+        return 'job com.ocean.ogpu-test added'
+    log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
+
+
 def main():
-    args = [a for a in sys.argv[1:] if a != '--dry-run']
+    ogpu = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--ogpu-test=')]
+    args = [a for a in sys.argv[1:] if a != '--dry-run' and not a.startswith('--ogpu-test=')]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
@@ -198,6 +229,8 @@ def main():
     mobile_prefs(root, 'com.apple.managedconfiguration.notbackedup', {
         'LockdownActivationIndicatesCloudConfigurationAvailable': False,
     })
+    for binary in ogpu:
+        ogpu_test(root, binary)
 
 
 if __name__ == '__main__':

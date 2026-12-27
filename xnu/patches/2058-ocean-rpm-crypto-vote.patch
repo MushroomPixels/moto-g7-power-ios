@@ -1,0 +1,437 @@
+ocean: GPU M2 RPM crypto bus vote; pause before each CP register
+
+Boot 62 reset the phone in the CP setup step (fix 2) before any zap call.
+Each *_ADDR_MODE_CNTL register is now read, then written, with a pause in
+front of both, so the log names the access that resets the phone.
+
+Adds an RPM-SMD client (bsd/dev/ocean_rpm.c, off unless boot-arg
+oceanrpm=1) that opens rpm_requests and sends the bus and fabric clock
+votes Linux's pil-tz makes for the crypto engine, before the zap load.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c0bd256..dc29df8 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/topaz_sta.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/ocean_keys.c			standard
++bsd/dev/ocean_rpm.c			standard
+ bsd/dev/ocean_scm.c			standard
+ bsd/dev/ocean_touch.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index ccbef63..11a45d8 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -40,6 +40,7 @@ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+ extern unsigned ocean_scm_interrupted;
++extern void ocean_rpm_crypto_bus_vote(void);
+ extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
+     uint64_t res[3]);
+ static uint32_t og_stage;
+@@ -322,12 +323,25 @@ og_cp_prepare(void)
+ {
+ 	static const uint32_t addr_mode[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80,
+ 		                              0xec1, 0xf01, 0xf810 };
++	/*
++	 * Boot 62 reset the phone somewhere in here (the log stopped at "CP
++	 * microcode setup next"), so each register is read, then written, with a
++	 * pause in front of both: the last line in the log names the access.
++	 */
++	char msg[64];
+ 	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
++		snprintf(msg, sizeof(msg), "read %#x next", addr_mode[i]);
++		og_pause(msg);
++		uint32_t was = og_r(og_gpu, addr_mode[i] * 4u);
++		snprintf(msg, sizeof(msg), "%#x was %#x; write 1 next", addr_mode[i], was);
++		og_pause(msg);
+ 		og_gpu_w(addr_mode[i], 1);
+ 	}
+ 	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
+ 	    og_r(og_gpu, 0xf810u * 4), og_r(og_gpu, 0x832 * 4));
++	og_pause("PM4 microcode next");
+ 	(void)og_ucode("a530_pm4.fw", OG_PM4_PA, 0x838, 0x839);
++	og_pause("PFP microcode next");
+ 	(void)og_ucode("a530_pfp.fw", OG_PFP_PA, 0x835, 0x836);
+ }
+ 
+@@ -379,6 +393,9 @@ og_zap_load(void)
+ 	if (!og_crypto_clocks()) {
+ 		return;
+ 	}
++	/* Fix 3: the RPM bus vote Linux's pil-tz makes for the crypto engine (boot-arg oceanrpm=1) */
++	og_pause("RPM crypto bus vote next");
++	ocean_rpm_crypto_bus_vote();
+ 	og_pause("CP microcode setup next");
+ 	og_cp_prepare();
+ 	og_pause("init_image next");
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+new file mode 100644
+index 0000000..578ffa1
+--- /dev/null
++++ b/bsd/dev/ocean_rpm.c
+@@ -0,0 +1,361 @@
++/*
++ * ocean (Moto G7 Power, SDM632): requests to the RPM (resource power
++ * manager) over SMD, written from documented facts (downstream msm-4.9
++ * rpm-smd.c, smd.c, smem.c, msm_bus and the phone's own DT); no code copied.
++ *
++ *   SMEM        0x86300000, 0x100000 (DT qcom,smem); global heap TOC at +0xd0,
++ *               16-byte entries {allocated, offset, size, reserved}; reserved
++ *               & ~3, when set, is the physical base the offset is relative to
++ *               (e.g. RPM message RAM 0x60000). A partition TOC ("$TOC") in
++ *               the last 4 KB may give APPS (0) and RPM (6) a private
++ *               partition ("$PRT", uncached items with 16-byte headers).
++ *   channel     SMEM item 13 = channel table of 32-byte entries {name[20], cid,
++ *               type, ref_count}; "rpm_requests", type & 0xff = 15 (APPS-RPM),
++ *               packet mode. Item 14 + cid = the two half channels (88 bytes,
++ *               32-bit fields: state, fDSR, fCTS, fCD, fRI, fHEAD, fTAIL,
++ *               fSTATE, fBLOCKREADINTR, tail, head); ch0 (+0x00) is ours to
++ *               send, ch1 (+0x2c) the RPM's. Item 338 + cid = the FIFOs, TX
++ *               half first. Word accesses only.
++ *   doorbell    write 1 to APCS IPC 0x0b011008 (DT smem irq-reg-base, bit 0).
++ *   packet      20-byte SMD header {len, 0, 0, 0, 0}, then the RPM request
++ *               {"req", len} {msg id, set, resource type, id, data len} and
++ *               key/length/value triplets; ACK {"req", 12} {"msg#", 4, id},
++ *               or with an extra {"err", len, text} record.
++ * Boot-arg oceanrpm=1 enables it. Only votes the caller asks for are sent.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_param.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int ocean_rpm_open(void);
++int ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len);
++void ocean_rpm_crypto_bus_vote(void);
++
++#define OR_SMEM_PA      0x86300000u
++#define OR_SMEM_SIZE    0x100000u
++#define OR_IPC_PA       0x0b011008u
++#define OR_REQ          0x00716572u     /* "req" */
++#define OR_MSGN         0x2367736du     /* "msg#" */
++#define OR_ERR          0x00727265u     /* "err" */
++
++static vm_offset_t or_smem, or_ipc, or_hc, or_fifo;
++static uint32_t or_fifo_size, or_msg_id = 2;
++static int or_state;    /* 0 not tried, 1 open, -1 failed */
++
++static uint32_t
++or_r(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile ("dmb sy" ::: "memory");
++	return v;
++}
++
++static void
++or_w(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("dmb sy" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++or_ring(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)or_ipc = 1u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static vm_offset_t
++or_map(uint32_t pa, uint32_t size)
++{
++	if (pa >= OR_SMEM_PA && pa + size <= OR_SMEM_PA + OR_SMEM_SIZE) {
++		return or_smem + (pa - OR_SMEM_PA);
++	}
++	uint32_t page = pa & ~0x3fffu;
++	vm_offset_t m = ml_io_map(page, round_page((pa - page) + size));
++	return m ? m + (pa - page) : 0;
++}
++
++/* SMEM item: APPS-RPM partition if there is one, else the global heap */
++static vm_offset_t
++or_item(uint32_t item, uint32_t *size)
++{
++	vm_offset_t toc = or_smem + OR_SMEM_SIZE - 0x1000u;
++	if (or_r(toc) == 0x434f5424u) {                 /* "$TOC" */
++		uint32_t n = or_r(toc + 8);
++		for (uint32_t e = 0; e < n && e < 32; e++) {
++			vm_offset_t ent = toc + 0x20u + 48u * e;
++			uint32_t hosts = or_r(ent + 12);
++			uint16_t h0 = hosts & 0xffffu, h1 = hosts >> 16;
++			if (!((h0 == 0 && h1 == 6) || (h0 == 6 && h1 == 0))) {
++				continue;
++			}
++			uint32_t off = or_r(ent), psize = or_r(ent + 4);
++			vm_offset_t part = or_smem + off;
++			if (or_r(part) != 0x54525024u || off + psize > OR_SMEM_SIZE) {     /* "$PRT" */
++				return 0;
++			}
++			uint32_t free_unc = or_r(part + 12);     /* offset_free_uncached */
++			uint32_t pos = 32;
++			while (pos + 16 <= free_unc && pos + 16 <= psize) {
++				vm_offset_t h = part + pos;
++				uint32_t w0 = or_r(h), sz = or_r(h + 4), w2 = or_r(h + 8);
++				if ((w0 & 0xffffu) != 0xa5a5u) {
++					break;
++				}
++				uint32_t pad_hdr = w2 >> 16;
++				if ((w0 >> 16) == item) {
++					*size = sz - (w2 & 0xffffu);
++					return h + 16u + pad_hdr;
++				}
++				pos += 16u + pad_hdr + sz;
++			}
++			return 0;                       /* a partition exists: no fallback (as Linux) */
++		}
++	}
++	if (item >= 512) {
++		return 0;
++	}
++	vm_offset_t e = or_smem + 0xd0u + 16u * item;
++	if (or_r(e) == 0) {
++		return 0;
++	}
++	uint32_t off = or_r(e + 4), sz = or_r(e + 8), base = or_r(e + 12) & ~3u;
++	*size = sz;
++	return or_map((base ? base : OR_SMEM_PA) + off, sz);
++}
++
++#define CH0(f)  (or_hc + 0x00u + (f))
++#define CH1(f)  (or_hc + 0x2cu + (f))
++#define F_STATE 0x00u
++#define F_DSR   0x04u
++#define F_CTS   0x08u
++#define F_CD    0x0cu
++#define F_FHEAD 0x14u
++#define F_FTAIL 0x18u
++#define F_FSTATE 0x1cu
++#define F_BLOCK 0x20u
++#define F_TAIL  0x24u
++#define F_HEAD  0x28u
++
++int
++ocean_rpm_open(void)
++{
++	int on = 0;
++	if (or_state != 0) {
++		return or_state > 0 ? 0 : -1;
++	}
++	or_state = -1;
++	(void)PE_parse_boot_argn("oceanrpm", &on, sizeof(on));
++	if (!on) {
++		return -1;
++	}
++	or_smem = ml_io_map(OR_SMEM_PA, OR_SMEM_SIZE);
++	or_ipc = ml_io_map(OR_IPC_PA & ~0xfffu, 0x1000) + (OR_IPC_PA & 0xfffu);
++	if (!or_smem || or_ipc == (OR_IPC_PA & 0xfffu)) {
++		printf("OCEAN RPM: mapping failed\n");
++		return -1;
++	}
++	uint32_t tsize = 0, cid = ~0u;
++	vm_offset_t tbl = or_item(13, &tsize);
++	printf("OCEAN RPM: SMEM TOC %#x, channel table %s (%u bytes)\n", or_r(or_smem + OR_SMEM_SIZE - 0x1000u),
++	    tbl ? "found" : "missing", tsize);
++	for (uint32_t i = 0; tbl && i + 32 <= tsize && i < 64 * 32; i += 32) {
++		char name[21];
++		for (int k = 0; k < 20; k += 4) {
++			uint32_t w = or_r(tbl + i + (uint32_t)k);
++			memcpy(name + k, &w, 4);
++		}
++		name[20] = 0;
++		uint32_t c = or_r(tbl + i + 20), type = or_r(tbl + i + 24), ref = or_r(tbl + i + 28);
++		if (strcmp(name, "rpm_requests") == 0 && (type & 0xffu) == 15 && ref != 0) {
++			cid = c;
++			printf("OCEAN RPM: channel rpm_requests cid %u type %#x\n", c, type);
++			break;
++		}
++	}
++	if (cid == ~0u) {
++		printf("OCEAN RPM: no rpm_requests channel\n");
++		return -1;
++	}
++	uint32_t hsize = 0, fsize = 0;
++	or_hc = or_item(14 + cid, &hsize);
++	or_fifo = or_item(338 + cid, &fsize);
++	if (!or_hc || !or_fifo || hsize < 88 || fsize < 64 || (fsize & 31u)) {
++		printf("OCEAN RPM: half channels %u bytes, FIFO %u bytes: unusable\n", hsize, fsize);
++		return -1;
++	}
++	or_fifo_size = fsize / 2;
++	printf("OCEAN RPM: before open: ours state %u head %u tail %u fSTATE %u, RPM's state %u head %u tail %u; FIFO %u\n",
++	    or_r(CH0(F_STATE)), or_r(CH0(F_HEAD)), or_r(CH0(F_TAIL)), or_r(CH0(F_FSTATE)), or_r(CH1(F_STATE)),
++	    or_r(CH1(F_HEAD)), or_r(CH1(F_TAIL)), or_fifo_size);
++	if (or_r(CH0(F_STATE)) != 2 || or_r(CH1(F_STATE)) != 2) {
++		or_w(CH1(F_TAIL), 0);
++		or_w(CH0(F_HEAD), 0);
++		or_w(CH0(F_BLOCK), 0);
++		or_w(CH0(F_DSR), 0);
++		or_w(CH0(F_CTS), 0);
++		or_w(CH0(F_CD), 0);
++		or_w(CH0(F_STATE), 1);                  /* OPENING */
++		or_w(CH0(F_FSTATE), 1);
++		or_ring();
++		int ms;
++		for (ms = 0; ms < 1000 && or_r(CH1(F_STATE)) != 2; ms++) {
++			delay(1000);
++		}
++		if (or_r(CH1(F_STATE)) != 2) {
++			printf("OCEAN RPM: the RPM did not open its side (state %u)\n", or_r(CH1(F_STATE)));
++			return -1;
++		}
++		or_w(CH0(F_DSR), 1);
++		or_w(CH0(F_CTS), 1);
++		or_w(CH0(F_CD), 1);
++		or_w(CH0(F_STATE), 2);                  /* OPENED */
++		or_w(CH0(F_FSTATE), 1);
++		or_ring();
++		printf("OCEAN RPM: channel open after %d ms\n", ms);
++	}
++	or_w(CH0(F_BLOCK), 1);                          /* we poll */
++	or_state = 1;
++	return 0;
++}
++
++static void
++or_fifo_write(uint32_t *pos, const uint32_t *w, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		or_w(or_fifo + *pos, w[i]);
++		*pos = (*pos + 4u) % or_fifo_size;
++	}
++}
++
++static uint32_t
++or_fifo_read(uint32_t *pos)
++{
++	uint32_t v = or_r(or_fifo + or_fifo_size + *pos);
++	*pos = (*pos + 4u) % or_fifo_size;
++	return v;
++}
++
++/* one key with a 4- or 8-byte value; 0 = ACKed, else -1 (logged) */
++int
++ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len)
++{
++	if (or_state != 1 || (len != 4 && len != 8)) {
++		return -1;
++	}
++	uint32_t msg[16], n = 0, mid = or_msg_id++;
++	uint32_t data_len = 8 + len;
++	msg[n++] = 20 + 8 + data_len;           /* SMD header: packet length */
++	msg[n++] = 0; msg[n++] = 0; msg[n++] = 0; msg[n++] = 0;
++	msg[n++] = OR_REQ;
++	msg[n++] = 20 + data_len;
++	msg[n++] = mid;
++	msg[n++] = set;
++	msg[n++] = type;
++	msg[n++] = id;
++	msg[n++] = data_len;
++	msg[n++] = key;
++	msg[n++] = len;
++	memcpy(&msg[n], val, len);
++	n += len / 4;
++
++	uint32_t head = or_r(CH0(F_HEAD)), tail = or_r(CH0(F_TAIL));
++	uint32_t avail = (tail > head ? tail - head : or_fifo_size - head + tail) - 4u;
++	if (head >= or_fifo_size || avail < n * 4u) {
++		printf("OCEAN RPM: no room (head %u tail %u)\n", head, tail);
++		return -1;
++	}
++	or_fifo_write(&head, msg, n);
++	or_w(CH0(F_HEAD), head);
++	or_w(CH0(F_FHEAD), 1);
++	or_ring();
++
++	/* the ACK */
++	for (int ms = 0; ms < 500; ms++) {
++		uint32_t rh = or_r(CH1(F_HEAD)), rt = or_r(CH1(F_TAIL));
++		if (rh == rt) {
++			delay(1000);
++			continue;
++		}
++		uint32_t pkt = or_fifo_read(&rt);
++		for (int k = 0; k < 4; k++) {
++			(void)or_fifo_read(&rt);
++		}
++		uint32_t a[32];
++		uint32_t words = MIN((pkt + 3u) / 4u, 32u);
++		for (uint32_t k = 0; k < words; k++) {
++			a[k] = or_fifo_read(&rt);
++		}
++		for (uint32_t k = words; k < (pkt + 3u) / 4u; k++) {
++			(void)or_fifo_read(&rt);
++		}
++		or_w(CH1(F_TAIL), rt);
++		or_w(CH0(F_FTAIL), 1);
++		or_ring();
++		bool ok = words >= 5 && a[0] == OR_REQ && a[1] == 12 && a[2] == OR_MSGN && a[4] == mid;
++		if (!ok) {
++			char err[48] = "";
++			if (words >= 8 && a[5] == OR_ERR) {
++				uint32_t el = MIN(a[6], (uint32_t)sizeof(err) - 1), have = (words - 7) * 4;
++				memcpy(err, &a[7], MIN(el, have));
++				err[MIN(el, have)] = 0;
++			}
++			printf("OCEAN RPM: %c%c%c%c %u key %c%c%c%c: NACK (len %u) %s\n", type & 0xff, (type >> 8) & 0xff,
++			    (type >> 16) & 0xff, type >> 24, id, key & 0xff, (key >> 8) & 0xff, (key >> 16) & 0xff, key >> 24,
++			    words > 1 ? a[1] : 0, err);
++			return -1;
++		}
++		return 0;
++	}
++	printf("OCEAN RPM: no ACK for message %u\n", mid);
++	return -1;
++}
++
++#define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
++
++/*
++ * What Linux's msm_bus sends for the qseecom/pil crypto client (CRYPTO_CORE0
++ * -> EBI, ab 393.6 MB/s, ib 3.936 GB/s) on this DT: "bw" (bytes/s, 64-bit)
++ * for every RPM-visible master/slave on the path (mas-crypto itself is
++ * AP-owned), and the three fabric clocks at ib / buswidth 8 = 492 MHz.
++ * Active set only; RPM clock scaling is left as the bootloader set it.
++ */
++void
++ocean_rpm_crypto_bus_vote(void)
++{
++	static const struct {
++		uint32_t type, id;
++	} path[] = {
++		{ FOURCC('b', 'm', 'a', 's'), 86 }, { FOURCC('b', 's', 'l', 'v'), 115 },     /* pcnoc-int-1 */
++		{ FOURCC('b', 's', 'l', 'v'), 45 },                                         /* slv-pcnoc-snoc */
++		{ FOURCC('b', 'm', 'a', 's'), 29 },                                         /* mas-pcnoc-snoc */
++		{ FOURCC('b', 's', 'l', 'v'), 104 },                                        /* slv-snoc-bimc-1 */
++		{ FOURCC('b', 'm', 'a', 's'), 76 },                                         /* mas-snoc-bimc-1 */
++		{ FOURCC('b', 's', 'l', 'v'), 0 },                                          /* slv-ebi */
++	};
++	static const struct {
++		uint32_t type, id;
++	} fab[] = {
++		{ FOURCC('c', 'l', 'k', '1'), 0 }, { FOURCC('c', 'l', 'k', '1'), 1 }, { FOURCC('c', 'l', 'k', '2'), 0 },
++	};
++	if (ocean_rpm_open() != 0) {
++		return;
++	}
++	uint64_t bw = 393600000ull;
++	unsigned acked = 0, total = 0;
++	for (unsigned i = 0; i < sizeof(path) / sizeof(path[0]); i++, total++) {
++		acked += ocean_rpm_send(0, path[i].type, path[i].id, FOURCC('b', 'w', 0, 0), &bw, 8) == 0;
++	}
++	uint32_t khz = 492000;
++	for (unsigned i = 0; i < sizeof(fab) / sizeof(fab[0]); i++, total++) {
++		acked += ocean_rpm_send(0, fab[i].type, fab[i].id, FOURCC('K', 'H', 'z', 0), &khz, 4) == 0;
++	}
++	printf("OCEAN RPM: crypto bus vote: %u of %u requests acknowledged\n", acked, total);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

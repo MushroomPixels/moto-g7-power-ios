@@ -1,0 +1,67 @@
+ocean: GPU M2 tries the zap metadata at several free addresses
+
+Boot 53 (2048) got 0/0 from init_image(13) with the metadata at
+0x81900000; boots 54-56 got -13 with result 0x82 (x1 untouched) for the
+same call, ten retries apart, and PAS shutdown(13) answered -13 too, also
+on a boot straight from fastboot. M2 now checks is_supported(13) right
+before, then tries init_image once each with the metadata at 0x81900000,
+0x50000000, 0x40100000 and 0x83000000 (all RAM xnu is not given) and goes
+on with the first that is accepted.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 620ebde..5f8df1b 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -302,26 +302,38 @@ og_zap_load(void)
+ 	if (!og_crypto_clocks()) {
+ 		return;
+ 	}
+-	vm_offset_t meta = ml_io_map(OG_ZAP_META, round_page(mdt_len));
+ 	vm_offset_t base = ml_io_map(OG_ZAP_BASE, round_page(size));
+-	if (!meta || !base) {
++	if (!base) {
+ 		printf("OCEAN GPU: zap: mapping failed\n");
+ 		return;
+ 	}
+-	og_copy(meta, mdt, mdt_len, 0);
+-
+ 	uint64_t res[3] = { 0, 0, 0 };
+-	uint64_t a_init[2] = { OG_ZAP_PAS, OG_ZAP_META };
+-	int st = og_pas(1, 2u | (2u << 6), a_init, 2, res);                 /* (val, rw buffer) */
+-	if (st != 0 || res[0] != 0) {
+-		/* maybe a stale init for this peripheral: shut it down and start over */
+-		uint64_t a_down = OG_ZAP_PAS;
+-		int sd = og_pas(6, 1, &a_down, 1, res);
+-		printf("OCEAN GPU: zap: init_image failed (%d); PAS shutdown(13): status %d result %#llx\n", st, sd,
+-		    res[0]);
+-		st = og_pas(1, 2u | (2u << 6), a_init, 2, res);
++	uint64_t a13 = OG_ZAP_PAS;
++	int st = ocean_scm_call(2, 7, 1, &a13, 1, res);
++	printf("OCEAN GPU: zap: is_supported(13) right before: status %d result %#llx\n", st, res[0]);
++
++	/*
++	 * Boot 53: init_image with the metadata at 0x81900000 returned 0/0;
++	 * boots 54-56 got -13 for the same call (also straight from fastboot,
++	 * no Android before). Try the metadata at other free RAM too, one try
++	 * each, and keep the first that works.
++	 */
++	static const uint32_t meta_pa[] = { OG_ZAP_META, 0x50000000u, 0x40100000u, 0x83000000u };
++	for (unsigned m = 0; m < sizeof(meta_pa) / sizeof(meta_pa[0]); m++) {
++		vm_offset_t meta = ml_io_map(meta_pa[m], round_page(mdt_len));
++		if (!meta) {
++			continue;
++		}
++		og_copy(meta, mdt, mdt_len, 0);
++		uint64_t a_init[2] = { OG_ZAP_PAS, meta_pa[m] };
++		res[0] = 0;
++		st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);  /* (val, rw buffer) */
++		printf("OCEAN GPU: zap init_image(%u bytes of metadata at %#x): status %d result %#llx\n", mdt_len,
++		    meta_pa[m], st, res[0]);
++		if (st == 0 && res[0] == 0) {
++			break;
++		}
+ 	}
+-	printf("OCEAN GPU: zap init_image(%u bytes of metadata): status %d result %#llx\n", mdt_len, st, res[0]);
+ 	if (st != 0 || res[0] != 0) {
+ 		return;
+ 	}

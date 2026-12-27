@@ -1,0 +1,87 @@
+ocean: GPU M2 give TrustZone the GPU secure page table pool
+
+Boot 70 (2064): with interrupted calls resumed as Linux does, init_image
+is the interrupted one (33 resumes, then 0/0); auth_and_reset answers
+-2 / -15 at once, so that is TrustZone's real verdict.
+
+Android's GPU IOMMU driver hands TrustZone a pool for its secure page
+tables at probe, long before the zap loads (Linux qcom_iommu_sec_ptbl_init):
+MP IOMMU_SECURE_PTBL_SIZE (12/3, spare 0) then IOMMU_SECURE_PTBL_INIT
+(12/4, addr/size/spare, ARGS(3, RW, VAL, VAL)). Do that with oceangpu=3
+before restore_sec_cfg, with the pool in physical RAM outside xnu's DRAM
+below the zap region (0x8f000000), never mapped, as Linux maps it with
+DMA_ATTR_NO_KERNEL_MAPPING.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 3565bb3..84030f5 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -51,6 +51,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ #define OG_WIMG_IO      0x7u    /* VM_WIMG_IO, osfmk/arm/memory_types.h */
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
++extern bool ocean_scm_is_avail(uint32_t svc, uint32_t cmd);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+ extern unsigned ocean_scm_interrupted;
+ extern void ocean_rpm_crypto_bus_vote(void);
+@@ -512,6 +513,48 @@ og_zap_load(void)
+ 	}
+ }
+ 
++/*
++ * Boot 70: with interrupted SCM calls resumed as Linux does, init_image is
++ * the call that gets interrupted (33 resumes, then 0/0) and auth_and_reset
++ * still answers -2 / -15 at once. What Android does long before it loads
++ * the zap: the GPU IOMMU driver hands TrustZone a pool for its secure page
++ * tables (Linux qcom_iommu_sec_ptbl_init, once per boot, at probe, before
++ * any restore_sec_cfg): MP (12) IOMMU_SECURE_PTBL_SIZE (3) (spare 0)
++ * returns the size in x1 and a status in x2; IOMMU_SECURE_PTBL_INIT (4)
++ * takes (addr, size, spare) with arginfo ARGS(3, RW, VAL, VAL); Linux
++ * takes -EPERM from it to mean already set up. The pool must never be touched by the CPU (Linux:
++ * DMA_ATTR_NO_KERNEL_MAPPING), so it is physical RAM outside xnu's DRAM,
++ * below the zap region, and is never mapped.
++ */
++static void
++og_sec_ptbl(void)
++{
++	uint64_t spare = 0, res[3] = { 0, 0, 0 };
++	if (!ocean_scm_is_avail(12, 4)) {
++		printf("OCEAN GPU: IOMMU_SECURE_PTBL_INIT (12/4) not available\n");
++		return;
++	}
++	int st = ocean_scm_call(12, 3, 1, &spare, 1, res);
++	uint64_t size = res[0];
++	printf("OCEAN GPU: secure page table size: status %d size %#llx ret %#llx\n", st, size, res[1]);
++	if (st != 0 || res[1] != 0 || size == 0) {
++		return;
++	}
++	uint64_t pa;
++	if (size <= 0x800000u) {
++		pa = 0x8f000000u;               /* up to the zap region at 0x8f800000 */
++	} else if (size <= 0xa00000u) {
++		pa = 0x8ee00000u;               /* end of Android's last no-map region */
++	} else {
++		printf("OCEAN GPU: secure page table pool too big for the free RAM below 0x8f800000\n");
++		return;
++	}
++	uint64_t args[3] = { pa, size, 0 };
++	res[0] = res[1] = res[2] = 0;
++	st = ocean_scm_call(12, 4, 3u | (2u << 4), args, 3, res);
++	printf("OCEAN GPU: secure page table init(%#llx + %#llx): status %d result %#llx\n", pa, size, st, res[0]);
++}
++
+ /*
+  * A pause between steps, so the live log shows the last step before a
+  * stall. The USB log flushes about once a second, so with a 1 s pause the
+@@ -629,6 +672,10 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	 */
+ 	og_pause("TrustZone queries next");
+ 	ocean_scm_probe();
++	if (og_stage >= 3) {
++		og_pause("secure page table pool next");
++		og_sec_ptbl();
++	}
+ 	og_pause("restore_sec_cfg(GPU = 18) next");
+ 	uint64_t sec_ret = ~0ull;
+ 	int sec_st = ocean_scm_restore_sec_cfg(18, &sec_ret);

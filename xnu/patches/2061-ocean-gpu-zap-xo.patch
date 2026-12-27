@@ -1,0 +1,32 @@
+ocean: GPU M2 keep the GPU on XO for auth_and_reset
+
+Boot 65: the metadata in xnu memory worked; init_image 0/0, mem_setup
+0/0 and the segment read back identical. The phone then reset at the
+gfx3d RCG switch to GPLL0/4 (200 MHz), which was only a guess for boot
+58's auth -2 (boot 60 got the same -2 at 200 MHz). Drop it.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c51f76f..8ab0296 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -490,13 +490,12 @@ og_zap_load(void)
+ 		printf("OCEAN GPU: zap: %s -> %#x (%#x bytes, %#x in memory)\n", name, OG_ZAP_BASE + (ph[3] - min_pa),
+ 		    ph[4], ph[5]);
+ 	}
+-	og_pause("200 MHz next");
+-	/* boot 58: auth_and_reset -2 (first result -15) with the GPU at 19.2 MHz; give it 200 MHz (GPLL0/4) */
+-	og_w(og_gcc, OG_RCG_CFG, (1u << 8) | 7u);
+-	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);
+-	int rus = og_wait(OG_RCG_CMD, 1u, 0);
+-	printf("OCEAN GPU: gfx3d RCG -> GPLL0/4 (200 MHz): cmd %#x cfg %#x (%d us); always-on %#x\n",
+-	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), rus, og_r(og_gpu, 0x4d2u * 4));
++	/*
++	 * Boot 65 reset the phone at the gfx3d switch to GPLL0/4 (200 MHz)
++	 * that boots 58-60 survived; it only ever went in as a guess for the
++	 * auth -2 of boot 58 (boot 60 got the same -2 at 200 MHz). Now that the
++	 * RPM votes and the CP state are in, leave the GPU on XO (19.2 MHz).
++	 */
+ 	/*
+ 	 * Fix 1 (boots 58/60: auth_and_reset -2/-15): Linux's pil_load_seg
+ 	 * unmaps each segment after copying it, so nothing in the kernel can

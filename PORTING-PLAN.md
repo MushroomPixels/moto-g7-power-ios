@@ -380,3 +380,24 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - Next (M5): a first triangle: GMEM/bypass render state, a hand-built PM4 draw with
   pre-compiled shaders (or Mesa freedreno's ir3 compiler run on the PC), into a buffer read
   back and later shown on the panel; then SMMU translation so buffers stop being physical.
+
+## Boot 77 (2026-12-27): GPU M5, the first triangle
+- Toolchain (all under git-ignored build/): meson, mako and ninja in a venv (`build/pyenv`), a
+  shallow Mesa clone (`build/mesa`, MIT). `tools/oceangpu/build-ir3asm.sh` builds Mesa's ir3
+  library with Mesa's own compile flags and links `ir3asm` (ir3 text -> A506 machine code, with
+  the register footprint); `ir3-disasm -c 0x05000600` round-trips it.
+- Shaders (`tools/oceangpu/shaders/`): the VS makes (-1,-1) (0,1) (1,-1) from the vertex id
+  (VFD_CONTROL_1 REGID4VTX = r1.x, no vertex buffers; 3 instructions between dependent ALU ops,
+  which hand-written ir3 must schedule itself); the FS writes (1.0, 0.5, 0.0, 1.0) from r0.
+- Stream: `tools/oceangpu/gen-tri.py` emits 575 dwords following Mesa's freedreno a5xx sequence
+  (fd5_emit_restore, fd5_emit_sysmem_prep, fd5_emit_state / fd5_program_emit, CP_DRAW_INDX_OFFSET
+  0x884 / 1 / 3, fd5_emit_sysmem_fini) for sysmem (bypass) rendering into one 256x256 RGBA8
+  linear target. Every register is given by name and offset and both are checked against Mesa's
+  a5xx.xml. CP_SCRATCH_REG6 marks progress 1..7. The kernel test (2070, `oceangpu=6`) runs it
+  through the /dev/oceangpu buffer and submit code.
+- **Boot 77: the GPU drew the triangle.** 32768 of 65536 pixels (exactly half) are 0xff0080ff
+  (R FF, G 80, B 00, A FF), the rest untouched, apex at the top; RBBM_STATUS 0x1 after. The check
+  itself had a wrong mask (2071 fixes it). ogpu-test passed again from user space in the same boot.
+- Next: show it on the panel (render into, or copy to, the framebuffer and take a screenshot),
+  a user-space version of the triangle, SMMU translation, GPU interrupts, then Mesa's freedreno
+  gallium driver built for iOS to replace hand-built streams.

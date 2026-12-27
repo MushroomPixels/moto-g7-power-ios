@@ -1,0 +1,43 @@
+ocean: GPU M2 unmaps the zap region (and the metadata) before auth
+
+Boot 60 (2054): with interrupted SCM calls resumed correctly, every PAS
+call gets a real answer: init_image 0/0, mem_setup(0x8f800000, 0x2000)
+0/0, segment read back identical, auth_and_reset -2 with x1 = -15, PAS
+shutdown 0/0. Linux's pil loader unmaps each segment after copying it and
+frees the metadata buffer after init_image; do the same before
+auth_and_reset.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index fd51475..67afcab 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -35,6 +35,7 @@
+ #include <mach/vm_param.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+@@ -346,6 +347,7 @@ og_zap_load(void)
+ 		st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);  /* (val, rw buffer) */
+ 		printf("OCEAN GPU: zap init_image(%u bytes of metadata at %#x): status %d result %#llx\n", mdt_len,
+ 		    meta_pa[m], st, res[0]);
++		ml_io_unmap(meta, round_page(mdt_len));    /* Linux frees the metadata buffer after init */
+ 		if (st == 0 && res[0] == 0) {
+ 			break;
+ 		}
+@@ -391,6 +393,13 @@ og_zap_load(void)
+ 	int rus = og_wait(OG_RCG_CMD, 1u, 0);
+ 	printf("OCEAN GPU: gfx3d RCG -> GPLL0/4 (200 MHz): cmd %#x cfg %#x (%d us); always-on %#x\n",
+ 	    og_r(og_gcc, OG_RCG_CMD), og_r(og_gcc, OG_RCG_CFG), rus, og_r(og_gpu, 0x4d2u * 4));
++	/*
++	 * Fix 1 (boots 58/60: auth_and_reset -2/-15): Linux's pil_load_seg
++	 * unmaps each segment after copying it, so nothing in the kernel can
++	 * write the region while TrustZone checks it. Do the same.
++	 */
++	ml_io_unmap(base, round_page(size));
++	printf("OCEAN GPU: zap: region unmapped before auth\n");
+ 	uint64_t a_auth = OG_ZAP_PAS;
+ 	res[0] = 0;
+ 	st = og_pas(5, 1, &a_auth, 1, res);

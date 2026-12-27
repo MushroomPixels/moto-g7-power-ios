@@ -1,0 +1,88 @@
+ocean: GPU M2 puts the GPU in kgsl's state before the zap load
+
+kgsl loads the a506 zap from a5xx_rb_start -> a5xx_microcode_load, after
+a5xx_enable_64bit (*_ADDR_MODE_CNTL = 1) and after writing the PM4 and
+PFP instruction bases, with the CP still halted from reset; TrustZone
+writes the zap base into a CP register during auth. Do the same before
+init_image: 64-bit address mode, a530_pm4.fw and a530_pfp.fw (minus their
+first dword) at 0x8f900000 / 0x8f940000 (free RAM, SMMU in bypass, so the
+GPU address is physical), and CP_PM4/PFP_INSTR_BASE pointed at them.
+Offsets from kgsl a5xx_reg.h and Mesa a5xx.xml.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 67afcab..678aeb3 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -272,6 +272,64 @@ og_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uin
+ 	return st;
+ }
+ 
++/*
++ * Fix 2: bring the GPU to the state kgsl has it in when it loads the zap
++ * (adreno.c _adreno_start -> a5xx_enable_64bit, then a5xx_rb_start ->
++ * a5xx_microcode_load: PM4/PFP instruction bases written, CP still halted
++ * from reset). Register offsets from kgsl a5xx_reg.h / Mesa a5xx.xml:
++ * *_ADDR_MODE_CNTL = 1 (CP 0x860, VSC 0xbc1, GRAS 0xc81, RB 0xcc5, PC 0xd01,
++ * HLSQ 0xe05, VFD 0xe41, VPC 0xe61, UCHE 0xe80, SP 0xec1, TPL1 0xf01,
++ * RBBM_SECVID_TSB 0xf810); CP_PM4_INSTR_BASE_LO/HI 0x838/0x839,
++ * CP_PFP_INSTR_BASE_LO/HI 0x835/0x836. The microcode is the firmware file
++ * minus its first dword, in physically contiguous memory; the GPU SMMU is
++ * in bypass (context bank 0 SCTLR 0), so the GPU address is physical:
++ * 0x8f900000 (PM4) and 0x8f940000 (PFP), free RAM below the splash buffer.
++ */
++#define OG_PM4_PA       0x8f900000u
++#define OG_PFP_PA       0x8f940000u
++
++static void
++og_gpu_w(uint32_t dw, uint32_t v)
++{
++	og_w(og_gpu, dw * 4u, v);
++}
++
++static bool
++og_ucode(const char *name, uint32_t pa, uint32_t lo, uint32_t hi)
++{
++	const uint8_t *fw;
++	unsigned int len;
++	if (!og_fw(name, &fw, &len) || len <= 8 || len - 4 > 0x40000) {
++		printf("OCEAN GPU: %s missing from /ocean-firmware\n", name);
++		return false;
++	}
++	vm_offset_t m = ml_io_map(pa, round_page(len - 4));
++	if (!m) {
++		return false;
++	}
++	og_copy(m, fw + 4, len - 4, 0);
++	ml_io_unmap(m, round_page(len - 4));
++	og_gpu_w(lo, pa);
++	og_gpu_w(hi, 0);
++	printf("OCEAN GPU: %s: %u bytes at %#x, version %#x; instr base %#x:%#x\n", name, len - 4, pa,
++	    *(const uint32_t *)(fw + 4), og_r(og_gpu, hi * 4u), og_r(og_gpu, lo * 4u));
++	return true;
++}
++
++static void
++og_cp_prepare(void)
++{
++	static const uint32_t addr_mode[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80,
++		                              0xec1, 0xf01, 0xf810 };
++	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
++		og_gpu_w(addr_mode[i], 1);
++	}
++	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
++	    og_r(og_gpu, 0xf810u * 4), og_r(og_gpu, 0x832 * 4));
++	(void)og_ucode("a530_pm4.fw", OG_PM4_PA, 0x838, 0x839);
++	(void)og_ucode("a530_pfp.fw", OG_PFP_PA, 0x835, 0x836);
++}
++
+ /*
+  * After a failed step, shut the peripheral down again, as the downstream
+  * pil code does: boot 53's init_image was accepted and its mem_setup
+@@ -319,6 +377,7 @@ og_zap_load(void)
+ 	if (!og_crypto_clocks()) {
+ 		return;
+ 	}
++	og_cp_prepare();
+ 	vm_offset_t base = ml_io_map(OG_ZAP_BASE, round_page(size));
+ 	if (!base) {
+ 		printf("OCEAN GPU: zap: mapping failed\n");

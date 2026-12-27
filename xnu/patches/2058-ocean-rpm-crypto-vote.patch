@@ -70,10 +70,10 @@ index ccbef63..11a45d8 100644
  	og_pause("init_image next");
 diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
 new file mode 100644
-index 0000000..578ffa1
+index 0000000..b4f2866
 --- /dev/null
 +++ b/bsd/dev/ocean_rpm.c
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,362 @@
 +/*
 + * ocean (Moto G7 Power, SDM632): requests to the RPM (resource power
 + * manager) over SMD, written from documented facts (downstream msm-4.9
@@ -102,6 +102,7 @@ index 0000000..578ffa1
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <kern/clock.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <mach/vm_param.h>

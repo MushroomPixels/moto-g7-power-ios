@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:           4
+targets:               [ arm64-ios ]
+install-name:          '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+current-version:       1979.1.102
+compatibility-version: 150
+exports:
+  - targets:           [ arm64-ios ]
+    symbols:           [ ___CFConstantStringClassReference, _CFStringGetCString ]
+...

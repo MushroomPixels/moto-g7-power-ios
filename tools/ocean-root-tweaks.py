@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Adjust a mounted iOS root (from tools/mkiosroot-ocean.sh) for ocean.
 
-    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN [--ogpu-only]]
+    sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN]
+                                               [--oceanmetal=DIR] [--ogpu-only]
 
 Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
 -o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
@@ -26,8 +27,21 @@ notes); this is an independent implementation of them:
   --ogpu-test=BIN optional: BIN (tools/oceangpu/build.sh) installed as
                   /usr/local/bin/ogpu-test and run once at boot as root by
                   launchd job com.ocean.ogpu-test; output to /dev/console
-                  (GPU milestone M4: needs boot-arg oceangpu=5); with
-                  --ogpu-only nothing else is changed
+                  (GPU milestone M4: needs boot-arg oceangpu=5)
+  --oceanmetal=DIR optional: DIR (tools/oceanmetal/build.sh, default output
+                  build/oceanmetal) holds OceanMetal.bundle and mtl-probe;
+                  the bundle goes to /System/Library/Extensions/OceanMetal.bundle
+                  (the logging-stub Metal driver, M6 step 1) and the probe to
+                  /usr/local/bin/mtl-probe, run once at boot as root by launchd
+                  job com.ocean.mtl-probe (after 60 s); output to /dev/console.
+                  Metal only loads the bundle by itself when the kernel's
+                  IOAcceleratorES publishes MetalPluginName = OceanMetal; the
+                  probe also loads it directly when it does not. The bundle
+                  only registers its device in mtl-probe unless boot-arg
+                  oceanmetal=2 (then in every process, backboardd too).
+                  Removing the bundle directory turns the driver off again.
+  --ogpu-only     with --ogpu-test and/or --oceanmetal: install only those,
+                  change nothing else
 
 The image contains Apple's software: keep it in build/, never publish it.
 """
@@ -197,20 +211,70 @@ def ogpu_test(root, binary):
     log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
 
 
+def copy_file(src, dst, mode):
+    if DRY:
+        return
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, dst + '.ocean-tmp')
+    os.chown(dst + '.ocean-tmp', 0, 0)
+    os.chmod(dst + '.ocean-tmp', mode)
+    os.replace(dst + '.ocean-tmp', dst)
+
+
+def oceanmetal(root, build_dir):
+    """OceanMetal.bundle (logging-stub Metal driver) + mtl-probe run once at boot."""
+    src_bundle = os.path.join(build_dir, 'OceanMetal.bundle')
+    src_probe = os.path.join(build_dir, 'mtl-probe')
+    for f in (os.path.join(src_bundle, 'OceanMetal'), os.path.join(src_bundle, 'Info.plist'), src_probe):
+        if not os.path.isfile(f):
+            sys.exit(f'--oceanmetal: {f} missing (run tools/oceanmetal/build.sh)')
+    ext = os.path.join(root, 'System/Library/Extensions')
+    if not os.path.isdir(ext):
+        sys.exit(f'--oceanmetal: {ext} missing: not an iOS root?')
+    dst_bundle = os.path.join(ext, 'OceanMetal.bundle')
+    log('oceanmetal:', src_bundle, '->', '/System/Library/Extensions/OceanMetal.bundle')
+    if not DRY:
+        os.makedirs(dst_bundle, exist_ok=True)
+        os.chown(dst_bundle, 0, 0)
+        os.chmod(dst_bundle, 0o755)
+    copy_file(os.path.join(src_bundle, 'OceanMetal'), os.path.join(dst_bundle, 'OceanMetal'), 0o755)
+    copy_file(os.path.join(src_bundle, 'Info.plist'), os.path.join(dst_bundle, 'Info.plist'), 0o644)
+    log('oceanmetal:', src_probe, '->', '/usr/local/bin/mtl-probe')
+    copy_file(src_probe, os.path.join(root, 'usr/local/bin/mtl-probe'), 0o755)
+    key = '/System/Library/LaunchDaemons/com.ocean.mtl-probe.plist'
+
+    def change(plist):
+        plist['LaunchDaemons'][key] = {
+            'Label': 'com.ocean.mtl-probe',
+            'ProgramArguments': ['/usr/local/bin/mtl-probe', '--delay=60'],
+            'UserName': 'root',
+            'RunAtLoad': True,
+            'LaunchOnlyOnce': True,
+            'StandardOutPath': '/dev/console',
+            'StandardErrorPath': '/dev/console',
+        }
+        return 'job com.ocean.mtl-probe added'
+    log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
+
+
 def main():
     ogpu = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--ogpu-test=')]
+    metal = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--oceanmetal=')]
     only = '--ogpu-only' in sys.argv
-    args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only') and not a.startswith('--ogpu-test=')]
+    args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only')
+            and not a.startswith('--ogpu-test=') and not a.startswith('--oceanmetal=')]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
     if not DRY and os.geteuid() != 0:
         sys.exit('run as root (files are owned by root, mobile and _installd)')
     if only:
-        if not ogpu:
-            sys.exit('--ogpu-only needs --ogpu-test=BIN')
+        if not ogpu and not metal:
+            sys.exit('--ogpu-only needs --ogpu-test=BIN and/or --oceanmetal=DIR')
         for binary in ogpu:
             ogpu_test(root, binary)
+        for d in metal:
+            oceanmetal(root, d)
         return
     launch_daemons(root)
     container_skeleton(root)
@@ -239,6 +303,8 @@ def main():
     })
     for binary in ogpu:
         ogpu_test(root, binary)
+    for d in metal:
+        oceanmetal(root, d)
 
 
 if __name__ == '__main__':

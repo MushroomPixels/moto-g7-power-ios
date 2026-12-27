@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version:           4
+targets:               [ arm64-ios ]
+install-name:          '/System/Library/Frameworks/Metal.framework/Metal'
+current-version:       306.6.6
+compatibility-version: 1
+exports:
+  - targets:           [ arm64-ios ]
+    symbols:           [ _MTLCreateSystemDefaultDevice, _MTLAddDevice ]
+    objc-classes:      [ _MTLDevice ]
+...

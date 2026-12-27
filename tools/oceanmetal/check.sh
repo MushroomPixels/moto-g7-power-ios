@@ -1,0 +1,63 @@
+#!/bin/bash
+# Offline checks of the OceanMetal build (no phone needed):
+#   tools/oceanmetal/check.sh [OUTDIR]          (default build/oceanmetal)
+# - file type, platform, linked dylibs, initialiser section, LC_CODE_SIGNATURE;
+# - every undefined symbol binds to one of our stub .tbd files and is listed
+#   there (the .tbd files in tbd/ list exactly the symbols the two binaries
+#   use; all were checked against the 20H392 dyld cache exports);
+# - with the local dyld cache tools (build/metalre, git-ignored): every import
+#   exists in the export trie of the real image (check-cache.py);
+# - disassembly of the bundle's load-time constructor.
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-build/oceanmetal}
+bundle=$out/OceanMetal.bundle/OceanMetal
+probe=$out/mtl-probe
+fail=0
+
+for bin in "$bundle" "$probe"; do
+	echo "== $bin"
+	hdr=$(llvm-objdump --macho --private-headers "$bin")
+	echo "$hdr" | awk '/filetype/{getline; print "  header:", $0}'
+	echo "$hdr" | grep -A4 'cmd LC_BUILD_VERSION' | grep -E 'platform|minos|sdk' | sed 's/^ */  /'
+	echo "$hdr" | grep -A2 'cmd LC_LOAD_DYLIB' | grep name | sed 's/^ *name /  dylib /; s/ (offset.*//'
+	if echo "$hdr" | grep -q 'cmd LC_CODE_SIGNATURE'; then
+		echo "  LC_CODE_SIGNATURE present"
+	else
+		echo "  LC_CODE_SIGNATURE MISSING"
+		fail=1
+	fi
+	llvm-objdump --macho -h "$bin" | grep -E '__init_offsets|__mod_init_func' | sed 's/^/  init section: /' || true
+	# undefined symbols -> tbd
+	while read -r sym lib; do
+		[ "$sym" = dyld_stub_binder ] && continue
+		f=$here/tbd/$lib.tbd
+		name=$sym
+		if [[ $sym == _OBJC_CLASS_\$_* ]]; then
+			name=${sym#_OBJC_CLASS_\$_}
+		fi
+		if [ -f "$f" ] && grep -qE "[[ ,]$(printf '%s' "$name" | sed 's/[$]/[$]/g')[] ,]" "$f"; then
+			:
+		else
+			echo "  UNRESOLVED $sym (from $lib)"
+			fail=1
+		fi
+	done < <(llvm-nm -m -u "$bin" | sed -n 's/.*external \([^ ]*\) (from \([^)]*\)).*/\1 \2/p')
+	echo "  $(llvm-nm -m -u "$bin" | grep -c external) undefined symbols, all listed in tools/oceanmetal/tbd/*.tbd unless reported above"
+done
+
+if [ -f "$here/../../build/metalre/ann.py" ]; then
+	python3 "$here/check-cache.py" "$bundle" "$probe" || fail=1
+else
+	echo "(build/metalre not present: skipped the dyld cache export check)"
+fi
+
+echo "== constructor (__init_offsets -> function)"
+off=$(llvm-objdump --macho --full-contents -j __init_offsets "$bundle" | awk '/^[0-9a-f]+\t/{print $2; exit}')
+addr=$(printf '%x' $((0x$off)))
+sym=$(llvm-nm -m "$bundle" | awk -v a="$(printf '%016x' $((0x$off)))" '$1==a && /__text/ {print $NF; exit}')
+echo "  init offset 0x$addr = $sym"
+llvm-objdump --macho -d --no-show-raw-insn "$bundle" | awk -v s="$sym:" '$0==s{p=1} p&&/^_/&&$0!=s{exit} p' | head -40 || true
+echo "  ..."
+exit $fail

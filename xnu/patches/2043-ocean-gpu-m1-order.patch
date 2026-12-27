@@ -1,0 +1,42 @@
+ocean: GPU M1 turns on the CX GDSC before the clocks inside it
+
+Boot 47 (oceangpu=2): oxili_ahb (0x90008001) and bimc_gfx (0x80004111)
+did not report running while the CX power domain was still off; every
+other step worked (CX and GX GDSCs on in 1 us, gfx3d/timer/aon on) and M1
+stopped before reading the GPU, as designed. The CX GDSC now comes first.
+The TrustZone probe (oceangpu=2) also runs when M1 stops early.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 73790cc..03b892c 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -125,11 +125,14 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	    og_r(og_gcc, OG_CX_GDSC), og_r(og_gcc, OG_GX_CLAMP), og_r(og_gcc, OG_AHB),
+ 	    og_r(og_gcc, OG_BIMC_GPU), og_r(og_gcc, OG_BIMC_GFX));
+ 
+-	/* 1. bus and register clocks, then the CX power domain */
++	/*
++	 * 1. the CX power domain, then the bus and register clocks inside it
++	 * (boot 47: oxili_ahb and bimc_gfx do not report running while CX is off)
++	 */
++	bool cx = og_gdsc_on("CX", OG_CX_GDSC);
+ 	bool ok = og_branch_on("oxili_ahb", OG_AHB);
+ 	ok &= og_branch_on("bimc_gfx", OG_BIMC_GFX);
+ 	ok &= og_branch_on("bimc_gpu", OG_BIMC_GPU);
+-	bool cx = og_gdsc_on("CX", OG_CX_GDSC);
+ 
+ 	/* 2. gfx3d root clock from XO, forced on while GX switches (force-enable-root-clk) */
+ 	og_w(og_gcc, OG_RCG_CFG, 0);
+@@ -153,7 +156,11 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 		ok &= og_branch_on("oxili_aon", OG_AON);
+ 	}
+ 	if (!(ok && cx && gx)) {
+-		printf("OCEAN GPU: M1 stopped before touching the GPU (clocks %d CX %d GX %d)\n", ok, cx, gx);
++		printf("OCEAN GPU: M1 stopped before touching the GPU (clocks %d CX %d GX %d): ahb %#x bimc_gfx %#x\n",
++		    ok, cx, gx, og_r(og_gcc, OG_AHB), og_r(og_gcc, OG_BIMC_GFX));
++		if (og_stage >= 2) {
++			ocean_scm_probe();      /* independent of the GPU power state */
++		}
+ 		return;
+ 	}
+ 	og_read_gpu("powered at 19.2 MHz");

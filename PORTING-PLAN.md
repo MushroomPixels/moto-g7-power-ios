@@ -274,3 +274,24 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   shutdown/is_supported, MP restore_sec_cfg and iommu_secure_ptbl_size are available; PAS
   peripherals 13 (GPU zap) and 6 (WCNSS) are supported. That opens M2 (zap shader) and the
   WCNSS firmware load for Bluetooth/Wi-Fi.
+
+## Boots 53-60 (2026-12-27): GPU M2, the zap shader through TrustZone
+- Firmware: a506_zap.mdt/.b00-.b02 and a530_pm4/pfp copied from the phone's /vendor partitions
+  (adb root) into build/firmware (git-ignored); tools/mkadt_ocean.py packs them into the ADT
+  node /ocean-firmware. The .b02 file's SHA-256 is in the .mdt hash table.
+- Sequence (2048-2054, `oceangpu=3`): crypto clocks (APCS vote 0x1845004 bits 0-2, crypto RCG
+  GPLL0/10 = 80 MHz) -> init_image(13, .mdt at 0x81900000) -> mem_setup(13, 0x8f800000, 0x2000)
+  -> copy the PT_LOAD segment -> auth_and_reset(13) -> PAS shutdown(13) on failure.
+- What the boots taught:
+  - mem_setup at 0x81800000 (mainline's zap address) is refused (-2); 0x8f800000, where Android's
+    pil-tz loads a506_zap on this phone, is accepted. The size must be 4 KB aligned (0x2000).
+  - The "-13 with x1 untouched" answers (boots 54-57, 59) were our bug: an interrupted standard
+    SCM call returns x0 = 1, a resume token in x1 and a session value in x6, and must continue
+    with x0 = that x1 and x6 = that x6 (Linux __scm_smc_do_quirk). 2054 does that; boot 60 resumed
+    once and got real answers throughout.
+  - **Open:** auth_and_reset(13) returns -2 (EINVAL_ARG) with x1 = -15, on boots 58 and 60, with
+    the segment read back identical and the GPU at 200 MHz. PAS shutdown then returns 0.
+- Differences from Android's pil-tz that remain: no RPM bus vote (CRYPTO_CORE0 -> EBI, ib 3.9 GB/s;
+  the crypto master sits on PCNOC, which runs), the region is mapped writable in xnu during
+  auth (Linux unmaps it), and the GPU is not yet at a CP-ready state when auth runs (kgsl loads
+  the zap from a5xx_rb_start, after writing the PM4/PFP instruction bases).

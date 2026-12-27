@@ -1,0 +1,41 @@
+ocean: GPU M2 map the zap region with ml_io_map_unmappable
+
+ml_io_map() allocates its virtual range as a permanent io_submap entry,
+and ml_io_unmap() calls kmem_free(kernel_map, ...) on it. Every M2 reset
+from boot 61 (when 2055 added the unmap before auth) to boot 68 falls right
+at an ml_io_unmap() of an ml_io_map() range: the microcode copy (2057),
+the metadata (2059), and the zap region (2060-2062). Boot 68 without the
+RPM vote reset at the same place, so the RPM client is not the cause.
+Map the zap region with ml_io_map_unmappable(), which allocates from
+kernel_map, so the unmap before auth matches its allocation.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 95bf993..c7430a1 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -40,6 +40,15 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
++/*
++ * ml_io_map() takes its virtual range as a permanent io_submap entry, and
++ * ml_io_unmap() frees from kernel_map, which does not match. The M2
++ * resets of boots 61-68 all fall right at an ml_io_unmap() of such a range
++ * (a panic would not reach the USB log); boot 60 survived one. Ranges that
++ * are unmapped later come from ml_io_map_unmappable() instead.
++ */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++#define OG_WIMG_IO      0x7u    /* VM_WIMG_IO, osfmk/arm/memory_types.h */
+ void ocean_gpu_start(void);
+ extern void ocean_scm_probe(void);
+ extern int ocean_scm_restore_sec_cfg(uint32_t device, uint64_t *ret);
+@@ -402,7 +411,7 @@ og_zap_load(void)
+ 	og_pause("CP microcode setup next");
+ 	og_cp_prepare();
+ 	og_pause("init_image next");
+-	vm_offset_t base = ml_io_map(OG_ZAP_BASE, round_page(size));
++	vm_offset_t base = ml_io_map_unmappable(OG_ZAP_BASE, round_page(size), OG_WIMG_IO);
+ 	if (!base) {
+ 		printf("OCEAN GPU: zap: mapping failed\n");
+ 		return;

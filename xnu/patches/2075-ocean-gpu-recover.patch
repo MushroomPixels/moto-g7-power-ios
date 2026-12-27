@@ -1,0 +1,292 @@
+ocean: GPU hang recovery: soft reset and CP restart (oceanrecover=1)
+
+Boot 81 (2074, oceanirq=1): GPU SPI 65 and SMMU CB0 fault SPI 257
+enabled; every submit's fence came by the CACHE_FLUSH_TS interrupt
+(77 us to 3.7 ms), the fault test's translation fault was reported from
+the SMMU interrupt (FSR 0x2, FAR = the unmapped address, write).
+
+With oceanrecover=1 a submit timeout or error interrupt no longer leaves
+the GPU hung for good: og_recover() soft-resets it as mainline
+a5xx_recover / kgsl do (RBBM_SW_RESET_CMD 0x43 = 1, read back, = 0) and
+runs the M3 start again: 64-bit address mode, PM4/PFP instruction bases
+(microcode kept), the a5xx_hw_init registers (now og_cp_regs, shared with
+M3), ring base with WPTR 0, interrupt mask, CP_PFP_ME_CNTL = 0, then
+CP_ME_INIT, CP_SET_SECURE_MODE 0 and a SCRATCH2 marker. The GPU interrupt
+is masked meanwhile; the SMMU context bank is left as it is and checked.
+The failed submit returns ETIMEDOUT; later ones run again.
+
+oceanrecover=3 also runs two broken IBs after the other tests, each
+followed by the self-test: a CP_WAIT_REG_MEM that never matches (a hang,
+timeout path) and a dword with an invalid packet type. Without the
+boot-arg nothing changes.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 1aa5973..034c0bd 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -13,6 +13,8 @@
+  * oceansmmu=1 turns on GPU SMMU translation after M3 (a sparse identity map,
+  * see og_smmu_enable); oceansmmu=3 also runs a deliberate fault test.
+  * oceanirq=1 takes the GPU (RBBM) and SMMU fault interrupts (og_irq_setup).
++ * oceanrecover=1 soft-resets and restarts a hung GPU (og_recover); =3 also
++ * runs broken command buffers to test it (ocean_gpudev.c).
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -367,15 +369,22 @@ og_ucode(const char *name, uint32_t lo, uint32_t hi)
+ 	return true;
+ }
+ 
++static const uint32_t og_addr_mode_regs[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80,
++	                                       0xec1, 0xf01, 0xf810 };
++
+ static void
+-og_cp_prepare(void)
++og_addr_mode(void)
+ {
+-	static const uint32_t addr_mode[] = { 0x860, 0xbc1, 0xc81, 0xcc5, 0xd01, 0xe05, 0xe41, 0xe61, 0xe80,
+-		                              0xec1, 0xf01, 0xf810 };
+ 	/* boot 63: each of these reads 0 and takes the 1 */
+-	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
+-		og_gpu_w(addr_mode[i], 1);
++	for (unsigned i = 0; i < sizeof(og_addr_mode_regs) / sizeof(og_addr_mode_regs[0]); i++) {
++		og_gpu_w(og_addr_mode_regs[i], 1);
+ 	}
++}
++
++static void
++og_cp_prepare(void)
++{
++	og_addr_mode();
+ 	printf("OCEAN GPU: 64-bit address mode on (CP %#x, TSB %#x); CP_ME_CNTL %#x\n", og_r(og_gpu, 0x860 * 4),
+ 	    og_r(og_gpu, 0xf810u * 4), og_r(og_gpu, 0x832 * 4));
+ 	og_pause("PM4 microcode next");
+@@ -655,6 +664,27 @@ og_ring_submit(vm_offset_t ring, uint64_t ring_pa, uint32_t *wptr, const uint32_
+ 	return done;
+ }
+ 
++/* the a5xx_hw_init registers, the ring and the interrupt mask (M3, and again after a soft reset) */
++static void
++og_cp_regs(uint64_t ring_pa)
++{
++	static const uint32_t setup[][2] = {
++		{ 0x3049, 0x3 }, { 0x93, 0x1 }, { 0x2f, (1u << 30) | 0xffffu }, { 0xe96, 0x2 },
++		{ 0xe89, 0xffff0000u }, { 0xe8a, 0x0001ffffu }, { 0xe87, 0xffff0000u }, { 0xe88, 0x0001ffffu },
++		{ 0xe8b, 0x00100000u }, { 0xe8c, 0 }, { 0xe8d, 0x00121fffu }, { 0xe8e, 0 },
++		{ 0x825, 0x20 }, { 0x826, 0x400 }, { 0x820, 0x40000030u }, { 0x81f, 0x20100d0au },
++		{ 0xe81, 1u << 29 }, { 0x833, 1u << 25 }, { 0x94, 0xa6ffffffu }, { 0x95, 0x3f },
++		{ 0xf803, 0 }, { 0xf800, 0 }, { 0xf801, 0 }, { 0xf802, 0 },
++	};
++	for (unsigned i = 0; i < sizeof(setup) / sizeof(setup[0]); i++) {
++		og_gpu_w(setup[i][0], setup[i][1]);
++	}
++	og_gpu_w(0x800, (uint32_t)ring_pa);
++	og_gpu_w(0x801, (uint32_t)(ring_pa >> 32));
++	og_gpu_w(0x802, 0x0800020cu);
++	og_gpu_w(0x38, 0x1190037eu);
++}
++
+ static bool
+ og_m3(void)
+ {
+@@ -677,21 +707,7 @@ og_m3(void)
+ 	printf("OCEAN GPU: M3: ring %#llx, fences and IB %#llx\n", ring_pa, buf_pa);
+ 
+ 	og_pause("M3 GPU setup registers next");
+-	static const uint32_t setup[][2] = {
+-		{ 0x3049, 0x3 }, { 0x93, 0x1 }, { 0x2f, (1u << 30) | 0xffffu }, { 0xe96, 0x2 },
+-		{ 0xe89, 0xffff0000u }, { 0xe8a, 0x0001ffffu }, { 0xe87, 0xffff0000u }, { 0xe88, 0x0001ffffu },
+-		{ 0xe8b, 0x00100000u }, { 0xe8c, 0 }, { 0xe8d, 0x00121fffu }, { 0xe8e, 0 },
+-		{ 0x825, 0x20 }, { 0x826, 0x400 }, { 0x820, 0x40000030u }, { 0x81f, 0x20100d0au },
+-		{ 0xe81, 1u << 29 }, { 0x833, 1u << 25 }, { 0x94, 0xa6ffffffu }, { 0x95, 0x3f },
+-		{ 0xf803, 0 }, { 0xf800, 0 }, { 0xf801, 0 }, { 0xf802, 0 },
+-	};
+-	for (unsigned i = 0; i < sizeof(setup) / sizeof(setup[0]); i++) {
+-		og_gpu_w(setup[i][0], setup[i][1]);
+-	}
+-	og_gpu_w(0x800, (uint32_t)ring_pa);
+-	og_gpu_w(0x801, (uint32_t)(ring_pa >> 32));
+-	og_gpu_w(0x802, 0x0800020cu);
+-	og_gpu_w(0x38, 0x1190037eu);
++	og_cp_regs(ring_pa);
+ 	og_cp_state("before start");
+ 
+ 	og_pause("M3 CP start (CP_PFP_ME_CNTL = 0) next");
+@@ -1021,7 +1037,7 @@ og_smmu_enable(void)
+  * fence is polled until it matches or the timeout ends (with oceanirq=1 the
+  * event carries the IRQ bit and the caller sleeps, below). A timeout leaves
+  * the GPU marked hung (later submits fail with EIO) after logging the CP
+- * state; there is no recovery (soft reset) yet.
++ * state, unless oceanrecover=1 soft-resets and restarts it (og_recover).
+  */
+ 
+ bool ocean_gpu_ready(void);
+@@ -1193,6 +1209,66 @@ og_wait_irq(uint32_t seq, uint32_t timeout_ms)
+ 	return got;
+ }
+ 
++/*
++ * Hang recovery (boot-arg oceanrecover=1): after a submit timeout or an
++ * error interrupt, instead of marking the GPU hung for good, soft-reset it
++ * as mainline a5xx_recover and kgsl's soft reset do (RBBM_SW_RESET_CMD
++ * 0x43 = 1, a read back, = 0) and run the M3 start again: 64-bit address
++ * mode, PM4/PFP instruction bases (the microcode stays where it is), the
++ * a5xx_hw_init registers, ring base (WPTR back to 0), interrupt mask,
++ * CP_PFP_ME_CNTL = 0, then CP_ME_INIT, CP_SET_SECURE_MODE 0 and a SCRATCH2
++ * marker through the ring. The zap shader is not loaded again (kgsl does not
++ * after a soft reset either). The SMMU context bank is outside RBBM; its
++ * SCTLR is checked. Called with og_sub_lock held.
++ */
++static uint32_t og_recover_flags;       /* boot-arg oceanrecover: 1 = recover, 2 = broken-IB tests */
++static uint32_t og_recoveries;
++
++static bool
++og_recover(const char *why)
++{
++	uint32_t n = ++og_recoveries;
++	printf("OCEAN GPU: recovery %u (%s): soft reset\n", n, why);
++	if (og_irq_on) {
++		sweet_gicv2_spi_mask(OG_SPI_GPU, 1);
++	}
++	og_gpu_w(0x43, 1);
++	(void)og_r(og_gpu, 0x43u * 4);
++	delay(10);
++	og_gpu_w(0x43, 0);
++	delay(100);
++	og_cp_state("after soft reset");
++	og_addr_mode();
++	for (unsigned k = 0; k < 2; k++) {
++		uint32_t lo = k == 0 ? 0x838 : 0x835;
++		og_gpu_w(lo, (uint32_t)og_ucode_pa[k]);
++		og_gpu_w(lo + 1, (uint32_t)(og_ucode_pa[k] >> 32));
++	}
++	og_cp_regs(og_ring_pa);
++	og_gpu_w(0x37, 0xffffffffu);
++	og_gpu_w(0x807, 0);
++	og_wptr = 0;
++	og_gpu_w(0x832, 0);
++	delay(1000);
++	const uint32_t init[] = {
++		og_pkt7(0x48, 8), 0x2f, 0x3, 0x20000000u, 0, 0, 0xb, 0, 0,
++		og_pkt7(0x66, 1), 0,
++		og_pkt4(0xb7a, 1), 0xcafe0000u | n,             /* SCRATCH2 = 0xcafe0000 + recovery number */
++	};
++	bool ok = og_ring_submit(og_ring_va, og_ring_pa, &og_wptr, init, sizeof(init) / 4, "recovery ME_INIT");
++	ok = ok && og_r(og_gpu, 0xb7au * 4) == (0xcafe0000u | n);
++	uint32_t sctlr = og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_SCTLR) : 0;
++	if (og_irq_on) {
++		og_w(og_gpu, 0x37u * 4, 0xffffffffu);
++		__atomic_store_n(&og_irq_status, 0u, __ATOMIC_SEQ_CST);
++		sweet_gicv2_spi_mask(OG_SPI_GPU, 0);
++	}
++	printf("OCEAN GPU: recovery %u: CP %s (SCRATCH2 %#x), RBBM_STATUS %#x, SMMU CB0 SCTLR %#x%s\n", n,
++	    ok ? "restarted" : "did NOT restart", og_r(og_gpu, 0xb7au * 4), og_r(og_gpu, 0x4f5u * 4), sctlr,
++	    ok ? ": the GPU takes submits again" : "; GPU marked hung");
++	return ok;
++}
++
+ int
+ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out, uint32_t *status_out)
+ {
+@@ -1256,11 +1332,13 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 	}
+ 	int ret = 0;
+ 	if (got != seq) {
+-		og_hung = true;
+ 		printf("OCEAN GPU: M4 submit %u (IB %#llx, %u dwords) %s after %llu ms: fence %#x\n", seq, ib_pa, ndw,
+ 		    (seen & OG_INT_ERRORS) ? "failed with an error interrupt" : "timed out", ns / 1000000, got);
+ 		og_cp_state("submit timeout");
+ 		ret = ETIMEDOUT;
++		if ((og_recover_flags & 1u) == 0 || !og_recover((seen & OG_INT_ERRORS) ? "error interrupt" : "timeout")) {
++			og_hung = true;
++		}
+ 	}
+ 	lck_mtx_unlock(&og_sub_lock);
+ 	return ret;
+@@ -1491,6 +1569,7 @@ ocean_gpu_start(void)
+ 	(void)PE_parse_boot_argn("oceanzap", &og_zapflags, sizeof(og_zapflags));
+ 	(void)PE_parse_boot_argn("oceansmmu", &og_smmu_flags, sizeof(og_smmu_flags));
+ 	(void)PE_parse_boot_argn("oceanirq", &og_irq_flags, sizeof(og_irq_flags));
++	(void)PE_parse_boot_argn("oceanrecover", &og_recover_flags, sizeof(og_recover_flags));
+ 	if (stage < 1) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 49c907d..b3e9418 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -582,6 +582,51 @@ od_faulttest(void)
+ 	}
+ }
+ 
++/*
++ * Recovery test (oceanrecover=3): two broken command buffers, each followed
++ * by the self-test. 1: CP_WAIT_REG_MEM (0x3c; FUNCTION 3 = equal, POLL 1 =
++ * memory) waiting for a buffer word to become 1, which it never does: the CP
++ * spins until the submit times out. 2: a dword with packet type 0xd, which is
++ * no packet the CP knows (an opcode / type error). Expected each time: the
++ * submit fails, og_recover soft-resets and restarts the CP, and the next
++ * self-test passes.
++ */
++static void
++od_hangtest(void)
++{
++	for (unsigned t = 1; t <= 2; t++) {
++		struct ogpu_alloc a = { .size = 4096 };
++		int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++		if (err != 0) {
++			printf("OCEAN GPU: recovery test %u: alloc failed (%d)\n", t, err);
++			return;
++		}
++		uint64_t word = a.gpu_addr + 0x800u;
++		uint32_t hang[] = {     /* PKT7 CP_WAIT_REG_MEM, 6 dwords (both parity bits 1) */
++			0x70bc8006u, 0x13u, (uint32_t)word, (uint32_t)(word >> 32), 1u, 0xffffffffu, 0x10u,
++		};
++		uint32_t bad[] = { 0xd00dfeedu, 0xdeadbeefu, 0x00000000u, 0xffffffffu };
++		struct ogpu_xfer w = { .handle = a.handle, .offset = 0,
++			               .user_ptr = (uint64_t)(uintptr_t)(t == 1 ? hang : bad),
++			               .len = t == 1 ? sizeof(hang) : sizeof(bad) };
++		err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, true);
++		struct ogpu_submit s = { .handle = a.handle, .offset = 0, .ndw = (uint32_t)(w.len / 4), .timeout_ms = 500 };
++		printf("OCEAN GPU: recovery test %u: %s (header %#x)\n", t,
++		    t == 1 ? "CP_WAIT_REG_MEM on a word that never matches" : "an invalid packet type", t == 1 ? hang[0] : bad[0]);
++		if (err == 0) {
++			err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++		}
++		printf("OCEAN GPU: recovery test %u: broken submit %d (seq %u, RBBM_STATUS %#x); GPU %s\n", t, err, s.seq,
++		    s.rbbm_status, ocean_gpu_ready() ? "ready again" : "hung");
++		uint32_t h = a.handle;
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++		if (!ocean_gpu_ready()) {
++			return;
++		}
++		od_selftest();
++	}
++}
++
+ void
+ ocean_gpudev_init(void)
+ {
+@@ -596,9 +641,10 @@ ocean_gpudev_init(void)
+ 	devfs_make_node(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "oceangpu");
+ 	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), root only; GPU addresses are %s\n", od_major,
+ 	    ocean_gpu_smmu_on() ? "translated by the SMMU (identity, mapped buffers only)" : "physical");
+-	uint32_t stage = 0, smmu = 0;
++	uint32_t stage = 0, smmu = 0, recover = 0;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("oceansmmu", &smmu, sizeof(smmu));
++	(void)PE_parse_boot_argn("oceanrecover", &recover, sizeof(recover));
+ 	lck_mtx_lock(&od_lock);
+ 	od_selftest();
+ 	if (stage >= 6 && ocean_gpu_ready()) {
+@@ -610,6 +656,9 @@ ocean_gpudev_init(void)
+ 	if ((smmu & 2u) && ocean_gpu_smmu_on() && ocean_gpu_ready()) {
+ 		od_faulttest();
+ 	}
++	if ((recover & 3u) == 3u && ocean_gpu_ready()) {
++		od_hangtest();
++	}
+ 	lck_mtx_unlock(&od_lock);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

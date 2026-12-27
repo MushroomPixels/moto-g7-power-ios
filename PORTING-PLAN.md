@@ -423,3 +423,17 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
   (exactly half this time). Fault test: FSR 0x2 (TF), FAR 0x95da4100 = the unmapped address,
   FSYNR0 0x13 (write), the page unchanged, the mapped write after it landed (0x600d), and the
   self-test passed again: in terminate mode the CP drops the faulting write and carries on.
+
+## Boot 81 (2026-12-27): GPU interrupts
+- 2074 (`oceanirq=1`): a small GICv2 SPI table in pexpert/arm/pe_fiq.c
+  (`sweet_gicv2_spi_register`: priority 0xa0, CPU 0 as target, level/edge, enable; sleh_irq
+  asks `sweet_gicv2_spi_dispatch` first; a source firing 5000 times in a second is masked).
+  The GPU takes kgsl_3d0_irq (GIC_SPI 33 = INTID 65: RBBM_INT_0_STATUS read and cleared, AHB
+  error source first, CP error details kept) and, with translation on, the SMMU CB0 context
+  fault (SPI 225 = INTID 257, SCTLR.CFIE, FSR cleared in the handler, a thread call logs it).
+  Submit fences are CACHE_FLUSH_TS with the IRQ bit; ocean_gpu_submit sleeps on them.
+- **Boot 81 (`oceangpu=6 oceansmmu=3 oceanirq=1`): both interrupts work.** Both SPIs enabled,
+  SCTLR 0x1167; all six submits (self-test, both triangles, fault test, self-test, and
+  ogpu-test from user space) completed "signalled by the CACHE_FLUSH_TS interrupt" in 77 us to
+  3.7 ms, one GPU interrupt each, no storms. The fault test's write was reported by the SMMU
+  interrupt: FSR 0x2, FAR 0x95df0100 (the unmapped address), FSYNR0 0x13 (write), memory unchanged.

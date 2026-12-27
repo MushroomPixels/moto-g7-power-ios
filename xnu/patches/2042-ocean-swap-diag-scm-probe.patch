@@ -1,0 +1,207 @@
+ocean: swap path diagnostic; read-only TrustZone (SCM) probe at oceangpu=2
+
+vm_compressor_backing_file.c: "Failed to open swap file" now names the
+path and whether its parent directory can be looked up (boots 39-46 all
+fail with ENOENT although /private/var exists; something may set
+vm.swapfileprefix).
+
+bsd/dev/ocean_scm.c (new): SMC64 SCM call wrapper (convention as the
+Linux qcom_scm and downstream scm.c document it). With oceangpu=2, after
+GPU M1, asks TrustZone (IS_CALL_AVAIL / PAS is_supported only) whether the
+PAS, MP and boot calls exist and whether PAS peripherals 13 (GPU zap) and
+6 (WCNSS) are supported. Nothing is loaded or changed.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index a1a4ea1..c0bd256 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/topaz_sta.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/ocean_keys.c			standard
++bsd/dev/ocean_scm.c			standard
+ bsd/dev/ocean_touch.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_i2c1.c			standard
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 49cdb8a..73790cc 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -5,7 +5,8 @@
+  * answers: VBIF_VERSION, RBBM_STATUS and the always-on counter, read twice.
+  * Nothing is written to the GPU itself yet. It runs in its own thread 20 s
+  * after start, so the USB live log is up and shows how far it got if a step
+- * stalls. Without the boot-arg nothing happens.
++ * stalls. Without the boot-arg nothing happens. oceangpu=2 then asks
++ * TrustZone which SCM calls exist (bsd/dev/ocean_scm.c; read only).
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -32,6 +33,8 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void ocean_gpu_start(void);
++extern void ocean_scm_probe(void);
++static uint32_t og_stage;
+ 
+ #define OG_GCC_PA       0x01859000u     /* GCC + 0x59000 */
+ #define OG_GPU_PA       0x01c00000u
+@@ -157,6 +160,9 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	delay(100000);
+ 	og_read_gpu("100 ms later");
+ 	printf("OCEAN GPU: M1 done; the GPU stays powered\n");
++	if (og_stage >= 2) {
++		ocean_scm_probe();      /* M2, step 1: read-only TrustZone queries */
++	}
+ }
+ 
+ void
+@@ -171,6 +177,7 @@ ocean_gpu_start(void)
+ 	}
+ 	started = true;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
++	og_stage = stage;
+ 	if (stage < 1) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/ocean_scm.c b/bsd/dev/ocean_scm.c
+new file mode 100644
+index 0000000..d156204
+--- /dev/null
++++ b/bsd/dev/ocean_scm.c
+@@ -0,0 +1,99 @@
++/*
++ * ocean (Moto G7 Power, SDM632): calls into Qualcomm TrustZone (SCM).
++ *
++ * The ARMv8 "SMC64" SCM convention, as documented by the Linux qcom_scm
++ * driver and the downstream msm-3.18 scm.c (facts, not code):
++ *   x0 = 0x42000000 | svc << 8 | cmd    (SMCCC 64-bit, SiP owner, standard call)
++ *   x1 = argument info: count | type_i << (4 + 2 i)   (0 value, 1 ro, 2 rw buffer)
++ *   x2..x5 = arguments, x6 = 0
++ *   returns x0 = status (0 = success, 1 = interrupted: call again with x0 = 1,
++ *   negative = error), x1..x3 = results.
++ * Used by the GPU bring-up (bsd/dev/ocean_gpu.c) for the zap shader (PAS
++ * peripheral 13), and later by WCNSS.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++
++int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
++    uint64_t res[3]);
++bool ocean_scm_is_avail(uint32_t svc, uint32_t cmd);
++void ocean_scm_probe(void);
++
++#define OS_FNID(svc, cmd)       (0x42000000u | (((svc) & 0xffu) << 8) | ((cmd) & 0xffu))
++#define OS_INTERRUPTED          1
++
++int
++ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
++    uint64_t res[3])
++{
++	uint64_t a[4] = { 0, 0, 0, 0 };
++	for (unsigned i = 0; i < nargs && i < 4; i++) {
++		a[i] = args[i];
++	}
++	uint64_t fn = OS_FNID(svc, cmd);
++	for (int tries = 0; tries < 1000; tries++) {
++		register uint64_t x0 __asm__("x0") = fn;
++		register uint64_t x1 __asm__("x1") = arginfo;
++		register uint64_t x2 __asm__("x2") = a[0];
++		register uint64_t x3 __asm__("x3") = a[1];
++		register uint64_t x4 __asm__("x4") = a[2];
++		register uint64_t x5 __asm__("x5") = a[3];
++		register uint64_t x6 __asm__("x6") = 0;
++		__asm__ volatile ("smc #0"
++                    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++                    :
++                    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		if (x0 == OS_INTERRUPTED) {
++			fn = OS_INTERRUPTED;
++			continue;
++		}
++		if (res != NULL) {
++			res[0] = x1;
++			res[1] = x2;
++			res[2] = x3;
++		}
++		return (int)(int64_t)x0;
++	}
++	return -1000;
++}
++
++/* SCM_SVC_INFO (6) / IS_CALL_AVAIL (1): does TrustZone implement svc/cmd? */
++bool
++ocean_scm_is_avail(uint32_t svc, uint32_t cmd)
++{
++	uint64_t arg = (2ull << 24) | ((uint64_t)(svc & 0xffu) << 8) | (cmd & 0xffu);
++	uint64_t res[3] = { 0, 0, 0 };
++	int st = ocean_scm_call(6, 1, 1, &arg, 1, res);
++	return st == 0 && res[0] != 0;
++}
++
++/* read only: which calls the GPU and WCNSS bring-up need are there */
++void
++ocean_scm_probe(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t svc, cmd;
++	} calls[] = {
++		{ "PAS init_image", 2, 1 }, { "PAS mem_setup", 2, 2 }, { "PAS auth_and_reset", 2, 5 },
++		{ "PAS shutdown", 2, 6 }, { "PAS is_supported", 2, 7 }, { "MP restore_sec_cfg", 12, 2 },
++		{ "MP iommu_secure_ptbl_size", 12, 3 }, { "BOOT set_dload_mode", 1, 0x10 },
++	};
++	uint64_t res[3] = { 0, 0, 0 };
++	uint64_t arg = 0;
++	int st = ocean_scm_call(6, 1, 1, &arg, 1, res);
++	printf("OCEAN SCM: first call (IS_CALL_AVAIL of nothing): status %d result %#llx\n", st, res[0]);
++	for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
++		printf("OCEAN SCM: %s (%u/%u) %s\n", calls[i].name, calls[i].svc, calls[i].cmd,
++		    ocean_scm_is_avail(calls[i].svc, calls[i].cmd) ? "available" : "not available");
++	}
++	uint64_t pas[2] = { 13, 6 };            /* GPU zap; WCNSS (pronto), ocean DT pas-id */
++	for (unsigned i = 0; i < 2; i++) {
++		res[0] = 0;
++		st = ocean_scm_call(2, 7, 1, &pas[i], 1, res);
++		printf("OCEAN SCM: PAS peripheral %llu supported: status %d result %#llx\n", pas[i], st, res[0]);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/vm/vm_compressor_backing_file.c b/bsd/vm/vm_compressor_backing_file.c
+index d0278bf..dae6aec 100644
+--- a/bsd/vm/vm_compressor_backing_file.c
++++ b/bsd/vm/vm_compressor_backing_file.c
+@@ -62,7 +62,31 @@ vm_swapfile_open(const char *path, vnode_t *vp)
+ 	vfs_context_t   ctx = vfs_context_kernel();
+ 
+ 	if ((error = vnode_open(path, (O_CREAT | O_TRUNC | FREAD | FWRITE), S_IRUSR | S_IWUSR, 0, vp, ctx))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		{
++			/* which part of the path is missing? (boots 39-46: ENOENT) */
++			char parent[256];
++			vnode_t pvp = NULLVP;
++			strlcpy(parent, path, sizeof(parent));
++			char *slash = NULL;
++			for (char *c = parent; *c; c++) {
++				if (*c == '/') {
++					slash = c;
++				}
++			}
++			if (slash != NULL && slash != parent) {
++				*slash = '\0';
++			}
++			int perr = vnode_lookup(parent, 0, &pvp, ctx);
++			printf("Failed to open swap file %s: %d (parent %s: lookup %d, type %d)\n", path, error,
++			    parent, perr, pvp ? (int)vnode_vtype(pvp) : -1);
++			if (pvp) {
++				vnode_put(pvp);
++			}
++		}
++#else
+ 		printf("Failed to open swap file %d\n", error);
++#endif
+ 		*vp = NULL;
+ 		return;
+ 	}

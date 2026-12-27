@@ -1,0 +1,30 @@
+ocean: GPU M5 count the orange pixels with the right mask
+
+Boot 77: the GPU drew the triangle (32768 of 65536 pixels 0xff0080ff,
+R FF G 80 B 00 A FF, apex at the top), but the check masked with
+0xff00ffff, which keeps green, so every triangle pixel counted as
+"other". Mask with 0xffff00ff (A, B, R) and test green separately.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 9dd4222..72541e7 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -386,7 +386,7 @@ od_tritest(void)
+ 	uint32_t first_other = 0;
+ 	for (unsigned i = 0; i < OT_PITCH / 4 * OT_H; i++) {
+ 		uint32_t p = rt[i];
+-		if ((p & 0xff00ffffu) == 0xff0000ffu && ((p >> 8) & 0xffu) >= 0x7eu && ((p >> 8) & 0xffu) <= 0x81u) {
++		if ((p & 0xffff00ffu) == 0xff0000ffu && ((p >> 8) & 0xffu) >= 0x7eu && ((p >> 8) & 0xffu) <= 0x81u) {
+ 			orange++;
+ 		} else if (p == 0x55555555u) {
+ 			untouched++;
+@@ -404,7 +404,7 @@ od_tritest(void)
+ 	for (unsigned y = 0; y < OT_H; y += 8) {
+ 		for (unsigned x = 0; x < OT_W; x += 4) {
+ 			uint32_t p = rt[y * (OT_PITCH / 4) + x];
+-			line[x / 4] = (p & 0xff00ffffu) == 0xff0000ffu ? '#' : p == 0x55555555u ? '.' : '?';
++			line[x / 4] = (p & 0xffff00ffu) == 0xff0000ffu ? '#' : p == 0x55555555u ? '.' : '?';
+ 		}
+ 		line[OT_W / 4] = 0;
+ 		printf("OCEAN GPU: M5 |%s|\n", line);

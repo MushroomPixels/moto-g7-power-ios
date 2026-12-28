@@ -158,7 +158,7 @@ if [ -f "$fccache" ] && [ -f "$fccache.ca-variants" ] && [ -f "$fclib" ]; then
 	fctmp=$(mktemp -d)
 	if cc -O1 -Wall -Wextra -Werror -DOM_FC_HOST -I "$here" -I "$here/../metalsh" "$here/fc-host.c" \
 		"$here/library.c" "$here/m8core.c" "$here/../metalsh/ocean_a5xx_emit.c" -o "$fctmp/fc-host"; then
-		"$fctmp/fc-host" "$fccache" "$fclib" "$fccache.ca-variants" | tail -2 || fail=1
+		"$fctmp/fc-host" "$fccache" "$fclib" "$fccache.ca-variants" | tail -3 || fail=1
 		echo "== function-constant misses: generic fallback (om_fc_fallback), miss log, tools/metalsh/fc-misses.py"
 		if "$fctmp/fc-host" --miss "$fccache" "$fclib" "$fccache.ca-variants" "$fctmp/misses.txt"; then
 			# a console-style line of a set the cache has: parsed after "fc-miss: ", then excluded

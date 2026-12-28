@@ -36,6 +36,8 @@ extern id g_sink;               /* null sink: answers every selector with 0 */
 int om_objects_init(Class device_class);
 int om_is_own_class(Class c);
 void om_objects_set_device(id dev);
+/* CoreAnimation: compile its generic pipelines at run time (objects.c; device init, newCommandQueue) */
+void om_ca_runtime_pipelines(void);
 
 /* om_guard.c: crash-loop guard */
 int om_guard_allow(void);       /* 0: register no device in this process */

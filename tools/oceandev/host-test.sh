@@ -115,6 +115,21 @@ wait "$loop" 2>/dev/null || true
 check "M9 watch" "$out" "watch: odtestwat for 30 s, 3 restarts" "(restart 3 at" \
 	"payload libraries removed, kern.exec_inject = \"existing.dylib someprog\""
 
+# waitgpu: dev/oceangpu (a plain file here: '1' = OGPU_INFO ready) ready at once, not ready, absent
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --waitgpu 1 "$t/g9.img" "$t/src/hello" > "$t/g9build.log"
+check "waitgpu payload build" "$(cat "$t/g9build.log")" "fsck.hfsplus: OK"
+for st in ready notready absent; do
+	fake none
+	cp "$t/g9.img" "$t/root/dev/md0"; ln -s md0 "$t/root/dev/rmd0"
+	case $st in ready) echo 1 > "$t/root/dev/oceangpu" ;; notready) echo 0 > "$t/root/dev/oceangpu" ;; esac
+	out=$(run)
+	if [ $st = ready ]; then
+		check "waitgpu ($st)" "$out" "waitgpu: up to 1 s for /dev/oceangpu" "/dev/oceangpu ready after 0 s" "done"
+	else
+		check "waitgpu ($st)" "$out" "/dev/oceangpu not ready after 1 s: going on" "done"
+	fi
+done
+
 # ocean-caenv (host build, preloaded into sh): only its own program's and "*" lines
 printf 'caenv sh CA_A=1\ncaenv backboardd CA_B=1\ncaenv * OM=2\n  # caenv sh CA_C=1\ncaenv sh bad\n' > "$t/caenv.conf"
 out=$(OCEAN_CAENV_CONF=$t/caenv.conf LD_PRELOAD=$t/bin/ocean-caenv-host.so sh -c 'echo "got CA_A=$CA_A CA_B=${CA_B-unset} OM=$OM CA_C=${CA_C-unset}"' 2>&1)

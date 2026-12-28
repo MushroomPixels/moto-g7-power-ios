@@ -36,10 +36,13 @@ struct om_pm4 {
 enum { OM_VP_NORMAL = 0, OM_VP_COVER = 1 };
 
 struct om_draw {
-	uint64_t rt;            /* color target, 32 bits per pixel, linear */
+	uint64_t rt;            /* color target, linear */
 	uint32_t w, h;
 	uint32_t pitch;         /* bytes, multiple of 64 */
 	uint32_t swap;          /* RB_MRT BUF_INFO COLOR_SWAP: 0 WZYX (RGBA8), 1 WXYZ (BGRA8) */
+	/* the target's a5xx_color_fmt (0: RB5_R8G8B8A8_UNORM, the M5 stream), bytes per pixel
+	 * (0: 4) and COLOR_SRGB; tools/metalsh's oa5_color_format() gives all three */
+	uint32_t color_fmt, cpp, srgb;
 	uint64_t vs, fs;        /* one 16-instruction unit each */
 	uint64_t scratch;       /* 16 bytes for the CCU flush timestamps */
 	int viewport;           /* OM_VP_* */
@@ -138,7 +141,9 @@ static inline int
 om_emit_draw(struct om_pm4 *s, const struct om_draw *d)
 {
 	uint32_t W = d->w, H = d->h, PITCH = d->pitch;
-	if (W == 0 || H == 0 || W > 4096 || H > 4096 || PITCH % 64 || PITCH < W * 4 || d->swap > 3) {
+	uint32_t FMT = d->color_fmt ? d->color_fmt : 0x30, CPP = d->cpp ? d->cpp : 4, SRGB = d->srgb ? 1 : 0;
+	if (W == 0 || H == 0 || W > 4096 || H > 4096 || PITCH % 64 || CPP > 16 || PITCH < W * CPP || d->swap > 3 ||
+	    FMT > 0xff) {
 		return -1;
 	}
 	uint32_t BR = (W - 1) | (H - 1) << 16;
@@ -219,9 +224,9 @@ om_emit_draw(struct om_pm4 *s, const struct om_draw *d)
 	R(s, 0xe240, 0, 0, 0);                          /* RB_DEPTH_FLAG_BUFFER_BASE.. */
 	R(s, 0xe1c1, 0);                                /* RB_STENCIL_INFO */
 	for (uint32_t i = 0; i < 8; i++) {
-		if (i == 0) {   /* RGBA8 linear; pitches in 64-byte units */
-			R(s, 0xe152, 0x30 | d->swap << 13, PITCH >> 6, (PITCH * H) >> 6, OM_LO(rt), OM_HI(rt));
-			R(s, 0xe5d3, 0x30);                     /* SP_FS_MRT[0].REG */
+		if (i == 0) {   /* linear (RGBA8 by default); pitches in 64-byte units */
+			R(s, 0xe152, FMT | d->swap << 13 | SRGB << 15, PITCH >> 6, (PITCH * H) >> 6, OM_LO(rt), OM_HI(rt));
+			R(s, 0xe5d3, FMT | SRGB << 10);         /* SP_FS_MRT[0].REG */
 		} else {
 			R(s, 0xe152 + 7 * i, 0, 0, 0, 0, 0);    /* RB_MRT[i].BUF_INFO.. */
 			R(s, 0xe5d3 + i, 0);                    /* SP_FS_MRT[i].REG */

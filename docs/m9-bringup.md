@@ -82,7 +82,7 @@ docs/metal-ca-compositing.md §4 and docs/metal-ca-variants.md.
 | option | why |
 | --- | --- |
 | `OCEANMETAL_ALLPROCS=1` | the device in backboardd only. With boot-arg `oceanmetal=1`, SpringBoard, UIKit and apps stay on the gate (no device, CPU drawing, no Whippet). Simpler than `oceanmetal=2`, which gives every Metal client the GPU |
-| `CA_FORCE_GENERIC_SHADERS=1` | only the generic uber-shader sets (1 FS + 1 VS per attachment count) plus the no-constant functions: the smallest shader surface, the fewest cache misses (a miss aborts CA) |
+| `CA_FORCE_GENERIC_SHADERS=1` | only the generic uber-shader sets (1 FS + 1 VS per attachment count) plus the no-constant functions: the smallest shader surface, the fewest cache misses (a miss aborts CA). Needs the driver's global feature flag 0x100000, or CA's generic pipelines are nil without a pipelinelib (§9, boot 94) |
 | `CA_DISABLE_PRECOMPILED_PIPELINES=1` | the pipelinelib holds Apple-GPU sets (2-3 attachments, memoryless); compile from default.metallib instead |
 | `CA_DISABLE_TILE_SHADERS=1`, `CA_DISABLE_INPLACE_SHADERS=1` | no imageblock / tile paths (we report none, this makes sure) |
 | `CA_DISABLE_FRAMEBUFFER_COMPRESSION=1` | no compressed swap surfaces |
@@ -252,3 +252,109 @@ python3 -I tools/ocean-screenshot.py build/m9-shot.png    # what the panel shows
   `tools/oceanmetal/check.sh` runs guard-host.c on the guard's decision (kickstart excused, two
   crashes disable, a new boot forgets, another boot's kick marker ignored). Every new import of the
   bundle, the loader and the dylib is in the 20H392 dyld cache (check-cache.py).
+
+## 9. Boot 94: the first frame, and the abort in it
+
+Log: `device-info/logs/live-20261228-015657.txt`. backboardd (pid 114, then 204) used OceanMetal for
+the first time: CoreAnimation made its command queues, compiled its blur/clear/home-affordance
+pipelines from our cache, loaded HDRProcessing's default.metallib (0 of 166 functions cached), made
+its textures, wrapped the 720x1520 BGRA swap IOSurface (surface 2, bytesPerRow 2880) and started its
+first frame: `commandBuffer`, `setProtectionOptions:`, `enqueue`, `addCompletedHandler:`,
+`renderCommandEncoderWithDescriptor:`, `setViewport:` (QuartzCore+0x5a750). Then SIGABRT, the same
+for pid 204, after which the guard disabled the device and CA drew in software.
+
+**Symbolicated** [obs]. The `slide 0x4036c000` of the CRASH line is the shared cache's slide: `pc`
+- slide = `__pthread_kill`+8 (libsystem_kernel 0x1c2617190), and every other frame lands on a call
+return:
+
+| frame | unslid | symbol |
+| --- | --- | --- |
+| pc | 0x1c2617198 | libsystem_kernel `__pthread_kill`+0x8 |
+| lr | 0x1d1ba65f8 | libsystem_pthread `pthread_kill`+0xd0 |
+| 0 | 0x18dc5c4b8 | libsystem_c `abort`+0x7c |
+| 1 | 0x18dcb0d8c | libsystem_c `__assert_rtn` (the return after its tail `abort`; the next symbol is `err`) |
+| 2 | 0x1882cbfe4 | QuartzCore `CA::OGL::MetalContext::draw(MTLPrimitiveType, ...)`+0x231c |
+| 3 | 0x1882d5658 | `CA::OGL::MetalContext::draw_elements(...)`+0x74 |
+| 4 | 0x188303454 | `CA::OGL::Context::ClippedArray::next_rect(CA::Bounds&)`+0x148 |
+| 5 | 0x1882fe7b8 | `CA::OGL::emit_one_part_rect(...)`+0xe8 |
+| 6 | 0x1882eb554 | `CA::OGL::fill_rect(...)`+0xf4 |
+| 7 | 0x1884d920c | `CA::OGL::fill_round_rect(...)`+0x1c0 |
+| 8 | 0x188315c48 | `CA::OGL::render_solid_background(...)`+0x714 |
+| 9 | 0x1882d7244 | `CA::OGL::render_background(...)`+0x18c |
+
+**What aborted.** The call before frame 2's return is `__assert_rtn("get_pipeline", "ogl-metal.mm",
+6455, "pipeline && pipeline->is_complete ()")`: the first draw of the frame (the solid background)
+had no pipeline state. Nothing reached the driver after `setViewport:` (no pipeline, function or
+unrecognized-selector line), so CA decided on its own:
+- With `CA_FORCE_GENERIC_SHADERS=1` (debug option byte 0x763) `draw` takes `Pipeline::Spec::
+  get_generic`'s spec and compiles it synchronously with `create_pipeline_state`.
+- `get_generic` sets bit 2 of the spec's halfword at +0xd (it stores `... ^ 0x1044`). For such a spec,
+  `create_pipeline_state` tries `load_pipeline_state` (the AGX pipelinelib) unless the context
+  flags at +0x1e0 have 0x100000 (`ldrb [ctx,0x1e2]; tbnz 4`), and if that finds nothing it
+  returns nil without building anything (`ldurh [spec,0xd]; tbnz 2`).
+- `CA_DISABLE_PRECOMPILED_PIPELINES=1` (byte 0x764) means no pipeline library, so: nil, assert.
+  Generic pipelines are meant to come only from the pipelinelib.
+- Context +0x1e0 is `CARenderGetGlobalFeatureFlags() | renderer flags`, written in
+  `new_metal_context` and again in `EAGLServer::renderer` after it returns. Bit 0x100000 is read in
+  two places only: here, and in `load_shader_function`/`create_pipeline_state` to log each compile
+  (with `CA_PRINT_SHADERS`). It is "compile pipelines at run time".
+
+**Fix (driver).** `om_ca_runtime_pipelines` (objects.c) ORs 0x100000 into CoreAnimation's global
+feature flags (`CARenderSetGlobalFeatureFlags`, found with `dlsym`, only where QuartzCore is loaded)
+at device creation and again at every `newCommandQueue`. Both come before EAGLServer's store.
+`OCEANMETAL_CA_RUNTIME_PIPELINES=0` turns it off. CA then compiles the generic set from
+default.metallib. That is `fixed_vert_lph_gen` (generic, layout 0, cache entry 447) plus
+`fixed_frag_lph_cpf` generic A1/A2/A3, all cached. fc-host checks that the 6 pipelines (3 sets x
+BGRA8/RGBA16F) pass the emitter's pipeline check. The alternative, `CA_DISABLE_GENERIC_SHADERS=1`
+instead of `CA_FORCE_GENERIC_SHADERS=1`, compiles specialised sets only. That means more cache misses
+(fallback or nil) but faster shaders. It stays an option for a later boot.
+
+**Render targets.** The PM4 path refused everything but RGBA8/BGRA8 level 0. CA's warmup_shaders
+renders into a 776x24 RGBA16Float texture with 10 levels, level by level, and into BGR5A1 (43).
+Now:
+- any format of the emitter's colour table can be a colour attachment: RGBA8/BGRA8 (+sRGB),
+  RGBA16F, RGBA32F, R8, A8, RG8, R16F, RG16F, R32F, and new from fd5_format.c, B5G6R5 (40),
+  BGR5A1 (43), RGB10A2 (90) and BGR10A2 (94);
+- any level/slice/depth plane of a 2D, array, cube or 3D texture, with the attachment's
+  `level`/`slice`/`depthPlane`;
+- the loadAction Clear draw (om_pm4.h) takes the format (RB_MRT_BUF_INFO / SP_FS_MRT COLOR_FORMAT
+  and COLOR_SRGB), and float targets get the clear colour unclamped;
+- pm4-check.py checks that RGBA16F, sRGB and BGR5A1 change exactly those two dwords.
+
+**Format 550** is RGB10A8_2P_XR10: two planes, CA's CIF10 format. warmup_shaders asks for it (and
+552/554) when `CADeviceUseCIF10`. That is a device-model gate, not a Metal query, so the device
+cannot make CA stop asking. Real surfaces check `supportsExtendedXR10Formats` (NO) first. The
+driver returns nil for 550/551 and for XR10 render targets (552-555 with usage RenderTarget). A
+render pass whose colour attachment has no texture now draws nothing instead of failing its command
+buffer, so the rest of the warmup runs.
+
+**GPU readiness.** backboardd 114/204 made their device before `/dev/oceangpu` was ready. The
+kernel's GPU bring-up (M1 ... "M4: ready for submissions") finished long after SpringBoard started.
+The driver already retries the open every 500 ms at each resource or commit. Command buffers before
+that complete with an error ("no GPU memory for the render target (/dev/oceangpu not open yet?)"),
+which CA survived on boot 94. The loader now has `waitgpu SECONDS`: wait until `/dev/oceangpu`
+opens and `OGPU_INFO` says ready. `--m9` puts `waitgpu 240` (`M9_WAITGPU`) before the backboardd
+kickstart. So the restart happens later in the boot, after SpringBoard is up (SpringBoard drops its
+connection and relaunches, as with any kickstart).
+
+**Offline.** mtl-probe's new "CA frame" test (`mtl-probe-ca.c`, `--no-ca` skips it) runs on the
+phone:
+- the global flag after QuartzCore is loaded;
+- the generic pipeline;
+- CA's first-frame sequence on a 2880-byte-row IOSurface;
+- an RGBA16F level-3 pass, a BGR5A1 clear, and a nil-attachment pass.
+
+On the PC: pm4-check.py (formats), fc-host (generic pipelines), host-test.sh (waitgpu ready, not
+ready, absent).
+
+**Next boot should show:**
+- `CoreAnimation: global feature flags 0x0 -> 0x100000` in backboardd;
+- `waitgpu: /dev/oceangpu ready after N s`, then the kickstart;
+- `/dev/oceangpu open` in backboardd before its first pass;
+- no "render target format/pitch" failures;
+- after `setViewport:`, `newFunction: fixed_frag_lph_cpf ... generic` and `fixed_vert_lph_gen` lines,
+  then `newRenderPipelineStateWithDescriptor: fixed_vert_lph_gen (entry 447) + fixed_frag_lph_cpf
+  ...: ok`, `drawIndexedPrimitives`, and the first `Completed` frame;
+- `guard: cleared` after 30 commits.
+
+The generic FS is about 32.5k instructions (docs/metal-ca-variants.md), so expect slow frames.

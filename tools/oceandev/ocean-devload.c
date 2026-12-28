@@ -25,6 +25,8 @@
  *                              SIGKILL) to every PROC (default: LABEL's last
  *                              dot-separated part), launchd starts it again;
  *                              waits up to 60 s for the new pid
+ *        waitgpu SECONDS       wait until /dev/oceangpu opens and reports the
+ *                              GPU ready (at most SECONDS, then go on anyway)
  *        watch PROC SECONDS [N] start a watcher (this program, --watch) that
  *                              takes the payload's libraries out of
  *                              kern.exec_inject if PROC starts N (default 4)
@@ -75,6 +77,7 @@ typedef unsigned short mode_t;
 #define NULL ((void *)0)
 #define O_RDONLY 0
 #define O_WRONLY 1
+#define O_RDWR 2
 #define O_CREAT 0x200
 #define O_TRUNC 0x400
 #define EEXIST 17
@@ -97,6 +100,7 @@ int posix_spawn(pid_t *pid, const char *path, const void *file_actions, const vo
 		char *const argv[], char *const envp[]);
 pid_t waitpid(pid_t pid, int *status, int options);
 int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new_, size_t newlen);
+int ioctl(int fd, unsigned long request, ...);
 #endif
 
 #define MNT_RDONLY_FLAG 0x00000001
@@ -658,6 +662,62 @@ parse_u(const char *s)
 }
 
 /*
+ * waitgpu SECONDS: wait (one try a second, at most SECONDS) until /dev/oceangpu
+ * opens and OGPU_INFO says the GPU is ready (tools/oceangpu/oceangpu.h; the
+ * kernel brings the GPU up during boot, after launchd has started backboardd).
+ * Put before "kickstart com.apple.backboardd", so that the restarted
+ * backboardd's Metal device finds the GPU at once (boot 94: it was made
+ * before the GPU existed). Each try is one short open and close (a cloning
+ * node: a free client slot is taken only for that moment). On the host build
+ * dev/oceangpu is a plain file: ready when its first byte is '1'.
+ */
+#define OGPU_INFO_REQ 0x40106701ul      /* OGPU_IOC(OGPU_OUT, 1, 16): chip_id, gmem_bytes, ready, pad */
+
+static int
+gpu_ready(void)
+{
+	char path[512];
+	unsigned info[4] = { 0, 0, 0, 0 };
+	int fd = open(rp(path, sizeof(path), "/dev/oceangpu"), O_RDWR);
+	if (fd < 0) {
+		return 0;
+	}
+#ifdef OD_HOST
+	char c = 0;
+	int ok = read(fd, &c, 1) == 1 && c == '1';
+	(void)info;
+#else
+	int ok = ioctl(fd, OGPU_INFO_REQ, info) == 0 && info[2] != 0;
+#endif
+	(void)close(fd);
+	return ok;
+}
+
+static void
+do_waitgpu(const char *secs_s)
+{
+	unsigned secs = parse_u(secs_s), t;
+	say("ocean-devload: waitgpu: up to ");
+	saynum(secs);
+	say(" s for /dev/oceangpu\n");
+	for (t = 0;; t++) {
+		if (gpu_ready()) {
+			say("ocean-devload: waitgpu: /dev/oceangpu ready after ");
+			saynum(t);
+			say(" s\n");
+			return;
+		}
+		if (t >= secs) {
+			break;
+		}
+		(void)sleep(1);
+	}
+	say("ocean-devload: waitgpu: /dev/oceangpu not ready after ");
+	saynum(secs);
+	say(" s: going on (OceanMetal retries the open every 500 ms)\n");
+}
+
+/*
  * Watch mode (ocean-devload --watch PROC SECONDS RESTARTS), started by a
  * "watch" line: if PROC is started RESTARTS more times within SECONDS, take
  * every library of the payload out of kern.exec_inject, so that its next start
@@ -828,6 +888,8 @@ run_conf(char *text)
 			say(" (set in that program by an injected ocean-caenv.dylib)\n");
 		} else if (streq(argv[0], "kickstart") && (argc == 2 || argc == 3)) {
 			do_kickstart(argv + 1);
+		} else if (streq(argv[0], "waitgpu") && argc == 2) {
+			do_waitgpu(argv[1]);
 		} else if (streq(argv[0], "watch") && (argc == 3 || argc == 4)) {
 			do_watch(argv + 1);
 		} else {

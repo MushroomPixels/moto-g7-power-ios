@@ -38,6 +38,7 @@
  */
 #include "om_obj.h"
 #include "m8.h"
+#include "ocean_a5xx_emit.h"
 
 void
 logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2)
@@ -713,6 +714,11 @@ struct om_enc {
 	id cb;                  /* retained */
 	id tex;                 /* retained */
 	struct om_res *rt;
+	/* the image the pass draws into: colour attachment 0's level and slice (or depth plane) */
+	uint32_t level, slice;
+	uint64_t rt_off;        /* its byte offset in the texture's memory */
+	uint32_t rt_w, rt_h, rt_pitch;
+	const char *rt_why;     /* why it cannot be drawn into, NULL if it can */
 	uint64_t load, store;
 	struct mtl_clear_color cc;
 	id pipe;                /* retained */
@@ -721,6 +727,39 @@ struct om_enc {
 	void *m8;               /* render.c's state (buffers, textures, samplers, viewport, ...) */
 	id label;
 };
+
+/* The image of E->rt that the pass draws into: LEVEL, and SLICE (array layer,
+ * cube face, or the depth plane of a 3D texture). CoreAnimation renders into
+ * the levels of its mipmapped RGBA16Float blur textures (warmup_shaders). */
+static void
+enc_target(struct om_enc *e, uint64_t level, uint64_t slice)
+{
+	struct om_res *r = e->rt;
+	struct oa5_color_fmt cf;
+	e->level = (uint32_t)level;
+	e->slice = (uint32_t)slice;
+	if (!r->rt_ok || oa5_color_format((uint32_t)r->fmt, &cf) != 0) {
+		e->rt_why = "render target format/type/pitch not supported (colour formats of the A5xx emitter: "
+			    "RGBA8/BGRA8 (sRGB), RGBA16F, RGBA32F, R8, A8, RG8, R16F, RG16F, R32F, B5G6R5, BGR5A1, "
+			    "RGB10A2/BGR10A2; 2D/array/cube/3D; 64-byte rows)";
+		return;
+	}
+	uint32_t levels = r->levels ? r->levels : 1;
+	if (level >= levels || slice >= om_images(r, (uint32_t)level)) {
+		e->rt_why = "render pass: colour attachment 0 level/slice outside the texture";
+		return;
+	}
+	uint32_t l = (uint32_t)level;
+	e->rt_w = om_lvl(r->w, l);
+	e->rt_h = om_lvl(r->ht, l);
+	e->rt_pitch = r->level_pitch[l] ? r->level_pitch[l] : r->pitch;
+	e->rt_off = r->level_off[l] + slice * (uint64_t)e->rt_pitch * (r->level_rows[l] ? r->level_rows[l] : e->rt_h);
+	if ((e->rt_pitch & 63) != 0 || e->rt_pitch < e->rt_w * cf.cpp || e->rt_w > 4096 || e->rt_h > 4096) {
+		e->rt_why = "render target level: rows not a multiple of 64 bytes, or larger than 4096";
+		return;
+	}
+	e->rt_why = NULL;
+}
 
 static id
 cb_renderCommandEncoderWithDescriptor(id self, SEL _cmd, id rpd)
@@ -744,11 +783,21 @@ cb_renderCommandEncoderWithDescriptor(id self, SEL _cmd, id rpd)
 		e->cc = ((struct mtl_clear_color (*)(id, SEL))objc_msgSend)(ca, S("clearColor"));
 	}
 	struct om_res *r = ST(tex, K_TEX);
-	if (r == NULL) {
+	if (tex == NULL) {
+		/* CoreAnimation's warmup_shaders sets the textures it got, nil for the formats we
+		 * refuse (550, the XR10 render targets): the pass draws nothing, the command buffer's
+		 * other passes still run */
+		static int logged;
+		if (!logged) {
+			logged = 1;
+			om_log("render pass without a colour attachment 0 texture: its draws are dropped (logged once)", NULL);
+		}
+	} else if (r == NULL) {
 		cb_fail(c, "render pass: color attachment 0 is not an OceanMTLTexture");
 	} else {
 		e->tex = objc_retain(tex);
 		e->rt = r;
+		enc_target(e, msg_u64(ca, "level"), r->type == MTL_TEX_3D ? msg_u64(ca, "depthPlane") : msg_u64(ca, "slice"));
 	}
 	id ca1 = rpd ? msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 1) : NULL;
 	if (ca1 && msg_id(ca1, "texture")) {
@@ -785,14 +834,21 @@ f32_unorm_clamped(double v)
 }
 
 static struct om_draw
-enc_draw_params(struct om_res *rt, int viewport, uint64_t fs)
+enc_draw_params(const struct om_enc *e, int viewport, uint64_t fs)
 {
 	struct om_draw d;
-	d.rt = rt->ga;
-	d.w = rt->w;
-	d.h = rt->ht;
-	d.pitch = rt->pitch;
-	d.swap = rt->swap;
+	struct oa5_color_fmt cf;
+	memset(&d, 0, sizeof(d));
+	if (oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0) {
+		d.color_fmt = cf.rb;
+		d.cpp = cf.cpp;
+		d.srgb = cf.srgb;
+		d.swap = cf.swap;
+	}
+	d.rt = e->rt->ga + e->rt_off;
+	d.w = e->rt_w;
+	d.h = e->rt_h;
+	d.pitch = e->rt_pitch;
 	d.vs = g_ctl.gpu_addr + CTL_VS;
 	d.fs = fs;
 	d.scratch = g_ctl.gpu_addr + CTL_SCR;
@@ -809,12 +865,14 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 		return 0;
 	}
 	if (!e->started) {
-		if (!e->rt->rt_ok) {
-			cb_fail(c, "render target format/pitch not supported by the PM4 path (RGBA8/BGRA8, 64-byte rows)");
+		if (e->rt_why) {
+			cb_fail(c, e->rt_why);
 			return 0;
 		}
 		if (!res_gpu(e->rt) || g_fd < 0) {
-			cb_fail(c, "no GPU memory for the render target (/dev/oceangpu not open?)");
+			/* before /dev/oceangpu exists (backboardd starts before the GPU is up): the command
+			 * buffer completes with an error, the next pass tries the open again (every 500 ms) */
+			cb_fail(c, "no GPU memory for the render target (/dev/oceangpu not open yet?)");
 			return 0;
 		}
 		if (!cb_add_target(c, e->tex, e->rt)) {
@@ -826,10 +884,13 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			for (int i = 0; i < 32; i++) {
 				fs[i] = om_tri_fs[i];
 			}
-			fs[0] = f32_unorm_clamped(e->cc.r);
-			fs[2] = f32_unorm_clamped(e->cc.g);
-			fs[4] = f32_unorm_clamped(e->cc.b);
-			fs[6] = f32_unorm_clamped(e->cc.a);
+			/* UNORM targets: clamped to [0, 1]; float targets (RGBA16F, ...) take the value */
+			struct oa5_color_fmt cf;
+			int flt = oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 && cf.is_float;
+			fs[0] = flt ? om_f32((float)e->cc.r) : f32_unorm_clamped(e->cc.r);
+			fs[2] = flt ? om_f32((float)e->cc.g) : f32_unorm_clamped(e->cc.g);
+			fs[4] = flt ? om_f32((float)e->cc.b) : f32_unorm_clamped(e->cc.b);
+			fs[6] = flt ? om_f32((float)e->cc.a) : f32_unorm_clamped(e->cc.a);
 			uint32_t slot = 0;
 			uint64_t fga = c->nfs < CB_MAXCLEARS ? om_clear_fs(fs, &slot) : 0;
 			if (fga == 0) {
@@ -846,7 +907,7 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			} else {
 				c->fs_slot[c->nfs++] = slot;
 			}
-			struct om_draw d = enc_draw_params(e->rt, OM_VP_COVER, fga);
+			struct om_draw d = enc_draw_params(e, OM_VP_COVER, fga);
 			if (!cb_emit(c, &d)) {
 				cb_fail(c, "command stream full");
 				return 0;
@@ -880,7 +941,7 @@ enc_draw(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count, uint6
 	if (!enc_begin(e, c)) {
 		return;
 	}
-	struct om_draw d = enc_draw_params(e->rt, OM_VP_NORMAL, g_ctl.gpu_addr + CTL_FS);
+	struct om_draw d = enc_draw_params(e, OM_VP_NORMAL, g_ctl.gpu_addr + CTL_FS);
 	if (!cb_emit(c, &d)) {
 		cb_fail(c, "command stream full");
 	}
@@ -934,7 +995,17 @@ om_enc_pass(id enc, id *cb, struct om_res_view *rt)
 		return 0;
 	}
 	*cb = e->cb;
-	return om_res_view(e->tex, rt) && rt->ga;
+	if (!om_res_view(e->tex, rt) || !rt->ga) {
+		return 0;
+	}
+	/* the pass's image (level, slice) */
+	rt->ga += e->rt_off;
+	rt->cpu = rt->cpu ? rt->cpu + e->rt_off : NULL;
+	rt->len = rt->len > e->rt_off ? rt->len - e->rt_off : 0;
+	rt->w = e->rt_w;
+	rt->h = e->rt_h;
+	rt->pitch = e->rt_pitch;
+	return 1;
 }
 
 struct om_cb *
@@ -1254,4 +1325,52 @@ void
 om_objects_set_device(id dev)
 {
 	g_device = dev;
+	om_ca_runtime_pipelines();
+}
+
+/*
+ * CoreAnimation's generic pipelines (CA_FORCE_GENERIC_SHADERS, and its
+ * stand-in while a specialised pipeline compiles) come only from the AGX
+ * pipeline library: CA::OGL::MetalContext::create_pipeline_state returns nil
+ * for a spec with the generic bit (Spec +0xd bit 2, set by
+ * Pipeline::Spec::get_generic) when load_pipeline_state finds nothing and the
+ * context's feature flags (+0x1e0) lack 0x100000; MetalContext::draw then
+ * fails the assertion "pipeline && pipeline->is_complete ()" (get_pipeline,
+ * ogl-metal.mm line 6455) and backboardd aborts: boot 94, before any
+ * pipeline call reached us. With 0x100000 (the flag that also makes CA log
+ * each shader compile) the generic set is compiled from default.metallib
+ * like any other (our cache has fixed_frag_lph_cpf generic A1/A2/A3 and
+ * fixed_vert_lph_gen). The context ORs CARenderGetGlobalFeatureFlags() into
+ * +0x1e0 in new_metal_context and again in EAGLServer::renderer after it,
+ * both after our device exists and after its newCommandQueue, so setting the
+ * global flag here (and at newCommandQueue, in case something reset it) is
+ * in time. Only where QuartzCore is loaded; OCEANMETAL_CA_RUNTIME_PIPELINES=0
+ * turns it off.
+ */
+#define CA_FEATURE_RUNTIME_PIPELINES 0x100000u
+
+void
+om_ca_runtime_pipelines(void)
+{
+	static int logged;
+	const char *e = getenv("OCEANMETAL_CA_RUNTIME_PIPELINES");
+	if (e && e[0] == '0' && e[1] == 0) {
+		return;
+	}
+	uint32_t (*get)(void) = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "CARenderGetGlobalFeatureFlags");
+	void (*set)(uint32_t) = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "CARenderSetGlobalFeatureFlags");
+	if (get == NULL || set == NULL) {
+		return;         /* no QuartzCore in this process */
+	}
+	uint32_t f = get();
+	if (f & CA_FEATURE_RUNTIME_PIPELINES) {
+		return;
+	}
+	set(f | CA_FEATURE_RUNTIME_PIPELINES);
+	if (!logged) {
+		logged = 1;
+		logf2("CoreAnimation: global feature flags ", "", f, " -> ", f | CA_FEATURE_RUNTIME_PIPELINES);
+		om_log("CoreAnimation: 0x100000 = compile pipelines at run time (generic sets included; "
+		       "no AGX pipelinelib here); OCEANMETAL_CA_RUNTIME_PIPELINES=0 turns it off", NULL);
+	}
 }

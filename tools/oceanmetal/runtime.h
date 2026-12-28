@@ -123,7 +123,9 @@ typedef struct {
 int dladdr(const void *addr, Dl_info *info);
 void *dlopen(const char *path, int mode);
 const char *dlerror(void);
+void *dlsym(void *handle, const char *symbol);
 #define RTLD_NOW 0x2
+#define RTLD_DEFAULT ((void *)-2)
 int open(const char *path, int flags, ...);
 int close(int fd);
 int ioctl(int fd, unsigned long request, ...);

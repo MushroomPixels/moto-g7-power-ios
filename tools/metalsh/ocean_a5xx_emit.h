@@ -208,6 +208,16 @@ void oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struc
 void oa5_emit_fb_read_barrier(struct oa5_ring *r);
 void oa5_emit_sysmem_fini(struct oa5_ring *r, struct oa5_addr scratch16);
 
+/* a MTLPixelFormat as a colour attachment: its RB_MRT / SP_FS_MRT encoding,
+ * from the table the draws use; 0, or -1 when it cannot be one */
+struct oa5_color_fmt {
+   uint32_t rb;             /* a5xx_color_fmt */
+   uint32_t swap;           /* a3xx_color_swap */
+   uint32_t cpp;            /* bytes per pixel */
+   bool srgb, is_float, is_int;
+};
+int oa5_color_format(uint32_t mtl, struct oa5_color_fmt *out);
+
 /* pipeline-creation checks (linkage by varying name, supported features);
  * 0 or -1 with a message */
 int oa5_check_pipeline(const struct oa5_pipeline *p, char *msg, unsigned msglen);

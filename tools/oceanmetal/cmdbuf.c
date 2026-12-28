@@ -140,6 +140,7 @@ static id
 new_queue(void)
 {
 	struct om_queue *q = calloc(1, sizeof(*q));
+	om_ca_runtime_pipelines();      /* again, in case the global flags were reset since the device was made */
 	return q ? om_create(K_QUEUE, q) : NULL;
 }
 

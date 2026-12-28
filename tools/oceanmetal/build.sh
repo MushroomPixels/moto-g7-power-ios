@@ -76,8 +76,9 @@ clang "${cflags[@]}" ${pflags[@]+"${pflags[@]}"} -c "$here/mtl-probe-m8.c" -o "$
 clang "${cflags[@]}" -fblocks ${mflags[@]+"${mflags[@]}"} -c "$here/mtl-probe-m11.c" -o "$tmp/mtl-probe-m11.o"
 clang "${cflags[@]}" -fblocks -c "$here/mtl-probe-tile.c" -o "$tmp/mtl-probe-tile.o"
 clang "${cflags[@]}" -fblocks -c "$here/mtl-probe-drawable.c" -o "$tmp/mtl-probe-drawable.o"
+clang "${cflags[@]}" -fblocks -c "$here/mtl-probe-ca.c" -o "$tmp/mtl-probe-ca.o"
 ld64.lld "${ldflags[@]}" -o "$out/mtl-probe" "$tmp/mtl-probe.o" "$tmp/mtl-probe-m8.o" "$tmp/mtl-probe-m11.o" "$tmp/mtl-probe-tile.o" \
-	"$tmp/mtl-probe-drawable.o" \
+	"$tmp/mtl-probe-drawable.o" "$tmp/mtl-probe-ca.o" \
 	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
 clang "${cflags[@]}" -c "$here/ca-swap.c" -o "$tmp/ca-swap.o"
 ld64.lld "${ldflags[@]}" -o "$out/ca-swap" "$tmp/ca-swap.o" \

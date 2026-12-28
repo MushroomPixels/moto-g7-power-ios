@@ -250,6 +250,12 @@ static const struct fmt formats[] = {
    {25, A5E_RB5_R16_FLOAT, A5E_TFMT5_16_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 1, false, false, false},       /* R16Float */
    {65, A5E_RB5_R16G16_FLOAT, A5E_TFMT5_16_16_FLOAT, A5E_WZYX, {SX, SY, S0, S1}, 2, false, false, false}, /* RG16Float */
    {55, A5E_RB5_R32_FLOAT, A5E_TFMT5_32_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 2, false, false, false},       /* R32Float */
+   /* packed formats as fd5_format.c maps the gallium formats of the same bit layout (Metal's
+    * names list the channels from the least significant bit, as gallium's packed names do) */
+   {40, A5E_RB5_R5G6B5_UNORM, A5E_TFMT5_5_6_5_UNORM, A5E_WXYZ, {SZ, SY, SX, S1}, 1, false, false, false},    /* B5G6R5Unorm */
+   {43, A5E_RB5_R5G5B5A1_UNORM, A5E_TFMT5_5_5_5_1_UNORM, A5E_WXYZ, {SZ, SY, SX, SW}, 1, false, true, false}, /* BGR5A1Unorm */
+   {90, A5E_RB5_R10G10B10A2_UNORM, A5E_TFMT5_10_10_10_2_UNORM, A5E_WZYX, {SX, SY, SZ, SW}, 2, false, true, false}, /* RGB10A2Unorm */
+   {94, A5E_RB5_R10G10B10A2_UNORM, A5E_TFMT5_10_10_10_2_UNORM, A5E_WXYZ, {SZ, SY, SX, SW}, 2, false, true, false}, /* BGR10A2Unorm */
 };
 
 static const struct fmt *
@@ -259,6 +265,23 @@ find_fmt(uint32_t mtl)
       if (formats[i].mtl == mtl)
          return &formats[i];
    return NULL;
+}
+
+int
+oa5_color_format(uint32_t mtl, struct oa5_color_fmt *out)
+{
+   const struct fmt *f = find_fmt(mtl);
+   if (!f)
+      return -1;
+   out->rb = f->rb;
+   out->swap = f->swap;
+   out->cpp = 1u << f->cpp_shift;
+   out->srgb = f->srgb;
+   out->is_float = f->rb == A5E_RB5_R16_FLOAT || f->rb == A5E_RB5_R16G16_FLOAT ||
+                   f->rb == A5E_RB5_R16G16B16A16_FLOAT || f->rb == A5E_RB5_R32_FLOAT ||
+                   f->rb == A5E_RB5_R32G32B32A32_FLOAT;
+   out->is_int = f->is_int;
+   return 0;
 }
 
 struct vfmt {

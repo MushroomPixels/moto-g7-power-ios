@@ -42,12 +42,13 @@
  * render.c's texture descriptors expect: the pitch is the width aligned to
  * 64 pixels, the rows are padded to a multiple of 32 (the sampler
  * over-fetches). An IOSurface plane keeps its own bytesPerRow and height
- * (its GPU copy is padded instead). Level 0 image 0 is what the PM4 path
- * renders into.
+ * (its GPU copy is padded instead). A render pass draws into the image
+ * (level, slice / depth plane) its colour attachment names (objects.c).
  *
  * SPDX-License-Identifier: MIT
  */
 #include "om_obj.h"
+#include "ocean_a5xx_emit.h"
 
 /* ------------------------------------------------------------ formats, layout */
 
@@ -73,17 +74,22 @@ om_format_bpp(uint64_t f)
 	return 0;               /* compressed, YCbCr, unknown */
 }
 
-static int
-is_rgba8(uint64_t f)
-{
-	return f == MTL_PF_RGBA8UNORM || f == MTL_PF_RGBA8UNORM_SRGB || f == MTL_PF_BGRA8UNORM || f == MTL_PF_BGRA8UNORM_SRGB;
-}
-
+/* Colour attachments: every format of the emitter's table (tools/metalsh
+ * oa5_color_format: RGBA8/BGRA8 and their sRGB forms, RGBA16Float,
+ * RGBA32Float, R8, A8, RG8, R16Float, RG16Float, R32Float, B5G6R5, BGR5A1,
+ * RGB10A2, BGR10A2), any level and slice of a 2D, 2D array, cube or 3D
+ * texture whose rows are a multiple of 64 bytes (objects.c checks the
+ * level the render pass picks). Not: the XR formats (550-555), YCbCr,
+ * depth/stencil, MSAA. */
 static void
 set_rt(struct om_res *r)
 {
-	r->swap = r->fmt == MTL_PF_BGRA8UNORM || r->fmt == MTL_PF_BGRA8UNORM_SRGB;
-	r->rt_ok = is_rgba8(r->fmt) && r->type == MTL_TEX_2D && (r->pitch & 63) == 0 && r->pitch >= r->w * 4;
+	struct oa5_color_fmt cf;
+	int fmt_ok = oa5_color_format((uint32_t)r->fmt, &cf) == 0 && !cf.is_int;
+	r->swap = fmt_ok ? cf.swap : 0;
+	r->rt_ok = fmt_ok && cf.cpp == om_bpp(r) &&
+	    (r->type == MTL_TEX_2D || r->type == MTL_TEX_2DARRAY || r->type == MTL_TEX_CUBE || r->type == MTL_TEX_3D) &&
+	    (r->pitch & 63) == 0 && r->pitch >= r->w * cf.cpp;
 }
 
 int
@@ -189,6 +195,11 @@ tex_state(const struct tdesc *d, const char *what)
 	    om_format_bpp(d->fmt) && d->w >= 1 && d->h >= 1 && d->w <= 16384 && d->h <= 16384 && d->samples <= 1 &&
 	    d->mips <= maxmips && (d->type == MTL_TEX_3D || d->depth <= 1) &&
 	    ((d->type != MTL_TEX_1D && d->type != MTL_TEX_1DARRAY) || d->h == 1) && d->layers <= 2048;
+	/* the XR10 formats (552-555) cannot be colour attachments (no A5xx RB format): nil for a
+	 * MTLTextureUsageRenderTarget texture, as for 550, so that CoreAnimation's warmup skips them
+	 * instead of failing its whole command buffer */
+	int xr_rt = d->fmt >= 552 && d->fmt <= 555 && (d->usage & 4);
+	ok = ok && !xr_rt;
 	struct om_res *r = ok ? calloc(1, sizeof(*r)) : NULL;
 	if (r) {
 		r->is_tex = 1;
@@ -213,7 +224,15 @@ tex_state(const struct tdesc *d, const char *what)
 		struct line l;
 		line_begin(&l);
 		put_desc(&l, what, d);
-		if (r == NULL) {
+		if (r == NULL && (d->fmt == 550 || d->fmt == 551)) {
+			/* RGB10A8_2P_XR10(_sRGB): two planes (RGB10 XR + A8), CoreAnimation's CIF10 format.
+			 * warmup_shaders asks for it when CADeviceUseCIF10 (a device-model gate, not a
+			 * Metal query) and skips a nil texture; create_surface checks
+			 * supportsExtendedXR10Formats (NO) first. */
+			put_s(&l, ": not supported (two-plane XR10 format; CoreAnimation's warmup skips it): nil");
+		} else if (r == NULL && xr_rt) {
+			put_s(&l, ": not supported as a render target (XR10 format, no A5xx colour format): nil");
+		} else if (r == NULL) {
 			put_s(&l, ": not supported (uncompressed formats, 1 sample, <= 16 MB with all levels): nil");
 		} else {
 			put_s(&l, " pitch ");

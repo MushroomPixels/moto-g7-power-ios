@@ -184,7 +184,7 @@ struct om_res {
 	uint64_t level_off[OM_MAXLEVELS];       /* byte offset of each level's first image */
 	uint32_t level_pitch[OM_MAXLEVELS];     /* bytes per row of each level */
 	uint32_t level_rows[OM_MAXLEVELS];      /* rows per image of each level (height padded) */
-	int rt_ok;              /* the PM4 path can render into it (RGBA8/BGRA8, 64-byte pitch) */
+	int rt_ok;              /* can be a colour attachment (surface.c set_rt: format, type, 64-byte pitch) */
 	uint64_t purgeable;     /* MTLPurgeableState last set (1 KeepCurrent never stored) */
 	uint64_t protection;    /* protectionOptions */
 	/* texture views share the parent's memory */

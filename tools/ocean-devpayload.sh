@@ -30,12 +30,14 @@
 #   --kickstart "LABEL [PROC]" restart that KeepAlive launchd job (SIGTERM, launchd restarts it)
 #   --watch "PROC SECONDS [N]" N more starts of PROC within SECONDS: payload libraries out of
 #                       kern.exec_inject (crash-loop safety net)
+#   --waitgpu SECONDS   wait until /dev/oceangpu reports the GPU ready (at most SECONDS)
 #   --m9[=DIR]          M9 bring-up, backboardd composites on OceanMetal (docs/m9-bringup.md):
 #                       DIR's OceanMetal.bundle (default build/oceanmetal) and
 #                       build/oceandev/ocean-caenv.dylib ($OCEANDEV_DIR) -> lib/, the lines
 #                       "caenv backboardd OCEANMETAL_ALLPROCS=1" and CA_* bring-up options,
-#                       "inject lib/ocean-caenv.dylib backboardd",
-#                       "kickstart com.apple.backboardd", "watch backboardd 900 4"
+#                       "inject lib/ocean-caenv.dylib backboardd", "waitgpu $M9_WAITGPU"
+#                       (default 240: the restart waits for the GPU), "kickstart com.apple.backboardd",
+#                       "watch backboardd 900 4"
 #                       (4 more starts in 15 min: injection removed). Put it before --oceanmetal so the
 #                       restart happens early in the boot (before SpringBoard is up).
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
@@ -94,6 +96,7 @@ while [ $# -gt 0 ]; do
 	--caenv) m9line "caenv $2"; shift 2 ;;
 	--kickstart) m9line "kickstart $2"; shift 2 ;;
 	--watch) m9line "watch $2"; shift 2 ;;
+	--waitgpu) m9line "waitgpu $2"; shift 2 ;;
 	--m9|--m9=*)
 		d=$root/build/oceanmetal
 		[ "$1" = --m9 ] || d=${1#--m9=}
@@ -108,6 +111,9 @@ while [ $# -gt 0 ]; do
 			m9line "caenv backboardd $v"
 		done
 		m9line "inject lib/ocean-caenv.dylib backboardd"
+		# boot 94: backboardd's Metal device was made before /dev/oceangpu existed; restart it
+		# once the GPU is up (the kernel's bring-up takes a while after launchd starts)
+		m9line "waitgpu ${M9_WAITGPU:-240}"
 		m9line "kickstart com.apple.backboardd"
 		m9line "watch backboardd 900 4"
 		shift ;;

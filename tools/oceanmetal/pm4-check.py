@@ -15,6 +15,7 @@ SPDX-License-Identifier: MIT
 """
 import importlib.util
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -70,6 +71,31 @@ def main():
             ok = vp is not None and all(vp_reg < i <= vp_reg + 6 for i in vp)
             print(f'{name}: cover viewport differs in dwords {vp} (GRAS_CL_VPORT values at {vp_reg + 1}..{vp_reg + 6}):',
                   'ok' if ok else 'WRONG')
+            bad += not ok
+        # other colour formats (the render-pass clear of CoreAnimation's RGBA16Float / sRGB targets):
+        # the same stream as RGBA8 but RB_MRT[0].BUF_INFO (COLOR_FORMAT, COLOR_SRGB) and
+        # SP_FS_MRT[0].REG (COLOR_FORMAT, COLOR_SRGB), with a5xx.xml's a5xx_color_fmt values
+        enum = dict((m.group(2), int(m.group(1), 0)) for m in
+                    re.finditer(r'<value value="(0x[0-9a-f]+|\d+)" name="(RB5_[A-Z0-9_]+)"', open(xml).read()))
+        w, h, pitch = 776, 24, 6656
+
+        def fmt_stream(fmt, cpp, srgb, swap=0):
+            r = subprocess.run([exe, str(w), str(h), str(pitch), str(swap)] + ['%x' % a for a in ADDR] +
+                               ['1', str(fmt), str(cpp), str(srgb)], capture_output=True, text=True, check=True)
+            return [int(x, 16) for x in r.stdout.split()]
+
+        base = fmt_stream(0, 0, 0)
+        mrt = base.index(gt.pkt4(0xe152, 5)) + 1
+        spm = base.index(gt.pkt4(0xe5d3, 1)) + 1
+        for name, cpp, srgb, swap in (('RB5_R16G16B16A16_FLOAT', 8, 0, 0), ('RB5_R8G8B8A8_UNORM', 4, 1, 1),
+                                      ('RB5_R5G5B5A1_UNORM', 2, 0, 1)):
+            v = enum[name]
+            got = fmt_stream(v, cpp, srgb, swap)
+            diff = [i for i in range(len(base)) if base[i] != got[i]] if len(got) == len(base) else None
+            ok = (diff is not None and set(diff) <= {mrt, spm} and got[mrt] == v | swap << 13 | srgb << 15 and
+                  got[spm] == v | srgb << 10)
+            print(f'{name} cpp {cpp} srgb {srgb} swap {swap}: differs from RGBA8 in dwords {diff} '
+                  f'(BUF_INFO {got[mrt]:#x}, SP_FS_MRT {got[spm]:#x}):', 'ok' if ok else 'WRONG')
             bad += not ok
         for n, line in (('vs', shaders[0]), ('fs', shaders[1])):
             path = os.path.join(ROOT, f'build/oceangpu/tri-{n}.bin')

@@ -451,6 +451,92 @@ miss_main(int argc, char **argv)
 	return 0;
 }
 
+/*
+ * The generic pipelines CoreAnimation compiles at run time once the driver
+ * sets its global feature flag 0x100000 (objects.c om_ca_runtime_pipelines;
+ * boot 94 aborted without it): Pipeline::Spec::get_generic's
+ * fixed_frag_lph_cpf (fc_generic 1, one set per attachment count) with
+ * fixed_vert_lph_gen (fc_generic 1, fc_base_color 0, layout 0; vertices
+ * pulled from a buffer, no vertex descriptor). Each pair must be in the
+ * cache and pass the emitter's pipeline check with BGRA8Unorm and
+ * RGBA16Float targets, attachment count colour attachments.
+ */
+static int
+generic_check(const struct osc_file *f, const struct om_mlib_fn *fns, unsigned nfn, const char *variants)
+{
+	FILE *vf = fopen(variants, "r");
+	if (!vf) {
+		return 1;
+	}
+	char ln[8192], tmp[8192], msg[256];
+	unsigned sets = 0, ok = 0, bad = 0;
+	const struct om_mlib_fn *vfn = NULL;
+	struct osc_fc vrec[8];
+	unsigned nv = 0;
+	const struct osc_entry *vs = NULL;
+	cpy(tmp, sizeof(tmp), "fixed_vert_lph_gen fc_base_color:bool=0 fc_generic:bool=1 fc_vertex_layout:uchar=0");
+	if (parse_set(tmp, fns, nfn, &vfn, vrec, &nv, msg, sizeof(msg)) == 0) {
+		vs = osc_find(f, vfn->hash, osc_fc_digest(vrec, nv));
+	}
+	while (fgets(ln, sizeof(ln), vf)) {
+		char *h = strchr(ln, '#');
+		if (h) {
+			*h = 0;
+		}
+		if (strncmp(ln, "fixed_frag_lph_cpf ", 19) != 0 || !has_kv(ln, "fc_generic:bool=1")) {
+			continue;
+		}
+		size_t n = strlen(ln);
+		while (n && (ln[n - 1] == ' ' || ln[n - 1] == '\n')) {
+			ln[--n] = 0;
+		}
+		unsigned count = has_kv(ln, "fc_attachment_count:uchar=1") ? 1 : has_kv(ln, "fc_attachment_count:uchar=2") ? 2
+		    : has_kv(ln, "fc_attachment_count:uchar=3") ? 3 : 0;
+		sets++;
+		const struct om_mlib_fn *fn;
+		struct osc_fc rec[64];
+		unsigned nrec;
+		cpy(tmp, sizeof(tmp), ln);
+		const struct osc_entry *fs = NULL;
+		if (parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) == 0) {
+			fs = osc_find(f, fn->hash, osc_fc_digest(rec, nrec));
+		}
+		if (!vs || !fs || count == 0) {
+			printf("fc-host: generic A%u: %s\n", count, !vs ? "no cached fixed_vert_lph_gen (generic, layout 0)"
+			       : !fs ? "fragment set not cached" : "attachment count?");
+			bad++;
+			continue;
+		}
+		static const uint32_t fmts[2] = { 80, 115 };
+		for (int k = 0; k < 2; k++) {
+			struct om_m8_color color[8];
+			memset(color, 0, sizeof(color));
+			for (unsigned a = 0; a < count; a++) {
+				color[a].pixel_format = fmts[k];
+				color[a].blend.write_mask = 0xf;
+			}
+			struct oa5_vertex_attr attr[31];
+			struct oa5_vertex_layout layout[31];
+			memset(attr, 0, sizeof(attr));
+			memset(layout, 0, sizeof(layout));
+			struct oa5_pipeline p;
+			char pm[192];
+			if (om_m8_pipeline_init(&p, f, vs, fs, 8, color, attr, layout, 0, 0, pm, sizeof(pm)) != 0) {
+				printf("fc-host: generic A%u format %u: entries %u + %u: %s\n", count, fmts[k],
+				       (unsigned)(vs - f->entries), (unsigned)(fs - f->entries), pm);
+				bad++;
+			} else {
+				ok++;
+			}
+		}
+	}
+	fclose(vf);
+	printf("fc-host: generic pipelines (CA_FORCE_GENERIC_SHADERS, compiled at run time): %u fragment sets, "
+	       "%u of %u pipelines (BGRA8Unorm, RGBA16Float) link with fixed_vert_lph_gen entry %d\n",
+	       sets, ok, 2 * sets, vs ? (int)(vs - f->entries) : -1);
+	return bad || sets == 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -589,6 +675,9 @@ main(int argc, char **argv)
 	printf("fc-host: %u constant sets, %u found by (HASH, digest) with matching records (up to %u constants), "
 	       "%u bad; %u functions with constants also have their no-constant entry; %d/3 refusals\n",
 	       lines, found, maxn, bad, fixed, refused);
+	if (generic_check(&f, fns, nfn, argv[3]) != 0) {
+		bad++;
+	}
 	if (bad || !lines || refused != 3 || fixed == 0) {
 		printf("fc-host: FAILED\n");
 		return 1;

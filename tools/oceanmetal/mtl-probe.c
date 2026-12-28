@@ -2,7 +2,7 @@
  * mtl-probe: test client for OceanMetal.bundle (milestones M6, M8, M9, M10, M11).
  *
  *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--no-m11]
- *             [--no-drawable] [--gpu-wait=SECONDS] [--robust]
+ *             [--no-drawable] [--no-ca] [--gpu-wait=SECONDS] [--robust]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -66,7 +66,13 @@
  *     second (the recovery's victim), both handlers run, the third Completed
  *     with every pixel right (docs/metal-m10.md "Robustness").
  *     "mtl-probe: robust PASS" or "robust FAIL".
- * The exit status follows M6, M8, M9, M10, M11, the drawable test (and robust).
+ * 11. CA frame (unless --no-ca; mtl-probe-ca.c, docs/m9-bringup.md "Boot 94"):
+ *     the global feature flag that lets CoreAnimation compile its generic
+ *     pipelines, the generic pipeline itself, CoreAnimation's first-frame call
+ *     sequence on a 720x1520 IOSurface (bytesPerRow 2880), a render pass into
+ *     level 3 of a 10-level RGBA16Float texture, a BGR5A1Unorm target, and a
+ *     pass without a texture. "mtl-probe: CA frame PASS" or "CA frame FAIL".
+ * The exit status follows M6, M8, M9, M10, M11, the drawable and CA frame tests (and robust).
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -1187,12 +1193,13 @@ int mtl_probe_m8(id dev, void (*say)(const char *));
 int mtl_probe_m11(id dev, void (*say)(const char *));
 int mtl_probe_tile(id dev, void (*say)(const char *));
 int mtl_probe_drawable(id dev, int gpu, void (*say)(const char *));
+int mtl_probe_ca(id dev, void (*say)(const char *));
 int main(int argc, char **argv);
 
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, robust_run = 0;
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, ca_run = 1, robust_run = 0;
 	unsigned delay = 0, gpu_wait = 600;
 	for (int i = 1; i < argc; i++) {
 		if (streq(argv[i], "--no-direct")) {
@@ -1209,6 +1216,8 @@ main(int argc, char **argv)
 			m11_run = 0;
 		} else if (streq(argv[i], "--no-drawable")) {
 			drawable_run = 0;
+		} else if (streq(argv[i], "--no-ca")) {
+			ca_run = 0;
 		} else if (streq(argv[i], "--robust")) {
 			robust_run = 1;
 		} else if (prefix(argv[i], "--gpu-wait=")) {
@@ -1279,6 +1288,18 @@ main(int argc, char **argv)
 		int gpu = own && ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
 		    m6_run || m8_run || m11_run ? 0 : gpu_wait);
 		ok &= mtl_probe_drawable(dev, gpu, say);
+	}
+	if (ca_run) {
+		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {
+			say("mtl-probe: CA frame: not an OceanMTLDevice: skipped\n");
+			ok = 0;
+		} else if (!((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
+		    m6_run || m8_run || m11_run ? 0 : gpu_wait)) {
+			say("mtl-probe: CA frame: no /dev/oceangpu: FAIL\n");
+			ok = 0;
+		} else {
+			ok &= mtl_probe_ca(dev, say);   /* mtl-probe-ca.c: boot 94's first frame */
+		}
 	}
 	if (robust_run) {
 		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {

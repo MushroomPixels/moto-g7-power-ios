@@ -575,6 +575,36 @@ apple_kernels(id dev)
 	msg_v(lib, "release");
 }
 
+/* mtl-probe-surf.c: a pipeline of m11_sample (texture 0, sampler 0 -> float4 buffer 0; dim in
+ * buffer 1), or NULL (built without the M11 library, or not in the shader cache) */
+id mtl_probe_m11_sample_pipeline(id dev);
+
+id
+mtl_probe_m11_sample_pipeline(id dev)
+{
+#ifdef OM_M11_LIB
+	dispatch_data_t data = dispatch_data_create(m11_metallib, sizeof(m11_metallib), NULL, NULL);
+	id err = NULL;
+	id lib = data ? msg_id_id_err(dev, "newLibraryWithData:error:", data, &err) : NULL;
+	if (data) {
+		objc_release(data);
+	}
+	id fn = lib ? msg_id_id(lib, "newFunctionWithName:", OCEAN_CFSTR("m11_sample")) : NULL;
+	err = NULL;
+	id ps = fn ? msg_id_id_err(dev, "newComputePipelineStateWithFunction:error:", fn, &err) : NULL;
+	if (fn) {
+		msg_v(fn, "release");
+	}
+	if (lib) {
+		msg_v(lib, "release");
+	}
+	return ps;
+#else
+	(void)dev;
+	return NULL;
+#endif
+}
+
 int
 mtl_probe_m11(id dev, void (*sayfn)(const char *))
 {

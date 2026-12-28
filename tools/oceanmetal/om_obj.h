@@ -195,6 +195,9 @@ struct om_res {
 	uint64_t plane;
 	int import;             /* h is an OGPU_IMPORT of the surface: zero copy, cache maintenance only */
 	uint64_t hoff;          /* offset of the plane inside the import */
+	uint32_t gpitch;        /* GPU copy's pitch when it differs from pitch (repacked rows, om_surfplan.h); 0: pitch */
+	uint8_t *stage;         /* repack: the GPU copy's rows in CPU memory (gpitch * ht bytes) */
+	int surf_mode;          /* enum om_surf_mode of the last om_surf_gpu */
 	uint64_t view_off;      /* views: byte offset into the parent's memory */
 	void (*on_destroy)(struct om_res *r);   /* surface.c: IOSurface release, NoCopy deallocator */
 	void *nocopy_block;     /* newTextureWithBytesNoCopy: deallocator (copied block) */

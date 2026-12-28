@@ -247,7 +247,11 @@ static const struct fmt formats[] = {
    {10, A5E_RB5_R8_UNORM, A5E_TFMT5_8_UNORM, A5E_WZYX, {SX, S0, S0, S1}, 0, false, false, false},         /* R8Unorm */
    {1, A5E_RB5_A8_UNORM, A5E_TFMT5_8_UNORM, A5E_WZYX, {S0, S0, S0, SX}, 0, false, true, false},           /* A8Unorm */
    {30, A5E_RB5_R8G8_UNORM, A5E_TFMT5_8_8_UNORM, A5E_WZYX, {SX, SY, S0, S1}, 1, false, false, false},     /* RG8Unorm */
-   {25, A5E_RB5_R16_FLOAT, A5E_TFMT5_16_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 1, false, false, false},       /* R16Float */
+   /* CoreAnimation's 'L016' surfaces and the planes of 10-bit bi-planar YCbCr ('x420': R16 luma,
+    * RG16 chroma; docs/metal-ca-compositing.md "IOSurface planes"); fd5_format.c R16_UNORM / R16G16_UNORM */
+   {20, A5E_RB5_R16_UNORM, A5E_TFMT5_16_UNORM, A5E_WZYX, {SX, S0, S0, S1}, 1, false, false, false},       /* R16Unorm */
+   {60, A5E_RB5_R16G16_UNORM, A5E_TFMT5_16_16_UNORM, A5E_WZYX, {SX, SY, S0, S1}, 2, false, false, false}, /* RG16Unorm */
+   {25,A5E_RB5_R16_FLOAT, A5E_TFMT5_16_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 1, false, false, false},       /* R16Float */
    {65, A5E_RB5_R16G16_FLOAT, A5E_TFMT5_16_16_FLOAT, A5E_WZYX, {SX, SY, S0, S1}, 2, false, false, false}, /* RG16Float */
    {55, A5E_RB5_R32_FLOAT, A5E_TFMT5_32_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 2, false, false, false},       /* R32Float */
    /* packed formats as fd5_format.c maps the gallium formats of the same bit layout (Metal's
@@ -1017,12 +1021,38 @@ tex_words(struct oa5_ring *r, const struct oa5_texture *t, uint32_t d[12])
       fail(r, "texture pitch %u: not a multiple of 64 bytes", t->pitch);
       return;
    }
+   /* TEX_CONST_4.BASE_LO is bits [31:5] (shr 5): the low five bits of the base do not exist.
+    * The BO's own address is page aligned; IOSurface planes start at the plane offset inside
+    * an import, which surface.c only uses when it is 64-byte aligned (else the copy path). */
+   if (t->base.bo != OA5_NO_BO && (t->base.offset & 31)) {
+      fail(r, "texture base offset 0x%llx: not 32-byte aligned (TEX_CONST_4 BASE_LO [31:5])",
+           (unsigned long long)t->base.offset);
+      return;
+   }
    unsigned pitchalign = t->pitch % (64u << f->cpp_shift) ? 0 : f->cpp_shift;
    d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(pitchalign) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
           F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D);
    d[3] = F5_A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer_size);
    d[5] = F5_A5XX_TEX_CONST_5_DEPTH(t->texture_type == 3 ? t->array_length : 1);
    d[6] = F5_A5XX_TEX_CONST_6_MIN_LOD_CLAMP(0.0f);
+}
+
+int
+oa5_texture_words(const struct oa5_texture *t, uint64_t iova, uint32_t d[12], char *msg, unsigned msglen)
+{
+   struct oa5_ring r;
+   memset(&r, 0, sizeof(r));
+   tex_words(&r, t, d);
+   if (r.error) {
+      if (msg && msglen)
+         snprintf(msg, msglen, "%s", r.msg);
+      return -1;
+   }
+   if (t) {
+      d[4] = (uint32_t)iova;
+      d[5] |= (uint32_t)(iova >> 32);
+   }
+   return 0;
 }
 
 /* render target read as a texture (fd5_gmem.c patch_fb_read, sysmem) */

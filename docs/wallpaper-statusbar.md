@@ -248,7 +248,9 @@ poster and the Photos app, not for CollectionsPoster.
     sample `420f` bi-planar YCbCr surfaces (two plane textures through
     `newTextureWithDescriptor:iosurface:plane:`: R8Unorm luma plus RG8Unorm chroma, and CA's YCbCr
     shader variants), `L008` masks as R8Unorm, and `BGRA` with a 6144-byte stride for a 1326-pixel
-    width. See docs/metal-ca-usage.md (format table) and docs/metal-ca-compositing.md.
+    width. See docs/metal-ca-usage.md (format table) and docs/metal-ca-compositing.md. The driver
+    side (per-plane textures, import / copy / repack, CA's plane formats with no Apple GPU family) is
+    docs/metal-ca-compositing.md §6, tested offline and by `mtl-probe`'s SURF section.
   - **Posters that render with Metal in their own process** (Astronomy/AegirPoster, and possibly
     Extragalactic): they get a device only through the gate, either with boot-arg `oceanmetal=2`
     or with `OCEANMETAL_ALLPROCS=1` injected for that program name (`caenv AegirPoster

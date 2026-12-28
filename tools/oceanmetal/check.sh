@@ -18,6 +18,9 @@
 #   fd5_launch_grid for the M11 probe's dispatches and three CoreAnimation
 #   kernels, compute_regs.h is what gen-a5xx-regs.py makes (m11-check.py;
 #   needs build/mesa and the bundle's shader cache, from mkcache-m11.sh);
+# - IOSurface planes (surf-host.c): per format and plane of the UI's and the
+#   wallpaper's surfaces, CoreAnimation's pixel format, om_surfplan.h's
+#   import / copy / repack choice and the emitter's TEX_CONST words;
 # - evcore.c (events.c's waiters and held commits) against ev-host.c;
 # - constexpr samplers: the AIR word decoding of known shaders, the cache's
 #   records, and the driver's TEX_SAMP words and border colour entries against
@@ -119,6 +122,17 @@ else
 	fail=1
 fi
 rm -rf "$vtmp"
+
+echo "== IOSurface planes (om_surfplan.h, surf-host.c): CoreAnimation's plane formats, import / copy / repack, TEX_CONST words per format and plane"
+stmp=$(mktemp -d)
+if cc -std=c11 -O1 -Wall -Wextra -Werror -I "$here" -I "$here/../metalsh" "$here/surf-host.c" \
+	"$here/../metalsh/ocean_a5xx_emit.c" -o "$stmp/surf-host"; then
+	"$stmp/surf-host" || fail=1
+else
+	echo "  surf-host did not build"
+	fail=1
+fi
+rm -rf "$stmp"
 
 echo "== M10 command buffer scheduler, SUBMIT2 lists, IB ring and robustness (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT (aborts, timeouts, ENOMEM, device lost)"
 m10tmp=$(mktemp -d)

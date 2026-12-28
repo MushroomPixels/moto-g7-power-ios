@@ -32,6 +32,14 @@
  * "Design for CoreAnimation presentation"; K1 in metal-ca-compositing.md);
  * nothing outside om_surf_gpu/om_surf_sync changes then.
  *
+ * Planes (docs/metal-ca-compositing.md "IOSurface planes and formats"): one
+ * texture per plane, at the plane's offset inside the import (the kernel maps
+ * the whole surface), with the plane's width, height and bytesPerRow. A plane
+ * whose bytesPerRow is not a multiple of 64 is repacked into a GPU copy with
+ * a 64-byte-multiple pitch (om_res.gpitch; sampling only), one whose base is
+ * not 64-byte aligned inside the import is copied with its own pitch
+ * (om_surfplan.h).
+ *
  * Other textures (M10): the texture's CPU view is its GPU memory, mapped
  * write-back (res_backing in objects.c); a shadow copy on API 1 kernels.
  *
@@ -48,6 +56,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "om_obj.h"
+#include "om_surfplan.h"
 #include "ocean_a5xx_emit.h"
 
 /* ------------------------------------------------------------ formats, layout */
@@ -269,7 +278,7 @@ dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
 
 /* ------------------------------------------------------------ IOSurface textures */
 
-static uint32_t g_nsurflog, g_import_fail_logged;
+static uint32_t g_nsurflog, g_import_fail_logged, g_base_fail_logged;
 
 static void
 surf_destroy(struct om_res *r)
@@ -283,6 +292,8 @@ surf_destroy(struct om_res *r)
 	if (r->surf) {
 		CFRelease(r->surf);
 	}
+	free(r->stage);
+	r->stage = NULL;
 	/* r->surf stays set: res_destroy then frees only the state, not the plane */
 }
 
@@ -316,27 +327,36 @@ om_surf_gpu(struct om_res *r)
 	}
 	r->h = 0;       /* none, or one of a /dev/oceangpu open that is gone: import again */
 	r->import = 0;
+	r->surf_mode = OM_SURF_NONE;
 	if (!om_gpu_open(0)) {
 		return 0;
 	}
-	int ok = 0;
+	int ok = 0, misaligned = 0;
 	os_unfair_lock_lock(&g_gpu_lock);
-	if (g_api >= 2) {
+	/* zero copy only for a 64-byte-multiple bytesPerRow (else the copy repacks the rows) at a
+	 * 64-byte-aligned plane base: the import maps the whole surface, the plane is at hoff */
+	if (g_api >= 2 && !r->gpitch && r->hoff % OM_SURF_ALIGN == 0) {
 		struct ogpu_import im = { OGPU_IMPORT_SURFACE, IOSurfaceGetID(r->surf), 0, 0, 0, 0 };
 		int ir = ioctl(g_fd, OGPU_IMPORT, &im);
 		g_gpu_errno = ir ? *__error() : 0;
 		if (ir == 0) {
-			if (r->hoff + surf_footprint(r) <= im.size) {
+			misaligned = !om_surf_base_ok(im.gpu_addr, r->hoff);
+			if (r->hoff + surf_footprint(r) <= im.size && !misaligned) {
 				r->h = im.handle;
 				r->ga = im.gpu_addr + r->hoff;
 				r->gsize = im.size;
 				r->import = 1;
+				r->surf_mode = OM_SURF_IMPORT;
 				ok = 1;
 			} else {
 				gpu_free(im.handle);
 			}
 		}
-		if (!ok && !g_import_fail_logged) {
+		if (misaligned && !g_base_fail_logged) {
+			g_base_fail_logged = 1;
+			logf2("OGPU_IMPORT of IOSurface: plane base not 64-byte aligned in the import: copying it at each commit",
+			    "; surface id ", IOSurfaceGetID(r->surf), ", plane offset ", r->hoff);
+		} else if (!ok && !misaligned && !g_import_fail_logged) {
 			g_import_fail_logged = 1;
 			logf2("OGPU_IMPORT of IOSurface failed or too small for the GPU's footprint (API 2: not contiguous or imported "
 			      "twice; API 3: no oceansmmu=1, wrapped memory): copying it at each commit",
@@ -344,11 +364,13 @@ om_surf_gpu(struct om_res *r)
 		}
 	}
 	if (!ok) {
-		uint64_t sz = ((uint64_t)r->pitch * ((r->ht + 31) & ~31u) + 4095) & ~4095ull;
+		uint32_t gp = r->gpitch ? r->gpitch : r->pitch;
+		uint64_t sz = ((uint64_t)gp * ((r->ht + 31) & ~31u) + 4095) & ~4095ull;
 		ok = gpu_alloc(sz, &r->h, &r->ga);
 		if (ok) {
 			r->gsize = sz;
 			r->import = 0;
+			r->surf_mode = r->gpitch ? OM_SURF_REPACK : OM_SURF_COPY;
 		} else {
 			r->h = 0;
 			r->ga = 0;
@@ -377,6 +399,25 @@ om_surf_sync(struct om_res *r, int to_gpu)
 	if (r->import) {
 		struct ogpu_sync sy = { r->h, to_gpu ? OGPU_SYNC_CLEAN : OGPU_SYNC_INVAL, r->hoff, r->len };
 		ok = ioctl(g_fd, OGPU_SYNC, &sy) == 0;
+	} else if (r->gpitch) {
+		/* repack: the plane's rows (pitch bytesPerRow) <-> the GPU copy's (pitch gpitch) */
+		uint64_t n = (uint64_t)r->gpitch * r->ht;
+		uint32_t row = r->w * om_bpp(r);
+		if (r->stage == NULL) {
+			r->stage = calloc(1, n);
+		}
+		ok = r->stage != NULL;
+		(void)IOSurfaceLock(r->surf, to_gpu ? kIOSurfaceLockReadOnly : 0, NULL);
+		if (ok && to_gpu) {
+			om_surf_rows(r->stage, r->gpitch, r->cpu, r->pitch, row, r->ht, om_memcpy);
+			ok = gpu_xfer(OGPU_WRITE, r->h, 0, r->stage, n);
+		} else if (ok) {
+			ok = gpu_xfer(OGPU_READ, r->h, 0, r->stage, n);
+			if (ok) {
+				om_surf_rows(r->cpu, r->pitch, r->stage, r->gpitch, row, r->ht, om_memcpy);
+			}
+		}
+		(void)IOSurfaceUnlock(r->surf, to_gpu ? kIOSurfaceLockReadOnly : 0, NULL);
 	} else {
 		(void)IOSurfaceLock(r->surf, to_gpu ? kIOSurfaceLockReadOnly : 0, NULL);
 		ok = gpu_xfer(to_gpu ? OGPU_WRITE : OGPU_READ, r->h, 0, r->cpu, r->len);
@@ -433,6 +474,11 @@ dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t
 			why = "layout failed";
 		}
 	}
+	struct om_surf_plan plan = { 0, 0, 0, 0, NULL };
+	if (r) {
+		om_surf_plan(r->w, bpp, (uint32_t)bpr, (uint64_t)(base - sbase), &plan);
+		r->gpitch = plan.repack ? plan.gpu_pitch : 0;   /* repacked rows: never a colour attachment (set_rt) */
+	}
 	if (g_nsurflog < 64 || r == NULL) {
 		g_nsurflog++;
 		struct line l;
@@ -457,6 +503,15 @@ dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t
 		put_u(&l, ph);
 		put_s(&l, " bytesPerRow ");
 		put_u(&l, bpr);
+		if (base && base >= sbase) {
+			put_s(&l, " offset ");
+			put_u(&l, (uint64_t)(base - sbase));
+		}
+		if (plan.why) {
+			put_s(&l, " (");
+			put_s(&l, plan.why);
+			put_s(&l, ")");
+		}
 		if (why) {
 			put_s(&l, ": ");
 			put_s(&l, why);
@@ -546,6 +601,9 @@ TEXGET(allocatedSize, (r->len + 4095) & ~4095ull)
 TEXGET(gpuAddress, res_gpu(r) ? r->ga : 0)
 TEXGET(iosurfacePlane, r->plane)
 TEXGET(protectionOptions, r->protection)
+/* private (mtl-probe SURF): enum om_surf_mode of an IOSurface texture: 'i' zero-copy import, 'c' copy,
+ * 'r' repacked copy, 0 none yet or not an IOSurface texture */
+TEXGET(oceanIOSurfaceMode, (uint64_t)om_root(r)->surf_mode)
 TEXGET(zero, 0)
 static BOOL tex_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
 static BOOL tex_yes(id self, SEL _cmd) { NOTE(self, _cmd); return YES; }
@@ -689,6 +747,7 @@ make_view(id self, uint64_t fmt, uint64_t type, struct ns_range lv, struct ns_ra
 	v->on_destroy = NULL;
 	v->nocopy_block = NULL;
 	v->surf = NULL;
+	v->stage = NULL;
 	v->import = 0;
 	v->h = 0;
 	v->dirty = 0;
@@ -924,6 +983,7 @@ om_surface_init(Class dev)
 	ok &= om_add(c, "parentRelativeSlice", (void *)tex_zero, "Q16@0:8");
 	ok &= om_add(c, "rotation", (void *)tex_zero, "Q16@0:8");
 	ok &= om_add(c, "protectionOptions", (void *)tex_protectionOptions, "Q16@0:8");
+	ok &= om_add(c, "oceanIOSurfaceMode", (void *)tex_oceanIOSurfaceMode, "Q16@0:8");
 	ok &= om_add(c, "swizzle", (void *)tex_swizzle, "{?=CCCC}16@0:8");
 	ok &= om_add(c, "isDrawable", (void *)tex_no, "B16@0:8");
 	ok &= om_add(c, "isCompressed", (void *)tex_no, "B16@0:8");

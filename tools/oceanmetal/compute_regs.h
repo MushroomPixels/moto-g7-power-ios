@@ -39,7 +39,9 @@ static inline int32_t oa5__fixed(float f, int radix) { float s = f * (float)(1 <
 #define A5E_ST4_UBO 0x2u /* enum a4xx_state_type */
 #define A5E_TFMT5_16_16_16_16_FLOAT 0x62u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_16_16_FLOAT 0x45u /* enum a5xx_tex_fmt */
+#define A5E_TFMT5_16_16_UNORM 0x43u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_16_FLOAT 0x17u /* enum a5xx_tex_fmt */
+#define A5E_TFMT5_16_UNORM 0x15u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_32_32_32_32_FLOAT 0x82u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_32_32_32_32_UINT 0x83u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_32_32_FLOAT 0x67u /* enum a5xx_tex_fmt */

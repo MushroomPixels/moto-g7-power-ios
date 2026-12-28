@@ -182,6 +182,8 @@ static const struct fmt formats[] = {
    {10, A5E_TFMT5_8_UNORM, A5E_WZYX, {SX, S0, S0, S1}, 0, false},                /* R8Unorm */
    {1, A5E_TFMT5_8_UNORM, A5E_WZYX, {S0, S0, S0, SX}, 0, false},                 /* A8Unorm */
    {30, A5E_TFMT5_8_8_UNORM, A5E_WZYX, {SX, SY, S0, S1}, 1, false},              /* RG8Unorm */
+   {20, A5E_TFMT5_16_UNORM, A5E_WZYX, {SX, S0, S0, S1}, 1, false},               /* R16Unorm ('L016', 10-bit luma) */
+   {60, A5E_TFMT5_16_16_UNORM, A5E_WZYX, {SX, SY, S0, S1}, 2, false},            /* RG16Unorm (10-bit CbCr) */
    {25, A5E_TFMT5_16_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 1, false},               /* R16Float */
    {65, A5E_TFMT5_16_16_FLOAT, A5E_WZYX, {SX, SY, S0, S1}, 2, false},            /* RG16Float */
    {55, A5E_TFMT5_32_FLOAT, A5E_WZYX, {SX, S0, S0, S1}, 2, false},               /* R32Float */
@@ -249,8 +251,15 @@ tex_words(struct oa5_ring *r, const struct oa5_texture *t, uint32_t d[12])
           F5_A5XX_TEX_CONST_0_SAMPLES(A5E_MSAA_ONE) | F5_A5XX_TEX_CONST_0_FMT(f->tex) |
           F5_A5XX_TEX_CONST_0_SWAP(A5E_WZYX) | F5_A5XX_TEX_CONST_0_SRGB(f->srgb);
    d[1] = F5_A5XX_TEX_CONST_1_WIDTH(t->width) | F5_A5XX_TEX_CONST_1_HEIGHT(t->height);
-   /* fd5 layout: pitchalign = cpp_shift + 6, the field holds pitchalign - 6 */
-   d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(f->cpp_shift) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
+   /* fd5 layout: pitchalign = cpp_shift + 6, the field holds pitchalign - 6. The field promises
+    * that alignment (tools/metalsh/ocean_a5xx_emit.c tex_words): a pitch Mesa's layout would not
+    * produce (an IOSurface plane's bytesPerRow) gets field 0 (64 bytes); the same for Mesa's. */
+   if (t->pitch & 63) {
+      fail(r, "texture pitch %u: not a multiple of 64 bytes", t->pitch);
+      return;
+   }
+   unsigned pitchalign = t->pitch % (64u << f->cpp_shift) ? 0 : f->cpp_shift;
+   d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(pitchalign) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
           F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D);
    d[3] = F5_A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer_size);
    d[5] = F5_A5XX_TEX_CONST_5_DEPTH(t->texture_type == 3 ? t->array_length : 1);

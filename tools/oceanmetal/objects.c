@@ -980,7 +980,7 @@ om_res_view(id obj, struct om_res_view *v)
 	v->len = r->len;
 	v->w = r->w;
 	v->h = r->ht;
-	v->pitch = r->pitch;
+	v->pitch = r->gpitch ? r->gpitch : r->pitch;   /* the GPU's pitch (a repacked IOSurface plane: its copy's) */
 	v->fmt = r->fmt;
 	v->is_tex = r->is_tex;
 	return 1;

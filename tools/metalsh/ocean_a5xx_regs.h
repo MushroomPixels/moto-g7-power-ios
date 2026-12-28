@@ -88,7 +88,9 @@ static inline int32_t oa5__fixed(float f, int radix) { float s = f * (float)(1 <
 #define A5E_RB5_R10G10B10A2_UNORM 0x37u /* enum a5xx_color_fmt */
 #define A5E_RB5_R16G16B16A16_FLOAT 0x62u /* enum a5xx_color_fmt */
 #define A5E_RB5_R16G16_FLOAT 0x45u /* enum a5xx_color_fmt */
+#define A5E_RB5_R16G16_UNORM 0x43u /* enum a5xx_color_fmt */
 #define A5E_RB5_R16_FLOAT 0x17u /* enum a5xx_color_fmt */
+#define A5E_RB5_R16_UNORM 0x15u /* enum a5xx_color_fmt */
 #define A5E_RB5_R32G32B32A32_FLOAT 0x82u /* enum a5xx_color_fmt */
 #define A5E_RB5_R32_FLOAT 0x4au /* enum a5xx_color_fmt */
 #define A5E_RB5_R5G5B5A1_UNORM 0xau /* enum a5xx_color_fmt */
@@ -111,7 +113,9 @@ static inline int32_t oa5__fixed(float f, int radix) { float s = f * (float)(1 <
 #define A5E_TFMT5_10_10_10_2_UNORM 0x36u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_16_16_16_16_FLOAT 0x62u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_16_16_FLOAT 0x45u /* enum a5xx_tex_fmt */
+#define A5E_TFMT5_16_16_UNORM 0x43u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_16_FLOAT 0x17u /* enum a5xx_tex_fmt */
+#define A5E_TFMT5_16_UNORM 0x15u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_32_32_32_32_FLOAT 0x82u /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_32_FLOAT 0x4au /* enum a5xx_tex_fmt */
 #define A5E_TFMT5_5_5_5_1_UNORM 0xau /* enum a5xx_tex_fmt */

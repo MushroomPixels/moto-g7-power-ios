@@ -218,6 +218,12 @@ struct oa5_color_fmt {
 };
 int oa5_color_format(uint32_t mtl, struct oa5_color_fmt *out);
 
+/* the twelve A5XX_TEX_CONST words the draws emit for T (fd5 fill_tex_const),
+ * with IOVA as the base (TEX_CONST_4/5); 0, or -1 with the emitter's message
+ * (format, type, a pitch that is not a multiple of 64, a base offset that is
+ * not 32-byte aligned). For offline checks (tools/oceanmetal/surf-host.c). */
+int oa5_texture_words(const struct oa5_texture *t, uint64_t iova, uint32_t d[12], char *msg, unsigned msglen);
+
 /* pipeline-creation checks (linkage by varying name, supported features);
  * 0 or -1 with a message */
 int oa5_check_pipeline(const struct oa5_pipeline *p, char *msg, unsigned msglen);

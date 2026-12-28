@@ -108,7 +108,8 @@ The same constructor is used for every IOSurface-backed layer content (app backi
 `CAImageQueue` frames, snapshots), one texture per plane (`update_texture_plane`). Formats seen on
 the phone: `BGRA` (swap surfaces, most layers), `LA08` (many SpringBoard surfaces), `RGhA`
 (a 540x1140 wrapped client surface) [obs, logs]. `L008`, `A008`, `LA88` and the YCbCr bi-planar
-formats follow from the fourcc table in metal-ca-usage.md §3.
+formats follow from the fourcc table in metal-ca-usage.md §3. Per-plane formats, strides and offsets:
+section 6.
 
 ### 1.3 Per frame
 1. **Render pass** (`MetalContext::set_surface`): `colorAttachments[0]` `setTexture:`,
@@ -452,3 +453,91 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
    `CA_DISABLE_PRECOMPILED_PIPELINES=1`, `CA_DISABLE_TILE_SHADERS=1`, `CA_DISABLE_DIRTY_REGIONS=1`,
    the HDR knobs, and compression off. backboardd composites through Metal.
 3. Driver items 6-8 + K4-K6: correct images, blurs and offscreens, then asynchronous frames.
+
+## 6. IOSurface planes and formats
+
+Collected 2026-12-28 (QuartzCore of 20H392: `CA::OGL::four_cc_to_mtl_format`, `MetalContext::update_surface`,
+`is_viable_texture_from_iosurface`, `new_metal_context`; Mesa's a5xx.xml, fd5_format.c, freedreno_resource.c,
+st_program.c; SweetSurface.cpp). Needed by the wallpaper poster (docs/wallpaper-statusbar.md §4: `420f`
+bi-planar YCbCr, `L008` masks, `BGRA` 1326 wide at 6144 bytes per row).
+
+### 6.1 What CoreAnimation asks for [obs]
+- `new_metal_context` packs device answers into a limits word (`MetalContext` +0xa3c) that
+  `four_cc_to_mtl_format(fourcc, limits)` and `update_surface` test. Bits 0x1, 0x4 and 0x8 come from
+  **`supportsFamily: 1001`** (Apple1), 0x10 from `supportsFamily: 1002`, 0x20 from
+  `supportsYCBCRFormats12`, 0x40 from `supportsYCBCRPackedFormats12` (sent only after
+  `respondsToSelector:`). `supportsYCBCRFormats` itself is never sent by QuartzCore.
+- `four_cc_to_mtl_format` (evaluated on its disassembly with no bit, each single bit and all bits set):
+  `BGRA` 80, `RGBA` 70, `L008` 10 (R8Unorm), `L016` 20 (R16Unorm), `A008` 1 (A8Unorm), `LA08`/`LA88` 30
+  (RG8Unorm), `RGhA` 115, `L565` 40, `RGfA` 125 for any bits. The YCbCr fourccs give a native Metal
+  YCbCr format only with their bit: `420f`/`420v` 500 and `yuvs` 501 with 0x4, `2vuy` 562 with 0x8,
+  `422v` 502, `444v` 503, `x420`/`xf20` 505, `x422` 506 with 0x10; else 0.
+- `update_surface` loops over the planes. With bit 0x4 clear (our device: every `supportsFamily:` NO)
+  a bi-planar `420f`/`420v` surface becomes **two textures through
+  `newTextureWithDescriptor:iosurface:plane:`**: plane 0 as R8Unorm (10) at the surface's width and
+  height, plane 1 as RG8Unorm (30) at `IOSurfaceGetWidthOfPlane(1)` x `IOSurfaceGetHeightOfPlane(1)`
+  (R16Unorm 20 / RG16Unorm 60 for the 16-bit-per-component variants [inf: the flag that picks them
+  was not traced for every 10-bit fourcc]). Usage ShaderRead, 1 mip level, the surface's protection
+  options. The shader converts (`FragmentShader::Spec::needs_ycbcr_matrices`, the image's
+  `ycbcr_matrix` and `chroma_location`, `fc_plane_count` 2).
+- `is_viable_texture_from_iosurface` returns YES at once for a surface with planes. For a one-plane
+  surface it requires bytesPerRow to be a multiple of `iosurfaceReadOnlyTextureAlignmentBytes` (we say
+  64), else it logs "Row bytes (%ld) not %ld aligned" and CA uploads the layer instead. So **only
+  planar surfaces reach the driver with arbitrary strides and plane offsets**.
+
+### 6.2 What the A5xx can sample [facts]
+- `a5xx_tex_fmt` (a5xx.xml) has no YUV formats at all: 8/8_8/16/16_16 UNORM, RGBA8, packed, float,
+  integer, ETC/DXT/RGTC/BPTC/ASTC. a6xx.xml is the first to have NV12-style planar formats.
+- Mesa's fd5 has no multi-planar layout (`layout_multiplanar_resource` is set only by fd6). YUV
+  images on a5xx are sampled as one R8 view and one RG8 view per plane, and the state tracker
+  converts in the shader (`lower_y_uv_external`, samplerExternalOES only; freedreno_screen.c marks YUV
+  formats external-only).
+- TEX_CONST_2.PITCH is in bytes with PITCHALIGN derived from it (round 1: multiple of 64 bytes, field =
+  cpp_shift only if the pitch is a multiple of 64 texels); TEX_CONST_4.BASE_LO is bits [31:5], so a
+  texture base must be 32-byte aligned. OceanMetal uses 64 for both (one CCU/UCHE line).
+
+**Decision: keep `supportsYCBCR*` (and every `supportsFamily:`) NO.** CA's generic path (two plane
+textures + shader conversion) is exactly what the hardware and Mesa do; a YES would make CA create one
+texture with Metal's 2-plane format 500 and expect the sampler to convert, which TEX_CONST cannot express.
+The YCbCr queries do not even reach that path (it is `supportsFamily: 1001`, which also gates raster
+order groups and other Apple-GPU features). Revisit only for an a6xx-class GPU.
+
+### 6.3 Driver (surface.c, om_surfplan.h)
+- One texture per plane: the plane's CPU base (`IOSurfaceGetBaseAddressOfPlane`), width, height and
+  bytesPerRow; the descriptor may not be larger than the plane.
+- The kernel import (`OGPU_IMPORT`, docs/gpu-uapi.md) maps the **whole surface** at a page-aligned GPU
+  address; SweetSurface puts planes at page boundaries and rows at 64 bytes by default, but honours a
+  client's `IOSurfacePlaneOffset` / `IOSurfacePlaneBytesPerRow`. The texture base is
+  `import gpu_addr + plane offset`; SYNC covers the plane's bytes from that offset; the footprint check
+  (docs/metal-m10.md) is per plane.
+- Three outcomes (`om_surf_plan`):
+  - **zero copy**: bytesPerRow % 64 == 0 and `(gpu_addr + plane offset) % 64 == 0`;
+  - **copy**: bytesPerRow % 64 == 0 but the plane base is misaligned, or the kernel cannot import
+    (API 1/2 scattered surfaces): a GPU buffer with the plane's pitch, refreshed at every commit;
+  - **repack**: bytesPerRow % 64 != 0: a GPU buffer with pitch `align64(width * bpp)`, rows copied
+    through a CPU staging buffer both ways (`om_res.gpitch`; `om_res_view` reports it, so render.c and
+    compute.c need no change). Such a texture is not a colour attachment (set_rt).
+  The log line of `newTextureWithDescriptor:iosurface:plane:` shows the plane offset and the reason;
+  the private texture method `oceanIOSurfaceMode` returns `'i'`, `'c'` or `'r'`.
+- Formats added to both emitters: R16Unorm (20) and RG16Unorm (60) (`L016`, 16-bit YCbCr planes). The
+  compute emitter now derives PITCHALIGN from the real pitch as the draw emitter does, and both refuse
+  a pitch that is not a multiple of 64 (the draw emitter also a base that is not 32-byte aligned).
+
+### 6.4 Tests
+- Offline (`check.sh`, `surf-host.c`): 21 plane cases (the poster's BGRA 6144, tight 5304, the swap
+  surfaces, `L008` 1326x1326 / 650x684 / tight 650, `A008`, `LA08`, `L016`, `RGhA`, `420f`/`420v` 512x512
+  and 1105x1160 both planes at SweetSurface's offsets, a plane at a client offset +16, a plane with a
+  112-byte stride, `x420` planes): CA's plane format, import / copy / repack, the GPU pitch, and the
+  TEX_CONST words (FMT, swizzle, WIDTH/HEIGHT, PITCH, PITCHALIGN, base = import + offset) against
+  values from a5xx.xml; the emitter refuses the raw stride and the misaligned base; repacking both ways.
+- On the phone (`mtl-probe`, SURF section, after M11; `--no-surf` skips it): 11 textures from
+  `IOSurfaceCreate` (BGRA 1326x8 at 6144 and 5320, `L008` as R8 at 704 and 650 and as A8, `LA08`, `L016`,
+  `420f` 112x64 plane 0 and plane 1, plane 1 at offset 8208 and with bytesPerRow 112), filled on the CPU,
+  every texel sampled by `m11_sample` and compared:
+  ```
+  mtl-probe: SURF BGRA 1326x8 bpr 6144 (poster): surface N planes 0 plane 0 1326x8 bpr 6144 offset 0: status 4, 10608/10608 texels right, mode i: PASS
+  ...
+  mtl-probe: SURF 420f plane 1 at offset 8208 (copy): ... mode c: PASS
+  mtl-probe: SURF PASS
+  ```
+  Not yet run on the phone.

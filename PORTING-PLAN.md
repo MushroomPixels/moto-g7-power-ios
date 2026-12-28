@@ -507,3 +507,14 @@ mtl-probe, ogpu-pipe, ogpu-api2). From now on a driver change needs only a new b
 - **M9:** command-buffer contract (handlers in order, commitAndWaitUntilSubmitted), depth-stencil state,
   IOSurface texture clear 1094400/1094400 (copy path: scattered surface not importable on 2081),
   texture and buffer blits, mipmaps: PASS.
+
+## Boot 86 (2026-12-27): scattered IOSurface imports, surface fence, M10 async driver
+Kernel 2082-2086 (CI run 52204801447), boot-args `oceangpu=6 oceansmmu=1 oceanmetal=1`, dev payload with
+the M10 driver (13baa25). GPU still at 19.2 MHz (no DVFS yet, see docs/gpu-dvfs.md).
+- **2085 self-test:** a 256 KB IOSurface in 16 physical runs imported at GPU 0x10000000, 0 PTEs wrong;
+  SUBMIT2 wrote 252/252 words across 63 page boundaries, the swap fence waited 447 us: PASS.
+- **K1 in use:** mtl-probe's 720x1520 M9 surface imported zero-copy (1140 pages in 285 runs); M9 clear
+  1094400/1094400: PASS. M6, M8 and M9 PASS; ogpu-pipe M7 PASS. Driver reports API 3.
+- **M10 timing (200 commits, 19.2 MHz):** clear 582/s legacy, 587/s sync, 1024/s async (0.98 ms per
+  frame); grad 802/s legacy, 631/s sync, 1009/s async.
+- 2086 allowlist present and off by default (`allowlist off (oceangpuallow=0)`).

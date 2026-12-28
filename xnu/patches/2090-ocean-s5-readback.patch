@@ -1,0 +1,291 @@
+ocean: S5 readback for oceangold=1401: serialised SPMI reads, three agreeing passes, up to 8 tries
+
+8 of the last 40 boot logs refused the Gold PLL (2 of the last 10). Every
+bad read had a clean status: DONE, no error bit, data 0 (S5 TYPE, SUBTYPE,
+VSET, EN, S6 VSET/EN; the probe printed them as "/1" = read OK). None was a
+timeout or an error status, so retrying on status alone would not have
+caught them; only the value checks did. All 8 ran on CPU 0 or 1, none of
+the 19 boots on CPU 2/3; three of them came after all four CPUs were up,
+so it is not an overlap with PSCI CPU_ON.
+
+What the old read did differently from Linux spmi-pmic-arb.c: no lock
+around arbiter commands (the keys thread reads PON every 20 ms on another
+CPU; Linux holds pmic_arb->lock for every command), no interrupt masking
+within a command, first status poll right after the command write (a DONE
+left over from the previous command reads as the new one), RDATA0 taken
+from the first DONE, and a fresh observer mapping per read.
+
+ocean_keys.c: ocean_spmi_obs_read(), used by the keys thread and by
+sweet_cpufreq.c: one command at a time kernel-wide (spin flag, interrupts
+off), 1 us before the first status poll, RDATA0 read twice 1 us apart and
+the status re-read; a read counts only if both data reads agree and the
+status is still DONE with no error.
+
+sweet_cpufreq.c: APID scan and observer mapping once per PPID.
+ocean_s5_readback(): a try reads TYPE, SUBTYPE, RANGE, VSET three times;
+it passes only if all 12 reads are clean, the passes agree and TYPE/SUBTYPE
+are 0x1c/0x09. Up to 8 tries, 2 ms apart. The safety rule is unchanged:
+the PLL starts only on a valid readback with range 0 and 865-990 mV and
+APM/mem-acc at corner 2, otherwise the old refusal. Nothing writes a
+voltage. Both Gold PLL lines now end with the try that passed and the
+number of read errors.
+
+
+diff --git a/bsd/dev/ocean_keys.c b/bsd/dev/ocean_keys.c
+index a468244..08475e1 100644
+--- a/bsd/dev/ocean_keys.c
++++ b/bsd/dev/ocean_keys.c
+@@ -87,27 +87,66 @@ ok_find_apid(uint16_t ppid)
+ 	return found;
+ }
+ 
+-static bool
+-ok_read(uint8_t addr, uint8_t *out)
++/*
++ * One observer-channel read (EXT_READL, 1 byte) at a time for the whole
++ * kernel, with interrupts off, as Linux spmi-pmic-arb.c holds pmic_arb->lock
++ * around every arbiter command: this keys thread (PON, every 20 ms) and
++ * bsd/dev/sweet_cpufreq.c (S5/S6 readback for oceangold=1401) share the
++ * arbiter. 8 of the last 40 boot logs had reads that came back DONE, no error, but
++ * data 0 (TYPE, SUBTYPE, VSET, EN of S5/S6), so DONE alone is not trusted:
++ * the first status poll waits 1 us (no stale DONE of the previous command),
++ * RDATA0 is read twice 1 us apart, and the status must still be DONE-only.
++ * Callers that need a value they act on validate it further.
++ */
++static uint32_t ok_spmi_lock;
++
++bool ocean_spmi_obs_read(vm_offset_t obs, uint8_t addr, uint8_t *out, uint32_t *status);
++
++bool
++ocean_spmi_obs_read(vm_offset_t obs, uint8_t addr, uint8_t *out, uint32_t *status)
+ {
+-	if (ok_obs == 0) {
++	bool ok = false;
++	uint32_t st = 0;
++	if (obs == 0) {
+ 		return false;
+ 	}
+-	__asm__ volatile ("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)ok_obs = (1u << 27) | ((uint32_t)addr << 4);    /* EXT_READL, 1 byte */
+-	__asm__ volatile ("dsb osh" ::: "memory");
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	while (__atomic_exchange_n(&ok_spmi_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
++		while (__atomic_load_n(&ok_spmi_lock, __ATOMIC_RELAXED) != 0) {
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)obs = (1u << 27) | ((uint32_t)addr << 4);    /* EXT_READL, 1 byte */
++	__asm__ volatile ("dsb sy" ::: "memory");
+ 	for (unsigned i = 0; i < 1000; i++) {
+-		ok_status = ok_rd(ok_obs, 0x08);
+-		if (ok_status & 1u) {
+-			if (ok_status & 0x0eu) {
+-				return false;
++		delay(1);
++		st = ok_rd(obs, 0x08);
++		if (st & 1u) {
++			if ((st & 0x0eu) == 0) {
++				uint32_t d0 = ok_rd(obs, 0x18);
++				delay(1);
++				uint32_t d1 = ok_rd(obs, 0x18);
++				st = ok_rd(obs, 0x08);
++				if ((st & 0x0fu) == 1u && (uint8_t)d0 == (uint8_t)d1) {
++					*out = (uint8_t)d1;
++					ok = true;
++				}
+ 			}
+-			*out = (uint8_t)ok_rd(ok_obs, 0x18);
+-			return true;
++			break;
+ 		}
+-		delay(1);
+ 	}
+-	return false;
++	__atomic_store_n(&ok_spmi_lock, 0u, __ATOMIC_RELEASE);
++	ml_set_interrupts_enabled(istate);
++	if (status) {
++		*status = st;
++	}
++	return ok;
++}
++
++static bool
++ok_read(uint8_t addr, uint8_t *out)
++{
++	return ocean_spmi_obs_read(ok_obs, addr, out, &ok_status);
+ }
+ 
+ static void
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 0ea56cd..af384a0 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -78,45 +78,101 @@ ocean_cpu_mhz(void)
+ 	return ns ? (uint32_t)((c1 - c0) * 1000 / ns) : 0;
+ }
+ 
+-/* read-only SPMI (PMIC arbiter v2, as bsd/dev/ocean_keys.c): one byte of PPID's register */
++/*
++ * read-only SPMI (PMIC arbiter v2, as bsd/dev/ocean_keys.c): one byte of
++ * PPID's register. The transaction itself is ocean_spmi_obs_read() in
++ * ocean_keys.c (one arbiter command at a time, interrupts off, RDATA0 read
++ * twice). The APID scan and the observer mapping are done once per PPID.
++ */
++extern bool ocean_spmi_obs_read(vm_offset_t obs, uint8_t addr, uint8_t *out, uint32_t *status);
++
++static uint32_t ocean_spmi_errors;      /* reads without a clean DONE since boot */
++
+ static bool
+ ocean_spmi_read(uint16_t ppid, uint8_t reg, uint8_t *out)
+ {
+ 	static vm_offset_t core;
+-	if (core == 0) {
+-		core = ml_io_map(0x0200f000, 0x1000);
+-	}
+-	if (core == 0) {
+-		return false;
+-	}
+-	uint32_t apid = 0xffff;
+-	for (uint32_t n = 0; n < 512; n++) {
+-		if (((*(volatile uint32_t *)(core + 0x800 + 4 * n) >> 8) & 0xfffu) == ppid) {
+-			apid = n;
++	static struct {
++		uint16_t ppid;
++		vm_offset_t obs;
++	} chan[4];
++	vm_offset_t obs = 0;
++	unsigned c;
++	for (c = 0; c < 4 && chan[c].obs != 0; c++) {
++		if (chan[c].ppid == ppid) {
++			obs = chan[c].obs;
+ 			break;
+ 		}
+ 	}
+-	if (apid == 0xffff) {
+-		return false;
+-	}
+-	vm_offset_t obs = ml_io_map(0x02c00000 + 0x8000 * apid, 0x1000);
+ 	if (obs == 0) {
++		if (core == 0) {
++			core = ml_io_map(0x0200f000, 0x1000);
++		}
++		if (core == 0) {
++			return false;
++		}
++		uint32_t apid = 0xffff;
++		for (uint32_t n = 0; n < 512; n++) {
++			if (((*(volatile uint32_t *)(core + 0x800 + 4 * n) >> 8) & 0xfffu) == ppid) {
++				apid = n;
++				break;
++			}
++		}
++		if (apid == 0xffff) {
++			return false;
++		}
++		obs = ml_io_map(0x02c00000 + 0x8000 * apid, 0x1000);
++		if (obs == 0) {
++			return false;
++		}
++		if (c < 4) {
++			chan[c].ppid = ppid;
++			chan[c].obs = obs;
++		}
++	}
++	if (!ocean_spmi_obs_read(obs, reg, out, NULL)) {
++		ocean_spmi_errors++;
+ 		return false;
+ 	}
+-	*(volatile uint32_t *)obs = (1u << 27) | ((uint32_t)reg << 4);
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	for (int i = 0; i < 1000; i++) {
+-		uint32_t st = *(volatile uint32_t *)(obs + 8);
+-		if (st & 1u) {
+-			if (st & 0x0eu) {
+-				return false;
++	return true;
++}
++
++/*
++ * S5 TYPE, SUBTYPE, RANGE, VSET for the oceangold=1401 safety check. A bad
++ * read has so far always looked like a good one with data 0 (DONE, no
++ * error), so one pass is not enough: a try reads the four registers three
++ * times over and is accepted only if every read completed cleanly, the
++ * three passes agree, and TYPE/SUBTYPE are the FTS2.5 constants (0x1c/0x09)
++ * that cannot change. Up to 8 tries, 2 ms apart. Returns the try that
++ * passed (1 = first) or 0; v[] holds the last pass either way. Reads only:
++ * whether the values allow the PLL is still decided by the caller.
++ */
++#define OCEAN_S5_TRIES  8
++
++static int
++ocean_s5_readback(uint8_t v[4])
++{
++	static const uint8_t regs[4] = { 0x04, 0x05, 0x40, 0x41 };
++	for (int t = 1; t <= OCEAN_S5_TRIES; t++) {
++		uint8_t p[3][4] = {};
++		bool good = true;
++		for (int pass = 0; pass < 3; pass++) {
++			for (int i = 0; i < 4; i++) {
++				good = ocean_spmi_read(0x120, regs[i], &p[pass][i]) && good;
+ 			}
+-			*out = (uint8_t)*(volatile uint32_t *)(obs + 0x18);
+-			return true;
+ 		}
+-		delay(1);
++		for (int i = 0; i < 4; i++) {
++			v[i] = p[2][i];
++			good = good && p[0][i] == p[1][i] && p[1][i] == p[2][i];
++		}
++		if (good && v[0] == 0x1c && v[1] == 0x09) {
++			return t;
++		}
++		if (t < OCEAN_S5_TRIES) {
++			delay(2000);
++		}
+ 	}
+-	return false;
++	return 0;
+ }
+ 
+ static void
+@@ -191,9 +247,11 @@ ocean_gpu_probe(void)
+ static void
+ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ {
+-	uint8_t vset = 0, range = 0xff, type = 0, sub = 0;
+-	bool ok = ocean_spmi_read(0x120, 0x41, &vset) && ocean_spmi_read(0x120, 0x40, &range) &&
+-	    ocean_spmi_read(0x120, 0x04, &type) && ocean_spmi_read(0x120, 0x05, &sub);
++	uint8_t s5[4] = { 0, 0, 0xff, 0 };
++	uint32_t errors0 = ocean_spmi_errors;
++	int tries = ocean_s5_readback(s5);
++	bool ok = tries != 0;
++	uint8_t type = s5[0], sub = s5[1], range = s5[2], vset = s5[3];
+ 	uint32_t mv = 80 + 5u * vset;
+ 	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
+ 	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
+@@ -203,8 +261,10 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 		state_ok = *(volatile uint32_t *)(cci + o) == 0;
+ 	}
+ 	if (!ok || type != 0x1c || sub != 0x09 || range != 0 || mv < 865 || mv > 990 || !state_ok || !rcg || !pll) {
+-		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d\n",
+-		    ok, type, sub, range, mv, state_ok);
++		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d; "
++		    "S5 readback %s after %d of %d tries, %u read errors\n",
++		    ok, type, sub, range, mv, state_ok, ok ? "valid" : "INVALID", ok ? tries : OCEAN_S5_TRIES,
++		    OCEAN_S5_TRIES, ocean_spmi_errors - errors0);
+ 		return;
+ 	}
+ 	volatile uint32_t *p = (volatile uint32_t *)pll;
+@@ -255,8 +315,10 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 	for (i = 0; i < 1000 && (*(volatile uint32_t *)(rcg + 0x50) & 1u); i++) {
+ 		delay(1);
+ 	}
+-	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz\n",
+-	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_cpu_mhz());
++	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz; "
++	    "S5 readback try %d of %d, %u read errors\n",
++	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_cpu_mhz(),
++	    tries, OCEAN_S5_TRIES, ocean_spmi_errors - errors0);
+ }
+ 
+ static void

@@ -263,7 +263,8 @@ update) while the GPU runs on it.
   - At ≥ 95 °C, lower the cap by one level every 250 ms.
   - Below 90 °C (a 5 °C hysteresis the port chooses), raise it by one every 250 ms.
   - At ≥ 110 °C, go straight to level 7 and log (port choice, under the 125 °C user trip).
-  - An invalid read three times in a row caps at level 4 (400 MHz) until a read succeeds.
+  - An invalid read three times in a row caps at level 4 (400 MHz) until a read succeeds. (2088 caps at
+    level 6, 200 MHz, which is stricter.)
 
 ### 2.3 What kgsl does on idle [DS kgsl_pwrctrl.c, adreno.c, adreno_a5xx.c]
 
@@ -535,7 +536,7 @@ Local copies of the sources read for this plan, with scratch notes:
 `/tmp/claude-1000/-home-therandom--config-Claude-scratch-workspaces-b5f04935-1f23-4194-b5a1-eacee3b1dbc3-cab51b1c-a0d8-4cc3-9609-b7a47375f220-scratch-2026-12-24-b74195/d721d96e-7c69-4908-ab33-7c35aa7258fb/scratchpad/gdvfs-src/`
 and `.../scratchpad/gpu-dvfs-notes.md` (scratch only; may be cleared).
 
-## 7. Implementation status (patches 2087-2089, none tested on the phone yet)
+## 7. Implementation status (2087 tested in boots 89-108; the GPLL3 levels of 2088 and the 2089 governor not yet)
 
 | patch | boot-args | what |
 |---|---|---|
@@ -547,3 +548,76 @@ Order on the phone: stage 1 (`oceangpufreq=2`, default cap) must pass first; the
 oceangpumax=3`, `=2`, `=0`; then `oceangpufreq=4` (default cap first). HWCG (I2), NAP (I3) and SLUMBER
 (I4) are not implemented.
 
+## 8. Phone test plan for 2088 / 2089 (review of 2026-12-28)
+
+### 8.1 Review findings that gate the stages
+
+Code read: `ocean_gpu.c` (DVFS part), `ocean_rpm.c`, `ocean_gpudev.c` at xnu 2091. Checked and found
+right: the GPLL3 offsets and MODE bits, L / alpha for 510 / 560 / 650 / 725 and the 1500 MHz calibration
+(each value recomputed), the enable order and its time limits, the /2 first-use check before /1, the park
+on GPLL0/2 for GPLL3 -> GPLL3, the raise order (bus, CX with abort and bus rollback, mem-acc, clock) and
+the lower order (clock, mem-acc, CX, bus), the compile-time ceiling checks, the CX clamp in `ocean_rpm.c`
+(<= 0x180 independently of the table), `oceangpumax` only lowering the cap, the counters rewritten by
+`og_cp_regs` after a recovery, and the default path (no `oceangpufreq`, and every mode except 4: the 2089
+hooks return at once; boots 95-108 ran kernels with 2088 and 2089 in mode 304). Lock order is od_lock ->
+og_freq_lock -> {og_sub_lock, or_lock}; no path takes them the other way.
+
+| id | severity | finding | needed before |
+|---|---|---|---|
+| R1 | high | `ocean_rpm.c` keeps `or_cx_sent` / `or_sent_bw` / `or_sent_khz` after a vote that timed out, and `or_send_locked` reads only one answer, so a late ACK makes every later request look NACKed while the RPM applies them. A later raise to the cached CX level is then skipped and reported as ACKed: the clock can go up with CX below its need. Fix: forget the cached value on any failure, skip answers with another message id. | S6 (first hold with CX changes), S7, S8 |
+| R2 | medium | If the gfx3d RCG does not take the rollback CFG either, `og_clk_to` still reports the old level and the caller lowers the votes under a clock in an unknown state. Fix: report "unknown", keep the higher votes, stop DVFS for the boot. | S2 (first GPLL3) |
+| R3 | medium | A submit that waits more than 80 ms between `og_gov_submit` and its WPTR write (sub-lock contention, a recovery) can be slumbered under; it then runs at 19.2 MHz with the tick stopped. Fix: count submits in flight between the two. | S7 |
+| R4 | low-medium | At >= 95 C every raise is refused, the wake to level 7 too: a slumbered GPU stays at 19.2 MHz while hot. Fix: let levels >= 7 (CX floor) through. | S7 |
+| R5 | low | The governor rebases only when a counter goes backwards; also rebase when `og_recoveries` changed. Read ALPHA / ALPHA_U back like L. The slumber sends two bus votes (the level-8 minimum, then 0). A failed slumber leaves `og_req_level` 8, so the thermal tick retries it every 250 ms. | - |
+
+The exact diffs are in the review report of 2026-12-28 (kernel changes are not committed with this
+section).
+
+### 8.2 Checker
+
+`tools/ocean-dvfs-check.py LOG` reads a USB live log and prints PASS / WARN / FAIL lines and a verdict
+(exit 0 / 1, 2 without any GPUFREQ line). For every mode it checks the ceiling (725 MHz, CX 0x180, VCO
+2000 MHz, and each level's CX at least its table need), no NACK / no ACK / refused / FAILED / did NOT lock
+/ WRONG / stopped line, TSENS 15 (WARN >= 90 C, FAIL >= 95 C; `--max-c 100` for the thermal stage) and GPU
+recoveries (WARN). Sweep: all steps in the expected order with self-test and triangle ok, measured within
+1 % (`--tol`), the GPLL3 /2 checks, `sweep done` at the cap. Hold: the hold check, level kept. Governor:
+`gov: on`, every change / wake / slumber returned 0, no level faster than the cap, the 10 s summaries
+(time per level), thermal events. Run it on the newest log:
+`tools/ocean-dvfs-check.py $(ls -t device-info/logs/live-*.txt | head -1)`.
+
+On the existing logs: boot 89 (sweep, `live-20261227-212629.txt`) PASS, 9 steps, worst 0.017 %, 35.9-36.9
+C; boot 90 (hold 304, `live-20261227-213114.txt`) PASS, 35.0-36.6 C; boot 108 (hold 304,
+`live-20261228-052223.txt`) PASS, 41.2-43.5 C.
+
+### 8.3 Stages (one boot each; base boot-args as boots 93-108: `oceangpu=6 oceansmmu=1 oceanrecover=1
+oceanmetal=1 oceangpuallow=1 oceanrpm=1 sweetfb_hz=60 sweetfps=1`)
+
+Phone on USB power, battery above 50 %, on a hard surface, not in a case. Move to the next stage only
+when the checker says PASS and the listed lines are there.
+
+| stage | DVFS boot-args | kernel | checker must show | then also |
+|---|---|---|---|---|
+| S1 | `oceangpufreq=2` | as is | sweep order `8 7 6 5 4 5 6 7 8`, measured <= 1 % (expect <= 0.05 %), `sweep done 19.2-400`, cap level 4 | the 2088 code path at <= 400 MHz |
+| S2 | `oceangpufreq=2 oceangpumax=3` | R2 fixed | `gpll3 -> 510 MHz (VCO 1020) ... locked`, `gpll3 check for level 3 ... 255.xxx ... ok`, measured 510 within 1 %, order `8 7 6 5 4 3 4 5 6 7 8`, TSENS < 60 C | first GPLL3 level, CX stays at the NOM floor |
+| S3 | `oceangpufreq=303 oceangpumax=3` | as S2 | hold check ok at level 3, level kept, TSENS < 70 C over >= 10 min of lock screen + `mtl-probe` M10 | 510 MHz under real load |
+| S4 | `oceangpufreq=2 oceangpumax=2` | as S2 | as S2 plus `cx vlvl 0x140 ack` and the level-2 /2 check (280 MHz) ok | first CX vote above the floor, first GPLL3 -> GPLL3 park |
+| S5 | `oceangpufreq=2 oceangpumax=1`, then `=0` | as S2 | `cx vlvl 0x180 ack`, /2 checks 325 / 362.5 MHz ok, measured 650 / 725 within 1 %, `sweep done 19.2-650` / `-725` | the stock ceiling, reached step by step |
+| S6 | `oceangpufreq=300 oceangpumax=0` | R1 fixed | hold check ok at level 0; run the checker with `--max-c 100` | 10-20 min of M10 / shader sweep: if TSENS reaches 95 C, `thermal: ... cap level` lines must follow within one 250 ms tick and the level must come back once below 90 C |
+| S7 | `oceangpufreq=4` (default cap 4) | R1, R3, R4 fixed | `gov: on`, wakes / slumbers / changes all `: 0`, 10 s summaries, no `busy counter did not move`, no recovery | backboardd lock screen still drawn; M10 async ms per frame between the `303`/`304` hold numbers and the 19.2 MHz ones |
+| S8 | `oceangpufreq=4 oceangpumax=3`, then `=0` | as S7 | as S7, summaries show time at 510 (and 560-725 with `=0`) under M10, and back to 19.2 when idle | the governor with GPLL3 and CX changes |
+
+`oceangpufreq=4 oceangpumax=0` becomes the default only after S8 passes twice.
+
+### 8.4 Stop conditions (go back to the last passing boot-args)
+
+- Any checker FAIL; for S2-S5 in particular a `did NOT lock`, a `WRONG` /2 check, an RCG that did not
+  take, or a measured clock more than 1 % off (more than 3 % refuses GPLL3 for the boot on its own).
+- No `sweep done` / no `holding level` line: the phone froze or rebooted during a level. Do not repeat the
+  same stage before the probe lines and the last level line of that log have been read.
+- TSENS 15 >= 95 C outside S6, or >= 100 C in S6 (the sweep stops itself above 100 C; in hold and governor
+  modes power the phone off by hand).
+- Any RPM NACK or `no ACK` line, or USB / eMMC / display errors after a CX or bus vote (the CX floor covers
+  the other consumers; if they fail at the floor, stop DVFS work).
+- A GPU recovery or timeout in a stage whose previous stage had none.
+- Never pass a cap below 0 or a level index above 8 (the kernel ignores both), and never change the table:
+  725 MHz at CX 0x180 is the ceiling.

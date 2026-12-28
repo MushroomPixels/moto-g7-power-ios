@@ -22,6 +22,14 @@
  * "mtl-probe: SURF PASS" or "SURF FAIL". Needs the M11 library
  * (-DOM_M11_LIB, shader cache from mkcache-m11.sh).
  *
+ * First, without the M11 library, "SURF scanout" (boot 119: backboardd draws
+ * every other frame into the display's own memory, IOSurface 1): a 'BGRA'
+ * surface made the scanout surface through the private
+ * -oceanSetScanoutSurfaceID: gets a render target texture in mode 's' (a
+ * private copy); a render pass clears it, and after waitUntilCompleted every
+ * pixel of the surface holds the clear colour (published at retirement), and
+ * a second command buffer that only loads and stores leaves it so.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include "runtime.h"
@@ -360,11 +368,108 @@ run_case(id dev, id q, id ps, id samp, const struct scase *c, uint32_t k)
 	return pass;
 }
 
+struct mtl_clear_color {
+	double r, g, b, a;
+};
+
+/* one command buffer: a render pass on RT with LOAD (1 Load, 2 Clear) and no draws; its status */
+static uint64_t
+scan_pass(id q, id rt, uint64_t load, struct mtl_clear_color cc)
+{
+	id rpd = msg_id((id)objc_getClass("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = ((id (*)(id, SEL, uint64_t))objc_msgSend)(msg_id(rpd, "colorAttachments"), S("objectAtIndexedSubscript:"), 0);
+	msg_v_id(ca, "setTexture:", rt);
+	msg_v_u64(ca, "setLoadAction:", load);
+	msg_v_u64(ca, "setStoreAction:", 1);    /* Store */
+	((void (*)(id, SEL, struct mtl_clear_color))objc_msgSend)(ca, S("setClearColor:"), cc);
+	id cb = msg_id(q, "commandBuffer");
+	id enc = cb ? msg_id_id(cb, "renderCommandEncoderWithDescriptor:", rpd) : NULL;
+	if (enc == NULL) {
+		return 0;
+	}
+	msg_v(enc, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	return msg_u64(cb, "status");
+}
+
+/* pixels of S (W x H BGRA) other than WANT */
+static uint64_t
+scan_wrong(IOSurfaceRef s, uint32_t w, uint32_t h, uint32_t want)
+{
+	uint64_t bad = 0;
+	(void)IOSurfaceLock(s, 1 /* read only */, NULL);
+	const uint8_t *base = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	for (uint32_t y = 0; base && y < h; y++) {
+		const uint8_t *row = base + (size_t)y * bpr;
+		for (uint32_t x = 0; x < w; x++) {
+			uint32_t v = (uint32_t)row[4 * x] | (uint32_t)row[4 * x + 1] << 8 | (uint32_t)row[4 * x + 2] << 16 |
+			    (uint32_t)row[4 * x + 3] << 24;
+			bad += v != want;
+		}
+	}
+	(void)IOSurfaceUnlock(s, 1, NULL);
+	return base ? bad : (uint64_t)w * h;
+}
+
+static int
+scanout_case(id dev, id q)
+{
+	static const struct scase c = { "scanout BGRA 256x64 bpr 1024", FCC('B', 'G', 'R', 'A'), 4, 1024, 256, 64, 0,
+		{ { 0 } }, 0, 80, 's' };
+	say("mtl-probe: SURF scanout (the display's own memory: drawn into a private copy, published when done): ");
+	BOOL has = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetScanoutSurfaceID:"));
+	IOSurfaceRef s = has ? make_surface(&c) : NULL;
+	if (s == NULL) {
+		say(has ? "IOSurfaceCreate failed: FAIL\n" : "no -oceanSetScanoutSurfaceID: (not OceanMetal?): FAIL\n");
+		return 0;
+	}
+	fill(s, &c, 0, c.w, c.h, 4);
+	sayu("surface ", IOSurfaceGetID(s));
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), IOSurfaceGetID(s));
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)((id)objc_getClass("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), c.fmt, c.w, c.h, NO);
+	msg_v_u64(td, "setUsage:", 5 /* ShaderRead | RenderTarget, as CoreAnimation's swap surfaces */);
+	id tex = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev, S("newTextureWithDescriptor:iosurface:plane:"),
+	    td, s, 0);
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), 0);
+	uint64_t mode = tex ? surf_mode(tex) : 0;
+	sayu(", mode ", mode);
+	int pass = tex != NULL && mode == 's';
+	/* BGRA8 clear (R 0.2, G 0.6, B 1, A 1): bytes B G R A = ff 99 33 ff (exact in unorm8) */
+	struct mtl_clear_color cc = { 0.2, 0.6, 1.0, 1.0 };
+	uint32_t want = 0xff3399ffu;
+	if (pass) {
+		uint64_t st = scan_pass(q, tex, 2, cc);
+		uint64_t bad = scan_wrong(s, c.w, c.h, want);
+		sayu(", clear: status ", st);
+		sayu(", wrong pixels ", bad);
+		pass = st == 4 && bad == 0;
+		st = scan_pass(q, tex, 1, cc);
+		bad = scan_wrong(s, c.w, c.h, want);
+		sayu("; load + store: status ", st);
+		sayu(", wrong pixels ", bad);
+		pass &= st == 4 && bad == 0;
+	}
+	say(pass ? ": PASS\n" : ": FAIL\n");
+	if (tex) {
+		msg_v(tex, "release");
+	}
+	CFRelease(s);
+	return pass;
+}
+
 int
 mtl_probe_surf(id dev, void (*sayfn)(const char *))
 {
 	say = sayfn;
 	say("mtl-probe: SURF: IOSurface planes and formats CoreAnimation samples (420f planes, L008, LA08, L016, wide BGRA)\n");
+	id sq = msg_id(dev, "newCommandQueue");
+	int scan_ok = sq && scanout_case(dev, sq);
+	if (sq) {
+		msg_v(sq, "release");
+	}
 	id ps = mtl_probe_m11_sample_pipeline(dev);
 	if (ps == NULL) {
 		say("mtl-probe: SURF: no m11_sample pipeline (built without the M11 library, or not in the shader cache: "
@@ -378,6 +483,7 @@ mtl_probe_surf(id dev, void (*sayfn)(const char *))
 	for (uint32_t i = 0; q && samp && i < sizeof(cases) / sizeof(cases[0]); i++) {
 		ok &= run_case(dev, q, ps, samp, &cases[i], i);
 	}
+	ok &= scan_ok;
 	say(ok ? "mtl-probe: SURF PASS\n" : "mtl-probe: SURF FAIL\n");
 	if (samp) {
 		msg_v(samp, "release");

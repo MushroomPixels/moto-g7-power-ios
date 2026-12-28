@@ -17,5 +17,5 @@ exports:
                          _dispatch_set_context, _dispatch_resume, __dispatch_source_type_memorypressure,
                          _pthread_create, _pthread_detach, _pthread_self, ___error,
                          _setenv, _execv, _fork, _pipe, _kill, __exit, _proc_listallpids, _proc_name, _getuid, _setuid, _setgid,
-                         _mach_task_self_ ]
+                         _mach_task_self_, _sys_dcache_flush ]
 ...

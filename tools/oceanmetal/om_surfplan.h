@@ -28,7 +28,9 @@
 
 #define OM_SURF_ALIGN 64u       /* pitch and base alignment OceanMetal uses for IOSurface planes */
 
-enum om_surf_mode { OM_SURF_NONE = 0, OM_SURF_IMPORT = 'i', OM_SURF_COPY = 'c', OM_SURF_REPACK = 'r' };
+/* OM_SURF_SCANOUT: the surface is the memory the panel scans (the display's default surface,
+ * surface.c om_scanout_id): a private GPU copy, published into the surface after the GPU work */
+enum om_surf_mode { OM_SURF_NONE = 0, OM_SURF_IMPORT = 'i', OM_SURF_COPY = 'c', OM_SURF_REPACK = 'r', OM_SURF_SCANOUT = 's' };
 
 struct om_surf_plan {
 	uint32_t gpu_pitch;     /* the pitch the GPU sees (TEX_CONST_2.PITCH, RB_MRT_PITCH) */

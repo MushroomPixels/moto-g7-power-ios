@@ -212,6 +212,11 @@ struct om_res {
 	uint32_t gpitch;        /* GPU copy's pitch when it differs from pitch (repacked rows, om_surfplan.h); 0: pitch */
 	uint8_t *stage;         /* repack: the GPU copy's rows in CPU memory (gpitch * ht bytes) */
 	int surf_mode;          /* enum om_surf_mode of the last om_surf_gpu */
+	/* the display's own memory (OM_SURF_SCANOUT, surface.c om_scanout_id): the GPU draws into a
+	 * private copy (r->cpu is its cached mapping), published into the plane when the command
+	 * buffer is done (om_surf_publish) instead of half-drawn frames reaching the panel */
+	uint8_t *scan_plane;    /* the plane's own CPU address */
+	int scan_written;       /* the GPU wrote the private copy since the last publish */
 	uint64_t view_off;      /* views: byte offset into the parent's memory */
 	void (*on_destroy)(struct om_res *r);   /* surface.c: IOSurface release, NoCopy deallocator */
 	void *nocopy_block;     /* newTextureWithBytesNoCopy: deallocator (copied block) */
@@ -242,6 +247,12 @@ void om_perf_window(uint64_t n, uint64_t enc);
 /* IOSurface textures (surface.c) */
 int om_surf_gpu(struct om_res *r);      /* import, or allocate the copy */
 int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
+/* a command buffer that wrote R is done (retired, or the synchronous commit ran): the display's
+ * scanout surface gets the private copy's pixels (OM_SURF_SCANOUT; nothing for any other R) */
+void om_surf_publish(struct om_res *r);
+/* the IOSurface id of the display's scanout memory (looked up once; 0: none), and mtl-probe's override */
+uint32_t om_scanout_id(void);
+void om_scanout_set(uint32_t id);
 /* OCEANMETAL_DUMP: "WxH fmt F pitch P ga A" plus "surface S plane P import|copy|repack" */
 void om_res_describe(struct line *l, struct om_res *r);
 uint32_t om_dump_limit(void);           /* objects.c: OCEANMETAL_DUMP frames, 0 off */

@@ -702,3 +702,41 @@ new ADT.
 If CA still churns with 'BGRA' requested, the remaining keys are width/height (CA's
 `[x26, 8]`/`[x26, 0xc]` of the update bounds vs `IOSurfaceGetWidth/Height`) and the passthrough bit
 (`needs_passthrough`, vtable +0x5c8).
+
+## 15. Boot 119: black bands in Control Center are frames drawn in place on the panel
+
+`device-info/ui-runs/20261228-081022/04-control-center-open.png` has two full-width black bands
+(half-res rows 192-249 and 575-636). They are not a scissor / viewport / blit bug:
+- outside the bands the shot equals the finished Control Center frame pixel for pixel (shot 05);
+- each band starts and ends inside a row (row 192 black from x 144 on, row 249 up to x 215), the
+  rows just below each band hold an earlier, darker state of the same frame, and the bottom band's
+  last rows show the home screen's Search pill: the shot (read row by row over 0.8 s from the panel
+  memory) caught the screen while it changed, twice, ~0.4 s apart (two ~70 ms Control Center frames);
+- backboardd's swap chain is IOSurface 7 **and IOSurface 1** (`OCEAN GPU: swap: surface 1 ...`,
+  `newTextureWithDescriptor:iosurface:plane: ... surface 1 ... bytesPerRow 2880`), and surface 1 is
+  AppleCLCD's layer-0 default surface over the boot framebuffer (`SWEET FB: AppleCLCD 720x1520
+  stride 2880 at 0x90001000, default surface 1`), the memory LK's video pipe scans and the
+  screenshot reads. Every other frame the GPU drew straight onto the panel: clear, home screen,
+  backdrop copy and blur, then the material and modules. At ~12 ms per home frame nobody saw it; at
+  ~70 ms per Control Center frame the half-drawn frame is on screen most of the time (flicker on the
+  phone, bands in the shot). The kernel's CPU copies of surface 7's frames into the same memory
+  also raced the GPU drawing the next frame there.
+
+Fix (surface.c, `OM_SURF_SCANOUT`): the driver asks IOMobileFramebuffer (dlsym, backboardd only)
+for the main display's layer-0 default surface once. Textures of that surface are not imported;
+they render into a private GPU copy (cached mapping, so CPU readers such as the backdrop's
+`copyFromTexture:` see the frame so far), and the command buffer's retirement copies the finished
+frame into the surface (memcpy + `sys_dcache_flush`), before `-waitUntilCompleted` /
+`-commitAndWaitUntilSubmitted` return and CA's SwapEnd. Cost: one 4.4 MB copy per frame drawn into
+surface 1, on the completion thread (logged). `OCEANMETAL_SCANOUT=0` restores drawing in place (for
+an A/B), `OCEANMETAL_SCANOUT=N` names the surface id. mtl-probe SURF has a `scanout` case.
+
+**Next boot should show** (backboardd):
+- `display scanout surface: IOMobileFramebuffer main display, layer-0 default surface: IOSurface 1
+  (drawn into a private copy, published when the command buffer is done)` once;
+  `none (...)` there means the lookup failed: set `OCEANMETAL_SCANOUT=1` for backboardd;
+- `display scanout surface: published 1 / 16 / 1024 ... finished frame(s) into IOSurface 1, copy
+  avg U us, max U us`: the price per frame (a few ms expected; tens of ms would mean the user
+  mapping of the framebuffer is uncached and the copy should move to the GPU);
+- Control Center / Notification Center screenshots without bands, no flicker on the panel;
+- no more `OCEAN GPU: swap: surface 1 waited for GPU submit` (surface 1 is no longer GPU-written).

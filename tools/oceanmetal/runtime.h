@@ -146,6 +146,7 @@ ssize_t write(int fd, const void *buf, size_t n);
 int getpid(void);
 const char *getprogname(void);
 char *getenv(const char *name);
+void sys_dcache_flush(void *start, size_t len);    /* data cache clean + invalidate of the range */
 unsigned int sleep(unsigned int s);
 int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new_, size_t newlen);
 #define O_WRONLY 0x0001

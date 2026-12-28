@@ -919,6 +919,18 @@ post_targets(struct om_cb *c)
 	return ok;
 }
 
+/* The command buffer is done: the display's scanout surface it drew gets the finished frame
+ * (surface.c om_surf_publish; nothing for other targets) */
+static void
+publish_targets(struct om_cb *c)
+{
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		if (c->target_written[i]) {
+			om_surf_publish(c->targets[i]);
+		}
+	}
+}
+
 static uint32_t g_commits;
 
 static void
@@ -1635,6 +1647,7 @@ commit_sync(struct om_cb *c, int fast)
 		}
 	}
 	os_unfair_lock_unlock(&g_gpu_lock);
+	publish_targets(c);
 	c->t_gpu_end = mach_absolute_time();
 	if (err == OM_ETIMEDOUT) {
 		health_after_abort();   /* hung for good, or recovered (oceanrecover=1) */
@@ -1910,6 +1923,7 @@ s_retired(void *ctx, struct om_job *j)
 {
 	(void)ctx;
 	struct om_cb *c = j->owner;
+	publish_targets(c);     /* before the status: -waitUntilCompleted and SwapEnd come after it */
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->target_busy[i]) {
 			om_root(c->targets[i])->busy--;

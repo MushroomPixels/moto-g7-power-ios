@@ -166,7 +166,7 @@ struct oa5_stage_bindings {
    struct oa5_buffer buffers[31];               /* setVertexBuffer / setFragmentBuffer / *Bytes */
    const struct oa5_texture *textures[31];
    const struct oa5_sampler *samplers[16];
-   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (hw s#16+k) from the cache */
+   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (the cache's k-th record) */
    struct oa5_mem tex_table;    /* for shaders using indirect (s2en) texture access, see doc */
 };
 
@@ -220,9 +220,9 @@ uint32_t oa5_tex_table_size(const struct oa5_shader *s);
 /* a constexpr sampler record of the cache (decoded AIR state) -> emitter sampler;
  * 0, or -1 with a message (undecoded bits, bicubic filtering, min/max reduction) */
 int oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *out, char *msg, unsigned msglen);
-/* the samplers one stage's state holds, by hw slot: 0..15 the bound ones, 16 + k
- * constexpr sampler k (over[k] when set, else store[k] decoded from the cache);
- * 0, or -1 with a message */
+/* the samplers one stage's state holds, by hw slot: the bound ones, and constexpr sampler k
+ * (the cache's k-th record, over[k] when set, else store[k] decoded from it) at its hw_index,
+ * a slot below 16 that no sampler argument uses; 0, or -1 with a message */
 int oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
                        const struct oa5_sampler *const over[16], struct oa5_sampler store[16],
                        const struct oa5_sampler *out[32], char *msg, unsigned msglen);

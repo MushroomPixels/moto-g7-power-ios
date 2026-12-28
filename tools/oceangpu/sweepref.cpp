@@ -22,9 +22,17 @@
 //     (0 untouched, 1 covered, 2 don't care).
 //
 // Pixels are "don't care" when their centre lies within 1/64 px of an edge, when a
-// nearest-filtered sample lies within 1/64 texel of a texel boundary, when an
-// output is NaN, or when the derivative mode matters. Exit status: 0 written,
+// nearest-filtered sample lies within 1/64 texel of a texel boundary (not exactly on it), when an
+// output is NaN, when the derivative mode matters, or when one ulp on a division or
+// transcendental result or on an interpolated varying moves the result by more than the
+// tolerance (precision runs; SWEEPREF_NO_PERTURB turns them off). Exit status: 0 written,
 // 3 skipped (the reason on stdout as "skip: ..."), 1 error.
+//
+// Root-causing phone mismatches: SWEEPREF_EMU=a,b=v,... emulates suspected hardware
+// behaviour (s16wrap, hexp2m=N, hlog2m=N, nearbias=D, linbias=D, linq=B, subtex=B,
+// unnorm_ignored, cwrap=M, cfilt=F, fbq=B, rcpdiv; see emu()/emuv() uses),
+// SWEEPREF_PIX="x,y;..." prints the computed values of those pixels, SWEEPREF_TRACE=x,y the
+// samples of one pixel. Records written with SWEEPREF_EMU are not valid tests.
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
@@ -42,6 +50,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -220,6 +229,31 @@ static std::vector<DerivRec> g_prev, g_cur;
 static bool g_diverged;
 static unsigned g_samples, g_ambiguous_samples, g_exact_edges;
 static bool g_linear_used, g_deriv_used;
+static bool g_no_perturb; // SWEEPREF_NO_PERTURB: no precision runs (emulation comparisons)
+// SWEEPREF_EMU (comma list): emulate suspected hardware behaviour, for root-causing phone
+// mismatches only (records built with it are not valid tests)
+static std::string g_emu;
+static bool
+emu(const char *k)
+{
+   return (',' + g_emu + ',').find(std::string(",") + k + ",") != std::string::npos;
+}
+// numeric emulation parameter "k=v" (or dflt)
+static double
+emuv(const char *k, double dflt)
+{
+   std::string e = ',' + g_emu + ',', key = std::string(",") + k + "=";
+   size_t at = e.find(key);
+   return at == std::string::npos ? dflt : atof(e.c_str() + at + key.size());
+}
+static int g_trace_x = -1, g_trace_y = -1, g_px[4][2];
+static bool g_tracing;
+static double
+quant(double v, double bits, int mode) // mode 0 round, 1 floor
+{
+   double sc = ldexp(1.0, (int)bits);
+   return (mode ? floor(v * sc) : nearbyint(v * sc)) / sc;
+}
 
 static float
 h2f(uint16_t h)
@@ -294,6 +328,8 @@ fetch_wrapped(const Tex *t, const se_samp &s, int x, int y, float *out)
    texel(t, xx, yy, out);
 }
 
+static Scene *g_fs_scene; // for the s16wrap emulation
+
 extern "C" void
 sweep_sample_2d(const Tex *t, const void *smp, float u, float v, int ox, int oy, float *out)
 {
@@ -307,26 +343,69 @@ sweep_sample_2d(const Tex *t, const void *smp, float u, float v, int ox, int oy,
       exit(3);
    }
    g_samples++;
+   if (first != SMP_MAGIC && emu("s16wrap") && g_fs_scene) {
+      // emulation: s#16 + k reads sampler slot k (a 4-bit sampler index): the API sampler bound
+      // there, or fd5's dummy sampler (all zero: nearest, repeat)
+      int k = 0;
+      if (const char *e = getenv("SWEEPREF_CSAMP")) { // the constexpr sampler words in s# order
+         std::string l = e;
+         char want[32];
+         snprintf(want, sizeof want, "%llx", (unsigned long long)first);
+         size_t at = l.find(want);
+         k = at == std::string::npos ? 0 : (int)std::count(l.begin(), l.begin() + at, ',');
+      }
+      auto it = g_fs_scene->smp[1].find(k);
+      if (it != g_fs_scene->smp[1].end())
+         s = it->second.s;
+      else
+         s = se_samp{}, s.bound = 1, s.s = s.t = s.r = 2;
+   }
+   if (emu("unnorm_ignored"))
+      s.unnorm = 0;
+   if (first != SMP_MAGIC && emuv("cwrap", -1) >= 0) // constexpr samplers' address mode (MTL numbering)
+      s.s = s.t = (uint8_t)emuv("cwrap", 0);
+   if (first != SMP_MAGIC && emuv("cfilt", -1) >= 0) // constexpr samplers' min/mag filter
+      s.minf = s.magf = (uint8_t)emuv("cfilt", 0);
    double fu = s.unnorm ? (double)u : (double)u * t->w, fv = s.unnorm ? (double)v : (double)v * t->h;
    fu += ox, fv += oy;
+   if (s.unnorm && emu("unnorm_round"))
+      fu += 0.5, fv += 0.5;
+   if (s.unnorm && emu("unnorm_m05"))
+      fu -= 0.5, fv -= 0.5;
+   if (s.unnorm && emu("unnorm_x2"))
+      fu *= 2, fv *= 2;
+   if (s.unnorm && emu("unnorm_half"))
+      fu *= 0.5, fv *= 0.5;
    // single-level textures: LOD only picks min vs mag filter; every sampler here has min == mag
    if (s.minf != s.magf)
       die("sampler with different min and mag filters");
    if (!s.magf) {
       for (double c : {fu, fv}) {
          double m = fabs(c - nearbyint(c));
+         // exactly on a boundary is exact on the GPU too (fragcoord dithers); an interpolated
+         // coordinate that lands on one is caught by the precision runs (varying +- 1 ulp)
          if (m > 0 && m < 1.0 / 64) {
             g_amb[g_lane] = true;
             g_ambiguous_samples++;
          }
       }
+      if (double b = emuv("subtex", 0))
+         fu = quant(fu, b, emu("subtexfloor")), fv = quant(fv, b, emu("subtexfloor"));
+      fu += emuv("nearbias", 0), fv += emuv("nearbias", 0);
       fetch_wrapped(t, s, (int)floor(fu), (int)floor(fv), out);
+      if (g_tracing && g_px[g_lane][0] == g_trace_x && g_px[g_lane][1] == g_trace_y)
+         printf("trace lane %d nearest %p uv %.6f %.6f texel %.4f %.4f -> %.5f %.5f %.5f %.5f\n", g_lane, (void *)t, u,
+                v, fu, fv, out[0] * 255, out[1] * 255, out[2] * 255, out[3] * 255);
       return;
    }
    g_linear_used = true;
-   double x = fu - 0.5, y = fv - 0.5;
+   double x = fu - 0.5 + emuv("linbias", 0), y = fv - 0.5 + emuv("linbias", 0);
+   if (double b = emuv("subtex", 0)) // texel-space coordinate in fixed point
+      x = quant(x, b, emu("subtexfloor")), y = quant(y, b, emu("subtexfloor"));
    int x0 = (int)floor(x), y0 = (int)floor(y);
    double ax = x - x0, ay = y - y0;
+   if (double b = emuv("linq", 0)) // filter weights in fixed point
+      ax = quant(ax, b, emu("linqfloor")), ay = quant(ay, b, emu("linqfloor"));
    float c[4][4];
    fetch_wrapped(t, s, x0, y0, c[0]);
    fetch_wrapped(t, s, x0 + 1, y0, c[1]);
@@ -334,6 +413,9 @@ sweep_sample_2d(const Tex *t, const void *smp, float u, float v, int ox, int oy,
    fetch_wrapped(t, s, x0 + 1, y0 + 1, c[3]);
    for (int i = 0; i < 4; i++)
       out[i] = (float)((c[0][i] * (1 - ax) + c[1][i] * ax) * (1 - ay) + (c[2][i] * (1 - ax) + c[3][i] * ax) * ay);
+   if (g_tracing && g_px[g_lane][0] == g_trace_x && g_px[g_lane][1] == g_trace_y)
+      printf("trace lane %d linear %p uv %.6f %.6f texel %.4f %.4f -> %.5f %.5f %.5f %.5f\n", g_lane, (void *)t, u, v,
+             x, y, out[0] * 255, out[1] * 255, out[2] * 255, out[3] * 255);
 }
 
 extern "C" void
@@ -478,6 +560,31 @@ parse_stage(Module &M, const char *mdname, const char *st)
    return s;
 }
 
+// Precision perturbation (docs/metal-shader-sweep.md §11): every division and transcendental
+// result is multiplied by sweep_pert[0] (float) / sweep_pert[1] (half), 1 in the normal run and
+// 1 +- one ulp in two extra runs; a pixel whose result then moves by more than the tolerance
+// depends on approximation precision the GPU does not share (rcp + mul, its SFU) and is "don't care"
+extern "C" {
+float sweep_pert[2] = {1.0f, 1.0f};
+}
+static Value *
+perturb(IRBuilder<> &b, Module &M, Value *v)
+{
+   Type *t = v->getType(), *e = t->getScalarType();
+   if (!e->isFloatTy() && !e->isHalfTy())
+      return v;
+   GlobalVariable *g = M.getNamedGlobal("sweep_pert");
+   if (!g)
+      g = new GlobalVariable(M, ArrayType::get(Type::getFloatTy(M.getContext()), 2), false,
+                             GlobalValue::ExternalLinkage, nullptr, "sweep_pert");
+   Value *k = b.CreateLoad(Type::getFloatTy(M.getContext()),
+                           b.CreateConstGEP2_32(g->getValueType(), g, 0, e->isHalfTy() ? 1 : 0));
+   k = b.CreateFPCast(k, e);
+   if (auto *vt = dyn_cast<FixedVectorType>(t))
+      k = b.CreateVectorSplat(vt->getNumElements(), k);
+   return b.CreateFMul(v, k);
+}
+
 static void
 strip_fast_math(Module &M)
 {
@@ -489,6 +596,35 @@ strip_fast_math(Module &M)
          for (Instruction &I : B)
             if (isa<FPMathOperator>(&I))
                I.copyFastMathFlags(FastMathFlags());
+   }
+   std::vector<Instruction *> fdivs;
+   for (Function &F : M)
+      for (BasicBlock &B : F)
+         for (Instruction &I : B)
+            if (I.getOpcode() == Instruction::FDiv)
+               fdivs.push_back(&I);
+   for (Instruction *I : fdivs) {
+      IRBuilder<> b(I->getNextNode());
+      Instruction *tmp = cast<Instruction>(b.CreateFreeze(UndefValue::get(I->getType())));
+      I->replaceAllUsesWith(tmp);
+      Value *m = perturb(b, M, I);
+      tmp->replaceAllUsesWith(m);
+      tmp->eraseFromParent();
+   }
+   if (emu("rcpdiv")) { // emulation: x / y as ir3 does it, x * rcp(y), each rounded to the type
+      std::vector<Instruction *> divs;
+      for (Function &F : M)
+         for (BasicBlock &B : F)
+            for (Instruction &I : B)
+               if (I.getOpcode() == Instruction::FDiv)
+                  divs.push_back(&I);
+      for (Instruction *I : divs) {
+         IRBuilder<> b(I);
+         Value *r = b.CreateFDiv(ConstantFP::get(I->getType(), 1.0), I->getOperand(1));
+         Value *m = b.CreateFMul(I->getOperand(0), r);
+         I->replaceAllUsesWith(m);
+         I->eraseFromParent();
+      }
    }
 }
 
@@ -573,6 +709,20 @@ implement_air(Module &M)
          r = b.CreateFDiv(ConstantFP::get(rt, 1.0), b.CreateUnaryIntrinsic(Intrinsic::sqrt, arg(0)));
       } else if (op == "fract") {
          r = b.CreateFSub(arg(0), b.CreateUnaryIntrinsic(Intrinsic::floor, arg(0)));
+      } else if (rt->getScalarType()->isHalfTy() && (emuv("hlog2m", 0) || emuv("hexp2m", 0)) &&
+                 (op == "pow" || op == "powr" || op == "exp2" || op == "log2")) {
+         // emulation of the half-precision SFU log2/exp2 (ir3 hlog2/hexp2): mode 1 returns 0,
+         // 2 returns the operand; pow(x, y) = exp2(log2(x) * y) as ir3 lowers it
+         auto f = [&](const char *k, Intrinsic::ID id, Value *x) -> Value * {
+            int m = (int)emuv(k, 0);
+            return m == 1 ? ConstantFP::get(x->getType(), 0.0) : m == 2 ? x : b.CreateUnaryIntrinsic(id, x);
+         };
+         if (op == "log2")
+            r = f("hlog2m", Intrinsic::log2, arg(0));
+         else if (op == "exp2")
+            r = f("hexp2m", Intrinsic::exp2, arg(0));
+         else
+            r = f("hexp2m", Intrinsic::exp2, b.CreateFMul(f("hlog2m", Intrinsic::log2, arg(0)), arg(1)));
       } else if (op == "pow" || op == "powr") {
          r = b.CreateBinaryIntrinsic(Intrinsic::pow, arg(0), arg(1));
       } else if (op == "atan2") {
@@ -675,6 +825,8 @@ implement_air(Module &M)
       }
       if (r->getType() != rt)
          die(name + ": body type mismatch");
+      if (g_transcendental.count(op))
+         r = perturb(b, M, r);
       b.CreateRet(r);
       F.setLinkage(GlobalValue::InternalLinkage);
    }
@@ -859,7 +1011,7 @@ static uint8_t
 unorm8(double v)
 {
    float f = (float)v;
-   f = f < 0 ? 0 : f > 1 ? 1 : f;
+   f = !(f > 0) ? 0 : f > 1 ? 1 : f; // NaN -> 0
    return (uint8_t)nearbyintf(f * 255.0f);
 }
 
@@ -883,7 +1035,13 @@ main(int argc, char **argv)
    if (argc < 4)
       die("usage: sweepref CACHE SCENE OUT.rec [--mesa]");
    bool mesa = argc > 4 && !strcmp(argv[4], "--mesa");
+   if (const char *e = getenv("SWEEPREF_EMU"))
+      g_emu = e;
+   g_no_perturb = getenv("SWEEPREF_NO_PERTURB") != nullptr;
+   if (const char *e = getenv("SWEEPREF_TRACE")) // "x,y": print the samples of that pixel
+      g_tracing = sscanf(e, "%d,%d", &g_trace_x, &g_trace_y) == 2;
    Scene sc = load_scene(argv[2]);
+   g_fs_scene = &sc;
    if (sc.nrt < 1 || sc.nrt > SE_MAXRT)
       die("render target count");
    InitializeNativeTarget();
@@ -932,6 +1090,7 @@ main(int argc, char **argv)
    def("sweep_read_2d", (void *)&sweep_read_2d);
    def("sweep_tex_size", (void *)&sweep_tex_size);
    def("sweep_deriv", (void *)&sweep_deriv);
+   def("sweep_pert", (void *)sweep_pert);
    if (auto e = J.getMainJITDylib().define(orc::absoluteSymbols(std::move(syms))))
       die(toString(std::move(e)));
    J.getMainJITDylib().addGenerator(
@@ -1051,10 +1210,14 @@ main(int argc, char **argv)
             img[r][(size_t)y * W + x] = init_px(r, x, y);
    }
    std::vector<uint8_t> mask((size_t)W * H, 0);
-   unsigned covered = 0, dontcare = 0, nan_px = 0, edge_px = 0, amb_px = 0, mode_px = 0, div_px = 0;
+   std::vector<uint32_t> raw[SE_MAXRT]; // computed value of every touched pixel (any mask), for SWEEPREF_PIX
+   for (int r = 0; r < sc.nrt; r++)
+      raw[r].assign((size_t)W * H, 0);
+   unsigned covered = 0, dontcare = 0, nan_px = 0, edge_px = 0, amb_px = 0, mode_px = 0, div_px = 0, prec_px = 0;
 
    // run one lane's fragment function at pixel (x, y)
    auto setup_lane = [&](int l, int x, int y) {
+      g_px[l][0] = x, g_px[l][1] = y;
       double px = x + 0.5, py = y + 0.5;
       double b[3] = {edge(win[1], win[2], px, py) / area, edge(win[2], win[0], px, py) / area,
                      edge(win[0], win[1], px, py) / area};
@@ -1089,12 +1252,16 @@ main(int argc, char **argv)
             for (int k = 0; k < 3; k++)
                get(vv.v[k], vv.ty, vx[k]);
             for (int c = 0; c < 4; c++)
-               v[c] = (float)(wt[0] * vx[0][c] + wt[1] * vx[1][c] + wt[2] * vx[2][c]);
+               v[c] = (float)(wt[0] * vx[0][c] + wt[1] * vx[1][c] + wt[2] * vx[2][c]) *
+                      sweep_pert[ai.ty->getScalarType()->isHalfTy() ? 1 : 0];
             put(fa[l][i], ai.ty, v);
          } else if (ai.kind == "air.render_target") {
             uint32_t p = x < W && y < H ? init_px(ai.loc, x, y) : 0;
             for (int c = 0; c < 4; c++)
                v[c] = (double)((float)((p >> (8 * c)) & 0xff) / 255.0f);
+            if (double q = emuv("fbq", 0)) /* emulation: fb fetch unorm8 -> float in fixed point */
+               for (int c = 0; c < 4; c++)
+                  v[c] = quant(v[c], q, emu("fbqfloor"));
             put(fa[l][i], ai.ty, v);
          } else if (ai.kind != "air.buffer" && ai.kind != "air.texture" && ai.kind != "air.sampler") {
             skip("fragment argument kind " + ai.kind);
@@ -1189,6 +1356,21 @@ main(int argc, char **argv)
             for (int l = 0; l < 4; l++)
                amb[l] |= g_amb[l];
          }
+         // precision: every division / transcendental result scaled by 1 +- one ulp (half 2^-10,
+         // float 2^-20); the pixel is don't care where that moves it by more than the tolerance
+         int prec[4] = {0, 0, 0, 0};
+         if (!g_no_perturb)
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+               uint32_t op[4][SE_MAXRT];
+               bool nanp[4];
+               sweep_pert[0] = 1.0f + sgn * ldexpf(1.0f, -20), sweep_pert[1] = 1.0f + sgn * ldexpf(1.0f, -10);
+               run_quad(qx, qy, false, op, nanp);
+               sweep_pert[0] = sweep_pert[1] = 1.0f;
+               for (int l = 0; l < 4; l++)
+                  for (int r = 0; r < sc.nrt; r++)
+                     if (maxdiff(oc[l][r], op[l][r], chanmask[r]) > sc.tol)
+                        prec[l] = 1;
+            }
          for (int l = 0; l < 4; l++) {
             int x = qx + (l & 1), y = qy + (l >> 1);
             if (x >= W || y >= H || cls[l] == 0)
@@ -1209,6 +1391,10 @@ main(int argc, char **argv)
                m = 2;
                div_px++;
             }
+            if (m == 1 && prec[l]) {
+               m = 2;
+               prec_px++;
+            }
             if (m == 1 && deriv)
                for (int r = 0; r < sc.nrt; r++)
                   if (maxdiff(oc[l][r], of[l][r], chanmask[r]) > sc.tol) {
@@ -1217,6 +1403,8 @@ main(int argc, char **argv)
                      break;
                   }
             mask[i] = (uint8_t)m;
+            for (int r = 0; r < sc.nrt; r++)
+               raw[r][i] = oc[l][r];
             if (m == 1) {
                covered++;
                for (int r = 0; r < sc.nrt; r++) {
@@ -1231,10 +1419,25 @@ main(int argc, char **argv)
             }
          }
       }
-   printf("%s: %u covered, %u don't care (edge %u, texel boundary %u, NaN %u, derivative mode %u, divergent %u), "
-          "%u samples (%u ambiguous), linear %d, derivatives %d\n",
-          sc.name.c_str(), covered, dontcare, edge_px, amb_px, nan_px, mode_px, div_px, g_samples,
+   printf("%s: %u covered, %u don't care (edge %u, texel boundary %u, NaN %u, precision %u, derivative mode %u, "
+          "divergent %u), %u samples (%u ambiguous), linear %d, derivatives %d\n",
+          sc.name.c_str(), covered, dontcare, edge_px, amb_px, nan_px, prec_px, mode_px, div_px, g_samples,
           g_ambiguous_samples, g_linear_used, g_deriv_used);
+   if (const char *pv = getenv("SWEEPREF_PIX")) { // "x,y;x,y": expected values (any mask)
+      std::string sp = pv;
+      for (size_t a = 0; a < sp.size();) {
+         size_t e = sp.find(';', a);
+         std::string one = sp.substr(a, e == std::string::npos ? std::string::npos : e - a);
+         int x, y;
+         if (sscanf(one.c_str(), "%d,%d", &x, &y) == 2 && x >= 0 && y >= 0 && x < W && y < H)
+            for (int r = 0; r < sc.nrt; r++)
+               printf("pix rt %d x %d y %d mask %d expected %#x\n", r, x, y, mask[(size_t)y * W + x],
+                      mask[(size_t)y * W + x] ? raw[r][(size_t)y * W + x] : img[r][(size_t)y * W + x]);
+         if (e == std::string::npos)
+            break;
+         a = e + 1;
+      }
+   }
    if (covered < 16)
       skip("only " + std::to_string(covered) + " comparable pixels");
    // flat result? (still a valid test, but worth knowing)

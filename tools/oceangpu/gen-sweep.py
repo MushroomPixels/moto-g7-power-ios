@@ -337,7 +337,9 @@ def scene_text(idx, vs, fs, tmp, nrt):
          f'viewport 0 0 {W} {H} 0 1',
          'tol 1',
          'timeout 1000'] + ([f'texalign {TEXALIGN[0]}'] if TEXALIGN[0] else [])
-    # vertex buffer
+    # vertex buffer; texture coordinates in texels (32 x 32 textures) when the fragment function
+    # samples with a coord::pixel constexpr sampler (asg_*), else most taps clamp to the edge
+    tcscale = 32 if any(int(b['packed_state'], 16) >> 15 & 1 for b in fs.b if 'constexpr_sampler' in b) else 1
     attrs = [b for b in vs.args if b['kind'] == 'air.vertex_input']
     off, lay = 0, []
     for b in attrs:
@@ -358,7 +360,7 @@ def scene_text(idx, vs, fs, tmp, nrt):
                 struct.pack_into('<4B', vb, at, *COL[v])
             elif n.startswith('texcoord'):
                 tc = TC1 if n.endswith('1') else TC0
-                struct.pack_into('<2f', vb, at, *tc[v])
+                struct.pack_into('<2f', vb, at, *(x * tcscale for x in tc[v]))
             elif n == 'point_size':
                 struct.pack_into('<f', vb, at, 1.0)
             elif f == 9:

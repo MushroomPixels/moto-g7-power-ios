@@ -922,10 +922,18 @@ oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const st
       out[i] = i < 16 ? bound[i] : NULL;
    unsigned ncs;
    const struct osc_const_sampler *cs = osc_const_samplers(f, e, &ncs);
+   if (ncs > 16) {
+      snprintf(msg, msglen, "%s: %u constexpr samplers", osc_str(f, e->name), ncs);
+      return -1;
+   }
    for (unsigned i = 0; i < ncs; i++) {
-      unsigned k = cs[i].hw_index - 16u;
-      if (cs[i].hw_index < 16 || k >= 16) {
-         snprintf(msg, msglen, "%s: constexpr sampler at s#%u", osc_str(f, e->name), cs[i].hw_index);
+      unsigned k = i;
+      /* air2ir3 puts constexpr samplers in sampler slots no [[sampler(n)]] argument uses. The
+       * A5xx has 16 slots: a cache from before that (s#16 + k) read slot k on hardware (shader
+       * sweep, boot 92), so it is refused */
+      if (cs[i].hw_index >= 16) {
+         snprintf(msg, msglen, "%s: constexpr sampler at s#%u (cache from before 16-slot samplers: rebuild it)",
+                  osc_str(f, e->name), cs[i].hw_index);
          return -1;
       }
       if (over && over[k]) {

@@ -1731,13 +1731,39 @@ build_nir(Ctx &c, const nir_shader_compiler_options *opts)
       unsupported("no !air.vertex/!air.fragment/!air.kernel entry point");
    c.fn = cast<Function>(cast<ValueAsMetadata>(entry->getOperand(0))->getValue());
 
-   /* constexpr samplers: !air.sampler_states = !{!{!"air.sampler_state", ptr @g}} */
-   int next_smp = 16;
+   /* constexpr samplers: !air.sampler_states = !{!{!"air.sampler_state", ptr @g}}.
+    * Each takes the lowest sampler slot that no [[sampler(n)]] argument uses. The A5xx has 16
+    * sampler slots: s#16 + k (the old assignment, reached through sam.s2en) read slot k on
+    * hardware, i.e. the API sampler bound there or fd5's all-zero dummy (nearest, repeat): the
+    * shader sweep's 37 constexpr-sampler failures and mtl-probe M11 apl_fast on boot 92
+    * (docs/metal-shader-sweep.md §11). */
+   bool smp_used[16] = {};
+   if (auto *args = dyn_cast<MDNode>(entry->getOperand(2)))
+      for (const MDOperand &op : args->operands()) {
+         auto *an = dyn_cast<MDNode>(op.get());
+         if (!an || an->getNumOperands() < 2)
+            continue;
+         auto *kind = dyn_cast<MDString>(an->getOperand(1).get());
+         if (!kind || kind->getString() != "air.sampler")
+            continue;
+         for (unsigned k = 2; k + 1 < an->getNumOperands(); k++) {
+            auto *s = dyn_cast<MDString>(an->getOperand(k).get());
+            if (s && s->getString() == "air.location_index")
+               if (auto *ci = mdconst::dyn_extract<ConstantInt>(an->getOperand(k + 1)))
+                  if (ci->getZExtValue() < 16)
+                     smp_used[ci->getZExtValue()] = true;
+         }
+      }
    if (NamedMDNode *ss = M.getNamedMetadata("air.sampler_states"))
       for (unsigned i = 0; i < ss->getNumOperands(); i++) {
          MDNode *n = ss->getOperand(i);
          auto *gv = cast<GlobalVariable>(cast<ValueAsMetadata>(n->getOperand(1))->getValue());
-         int idx = next_smp++;
+         int idx = 0;
+         while (idx < 16 && smp_used[idx])
+            idx++;
+         if (idx == 16)
+            unsupported("constexpr sampler: no free sampler slot (the A5xx has 16)");
+         smp_used[idx] = true;
          c.const_samplers[gv] = idx;
          uint64_t bitsv = 0;
          if (auto *ci = dyn_cast<ConstantInt>(gv->getInitializer()))
@@ -1803,6 +1829,16 @@ build_nir(Ctx &c, const nir_shader_compiler_options *opts)
       NIR_PASS(_, b->shader, nir_lower_compute_system_values, NULL);
    nir_validate_shader(b->shader, "after air2nir");
    return b->shader;
+}
+
+/* nir_lower_bit_size callback: a 16-bit fexp2 runs at 32 bits (no working hexp2 on the A506) */
+static unsigned
+a5xx_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->op == nir_op_fexp2 && alu->def.bit_size == 16 ? 32 : 0;
 }
 
 /* Let ir3 push constant-buffer reads that sit behind branches.
@@ -1939,6 +1975,13 @@ main(int argc, char **argv)
    options.api_wavesize = IR3_SINGLE_OR_DOUBLE;
    options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
    ir3_finalize_nir(compiler, &options.nir_options, nir);
+   /* The A506 has no working half-precision exp2: ir3 turns a 16-bit fexp2 into
+    * hexp2 (cat4 opc 11), which returns its operand unchanged on hardware (shader
+    * sweep, boot 92: every shader with hexp2 failed, and the reference with
+    * exp2(x) = x matched the GPU's pixels exactly). Run it in full precision
+    * (cov, exp2, cov). After ir3_finalize_nir, which lowers fpow to fexp2/flog2.
+    * hlog2 matched the exact log2 there and stays. */
+   NIR_PASS(_, nir, nir_lower_bit_size, a5xx_lower_bit_size, NULL);
    mark_ubo_speculatable(nir, c.ubo_speculate);
    ir3_nir_lower_io(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {

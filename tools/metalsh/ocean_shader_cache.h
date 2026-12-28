@@ -220,7 +220,7 @@ enum osc_const_sampler_flags {
 #define OSC_CS_NO_COMPARE 0xff /* compare_func::none */
 
 struct osc_const_sampler {
-   uint16_t hw_index;       /* s# (16 + k) */
+   uint16_t hw_index;       /* s#: the lowest slot (< 16) no [[sampler(n)]] argument uses */
    uint8_t flags;           /* enum osc_const_sampler_flags */
    uint8_t pad;
    uint32_t pad2;

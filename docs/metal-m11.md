@@ -77,9 +77,10 @@ threads is not known; mtl-probe's non-uniform line reports it. Edge threadgroups
 ## Shader cache and test kernels
 The 3 kernel entries of the current cache (`compute_apl`, `compute_apl_fast`,
 `sum_apl_and_compute_dimming_factor`) make pipelines and emit dispatches. `compute_apl_fast` reads a constexpr
-sampler (s#16, linear, pixel coordinates, clamp to zero), decoded from the cache record
-(docs/metal-constexpr-samplers.md): its state goes into the indirect table, its border entries into the
-border colour memory (`ocs_border_size`). mtl-probe runs it (`apl_fast`).
+sampler (s#0 since 2026-12-28, s#16 before; linear, pixel coordinates, clamp to zero), decoded from the cache
+record (docs/metal-constexpr-samplers.md): its state goes into the CS sampler state (the indirect table while it
+was s#16), its border entries into the border colour memory (`ocs_border_size`). Boot 92 with s#16: group 0
+0/0/0, FAIL: the A5xx has 16 sampler slots and s#16 read slot 0, fd5's all-zero dummy (nearest, repeat). mtl-probe runs it (`apl_fast`).
 
 The test kernels are our own (`m11-kernels.ll`, with the Metal source in comments):
 
@@ -149,7 +150,7 @@ mtl-probe: M11 pipeline compute_apl: ok, maxTotalThreadsPerThreadgroup 128, thre
 mtl-probe: M11 pipeline compute_apl_fast: ok, ...
 mtl-probe: M11 pipeline sum_apl_and_compute_dimming_factor: ok, maxTotalThreadsPerThreadgroup 192, ...
 mtl-probe: M11 CoreAnimation kernels: 3/3 pipelines: PASS
-mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 (linear, pixel, clamp to zero), group 0 rgb*4 128/64/64 (want 128/64/64), group 1 rgb*4 0/0/0 (want 0/0/0), status 4: PASS
+mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#0 (linear, pixel, clamp to zero), group 0 rgb*4 128/64/64 (want 128/64/64), group 1 rgb*4 0/0/0 (want 0/0/0), status 4: PASS
 mtl-probe: M11 tile shaders: tile_downsample_1 pipeline refused (error: ...tile shader...), supportsTileShaders NO (CoreAnimation keeps its non-tile path): PASS
 mtl-probe: M11 PASS
 mtl-probe: M11 tile queries: supportsTileShaders NO, Apple4-7 NO, tile pipeline nil + error (...), completionHandler: calls 1 (nil, error), tileWidth 0 tileHeight 0, pass status 4, with dispatchThreadsPerTile: status 5: PASS

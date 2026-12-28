@@ -144,8 +144,8 @@ emit_once(const struct osc_file *f, const struct se_scene *s, const struct layou
       const struct osc_const_sampler *cs = osc_const_samplers(sh->f, sh->e, &ncs);
       for (unsigned k = 0; k < ncs; k++) {
          struct se_samp d;
-         unsigned slot = cs[k].hw_index - 16u;
-         if (cs[k].hw_index < 16 || slot >= 16)
+         unsigned slot = k;
+         if (cs[k].hw_index >= 16 || k >= 16)
             FAIL("constexpr sampler at s#%u", cs[k].hw_index);
          if (se_decode_csamp(cs[k].packed_state, &d))
             FAIL("constexpr sampler state %#llx not decoded", (unsigned long long)cs[k].packed_state);

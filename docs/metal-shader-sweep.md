@@ -1,8 +1,9 @@
 # The CoreAnimation shader sweep (M7 at scale)
 
-Status 2026-12-27: **first phone run, boot 88: 108/459 PASS, 351 FAIL, 0 HANG** (log
-`device-info/logs/live-20261227-212102.txt`). Three root causes found and fixed offline (§10); the
-rebuilt sweep (10.1 MB) has not run yet.
+Status 2026-12-28: boot 88 **108/459 PASS** (§10: three root causes, fixed); boot 92 (sweep from 5d50ebd)
+**401/459 PASS, 58 FAIL, 0 HANG** (log `device-info/logs/live-20261228-011307.txt`). Two more compiler
+bugs were found from its first-mismatch pixels and fixed. The reference now handles precision, and the
+pixel-coordinate tests get texel-scale inputs (§11). The rebuilt sweep has not run yet.
 M7 (docs/metal-m7-validation.md) ran 2 CoreAnimation shader pairs on the Adreno 506 and matched an
 LLVM-JIT CPU reference within 1/255 (boots 83-85). The sweep does the same for every vertex/fragment
 pairing the AOT shader cache (docs/metal-shader-cache.md) can draw, in one boot: **459 tests**, one file
@@ -65,7 +66,8 @@ entries (as M7), position z 0.25, w 1. Every render target the fragment function
 
 **Inputs**, deterministic (hash of function, field and component):
 - vertex buffer (Metal buffer 30): position Float4, texcoords Float2 (crossing |tc| = 1 so circle masks have
-  an edge inside the triangle), colour UChar4Normalized, point size Float;
+  an edge inside the triangle; × 32, in texels, for fragment functions with a coord::pixel constexpr
+  sampler), colour UChar4Normalized, point size Float;
 - every buffer argument, filled field by field from the AIR `air.struct_type_info` (nested structs, arrays,
   unions overlap): `mvp_matrix` as above, other matrices near identity, `texture_matrix`/`texmat*` (1, 1, 0, 0),
   `lod_bias` 0, `*rect*`/`*clamp*`/`*coord*` float4 = a clamp rectangle (0.25, 0.3125, 0.75, 0.8125), `*range*`
@@ -264,4 +266,100 @@ The cache (`build/metalsh/ocean-shaders.cache`) must be rebuilt (tools/metalsh/b
 fixes 2 and 3 to reach the driver as well; fix 1 and the emitter half of 3 need only a rebuild of the
 emitter's users. `tools/oceanmetal/compute_emit.c` has its own copy of the PITCHALIGN = cpp_shift rule
 (Mesa-layout textures only, so harmless today).
+
+## 11. Boot 92: 401/459, and the remaining root causes
+
+58 FAIL, 0 HANG. Max error histogram: 0:106 1:295 2:7 3:2 4-7:4 8-15:1 16-63:15 64+:29. The method is
+the one from §10. For every FAIL the reference was re-run with a suspected hardware behaviour emulated
+(`SWEEPREF_EMU`, see the head of sweepref.cpp). Its value at the logged first-mismatch pixel was then
+compared with the GPU's (`SWEEPREF_PIX`; `SWEEPREF_TRACE` prints that pixel's samples).
+
+1. **Constexpr samplers at s#16 + k read sampler slot k** (37 tests, and mtl-probe M11 `apl_fast`).
+   - Every test with a constexpr sampler failed, except one group: `asg_*`, `alpha_threshold_*`,
+     `luma_boost_*`, `variable_blur_downsample_*` and the dithered `fixed_frag_*` uber variants.
+   - The uber-variant failures looked like linear-filtering precision: 36 of 76 "linear + indirect"
+     tests failed, against 2 of 100 linear tests without constexpr samplers.
+   - Emulation `s16wrap`: constexpr sampler k uses the API sampler bound at slot k. When none is bound,
+     it uses fd5's all-zero dummy (nearest, repeat, normalized).
+   - With it, the GPU's first-mismatch pixel matches exactly (difference 0) in all 37 tests.
+   - That includes the pixel-coordinate `asg_*`, so this, not `UNNORM_COORDS`, was the asg failure.
+   - It also includes the dither shaders. With a linear API sampler at slot 0, the fragcoord / 32
+     dither lookups land on texel corners and average four texels.
+   - `apl_fast` (s#16 → slot 0, the dummy) returned 0/0/0. The dummy repeats with normalized
+     coordinates, so the taps at 16x+1+2i all read texel (0, 0).
+   - The A5xx has 16 sampler slots. The s2en sampler index evidently keeps only 4 bits.
+
+   Fix:
+   - air2ir3 gives each constexpr sampler the lowest slot below 16 that no `[[sampler(n)]]` argument
+     uses, and refuses the shader when none is left. ir3 then uses the direct `sam ... s#N, t#M` forms.
+   - The emitter takes the slot from the cache record and refuses records at s#16 and up (old caches).
+   - sweep-emit.c, m11-check.py and the docs follow.
+   - 167 compiled functions change, all with constexpr samplers. The sweep's indirect-table tests drop
+     from 216 to 159 (fb fetch only).
+2. **hexp2 returns its operand** (5 tests: the `pl038/041/063/140/108` uber variants).
+   - The GPU wrote RGB 0, or alpha in every channel.
+   - These are the only cached shaders with ir3's half-precision `hlog2`/`hexp2`, from a 16-bit `powr`.
+   - Emulation `hexp2m=2` (exp2(x) = x, exact log2) matches pl108's pixel exactly. For the other four it
+     gives NaN, which is written as 0, as the GPU did.
+   - `hexp2m=1` (returns 0) matches four but not pl108. The `hlog2m` variants match none.
+
+   Fix:
+   - air2ir3 runs a 16-bit `fexp2` at 32 bits: nir_lower_bit_size, after ir3_finalize_nir (which lowers
+     fpow). `hlog2` stays, since it matched.
+   - 20 compiled functions change, all with hexp2.
+   - `hrsq` (cat4 opc 9) is not used by the cache and is untested.
+3. **Precision, not bugs** (single pixels: `pl286/386/395/405`, `narrow_blur_19`, part of `edr_scale_lph`).
+   - Two kinds:
+     - half-precision blend formulas that divide by (alpha - colour);
+     - interpolated texture coordinates that land exactly on a texel boundary. `narrow_blur_19` sits at
+       5.0 texels: the GPU took the lower texel, and emulation `nearbias=-1e-5` matches.
+   - The reference now runs every quad twice more. Every division result, transcendental result and
+     interpolated varying is scaled by 1 ± one ulp (half 2^-10, float 2^-20).
+   - A pixel whose result then moves by more than the tolerance is "don't care" (`precision` in the log).
+   - 22 tests lose 203 of 176 914 pixels. `apply_apl_dimming_lpf` (87) and `edr_scale_lph` (57) lose the
+     most.
+   - A coordinate exactly on a boundary that is computed exactly (fragcoord dithers) stays compared:
+     those tests passed.
+4. **Inputs**: `asg_*` sample with pixel coordinates but got texcoords in [0, 1.25], so most taps clamped
+   to the edge texel. gen-sweep.py now scales the vertex texcoords by 32 when the fragment function has a
+   coord::pixel constexpr sampler. Each test now has 145-257 distinct colours.
+
+**Tolerance decision: 1/255 everywhere, unchanged.**
+- Every failure group that looked like precision (linear filtering, `_lph` half precision, maxima 2-6)
+  turned out to be cause 1 or 2.
+- None of these emulations moved the logged pixels towards the GPU's values:
+  - 8-, 6- and 4-bit bilinear weights (`linq`);
+  - 8-bit sub-texel coordinates (`subtex`);
+  - division as rcp + mul (`rcpdiv`);
+  - fixed-point fb-fetch conversion (`fbq`).
+- So there is no evidence for a filtering or fp16 tolerance. Ill-conditioned pixels are excluded one by
+  one instead (cause 3).
+
+**Not explained offline** (16 tests; the next run with `--verbose` shows their images):
+- `pl213` (derivatives only): at the edge pixel (2, 1) the GPU's value is exactly half the expected one.
+- `radial_complex_shading_*` and `variable_blur_frag_*`: branches over uniform conditions whose targets
+  carry no `(jp)`. variable_blur also has three constexpr samplers.
+- `home_affordance_base_*`, `apply_apl_dimming_*`, `edr_scale_lpf`.
+- `conic_shading_frag_lph`: all 816 pixels are off, by up to 8.
+- `pl145`, `pl250`, `pl406`: one to three pixels, off by 2-4.
+
+Some of these may change with fix 1, since they also ran with the wrong samplers.
+
+Expected next run: about 443/459 (the 16 above may stay), and M11 `apl_fast` PASS. Quick check of the
+fixed groups and the open ones (37 tests, indices of the rebuilt file):
+
+```
+ogpu-sweep --tests 0,4,5,6,7,8,9,10,11,12,23,24,29,45,71,91,149,162,245,246,271,277,281,282,285,319,349,377,386,424,432,435,436,437,438,443,445 --verbose
+```
+
+What the indices are:
+- fixed groups: asg 7-12, alpha_threshold 0 and 4, dither uber variants 71/149/162/245, luma_boost 285,
+  downsample 45, hexp2 432/435/436, precision 29/377/386;
+- the open ones;
+- display_overdrive 277 and the M7 pair 91.
+
+The full run stays `bin/ogpu-sweep`.
+
+The driver cache must be rebuilt for fixes 1 and 2 to reach OceanMetal (`tools/oceanmetal/mkcache-m11.sh`,
+or tools/metalsh/build.sh + mkcache.py). M7's four `.bin` files are unchanged.
 

@@ -178,7 +178,7 @@ def scene(name):
         return dict(textures={0: (80, 720, 1520, 2)},
                     buffers={0: (3, 48, zero48), 2: (4, 64 * 16, None), 3: (5, 131072, None)},
                     groups=(8, 8, 1), local=(8, 8, 1))
-    if name == 'compute_apl_fast':                  # constexpr sampler s#16: the indirect table, border colours
+    if name == 'compute_apl_fast':                  # constexpr sampler s#0 (linear, pixel, clamp to zero): border colours
         return dict(textures={0: (70, M['M11_APL_W'], M['M11_APL_H'], 2)},
                     buffers={0: (3, 48, zero48), 2: (4, M['M11_APL_GROUPS'] * 16, None), 3: (5, M['M11_APL_LUT'], None)},
                     groups=(M['M11_APL_GROUPS'], 1, 1), local=(M['M11_APL_LOCAL'], M['M11_APL_LOCAL'], 1))
@@ -240,7 +240,7 @@ def reference(gp, db, e, s, restore):
     images = bmask(BK_IMAGE)
     nt = last_bit(e['tex_mask'] | bmask(BK_TEXTURE))
     ns = last_bit(e['samp_mask'] | bmask(BK_SAMPLER))
-    csamp = {c[0]: c for c in e['arr'][6]}           # constexpr samplers by hw slot (s#16 + k)
+    csamp = {c[0]: c for c in e['arr'][6]}           # constexpr samplers by hw slot (free slots below 16)
     if csamp:
         ns = max(ns, max(csamp) + 1)
     indirect = bool(e['flags'] & (EF_INDIRECT | EF_FB_FETCH)) or e['tex_mask'] >> 16 or e['samp_mask'] >> 16

@@ -270,8 +270,9 @@ tools/metalsh/run-corpus.sh build/metalre-sh/bc/QuartzCore-default build/metalre
   file. The JSON lists `ubo_push {block,start,end,const_offset}` and the `immediates` the driver must
   upload.
 - `air.buffer` addrspace 1 → **SSBO I**. Threadgroup globals → shared memory.
-- `air.texture` I → texture I. `air.sampler` I → sampler I. Constexpr samplers → sampler 16+k, with
-  `packed_state` in the JSON. Writable textures → **image I**.
+- `air.texture` I → texture I. `air.sampler` I → sampler I. Constexpr samplers → the lowest sampler
+  slots below 16 that no `air.sampler` argument uses (the A5xx has 16: s#16+k read slot k on hardware,
+  docs/metal-shader-sweep.md §11), with `packed_state` in the JSON. Writable textures → **image I**.
 - Vertex `air.vertex_input` L → `VERT_ATTRIB_GENERIC0+L`, which suits the Adreno VFD fetch from
   `MTLVertexDescriptor`. Varyings → `VARYING_SLOT_VAR0+n` in order of first `generated(...)` name.
   A real driver assigns n at pipeline-link time by name.

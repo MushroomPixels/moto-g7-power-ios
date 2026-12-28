@@ -59,7 +59,7 @@ Feature counts over the entries, from the flags (§3.5):
 |---|---|---|---|
 | double thread size (FOUR_QUADS, the A506 policy of `docs/metal-shader-perf.md` §4; ir3 alone chose 450) | | 400 | 1 |
 | framebuffer fetch (RT as texture 30) | | 169 | |
-| indirect texture access (`sam*.s2en`: fb fetch and constexpr samplers s#16+k) | | 221 | 1 |
+| indirect texture access (`sam*.s2en`: fb fetch; constexpr samplers before 2026-12-28, see below) | | 221 | 1 |
 | flow control | 5 | 18 | 3 |
 | `ldc` UBO reads (before `docs/metal-shader-perf.md` §3.1: 3, 27, 2) | 3 | 4 | 1 |
 | SSBO (device buffers) | 23 | 18 | 3 |
@@ -197,7 +197,7 @@ Arrays (`enum osc_array`):
 | 3 BIND | `osc_binding` | 32 | see below |
 | 4 UBO | `osc_ubo_push` | 16 | u16 buffer (Metal index), pad, u32 start, end (bytes of the buffer), u32 const_offset (bytes in the const file) |
 | 5 CALLOC | `osc_const_alloc` | 8 | u8 type (`ir3_const_alloc_type`: 3 driver params, 4 UBO ranges, 7 UBO ptrs, 9 primitive param, …), pad, u16 offset_vec4, u16 size_vec4, pad |
-| 6 CSAMP | `osc_const_sampler` | 40 | u16 hw_index (s#16+k), u8 flags (1 decoded), pad, u64 the AIR word, then the decoded fields in Metal numbering: address s/t/r, min/mag/mip filter, compare (0xff none), max anisotropy, border colour, normalized, reduction, f32 lod_min/lod_max (docs/metal-constexpr-samplers.md §4) |
+| 6 CSAMP | `osc_const_sampler` | 40 | u16 hw_index (the lowest sampler slot < 16 no `[[sampler(n)]]` argument uses; s#16+k in caches before 2026-12-28, which the emitter refuses), u8 flags (1 decoded), pad, u64 the AIR word, then the decoded fields in Metal numbering: address s/t/r, min/mag/mip filter, compare (0xff none), max anisotropy, border colour, normalized, reduction, f32 lod_min/lod_max (docs/metal-constexpr-samplers.md §4) |
 | 7 | (reserved) | | |
 
 Slot numbers use Mesa's `shader_enums.h` numbering.

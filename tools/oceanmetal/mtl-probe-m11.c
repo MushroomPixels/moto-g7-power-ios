@@ -498,7 +498,7 @@ t_apl_fast(id dev, id ps)
 			ok &= d < 0.01f && d > -0.01f;
 		}
 		good += ok;
-		sayu(g ? ", group 1 rgb*4 " : "mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 "
+		sayu(g ? ", group 1 rgb*4 " : "mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#0 "
 		     "(linear, pixel, clamp to zero), group 0 rgb*4 ", (uint64_t)(o[4 * g] * 4.0f));
 		sayu("/", (uint64_t)(o[4 * g + 1] * 4.0f));
 		sayu("/", (uint64_t)(o[4 * g + 2] * 4.0f));

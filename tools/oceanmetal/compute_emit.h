@@ -48,7 +48,7 @@ struct ocs_bindings {
    struct oa5_buffer buffers[31];               /* setBuffer:offset:atIndex: / setBytes:length:atIndex: */
    const struct oa5_texture *textures[31];      /* setTexture:atIndex: (read, sampled and written textures) */
    const struct oa5_sampler *samplers[16];      /* setSamplerState:atIndex: */
-   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (hw s#16+k) from the cache */
+   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (the cache's k-th record) */
    uint32_t threadgroup_len[31];                /* setThreadgroupMemoryLength:atIndex: */
    struct oa5_mem tex_table;    /* ocs_tex_table_size() bytes when the kernel uses indirect (s2en) textures */
    struct oa5_mem border;       /* ocs_border_size() bytes (CPU-visible) when a sampler clamps to the border */

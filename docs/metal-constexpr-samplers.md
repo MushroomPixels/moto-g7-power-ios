@@ -7,7 +7,7 @@ code), how it is verified, how the shader cache records it, and how the A5xx emi
 
 | file | role |
 |---|---|
-| `tools/metalsh/air2ir3.cpp` | finds the samplers (`!air.sampler_states`), assigns s#16 + k, writes the raw word to the reflection JSON |
+| `tools/metalsh/air2ir3.cpp` | finds the samplers (`!air.sampler_states`), assigns each the lowest free sampler slot below 16, writes the raw word to the reflection JSON |
 | `tools/metalsh/mkcache.py` | `decode_csamp()`: word → Metal-numbered fields, `csamp_record()`: the 40-byte cache record |
 | `tools/metalsh/ocean_shader_cache.h` | `struct osc_const_sampler` (cache format version 2) |
 | `tools/metalsh/ocean_a5xx_emit.c` | `oa5_const_sampler`, `oa5_stage_samplers`, `oa5_sampler_words`, `oa5_border_entry`, `oa5_border_size` (draws, and dispatches through `compute_emit.c`) |
@@ -28,8 +28,12 @@ call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %tex, ptr 
   packed word.
 - `!air.sampler_states` lists them. The sample intrinsics take the global where an argument sampler
   would be passed.
-- air2ir3 gives the k-th listed global the hardware slot s#16 + k (after the 16 API slots). Those
-  slots are only reachable through `sam*.s2en`, so the shader uses the indirect texture/sampler table.
+- air2ir3 gives the k-th listed global the lowest sampler slot below 16 that no `[[sampler(n)]]`
+  argument of the function uses (refused if none is left). The A5xx has 16 sampler slots: the first
+  assignment, s#16 + k through `sam*.s2en` and the indirect table, read slot k on hardware (the API
+  sampler bound there, or fd5's all-zero dummy: nearest, repeat). Boot 92 showed it: 37 sweep tests and
+  mtl-probe M11 `apl_fast` (docs/metal-shader-sweep.md §11). In a slot below 16 the shader uses the
+  direct `t#`/`s#` forms, and no table unless it fetches the framebuffer.
 
 In the 610 system metallibs of the 20H392 root (`build/metalre-sh`, 507 distinct ones with
 bitcode), there are 4917 constexpr samplers with 36 distinct words. Every one is an `i64` with
@@ -116,7 +120,7 @@ The 7 words QuartzCore uses (all with lod 0..65504, anisotropy 1, compare 8):
 
 | off | type | field |
 |---|---|---|
-| 0 | u16 | hw_index: s#16 + k |
+| 0 | u16 | hw_index: the slot (< 16); s#16 + k in caches before 2026-12-28, which the emitter refuses |
 | 2 | u8 | flags: 1 = decoded (no unknown bits) |
 | 3 | u8, u32 | pad |
 | 8 | u64 | packed_state: the AIR word |
@@ -139,11 +143,12 @@ checks that the record size is 40. mkcache.py and the driver were bumped togethe
 
 - `oa5_stage_samplers()` builds each stage's 32 hardware sampler slots:
   - slots 0..15 are the samplers the app bound (`setFragmentSamplerState:atIndex:`, ...);
-  - slot 16 + k is constexpr sampler k, converted from the record by `oa5_const_sampler()`;
+  - constexpr sampler k (the k-th record) goes to its hw_index, a slot the function's sampler
+    arguments do not use, converted from the record by `oa5_const_sampler()`;
   - `const_samplers[k]`, when the caller sets it, still replaces sampler k (sweep-emit.c uses that).
 - The words come from `oa5_sampler_words()` (`fd5_sampler_state_create`). `compute_emit.c` now uses
-  the same function; its own copy is gone. The words go into the indirect table at s#16 + k, or
-  into the direct `SB4_*_TEX` state for slots below 16.
+  the same function; its own copy is gone. The words go into the direct `SB4_*_TEX` state, or
+  into the indirect table for a shader that fetches the framebuffer.
 - Refused at pipeline creation (`oa5_check_pipeline`, `ocs_check_kernel`):
   - undecoded bits, or the extended format;
   - bicubic filtering;
@@ -179,7 +184,7 @@ checks that the record size is 40. mkcache.py and the driver were bumped togethe
 - mtl-probe M11 `apl_fast` (on the phone):
 
 ```
-mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 (linear, pixel, clamp to zero), group 0 rgb*4 128/64/64 (want 128/64/64), group 1 rgb*4 0/0/0 (want 0/0/0), status 4: PASS
+mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#0 (linear, pixel, clamp to zero), group 0 rgb*4 128/64/64 (want 128/64/64), group 1 rgb*4 0/0/0 (want 0/0/0), status 4: PASS
 ```
 
   It catches these failures:
@@ -189,7 +194,10 @@ mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 (linear, pixel
 
 ## 7. Gaps
 
-- Not run on hardware.
+- On hardware (boot 92) with s#16 + k only, i.e. through the dummy sampler; the slot assignment above is
+  not run yet. `TEX_SAMP_1.UNNORM_COORDS` (pixel coordinates: `asg_*`, `compute_apl_fast`) has therefore
+  never been exercised on the A506 either: the next sweep (`asg_*`, now with texture coordinates in
+  texels) and M11 `apl_fast` test it.
 - air2ir3 does not compile `sample_compare` / `gather_compare`, so the compare samplers cannot be
   used yet; their words are emitted and checked.
 - Bicubic filtering (Core Image), min/max reduction and the extended format (LOD bias) are refused.

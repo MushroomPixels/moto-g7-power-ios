@@ -23,6 +23,21 @@
 #                       "run bin/ca-swap --gate --delay=180": it presents frames only
 #                       when the boot-args have oceancaswap=1 (2: with backboardd
 #                       paused); docs/ca-swap-test.md. Use with --oceanmetal.
+# The next four go to m9.conf, run by the payload's own bin/ocean-devload (copied from
+# build/oceandev, $OCEANDEV_DIR or $OCEANDEV_LOADER) at the place of the first of them:
+#   --inject "LIB PROG..."   kern.exec_inject += LIB for PROG (LIB relative: in the payload)
+#   --caenv "PROG NAME=VALUE" environment that an injected ocean-caenv.dylib sets in PROG
+#   --kickstart "LABEL [PROC]" restart that KeepAlive launchd job (SIGTERM, launchd restarts it)
+#   --watch "PROC SECONDS [N]" N more starts of PROC within SECONDS: payload libraries out of
+#                       kern.exec_inject (crash-loop safety net)
+#   --m9[=DIR]          M9 bring-up, backboardd composites on OceanMetal (docs/m9-bringup.md):
+#                       DIR's OceanMetal.bundle (default build/oceanmetal) and
+#                       build/oceandev/ocean-caenv.dylib ($OCEANDEV_DIR) -> lib/, the lines
+#                       "caenv backboardd OCEANMETAL_ALLPROCS=1" and CA_* bring-up options,
+#                       "inject lib/ocean-caenv.dylib backboardd",
+#                       "kickstart com.apple.backboardd", "watch backboardd 900 4"
+#                       (4 more starts in 15 min: injection removed). Put it before --oceanmetal so the
+#                       restart happens early in the boot (before SpringBoard is up).
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
 # Then: tools/mkboot-xnu.sh --devpayload=OUT.img KERNEL [BOOT.img] [boot-args]
 # SPDX-License-Identifier: MIT
@@ -34,6 +49,32 @@ conf=()
 size=()
 items=()
 out=
+have_bundle=0
+have_caenv=0
+# --m9's CoreAnimation options for backboardd (reasons: docs/m9-bringup.md, section 3)
+M9_CAENV=(CA_FORCE_GENERIC_SHADERS=1 CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
+	CA_DISABLE_INPLACE_SHADERS=1 CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 CA_FORCE_RESOURCE_SYNC=1
+	CA_DISABLE_DIRTY_REGIONS=1 CA_DISABLE_ACCELERATED_HDR=1 CA_DISABLE_HDR_PREWARM=1
+	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10)
+# inject / caenv / kickstart / watch lines go to m9.conf, which the payload's own copy of
+# ocean-devload runs ("wait bin/ocean-devload --conf m9.conf" where the first of them was
+# given), so a root with an older one-time loader works too
+m9conf=()
+m9line() {
+	[ ${#m9conf[@]} -gt 0 ] || conf+=("wait bin/ocean-devload --conf m9.conf")
+	m9conf+=("$1")
+}
+# OceanMetal.bundle (once) and the env line pointing at it
+add_bundle() {
+	local d=$1 f
+	for f in "$d/OceanMetal.bundle/OceanMetal" "$d/OceanMetal.bundle/Info.plist"; do
+		[ -f "$f" ] || { echo "ocean-devpayload: $f missing (run tools/oceanmetal/build.sh)" >&2; exit 1; }
+	done
+	[ $have_bundle = 0 ] || return 0
+	have_bundle=1
+	items+=("$d/OceanMetal.bundle:Extensions/OceanMetal.bundle")
+	conf+=("env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle")
+}
 while [ $# -gt 0 ]; do
 	case $1 in
 	--run) conf+=("run $2"); shift 2 ;;
@@ -44,12 +85,31 @@ while [ $# -gt 0 ]; do
 	--oceanmetal|--oceanmetal=*)
 		d=$root/build/oceanmetal
 		[ "$1" = --oceanmetal ] || d=${1#--oceanmetal=}
-		for f in "$d/OceanMetal.bundle/OceanMetal" "$d/OceanMetal.bundle/Info.plist" "$d/mtl-probe"; do
-			[ -f "$f" ] || { echo "ocean-devpayload: $f missing (run tools/oceanmetal/build.sh)" >&2; exit 1; }
+		[ -f "$d/mtl-probe" ] || { echo "ocean-devpayload: $d/mtl-probe missing (run tools/oceanmetal/build.sh)" >&2; exit 1; }
+		add_bundle "$d"
+		items+=("$d/mtl-probe:bin/mtl-probe")
+		conf+=("run bin/mtl-probe --delay=60")
+		shift ;;
+	--inject) m9line "inject $2"; shift 2 ;;
+	--caenv) m9line "caenv $2"; shift 2 ;;
+	--kickstart) m9line "kickstart $2"; shift 2 ;;
+	--watch) m9line "watch $2"; shift 2 ;;
+	--m9|--m9=*)
+		d=$root/build/oceanmetal
+		[ "$1" = --m9 ] || d=${1#--m9=}
+		lib=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-caenv.dylib
+		[ -f "$lib" ] || { echo "ocean-devpayload: $lib missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+		add_bundle "$d"
+		[ $have_caenv = 1 ] || items+=("$lib:lib/ocean-caenv.dylib")
+		have_caenv=1
+		# docs/m9-bringup.md: backboardd only gets the device (boot-arg oceanmetal=1 keeps
+		# every other process on the gate), CoreAnimation's bring-up options, then a restart
+		for v in OCEANMETAL_ALLPROCS=1 "${M9_CAENV[@]}"; do
+			m9line "caenv backboardd $v"
 		done
-		items+=("$d/OceanMetal.bundle:Extensions/OceanMetal.bundle" "$d/mtl-probe:bin/mtl-probe")
-		conf+=("env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle"
-			"run bin/mtl-probe --delay=60")
+		m9line "inject lib/ocean-caenv.dylib backboardd"
+		m9line "kickstart com.apple.backboardd"
+		m9line "watch backboardd 900 4"
 		shift ;;
 	--ca-swap|--ca-swap=*)
 		d=$root/build/oceanmetal
@@ -65,6 +125,11 @@ while [ $# -gt 0 ]; do
 	esac
 done
 [ -n "$out" ] || usage
+if [ ${#m9conf[@]} -gt 0 ]; then
+	loader=${OCEANDEV_LOADER:-${OCEANDEV_DIR:-$root/build/oceandev}/ocean-devload}
+	[ -f "$loader" ] || { echo "ocean-devpayload: $loader missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+	items+=("$loader:bin/ocean-devload")
+fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -87,6 +152,12 @@ for it in "${items[@]}"; do
 	echo "  $src -> $dest"
 done
 
+if [ ${#m9conf[@]} -gt 0 ]; then
+	{
+		echo "# m9.conf, made by tools/ocean-devpayload.sh: run by bin/ocean-devload --conf m9.conf (docs/m9-bringup.md)"
+		printf '%s\n' "${m9conf[@]}"
+	} > "$stage/m9.conf"
+fi
 {
 	echo "# devpayload.conf, made by tools/ocean-devpayload.sh (format: tools/oceandev/ocean-devload.c)"
 	[ ${#conf[@]} -eq 0 ] || printf '%s\n' "${conf[@]}"
@@ -105,5 +176,9 @@ if command -v fsck.hfsplus >/dev/null; then
 fi
 echo "== devpayload.conf"
 grep -v '^#' "$stage/devpayload.conf" | sed 's/^/  /'
+if [ -f "$stage/m9.conf" ]; then
+	echo "== m9.conf"
+	grep -v '^#' "$stage/m9.conf" | sed 's/^/  /'
+fi
 echo "== $out"
 python3 -I "$root/tools/ocean-devpayload.py" ls "$out" | sed 's/^/  /'

@@ -48,7 +48,9 @@
  * principal class, returns no device, and CoreAnimation keeps its software
  * renderer. Boot-arg oceanmetal=2 (read from kern.bootargs) or
  * OCEANMETAL_ALLPROCS=1 in the environment registers it in every process;
- * OCEANMETAL_DISABLE=1 registers nothing even in mtl-probe.
+ * OCEANMETAL_DISABLE=1 registers nothing even in mtl-probe. The crash guard
+ * (om_guard.c) registers nothing after two failed starts of a process on the
+ * same boot (backboardd crash loop, docs/m9-bringup.md).
  *
  * Note on MetalPluginClassName: -[NSBundle classNamed:] only returns a class
  * when +[NSBundle bundleForClass:] of it is that bundle, which is not the
@@ -991,6 +993,9 @@ oceanmetal_init(void)
 		om_log(OM_CLASS, " already exists (bundle loaded twice?)");
 		return;
 	}
+	if (!om_guard_allow()) {        /* om_guard.c: crash-loop guard (docs/m9-bringup.md) */
+		return;
+	}
 	g_super = objc_getClass("_MTLDevice");
 	if (g_super == NULL) {
 		om_log("no _MTLDevice class (Metal not loaded?): ", "nothing registered");
@@ -1035,6 +1040,7 @@ oceanmetal_init(void)
 	/* M6: the device's resource / queue / pipeline methods and the other
 	 * classes (objects.c) */
 	ok &= om_objects_init(c);
+	om_guard_hook();
 	/* _MTLDevice itself adopts no protocol; MTLAddDevice asserts both. */
 	if (pdev) {
 		ok &= class_addProtocol(c, pdev);

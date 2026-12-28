@@ -45,6 +45,14 @@ One command per line, `#` starts a comment, words are split on blanks (no quotin
 | `sleep N` | wait N seconds |
 | `run PATH ARG...` | start PATH, do not wait |
 | `wait PATH ARG...` | start PATH, wait, log `exited N` / `killed by signal N` |
+| `inject LIB PROG...` | append `LIB PROG...` to the kernel's `kern.exec_inject` (PROG starts with `DYLD_INSERT_LIBRARIES=LIB`); refused unless LIB is a Mach-O |
+| `caenv PROG NAME=VALUE` | logged only; an injected `lib/ocean-caenv.dylib` setenv()s it in PROG |
+| `kickstart LABEL [PROC]` | SIGTERM (SIGKILL after 5 s) to every PROC (default: LABEL's last part), log the new pid launchd starts |
+| `watch PROC SECONDS [N]` | background watcher: N (4) more starts of PROC within SECONDS take the payload's libraries out of `kern.exec_inject` |
+
+The last four are new (docs/m9-bringup.md). A root whose one-time loader predates them still
+works: `tools/ocean-devpayload.sh` puts them into `m9.conf` and ships the current loader as
+`bin/ocean-devload`, started by the line `wait bin/ocean-devload --conf m9.conf`.
 
 A PATH without a leading `/` is inside the payload. Jobs run as root, with stdout and stderr on
 `/dev/console` (the USB live log shows them), `OCEAN_DEV=/private/var/ocean/dev`,
@@ -199,3 +207,7 @@ that gets one copy from Metal and another from `OCEANMETAL_BUNDLE` would registe
   (same ad-hoc signatures as from the root, so expected to behave the same).
 - Ordering: processes that load Metal before the payload is mounted (backboardd with
   `oceanmetal=2`) see a dangling symlink; mtl-probe, started by the loader, does not race.
+  launchd starts backboardd and ocean-devload in the same burst (the three payload boot logs
+  `live-20261227-200855`, `-205834`, `-210823`: either first); in those boots the mount still came
+  before backboardd's Metal start, by luck. docs/m9-bringup.md makes it
+  deterministic with `kickstart com.apple.backboardd` (`tools/ocean-devpayload.sh --m9`).

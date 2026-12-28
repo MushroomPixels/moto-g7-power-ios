@@ -298,6 +298,10 @@ the environment, or from the CFPreferences domain `com.apple.coreanimation` (int
 `CFPreferencesCopyMultiple`). For backboardd (user mobile) that means `EnvironmentVariables` in
 `/System/Library/LaunchDaemons/com.apple.backboardd.plist` or
 `/var/mobile/Library/Preferences/com.apple.coreanimation.plist` [inf for the plist location].
+**Correction (docs/m9-bringup.md §2):** `init_debug` calls `CFPreferencesCopyMultiple` only when
+`CADeviceHasInternalBuild()` (`os_variant_has_internal_ui("com.apple.coreanimation")`) is true [obs];
+on a customer 16.7.16 only the environment works. `--m9` payloads set it with an injected library
+instead of a plist change.
 Useful ones:
 
 | option | effect for us |

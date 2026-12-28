@@ -6,5 +6,5 @@ current-version:       228
 compatibility-version: 1
 exports:
   - targets:           [ arm64-ios ]
-    symbols:           [ _objc_getClass, _objc_allocateClassPair, _objc_registerClassPair, _class_addMethod, _class_addProtocol, _class_addIvar, _class_getInstanceVariable, _ivar_getOffset, _objc_getProtocol, _class_conformsToProtocol, _protocol_getMethodDescription, _class_getSuperclass, _class_getName, _object_getClass, _sel_registerName, _sel_getName, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_msgSend, _objc_msgSendSuper, _objc_retain, _objc_release, _objc_autorelease, _objc_setAssociatedObject ]
+    symbols:           [ _objc_getClass, _objc_allocateClassPair, _objc_registerClassPair, _class_addMethod, _class_addProtocol, _class_addIvar, _class_getInstanceVariable, _ivar_getOffset, _objc_getProtocol, _class_conformsToProtocol, _protocol_getMethodDescription, _class_getSuperclass, _class_getName, _object_getClass, _sel_registerName, _sel_getName, _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_msgSend, _objc_msgSendSuper, _objc_retain, _objc_release, _objc_autorelease, _objc_setAssociatedObject, _class_replaceMethod ]
 ...

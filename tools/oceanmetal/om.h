@@ -37,4 +37,8 @@ int om_objects_init(Class device_class);
 int om_is_own_class(Class c);
 void om_objects_set_device(id dev);
 
+/* om_guard.c: crash-loop guard */
+int om_guard_allow(void);       /* 0: register no device in this process */
+void om_guard_hook(void);       /* after om_objects_init: count commits */
+
 #endif

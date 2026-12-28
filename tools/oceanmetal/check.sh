@@ -29,6 +29,7 @@
 #   the refusals, OCEANMETAL_FC_STRICT, the deduplicated miss log, and
 #   tools/metalsh/fc-misses.py turning that log into a variants file whose
 #   digests mkcache.py's own parser reproduces;
+# - the crash guard's decision and record format (guard-host.c, om_guard.c);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -107,6 +108,16 @@ else
 	fail=1
 fi
 rm -rf "$evtmp"
+
+echo "== crash guard decision (om_guard.c og_decide, guard-host.c)"
+gtmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -Wno-unused-function -I "$here" "$here/guard-host.c" -o "$gtmp/guard-host"; then
+	"$gtmp/guard-host" || fail=1
+else
+	echo "  guard-host did not build"
+	fail=1
+fi
+rm -rf "$gtmp"
 
 echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
 root=$(cd "$here/../.." && pwd)

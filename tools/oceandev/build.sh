@@ -2,6 +2,8 @@
 # Build ocean-devload, the boot-time loader of the dev payload (docs/dev-payload.md):
 #   build/oceandev/ocean-devload        arm64 iOS 16 Mach-O for the phone (ad-hoc signed)
 #   build/oceandev/ocean-devload-host   the same code for this PC (tools/oceandev/host-test.sh)
+#   build/oceandev/ocean-caenv.dylib    arm64 dylib the payload injects into backboardd (ocean-caenv.c)
+#   build/oceandev/ocean-caenv-host.so  the same for this PC (host-test.sh preloads it)
 #   tools/oceandev/build.sh [OUTDIR]    (default build/oceandev)
 # Freestanding like tools/oceanmetal: no SDK, prototypes in the source, the one
 # library is the stub libSystem.tbd here (symbols checked with check.sh).
@@ -19,5 +21,12 @@ ldflags=(-arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign)
 clang "${cflags[@]}" -c "$here/ocean-devload.c" -o "$tmp/ocean-devload.o"
 ld64.lld "${ldflags[@]}" -o "$out/ocean-devload" "$tmp/ocean-devload.o" "$here/libSystem.tbd"
 cc -DOD_HOST -O2 -Wall -Wextra -Werror -Wno-unused-parameter -o "$out/ocean-devload-host" "$here/ocean-devload.c"
+# ocean-caenv.dylib: the library the payload's inject line puts into backboardd (docs/m9-bringup.md)
+clang "${cflags[@]}" -c "$here/ocean-caenv.c" -o "$tmp/ocean-caenv.o"
+ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-caenv.dylib \
+	-o "$out/ocean-caenv.dylib" "$tmp/ocean-caenv.o" "$here/libSystem.tbd"
+cc -DOD_HOST -O2 -Wall -Wextra -Werror -shared -fPIC -o "$out/ocean-caenv-host.so" "$here/ocean-caenv.c"
 echo "$out/ocean-devload"
 echo "$out/ocean-devload-host"
+echo "$out/ocean-caenv.dylib"
+echo "$out/ocean-caenv-host.so"

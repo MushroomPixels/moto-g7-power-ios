@@ -15,9 +15,34 @@
  *        sleep SECONDS
  *        run PATH [ARG...]     start PATH, do not wait
  *        wait PATH [ARG...]    start PATH and wait for it, log its status
+ *        inject LIB PROG...    add "LIB PROG..." to the kernel's kern.exec_inject
+ *                              (topaz): PROG's next exec gets
+ *                              DYLD_INSERT_LIBRARIES=LIB; LIB must be a Mach-O
+ *        caenv PROG NAME=VALUE logged only: read by lib/ocean-caenv.dylib
+ *                              (ocean-caenv.c), which an inject line puts into
+ *                              PROG and which setenv()s it there
+ *        kickstart LABEL [PROC] restart a KeepAlive launchd job: SIGTERM (then
+ *                              SIGKILL) to every PROC (default: LABEL's last
+ *                              dot-separated part), launchd starts it again;
+ *                              waits up to 60 s for the new pid
+ *        watch PROC SECONDS [N] start a watcher (this program, --watch) that
+ *                              takes the payload's libraries out of
+ *                              kern.exec_inject if PROC starts N (default 4)
+ *                              more times within SECONDS: a crash loop then
+ *                              ends with a stock PROC
  *      A PATH without a leading / is relative to the mount point. Jobs run
  *      as root with stdout/stderr = ours (/dev/console) and get
  *      OCEAN_DEV=/private/var/ocean/dev and PATH=$OCEAN_DEV/bin:...
+ *      inject + caenv + kickstart are the M9 bring-up (docs/m9-bringup.md):
+ *      backboardd started before the payload was mounted (its Metal device
+ *      list and CoreAnimation's debug options are read once per process), so
+ *      it is restarted with the payload in place and the environment we want.
+ *
+ * ocean-devload --conf FILE: run FILE (relative: in the payload) on the mounted
+ * payload. A payload ships this loader as bin/ocean-devload and starts it with
+ * "wait bin/ocean-devload --conf m9.conf", so lines newer than the root's
+ * one-time install (inject, kickstart, watch) work without a root change.
+ * ocean-devload --watch PROC SECONDS N: the watcher of a "watch" line.
  *
  * Boot-arg oceandev=0: do nothing; oceandev=1: mount only, run no jobs.
  * Nothing is written to the root: the payload lives in RAM and is gone at
@@ -32,8 +57,10 @@
  * SPDX-License-Identifier: MIT
  */
 #ifdef OD_HOST
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -47,7 +74,15 @@ typedef int pid_t;
 typedef unsigned short mode_t;
 #define NULL ((void *)0)
 #define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0x200
+#define O_TRUNC 0x400
 #define EEXIST 17
+#define SIGKILL 9
+#define SIGTERM 15
+int kill(pid_t pid, int sig);
+int proc_listallpids(void *buf, int bufsize);
+int proc_name(int pid, void *buf, unsigned int size);
 int open(const char *path, int flags, ...);
 int close(int fd);
 ssize_t read(int fd, void *buf, size_t n);
@@ -323,6 +358,418 @@ spawn(char **argv, int wait_for_it)
 	say("\n");
 }
 
+/* ------------------------------------------------ M9: inject, kickstart */
+
+#define INJECT_SYSCTL "kern.exec_inject"
+#define TMPDIR "/private/var/tmp"
+
+/* kern.exec_inject as a string ("" when unset); host test: a file in the fake root */
+static int
+inject_get(char *buf, size_t n)
+{
+	size_t len = n - 1;
+#ifdef OD_HOST
+	char path[512];
+	int fd = open(rp(path, sizeof(path), "/sysctl/" INJECT_SYSCTL), O_RDONLY);
+	ssize_t r = fd >= 0 ? read(fd, buf, n - 1) : 0;
+	if (fd >= 0) {
+		(void)close(fd);
+	}
+	len = r > 0 ? (size_t)r : 0;
+#else
+	if (sysctlbyname(INJECT_SYSCTL, buf, &len, NULL, 0) != 0) {
+		return -1;
+	}
+#endif
+	buf[len < n ? len : n - 1] = 0;
+	while (len > 0 && (buf[len - 1] == 0 || buf[len - 1] == '\n')) {
+		buf[--len] = 0;
+	}
+	return 0;
+}
+
+static int
+inject_set(const char *val)
+{
+#ifdef OD_HOST
+	char path[512];
+	(void)mkdirs("/sysctl");
+	int fd = open(rp(path, sizeof(path), "/sysctl/" INJECT_SYSCTL), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return -1;
+	}
+	ssize_t w = write(fd, val, slen(val));
+	(void)close(fd);
+	return w == (ssize_t)slen(val) ? 0 : -1;
+#else
+	return sysctlbyname(INJECT_SYSCTL, NULL, NULL, (void *)val, slen(val) + 1);
+#endif
+}
+
+/* a 64-bit Mach-O (thin or fat) at PATH? dyld aborts a program whose inserted library is missing */
+static int
+is_macho(const char *path)
+{
+	unsigned char m[4];
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return 0;
+	}
+	ssize_t n = read(fd, m, sizeof(m));
+	(void)close(fd);
+	return n == 4 && ((m[0] == 0xcf && m[1] == 0xfa && m[2] == 0xed && m[3] == 0xfe) ||
+	    (m[0] == 0xca && m[1] == 0xfe && m[2] == 0xba && m[3] == 0xbe));
+}
+
+static void
+do_inject(char **argv)
+{
+	static char cur[512], val[512];
+	char lib[512], host[512];
+	if (argv[0][0] == '/') {
+		cat3(lib, sizeof(lib), argv[0], NULL, NULL);
+	} else {
+		cat3(lib, sizeof(lib), MOUNT_POINT "/", argv[0], NULL);
+	}
+	if (!is_macho(rp(host, sizeof(host), lib))) {
+		say("ocean-devload: inject: ");
+		say(lib);
+		say(" is missing or not a Mach-O: not injected (dyld would abort the program)\n");
+		return;
+	}
+	if (inject_get(cur, sizeof(cur)) != 0) {
+		say("ocean-devload: inject: no sysctl " INJECT_SYSCTL " (kernel without topaz 0919): not injected\n");
+		return;
+	}
+	cat3(val, sizeof(val), cur, cur[0] ? "; " : "", lib);
+	for (int i = 1; argv[i]; i++) {
+		cat3(val, sizeof(val), val, " ", argv[i]);
+	}
+	if (slen(val) >= sizeof(val) - 1) {
+		say("ocean-devload: inject: " INJECT_SYSCTL " would be too long: not injected\n");
+		return;
+	}
+	if (inject_set(val) != 0) {
+		say("ocean-devload: inject: writing " INJECT_SYSCTL " failed, error ");
+		saynum(errno);
+		say("\n");
+		return;
+	}
+	say("ocean-devload: inject: " INJECT_SYSCTL " = ");
+	say(val);
+	say("\n");
+}
+
+/* pids of the processes called NAME (at most MAX) */
+static int
+find_procs(const char *name, int *out, int max)
+{
+	int n = 0;
+#ifdef OD_HOST
+	/* host test: Linux /proc/PID/comm */
+	DIR *d = opendir("/proc");
+	struct dirent *e;
+	while (d && n < max && (e = readdir(d)) != NULL) {
+		char path[300], comm[64];
+		int pid = 0;
+		const char *q = e->d_name;
+		for (; *q >= '0' && *q <= '9'; q++) {
+			pid = pid * 10 + (*q - '0');
+		}
+		if (*q || pid <= 0) {
+			continue;
+		}
+		cat3(path, sizeof(path), "/proc/", e->d_name, "/comm");
+		int fd = open(path, O_RDONLY);
+		ssize_t r = fd >= 0 ? read(fd, comm, sizeof(comm) - 1) : 0;
+		if (fd >= 0) {
+			(void)close(fd);
+		}
+		if (r <= 0) {
+			continue;
+		}
+		comm[r] = 0;
+		if (comm[r - 1] == '\n') {
+			comm[r - 1] = 0;
+		}
+		if (streq(comm, name) && pid != getpid()) {
+			out[n++] = pid;
+		}
+	}
+	if (d) {
+		(void)closedir(d);
+	}
+#else
+	static int pids[2048];
+	int cnt = proc_listallpids(pids, (int)sizeof(pids));
+	for (int i = 0; i < cnt && i < 2048 && n < max; i++) {
+		char comm[64];
+		if (pids[i] > 0 && proc_name(pids[i], comm, sizeof(comm)) > 0 && streq(comm, name)) {
+			out[n++] = pids[i];
+		}
+	}
+#endif
+	return n;
+}
+
+static int
+contains(const int *a, int n, int v)
+{
+	for (int i = 0; i < n; i++) {
+		if (a[i] == v) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* TMPDIR/oceanmetal-kick-NAME.txt = "pid=P ..." of the processes we stop: OceanMetal's crash
+ * guard (tools/oceanmetal/om_guard.c) does not count their deaths as failures of the driver */
+static void
+write_kick_marker(const char *name, const int *pids, int n)
+{
+	char path[512], file[300], line[256];
+	cat3(file, sizeof(file), TMPDIR "/oceanmetal-kick-", name, ".txt");
+	int fd = open(rp(path, sizeof(path), file), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		say("ocean-devload: kickstart: cannot write ");
+		say(file);
+		say("\n");
+		return;
+	}
+	/* the boot it belongs to: pids repeat from boot to boot (backboardd is about pid 57 every time) */
+	struct { long long sec; int usec, pad; } bt = { 0, 0, 0 };
+#ifdef OD_HOST
+	const char *fake_bt = getenv("OD_BOOTTIME");
+	bt.sec = fake_bt ? atoll(fake_bt) : 0;
+#else
+	size_t btn = sizeof(bt);
+	if (sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) != 0) {
+		bt.sec = 0;
+	}
+#endif
+	{
+		char num[24];
+		int k = (int)sizeof(num);
+		unsigned long long v = (unsigned long long)bt.sec;
+		num[--k] = 0;
+		do {
+			num[--k] = (char)('0' + v % 10);
+			v /= 10;
+		} while (v && k > 0);
+		cat3(line, sizeof(line), "boot=", num + k, " ");
+	}
+	for (int i = 0; i < n; i++) {
+		char num[16];
+		int k = (int)sizeof(num);
+		unsigned v = (unsigned)pids[i];
+		num[--k] = 0;
+		do {
+			num[--k] = (char)('0' + v % 10);
+			v /= 10;
+		} while (v && k > 0);
+		cat3(line, sizeof(line), line, i ? " pid=" : "pid=", num + k);
+	}
+	cat3(line, sizeof(line), line, "\n", NULL);
+	(void)write(fd, line, slen(line));
+	(void)close(fd);
+}
+
+/* new processes called NAME that are not in OLD -> NOW; returns 1 if one of OLD still runs */
+static int
+scan_procs(const char *name, const int *old, int nold, int *now, int *nnow)
+{
+	int cur[8], ncur = find_procs(name, cur, 8), alive = 0;
+	*nnow = 0;
+	for (int i = 0; i < ncur; i++) {
+		if (contains(old, nold, cur[i])) {
+			alive = 1;
+		} else {
+			now[(*nnow)++] = cur[i];
+		}
+	}
+	return alive;
+}
+
+static void
+do_kickstart(char **argv)
+{
+	const char *label = argv[0], *name = argv[1];
+	int old[8], now[8], nold, nnow = 0, alive = 1, t;
+	if (name == NULL) {
+		name = label;
+		for (const char *p = label; *p; p++) {
+			if (*p == '.') {
+				name = p + 1;
+			}
+		}
+	}
+	nold = find_procs(name, old, 8);
+	say("ocean-devload: kickstart ");
+	say(label);
+	say(": ");
+	say(name);
+	if (nold == 0) {
+		say(" not running (launchd starts it)\n");
+		return;
+	}
+	say(" pid ");
+	saynum(old[0]);
+	say(nold > 1 ? " (and others): SIGTERM\n" : ": SIGTERM\n");
+	write_kick_marker(name, old, nold);
+	for (int i = 0; i < nold; i++) {
+		(void)kill(old[i], SIGTERM);
+	}
+	/* gone within 5 s, else SIGKILL; launchd then starts it again (KeepAlive, ThrottleInterval 10 s) */
+	for (t = 0; t < 60; t++) {
+		alive = scan_procs(name, old, nold, now, &nnow);
+		if (!alive && nnow) {
+			break;
+		}
+		if (alive && t == 5) {
+			say("ocean-devload: kickstart: still running after 5 s: SIGKILL\n");
+			for (int i = 0; i < nold; i++) {
+				(void)kill(old[i], SIGKILL);
+			}
+		}
+		(void)sleep(1);
+	}
+	say("ocean-devload: kickstart: ");
+	say(name);
+	if (!alive && nnow) {
+		say(" restarted as pid ");
+		saynum(now[0]);
+		say(" after ");
+		saynum(t);
+		say(" s\n");
+	} else {
+		say(alive ? " did not stop within 60 s\n" : " stopped, not restarted within 60 s\n");
+	}
+}
+
+static unsigned
+parse_u(const char *s)
+{
+	unsigned v = 0;
+	for (; *s >= '0' && *s <= '9'; s++) {
+		v = v * 10 + (unsigned)(*s - '0');
+	}
+	return v;
+}
+
+/*
+ * Watch mode (ocean-devload --watch PROC SECONDS RESTARTS), started by a
+ * "watch" line: if PROC is started RESTARTS more times within SECONDS, take
+ * every library of the payload out of kern.exec_inject, so that its next start
+ * is the stock one (no ocean-caenv: no OCEANMETAL_ALLPROCS, no CA options;
+ * with oceanmetal=1 OceanMetal then registers nothing and CoreAnimation draws
+ * in software). The safety net under OceanMetal's own crash guard (which acts
+ * after 2 failed starts): it also covers deaths before the driver loads (dyld
+ * refusing the inserted library, a crash in CoreAnimation's bring-up paths).
+ */
+static int
+watch_main(const char *name, unsigned secs, unsigned max)
+{
+	static char cur[512], val[512];
+	int seen[64], nseen, restarts = 0;
+	nseen = find_procs(name, seen, 8);
+	say("ocean-devload: watch: ");
+	say(name);
+	say(" for ");
+	saynum(secs);
+	say(" s, ");
+	saynum(max);
+	say(" restarts take the payload's libraries out of " INJECT_SYSCTL "\n");
+	for (unsigned t = 0; t < secs; t++) {
+		int cur_pids[8], n = find_procs(name, cur_pids, 8);
+		for (int i = 0; i < n; i++) {
+			if (!contains(seen, nseen, cur_pids[i]) && nseen < 64) {
+				seen[nseen++] = cur_pids[i];
+				restarts++;
+				say("ocean-devload: watch: ");
+				say(name);
+				say(" started again as pid ");
+				saynum(cur_pids[i]);
+				say(" (restart ");
+				saynum(restarts);
+				say(" at ");
+				saynum(t);
+				say(" s)\n");
+			}
+		}
+		if (restarts >= (int)max) {
+			unsigned k = 0;
+			if (inject_get(cur, sizeof(cur)) != 0) {
+				return 1;
+			}
+			/* keep the groups that do not name a payload library ("LIB PROG...; LIB PROG...") */
+			for (char *g = cur; *g;) {
+				char *e = g;
+				while (*e && *e != ';') {
+					e++;
+				}
+				int more = *e == ';';
+				*e = 0;
+				while (*g == ' ') {
+					g++;
+				}
+				if (*g && !prefix(g, MOUNT_POINT "/")) {
+					for (const char *s = k ? "; " : ""; *s; s++) {
+						val[k++] = *s;
+					}
+					for (; *g && k < sizeof(val) - 1; g++) {
+						val[k++] = *g;
+					}
+				}
+				g = more ? e + 1 : e;
+			}
+			val[k] = 0;
+			if (inject_set(val) != 0) {
+				say("ocean-devload: watch: cannot write " INJECT_SYSCTL "\n");
+				return 1;
+			}
+			say("ocean-devload: watch: ");
+			say(name);
+			say(" restarted ");
+			saynum(restarts);
+			say(" times in ");
+			saynum(t);
+			say(" s: payload libraries removed, " INJECT_SYSCTL " = \"");
+			say(val);
+			say("\" (its next start is the stock one)\n");
+			return 0;
+		}
+		(void)sleep(1);
+	}
+	say("ocean-devload: watch: ");
+	say(name);
+	say(restarts ? " restarted, but fewer times than the limit" : " not restarted");
+	say(" within the watch time: done\n");
+	return 0;
+}
+
+static char self_path[512] = "/usr/local/bin/ocean-devload";
+
+static void
+do_watch(char **argv)
+{
+	pid_t pid;
+	char *wargv[] = { self_path, "--watch", argv[0], argv[1], argv[2] ? argv[2] : "4", NULL };
+#ifdef OD_HOST
+	static char root_env[300];
+	char *wenv[] = { root_env, NULL };
+	cat3(root_env, sizeof(root_env), "OD_ROOT=", root_prefix, NULL);
+#else
+	char *wenv[] = { NULL };
+#endif
+	int err = posix_spawn(&pid, self_path, NULL, NULL, wargv, wenv);
+	if (err != 0) {
+		say("ocean-devload: watch: spawn failed, error ");
+		saynum(err);
+		say("\n");
+	}
+}
+
 static void
 run_conf(char *text)
 {
@@ -371,6 +818,18 @@ run_conf(char *text)
 			(void)sleep(s);
 		} else if ((streq(argv[0], "run") || streq(argv[0], "wait")) && argc >= 2) {
 			spawn(argv + 1, argv[0][0] == 'w');
+		} else if (streq(argv[0], "inject") && argc >= 3) {
+			do_inject(argv + 1);
+		} else if (streq(argv[0], "caenv") && argc == 3) {
+			say("ocean-devload: caenv ");
+			say(argv[1]);
+			say(" ");
+			say(argv[2]);
+			say(" (set in that program by an injected ocean-caenv.dylib)\n");
+		} else if (streq(argv[0], "kickstart") && (argc == 2 || argc == 3)) {
+			do_kickstart(argv + 1);
+		} else if (streq(argv[0], "watch") && (argc == 3 || argc == 4)) {
+			do_watch(argv + 1);
 		} else {
 			say("ocean-devload: " CONF " line ");
 			saynum(lineno);
@@ -417,20 +876,46 @@ main(int argc, char **argv)
 {
 	static char conf[16384];
 	char path[512], mnt[512];
-	(void)argc;
-	(void)argv;
 #ifdef OD_HOST
 	if (getenv("OD_ROOT")) {
 		cat3(root_prefix, sizeof(root_prefix), getenv("OD_ROOT"), NULL, NULL);
 	}
 #endif
+	/* our own path, for the watcher: the root's /usr/local/bin/ocean-devload, or a newer copy in
+	 * the payload started by "wait bin/ocean-devload --conf FILE" (relative to the mount point) */
+	if (argc > 0 && argv[0][0] == '/') {
+		cat3(self_path, sizeof(self_path), argv[0], NULL, NULL);
+	} else if (argc > 0 && argv[0][0]) {
+		cat3(self_path, sizeof(self_path), root_prefix, MOUNT_POINT "/", argv[0]);
+	}
+	if (argc == 5 && streq(argv[1], "--watch")) {
+		return watch_main(argv[2], parse_u(argv[3]), parse_u(argv[4]));
+	}
+	/* --conf FILE: run FILE's lines (in the payload unless absolute) on the mounted payload. The
+	 * payload ships its own loader this way, so lines newer than the root's loader (inject,
+	 * kickstart, watch) need no root-image install: devpayload.conf says
+	 * "wait bin/ocean-devload --conf m9.conf" */
+	const char *conf_name = MOUNT_POINT "/" CONF;
+	char conf_buf[512];
+	int nested = argc == 3 && streq(argv[1], "--conf");
+	if (nested) {
+		conf_name = argv[2][0] == '/' ? argv[2] : cat3(conf_buf, sizeof(conf_buf), MOUNT_POINT "/", argv[2], NULL);
+	}
 	int mode = bootarg_oceandev();
 	if (mode == 0) {
 		say("ocean-devload: oceandev=0, payload ignored\n");
 		return 0;
 	}
 	rp(mnt, sizeof(mnt), MOUNT_POINT);
-	if (access(rp(path, sizeof(path), MOUNT_POINT "/" CONF), 0) == 0) {
+	if (nested) {
+		if (access(rp(path, sizeof(path), MOUNT_POINT "/" CONF), 0) != 0) {
+			say("ocean-devload: --conf: no payload mounted at " MOUNT_POINT "\n");
+			return 1;
+		}
+		say("ocean-devload: running ");
+		say(conf_name);
+		say("\n");
+	} else if (access(rp(path, sizeof(path), MOUNT_POINT "/" CONF), 0) == 0) {
 		say("ocean-devload: payload already mounted at " MOUNT_POINT "\n");
 	} else {
 		if (access(rp(path, sizeof(path), DEVICE), 0) != 0) {
@@ -454,15 +939,19 @@ main(int argc, char **argv)
 		}
 		say("ocean-devload: " DEVICE " mounted read-only on " MOUNT_POINT "\n");
 	}
-	show_file(MOUNT_POINT "/devpayload.id", "ocean-devload: payload ");
+	if (!nested) {
+		show_file(MOUNT_POINT "/devpayload.id", "ocean-devload: payload ");
+	}
 	if (mode == 1) {
 		say("ocean-devload: oceandev=1, jobs not run\n");
 		return 0;
 	}
-	int fd = open(rp(path, sizeof(path), MOUNT_POINT "/" CONF), O_RDONLY);
+	int fd = open(rp(path, sizeof(path), conf_name), O_RDONLY);
 	if (fd < 0) {
-		say("ocean-devload: no " CONF ", nothing to run\n");
-		return 0;
+		say("ocean-devload: no ");
+		say(conf_name);
+		say(", nothing to run\n");
+		return nested;
 	}
 	ssize_t n = 0, r;
 	while (n < (ssize_t)sizeof(conf) - 1 && (r = read(fd, conf + n, sizeof(conf) - 1 - (size_t)n)) > 0) {
@@ -476,8 +965,20 @@ main(int argc, char **argv)
 	envp[nenv++] = env_path;
 	envp[nenv++] = env_dev;
 	envp[nenv++] = "HOME=/var/root";
+#ifdef OD_HOST
+	/* host test: a nested loader (--conf) needs the fake root too */
+	static char host_env[4][600];
+	const char *keys[4] = { "OD_ROOT", "OD_PAYLOAD_TOOL", "OD_BOOTARGS", "OD_BOOTTIME" };
+	for (int i = 0; i < 4; i++) {
+		if (getenv(keys[i])) {
+			envp[nenv++] = cat3(host_env[i], sizeof(host_env[i]), keys[i], "=", getenv(keys[i]));
+		}
+	}
+#endif
 	envp[nenv] = NULL;
 	run_conf(conf);
-	say("ocean-devload: done\n");
+	say(nested ? "ocean-devload: done (" : "ocean-devload: done");
+	say(nested ? conf_name : "");
+	say(nested ? ")\n" : "\n");
 	return 0;
 }

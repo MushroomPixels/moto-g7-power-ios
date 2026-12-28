@@ -1,0 +1,957 @@
+ocean: GPU DVFS stage 1: RPM CX/BIMC votes, level table, 19.2-400 MHz (boot-arg oceangpufreq)
+
+docs/gpu-dvfs.md implementation steps 1-4, first stage only. Nothing changes
+without the boot-arg oceangpufreq (default 0: no mapping, no RPM channel, the
+GPU stays on XO).
+
+ocean_rpm.c: a mutex around open / send / ACK; the ACK is polled every 20 us
+(500 ms total) and its latency reported; ocean_rpm_cx_level() (smpa 2 vlvl,
+swen = 1 once, clamped to NOM..TURBO 0x100..0x180, skipped when unchanged);
+ocean_rpm_bimc_vote() aggregates the apps DDR clients (crypto, GPU): slv-ebi
+bw = sum of ab, BIMC KHz = max ib / 8, so the GPU can never lower the crypto
+vote. oceangpufreq >= 2 opens the channel without sending the crypto vote
+(that still needs oceanrpm=1, whose messages are unchanged).
+
+ocean_gpu.c: GCC (GPLL3/GPLL6/RCGs), mem-acc 0x1944000 and TSENS TM 0x4a9000
+mappings; the nine stock levels with compile-time checks against the DT
+ceiling (725 MHz, CX 0x180); og_set_level_locked() in the stock order (up:
+bus, CX with ACK check, mem-acc, clock; down: clock, mem-acc, CX, bus) with
+rollback, and the clock measured after each change (RBBM_PERFCTR_RBBM_1 =
+ALWAYS_COUNT against the always-on counter). Only levels 4-8 (400, 320, 200,
+133.3, 19.2 MHz; GPLL0/2, /2.5, /4, /6, XO) are switched; levels 0-3 (GPLL3)
+are compiled in and refused with a log line, and levels 4-5 also while TSENS
+15 has never read valid. Above 100 C the GPU drops to 19.2 MHz.
+
+oceangpufreq=1 probe (read only), =2 sweep (votes at XO, 133.3 -> 400 MHz and
+back, the M4 self-test and 50 triangles per level, time per submit and
+temperature), =3NN hold level NN for user space (TSENS checked every second).
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 20987c2..ebb8591 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -17,6 +17,8 @@
+  * every submit.
+  * oceanrecover=1 soft-resets and restarts a hung GPU (og_recover); =3 also
+  * runs broken command buffers to test it (ocean_gpudev.c).
++ * oceangpufreq (patch 2087, default 0 = off) probes the GPU clocks (1),
++ * sweeps 19.2-400 MHz (2) or holds a level (3NN): og_set_level_locked.
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -1862,6 +1864,367 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 	return ocean_gpu_finish(seq, status_out);
+ }
+ 
++/*
++ * GPU DVFS, stage 1 (patch 2087; the plan and every number's sources are in
++ * docs/gpu-dvfs.md). Boot-arg oceangpufreq:
++ *   0 / absent  nothing: the GPU stays on XO (19.2 MHz), no mapping, no vote
++ *   1           probe, read only: GPLL3, GPLL6, mem-acc, TSENS sensor 15,
++ *               the gfx3d / usb30 / sdcc1 / mdp RCGs and the GPU power state
++ *   2           sweep (oceangpu >= 5, ocean_gpudev.c): RPM votes at XO, then
++ *               levels 7 6 5 4 (133.3 / 200 / 320 / 400 MHz) and back to 8,
++ *               the M4 self-test and the triangle at each
++ *   3NN         hold level NN (300..308) after the boot self-tests, for user
++ *               space; TSENS is checked every second
++ * The table holds the nine stock levels (qcom,gpu-pwrlevels of the ocean DT;
++ * ceiling 725 MHz at CX TURBO 0x180, checked at compile time). This stage
++ * only switches levels 4-8: all from GPLL0 (800 MHz) or XO, so GPLL3 is
++ * never touched. Levels 0-3 (GPLL3) are refused at run time. The DT's
++ * 216 MHz level runs at 200 MHz (GPLL0/4, boot 72) and 133.3 MHz at GPLL0/6
++ * (instead of GPLL0_DIV2/3), so no other PLL output is needed.
++ * Order (stock kgsl / clock framework): up = bus, CX (stop on a NACK),
++ * mem-acc, clock; down = clock, mem-acc, CX, bus. CX never goes below
++ * OG_CX_FLOOR (NOM, for the other apps CX users) or above the level's need,
++ * clamped again to 0x180 in ocean_rpm.c. Above 100 C on TSENS 15 the GPU
++ * drops to level 8 and stays there.
++ * Frequency check after each change: RBBM_PERFCTR_RBBM_1 selects
++ * PERF_RBBM_ALWAYS_COUNT (0) and is compared with the 19.2 MHz always-on
++ * counter over 2 ms (RBBM_0 counts busy cycles, selector 6).
++ */
++extern int ocean_rpm_cx_level(uint32_t lvl);
++extern int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
++uint32_t ocean_gpufreq_mode(void);
++int ocean_gpufreq_set(unsigned lvl);
++int ocean_gpufreq_votes(void);
++int ocean_gpufreq_hold(unsigned lvl);
++uint32_t ocean_gpufreq_hz(unsigned lvl);
++int ocean_gpu_temp(int *decidegrees);
++
++#define OG_MAX_HZ       725000000u      /* the stock DT ceiling (level 0) */
++#define OG_MAX_CX       0x180u          /* CX TURBO, the DT's regulator-max for smpa 2 */
++#define OG_CX_FLOOR     0x100u          /* NOM: docs/gpu-dvfs.md 1.3 */
++#define OG_STAGE1_TOP   4u              /* the fastest level this stage switches to (400 MHz) */
++#define OG_UNSURE_TOP   6u              /* ... while TSENS 15 has never read valid (200 MHz) */
++#define OG_HOT_DC       1000            /* 100.0 C */
++#define OG_BUS_MIN_KBPS 1689600u        /* bus index 1: kgsl's least vote while the GPU is on */
++#define OG_NLVL         9u
++
++/* level, Hz, gfx3d CFG (src << 8 | 2 div - 1), GPLL3 L / alpha / alpha_u, CX level, mem-acc bit, DDR ib KB/s */
++#define OG_LEVELS(X) \
++	X(0, 725000000u, 0x201u, 0x4bu, 0x55555600u, 0x85u, 0x180u, 0u, 7449600u) \
++	X(1, 650000000u, 0x201u, 0x43u, 0x55555600u, 0xb5u, 0x180u, 0u, 7449600u) \
++	X(2, 560000000u, 0x201u, 0x3au, 0x55555600u, 0x55u, 0x140u, 0u, 7449600u) \
++	X(3, 510000000u, 0x201u, 0x35u, 0x00000000u, 0x20u, 0x100u, 0u, 6758400u) \
++	X(4, 400000000u, 0x103u, 0u, 0u, 0u, 0x0c0u, 0u, 6144000u) \
++	X(5, 320000000u, 0x104u, 0u, 0u, 0u, 0x080u, 1u, 3379200u) \
++	X(6, 200000000u, 0x107u, 0u, 0u, 0u, 0x040u, 1u, 3072000u) \
++	X(7, 133333333u, 0x10bu, 0u, 0u, 0u, 0x040u, 1u, 3072000u) \
++	X(8, 19200000u, 0x000u, 0u, 0u, 0u, 0x040u, 1u, 0u)
++
++struct og_level {
++	uint32_t hz, cfg, pll_l, pll_a, pll_au, cx, acc, ib_kbps;
++};
++#define OG_LVL_ENTRY(n, hz, cfg, l, a, au, cx, acc, ib) { hz, cfg, l, a, au, cx, acc, ib },
++static const struct og_level og_lvl[OG_NLVL] = { OG_LEVELS(OG_LVL_ENTRY) };
++#define OG_LVL_CHECK(n, hz, cfg, l, a, au, cx, acc, ib) \
++	_Static_assert((n) < OG_NLVL && (hz) <= OG_MAX_HZ && (cx) <= OG_MAX_CX, \
++	    "GPU level " #n " is above the stock DT ceiling (725 MHz, CX 0x180)"); \
++	_Static_assert((n) != 0 || ((hz) == OG_MAX_HZ && (cx) == OG_MAX_CX), "level 0 must be the DT ceiling"); \
++	_Static_assert((n) < OG_STAGE1_TOP || (((cfg) >> 8) & 7u) <= 1u, \
++	    "GPU level " #n " is switched in this stage and must come from XO or GPLL0"); \
++	_Static_assert((n) < OG_STAGE1_TOP || (hz) <= 400000000u, "GPU level " #n " is above the stage-1 cap");
++OG_LEVELS(OG_LVL_CHECK)
++_Static_assert(OG_STAGE1_TOP <= OG_UNSURE_TOP && OG_UNSURE_TOP < OG_NLVL, "level caps");
++
++static uint32_t og_freq_mode;                   /* the boot-arg */
++static unsigned og_cur_level = OG_NLVL - 1;     /* XO, where M1 leaves the GPU */
++static bool og_tsens_seen, og_freq_tripped;
++static vm_offset_t og_gccall, og_acc, og_tsens;  /* GCC 0x1800000, mem-acc 0x1944000, TSENS TM 0x4a9000 */
++static LCK_MTX_DECLARE(og_freq_lock, &og_lck_grp);
++static thread_call_t og_freq_tc;
++
++#define OG_DC(v)        (v) / 10, ((v) < 0 ? -(v) : (v)) % 10
++
++uint32_t
++ocean_gpufreq_mode(void)
++{
++	return og_freq_mode;
++}
++
++uint32_t
++ocean_gpufreq_hz(unsigned lvl)
++{
++	return lvl < OG_NLVL ? og_lvl[lvl].hz : 0;
++}
++
++/* TSENS sensor 15 (the GPU's): 0 and 0.1 C units if valid (3 tries), else -1 */
++int
++ocean_gpu_temp(int *decidegrees)
++{
++	if (og_tsens == 0) {
++		return -1;
++	}
++	for (int t = 0; t < 3; t++) {
++		uint32_t v = og_r(og_tsens, 0xa0u + 4u * 15u);
++		if (v & (1u << 21)) {
++			*decidegrees = (int32_t)(v << 20) >> 20;
++			og_tsens_seen = true;
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static bool
++og_freq_map(void)
++{
++	if (og_gccall == 0) {
++		og_gccall = ml_io_map(0x01800000u, 0x80000);
++		og_acc = ml_io_map(0x01944000u, 0x1000);
++		og_tsens = ml_io_map(0x004a9000u, 0x1000);
++	}
++	return og_gccall != 0 && og_acc != 0 && og_tsens != 0;
++}
++
++/* read only: what the bootloader left */
++static void
++og_freq_probe(void)
++{
++	if (!og_freq_map()) {
++		printf("OCEAN GPUFREQ: probe: mapping failed\n");
++		return;
++	}
++	vm_offset_t g = og_gccall;
++	int dc = 0;
++	int tv = ocean_gpu_temp(&dc);
++	uint32_t raw = og_r(og_tsens, 0xa0u + 4u * 15u);
++	printf("OCEAN GPUFREQ: probe: gpll3 mode %#x l %#x a %#x/%#x user %#x/%#x cfg %#x test %#x/%#x; gpll6 mode %#x "
++	    "status %#x; gpll vote %#x; acc %#x; tsens15 %#x = %d.%d C (valid %d, ready %#x)\n",
++	    og_r(g, 0x22000), og_r(g, 0x22004), og_r(g, 0x22008), og_r(g, 0x2200c), og_r(g, 0x22010), og_r(g, 0x22014),
++	    og_r(g, 0x22018), og_r(g, 0x2201c), og_r(g, 0x22020), og_r(g, 0x37000), og_r(g, 0x37024), og_r(g, 0x45000),
++	    og_r(og_acc, 0x15c), raw, OG_DC(tv == 0 ? dc : 0), tv == 0, og_r(og_tsens, 0xe4));
++	printf("OCEAN GPUFREQ: probe: gfx3d rcg %#x/%#x; usb30_master %#x/%#x m/n/d %#x/%#x/%#x; sdcc1_apps %#x/%#x "
++	    "m/n/d %#x/%#x/%#x; mdp %#x/%#x; GX GDSC %#x CX GDSC %#x gfx3d cbcr %#x; GFX switch ctrl %#x status %#x\n",
++	    og_r(g, 0x59000), og_r(g, 0x59004), og_r(g, 0x3f00c), og_r(g, 0x3f010), og_r(g, 0x3f014), og_r(g, 0x3f018),
++	    og_r(g, 0x3f01c), og_r(g, 0x42004), og_r(g, 0x42008), og_r(g, 0x4200c), og_r(g, 0x42010), og_r(g, 0x42014),
++	    og_r(g, 0x4d014), og_r(g, 0x4d018), og_r(g, 0x5901c), og_r(g, 0x5904c), og_r(g, 0x59020),
++	    og_r(og_ldo, OG_LDO_PWRSW_CTRL), og_r(og_ldo, OG_LDO_PWRSW_STATUS));
++}
++
++static uint64_t
++og_ctr64(uint32_t lo_dw)
++{
++	uint32_t hi = og_r(og_gpu, (lo_dw + 1u) * 4u), lo = og_r(og_gpu, lo_dw * 4u), hi2 = og_r(og_gpu, (lo_dw + 1u) * 4u);
++	if (hi2 != hi) {
++		lo = og_r(og_gpu, lo_dw * 4u);
++	}
++	return (uint64_t)hi2 << 32 | lo;
++}
++
++/* the GPU clock measured over 2 ms (kHz; 0 when the counter does not move) */
++static uint32_t
++og_freq_measure(unsigned lvl)
++{
++	og_gpu_w(0x464, 1);                     /* RBBM_PERFCTR_CNTL */
++	og_gpu_w(0x46f, 0xffffffffu);           /* RBBM_PERFCTR_GPU_BUSY_MASKED */
++	og_gpu_w(0x46b, 6);                     /* RBBM_0: PERF_RBBM_STATUS_MASKED (busy) */
++	og_gpu_w(0x46c, 0);                     /* RBBM_1: PERF_RBBM_ALWAYS_COUNT */
++	delay(10);
++	uint64_t b0 = og_ctr64(0x3b0), c0 = og_ctr64(0x3b2), a0 = og_ctr64(0x4d2);
++	delay(2000);
++	uint64_t b1 = og_ctr64(0x3b0), c1 = og_ctr64(0x3b2), a1 = og_ctr64(0x4d2);
++	uint64_t da = a1 - a0, dcy = c1 - c0, db = b1 - b0;
++	uint32_t khz = da ? (uint32_t)(dcy * 19200u / da) : 0;
++	printf("OCEAN GPUFREQ: measured %u.%03u MHz at level %u (table %u.%03u; ALWAYS_COUNT +%llu / aon +%llu, busy %llu%%)\n",
++	    khz / 1000, khz % 1000, lvl, og_lvl[lvl].hz / 1000000, og_lvl[lvl].hz / 1000 % 1000, dcy, da,
++	    dcy ? db * 100u / dcy : 0);
++	return khz;
++}
++
++/* gfx3d RCG to cfg; us taken, or -1 if UPDATE did not clear in 500 us or the root reports off */
++static int
++og_rcg_set(uint32_t cfg)
++{
++	og_w(og_gcc, OG_RCG_CFG, cfg);
++	og_w(og_gcc, OG_RCG_CMD, og_r(og_gcc, OG_RCG_CMD) | 1u);
++	for (int us = 0; us <= 500; us++) {
++		uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
++		if ((cmd & 1u) == 0) {
++			return (cmd & (1u << 31)) ? -1 : us;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++static void
++og_acc_set(uint32_t acc)
++{
++	uint32_t v = og_r(og_acc, 0x15c), nv = (v & ~1u) | (acc & 1u);
++	if (nv != v) {
++		og_w(og_acc, 0x15c, nv);
++	}
++}
++
++static uint64_t
++og_bus_ib(unsigned lvl)
++{
++	return (uint64_t)MAX(og_lvl[lvl].ib_kbps, OG_BUS_MIN_KBPS) * 1000u;
++}
++
++/*
++ * og_freq_lock held. force: send the votes for lvl even if it is the
++ * current level (the RPM-only test at XO). 0, or EINVAL / EPERM (refused,
++ * nothing changed) / EBUSY (too hot) / EIO (a step failed; rolled back).
++ */
++static int
++og_set_level_locked(unsigned n, bool force)
++{
++	if (n >= OG_NLVL) {
++		return EINVAL;
++	}
++	unsigned top = og_tsens_seen ? OG_STAGE1_TOP : OG_UNSURE_TOP;
++	if (n < top) {
++		printf("OCEAN GPUFREQ: level %u (%u MHz) refused: compiled in, but this stage only switches levels %u-8 "
++		    "(<= %u MHz%s)\n", n, og_lvl[n].hz / 1000000, top, og_lvl[top].hz / 1000000,
++		    og_tsens_seen ? "" : ", TSENS 15 never read valid");
++		return EPERM;
++	}
++	if (!og_freq_map() || !og_ready) {
++		return EINVAL;
++	}
++	unsigned o = og_cur_level;
++	if (n == o && !force) {
++		return 0;
++	}
++	const struct og_level *L = &og_lvl[n], *P = &og_lvl[o];
++	int dc = 0;
++	bool up = L->hz > P->hz || force;
++	if (up && n != OG_NLVL - 1 && (og_freq_tripped || (ocean_gpu_temp(&dc) == 0 && dc > OG_HOT_DC))) {
++		printf("OCEAN GPUFREQ: level %u refused: TSENS 15 %d.%d C%s\n", n, OG_DC(dc),
++		    og_freq_tripped ? " (tripped earlier)" : "");
++		return EBUSY;
++	}
++	uint64_t t0 = mach_absolute_time(), ib = og_bus_ib(n);
++	uint32_t cx = MAX(L->cx, OG_CX_FLOOR);
++	int us;
++	if (up) {
++		if (ocean_rpm_bimc_vote(1, ib / 4u, ib) != 0) {
++			printf("OCEAN GPUFREQ: level %u -> %u: bus vote NACKed, staying at level %u\n", o, n, o);
++			return EIO;
++		}
++		if (ocean_rpm_cx_level(cx) != 0) {
++			printf("OCEAN GPUFREQ: level %u -> %u: CX vote %#x NACKed, staying at level %u\n", o, n, cx, o);
++			(void)ocean_rpm_bimc_vote(1, og_bus_ib(o) / 4u, og_bus_ib(o));
++			return EIO;
++		}
++		og_acc_set(L->acc);
++		us = og_rcg_set(L->cfg);
++		if (us < 0) {
++			uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
++			int back = og_rcg_set(P->cfg);
++			og_acc_set(P->acc);
++			(void)ocean_rpm_cx_level(MAX(P->cx, OG_CX_FLOOR));
++			(void)ocean_rpm_bimc_vote(1, og_bus_ib(o) / 4u, og_bus_ib(o));
++			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
++			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			return EIO;
++		}
++	} else {
++		us = og_rcg_set(L->cfg);
++		if (us < 0) {
++			uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
++			int back = og_rcg_set(P->cfg);
++			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
++			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			return EIO;
++		}
++		og_acc_set(L->acc);
++		(void)ocean_rpm_cx_level(cx);           /* a NACK keeps the higher vote: safe */
++		(void)ocean_rpm_bimc_vote(1, ib / 4u, ib);
++	}
++	og_cur_level = n;
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("OCEAN GPUFREQ: level %u -> %u: %u.%03u MHz cfg %#x (rcg %d us) cx %#x acc %u (reg %#x) bimc %llu kHz "
++	    "(%llu us total)\n", o, n, L->hz / 1000000, L->hz / 1000 % 1000, og_r(og_gcc, OG_RCG_CFG), us, cx,
++	    L->acc, og_r(og_acc, 0x15c), ib / 8000u, ns / 1000);
++	(void)og_freq_measure(n);
++	return 0;
++}
++
++int
++ocean_gpufreq_set(unsigned lvl)
++{
++	if (og_freq_mode < 2) {
++		return EPERM;
++	}
++	lck_mtx_lock(&og_freq_lock);
++	int e = og_set_level_locked(lvl, false);
++	lck_mtx_unlock(&og_freq_lock);
++	return e;
++}
++
++/* the RPM votes for the current level (sweep step 0: CX floor and the bus at XO) */
++int
++ocean_gpufreq_votes(void)
++{
++	if (og_freq_mode < 2) {
++		return EPERM;
++	}
++	lck_mtx_lock(&og_freq_lock);
++	int e = og_set_level_locked(og_cur_level, true);
++	lck_mtx_unlock(&og_freq_lock);
++	return e;
++}
++
++/* oceangpufreq=3NN: the thermal watch while the level is held */
++static void
++og_freq_watch(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	static unsigned ticks, bad;
++	int dc = 0;
++	bool valid = ocean_gpu_temp(&dc) == 0;
++	bad = valid ? 0 : bad + 1;
++	lck_mtx_lock(&og_freq_lock);
++	unsigned cur = og_cur_level;
++	if (valid && dc > OG_HOT_DC && cur != OG_NLVL - 1) {
++		og_freq_tripped = true;
++		int e = og_set_level_locked(OG_NLVL - 1, false);
++		printf("OCEAN GPUFREQ: TSENS 15 at %d.%d C (> 100 C): dropped to level 8 (19.2 MHz): %d; held there\n",
++		    OG_DC(dc), e);
++	} else if (bad == 3 && cur < OG_UNSURE_TOP) {
++		int e = og_set_level_locked(OG_UNSURE_TOP, false);
++		printf("OCEAN GPUFREQ: TSENS 15 not valid 3 times in a row: level %u -> %u (200 MHz): %d\n", cur,
++		    OG_UNSURE_TOP, e);
++	} else if (++ticks % 30 == 0 || (valid && dc >= 900)) {
++		printf("OCEAN GPUFREQ: hold level %u: tsens15 %d.%d C%s\n", cur, OG_DC(valid ? dc : 0),
++		    valid ? "" : " (not valid)");
++	}
++	lck_mtx_unlock(&og_freq_lock);
++	uint64_t deadline;
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	(void)thread_call_enter_delayed(og_freq_tc, deadline);
++}
++
++/* oceangpufreq=3NN: switch to lvl and start the watch */
++int
++ocean_gpufreq_hold(unsigned lvl)
++{
++	if (og_freq_mode < 300) {
++		return EPERM;
++	}
++	int dc = 0;
++	(void)ocean_gpu_temp(&dc);              /* marks TSENS as seen when it reads valid */
++	int e = ocean_gpufreq_set(lvl);
++	if (og_freq_tc == NULL) {
++		og_freq_tc = thread_call_allocate(og_freq_watch, NULL);
++		uint64_t deadline;
++		clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++		(void)thread_call_enter_delayed(og_freq_tc, deadline);
++	}
++	return e;
++}
++
+ /*
+  * Boot 70: with interrupted SCM calls resumed as Linux does, init_image is
+  * the call that gets interrupted (33 resumes, then 0/0) and auth_and_reset
+@@ -2047,6 +2410,9 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 	delay(100000);
+ 	og_read_gpu("100 ms later");
+ 	printf("OCEAN GPU: M1 done; the GPU stays powered\n");
++	if (og_freq_mode != 0) {
++		og_freq_probe();                /* oceangpufreq: read only */
++	}
+ 	if (og_stage >= 3) {
+ 		og_pause("M2: zap shader next");
+ 		if (og_zap_load() && og_stage >= 4) {
+@@ -2090,6 +2456,12 @@ ocean_gpu_start(void)
+ 	(void)PE_parse_boot_argn("oceansmmu", &og_smmu_flags, sizeof(og_smmu_flags));
+ 	(void)PE_parse_boot_argn("oceanirq", &og_irq_flags, sizeof(og_irq_flags));
+ 	(void)PE_parse_boot_argn("oceanrecover", &og_recover_flags, sizeof(og_recover_flags));
++	(void)PE_parse_boot_argn("oceangpufreq", &og_freq_mode, sizeof(og_freq_mode));
++	if (og_freq_mode != 0 && og_freq_mode != 1 && og_freq_mode != 2 &&
++	    (og_freq_mode < 300 || og_freq_mode >= 300 + OG_NLVL)) {
++		printf("OCEAN GPUFREQ: oceangpufreq=%u not understood (0, 1, 2 or 300-308): off\n", og_freq_mode);
++		og_freq_mode = 0;
++	}
+ 	if (stage < 1) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index a3cff5f..8280927 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -43,6 +43,8 @@
+  * same calls from the kernel once the device exists; oceangpu=6 also draws
+  * the first triangle (M5, od_tritest below), then again on the panel
+  * (od_panel_tri). od_asynctest checks API 2 from the kernel at every start.
++ * oceangpufreq=2 / 3NN then sweeps or holds a GPU clock level (od_freqsweep,
++ * od_freqhold; patch 2087).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -198,6 +200,12 @@ extern void ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote);
+ extern int ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds);
+ extern void *ocean_gpu_test_surface(uint32_t width, uint32_t height, uint32_t *id, uintptr_t *kva);
+ extern void ocean_gpu_test_surface_destroy(void *ref);
++extern uint32_t ocean_gpufreq_mode(void);       /* GPU DVFS, ocean_gpu.c (patch 2087) */
++extern int ocean_gpufreq_set(unsigned lvl);
++extern int ocean_gpufreq_votes(void);
++extern int ocean_gpufreq_hold(unsigned lvl);
++extern uint32_t ocean_gpufreq_hz(unsigned lvl);
++extern int ocean_gpu_temp(int *decidegrees);
+ 
+ #define OD_MAXBUF       256
+ #define OD_MAXSIZE      (32u << 20)     /* per buffer */
+@@ -996,14 +1004,14 @@ od_pkt4(uint32_t reg, uint32_t cnt)
+  * IB that sets CP_SCRATCH_REG4 (0xb7c) and CP_MEM_WRITEs a value into the
+  * buffer, submit it, read the value back, free.
+  */
+-static void
++static bool
+ od_selftest(void)
+ {
+ 	struct ogpu_alloc a = { .size = 4096 };
+ 	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 	if (err != 0) {
+ 		printf("OCEAN GPU: M4 self-test: alloc failed (%d)\n", err);
+-		return;
++		return false;
+ 	}
+ 	uint64_t dst = a.gpu_addr + 0x800u;
+ 	uint32_t ib[] = {
+@@ -1025,6 +1033,7 @@ od_selftest(void)
+ 	    s.rbbm_status, got, err == 0 && got == 0x600d0004u ? ": the submit path works" : "");
+ 	uint32_t h = a.handle;
+ 	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	return err == 0 && got == 0x600d0004u;
+ }
+ 
+ /*
+@@ -1245,17 +1254,10 @@ od_importtest(void)
+ #define OT_RT_OFF       0x10000u
+ #define OT_BUF_SIZE     (OT_RT_OFF + OT_PITCH * OT_H)
+ 
+-static void
+-od_tritest(void)
++/* the M5 stream, shaders and a target of 0x55555555 into an OT_BUF_SIZE buffer; returns the patched addresses */
++static unsigned
++od_tri_fill(vm_offset_t va, uint64_t pa)
+ {
+-	struct ogpu_alloc a = { .size = OT_BUF_SIZE };
+-	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+-	if (err != 0) {
+-		printf("OCEAN GPU: M5: alloc failed (%d)\n", err);
+-		return;
+-	}
+-	vm_offset_t va = od_buf[a.handle - 1].va;
+-	uint64_t pa = a.gpu_addr;
+ 	const uint64_t at[4] = { pa + OT_RT_OFF, pa + OT_VS_OFF, pa + OT_FS_OFF, pa + OT_SCR_OFF };
+ 	uint32_t *ib = (uint32_t *)(va + OT_IB_OFF);
+ 	unsigned patched = 0;
+@@ -1275,6 +1277,34 @@ od_tritest(void)
+ 		rt[i] = 0x55555555u;
+ 	}
+ 	clean_dcache64((addr64_t)pa, OT_BUF_SIZE, TRUE);
++	return patched;
++}
++
++static unsigned
++od_tri_orange(const uint32_t *rt)
++{
++	unsigned orange = 0;
++	for (unsigned i = 0; i < OT_PITCH / 4 * OT_H; i++) {
++		uint32_t p = rt[i];
++		orange += (p & 0xffff00ffu) == 0xff0000ffu && ((p >> 8) & 0xffu) >= 0x7eu && ((p >> 8) & 0xffu) <= 0x81u;
++	}
++	return orange;
++}
++
++static void
++od_tritest(void)
++{
++	struct ogpu_alloc a = { .size = OT_BUF_SIZE };
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
++	if (err != 0) {
++		printf("OCEAN GPU: M5: alloc failed (%d)\n", err);
++		return;
++	}
++	vm_offset_t va = od_buf[a.handle - 1].va;
++	uint64_t pa = a.gpu_addr;
++	const uint64_t at[4] = { pa + OT_RT_OFF, pa + OT_VS_OFF, pa + OT_FS_OFF, pa + OT_SCR_OFF };
++	unsigned patched = od_tri_fill(va, pa);
++	uint32_t *rt = (uint32_t *)(va + OT_RT_OFF);
+ 	printf("OCEAN GPU: M5: stream %u dwords (%u addresses), target %#llx %ux%u, shaders %#llx %#llx\n",
+ 	    (unsigned)(sizeof(ot_stream) / 4), patched, at[0], OT_W, OT_H, at[1], at[2]);
+ 
+@@ -1510,6 +1540,118 @@ od_hangtest(void)
+ 	}
+ }
+ 
++/*
++ * GPU DVFS tests (oceangpufreq, ocean_gpu.c): the triangle submitted n times
++ * into one target (filled with 0x55555555 first); time per submit (queue to
++ * fence) and whether the last one left the triangle. od_lock held.
++ */
++static bool
++od_tribench(unsigned n, unsigned *orange, uint64_t *us_avg, uint64_t *us_min, uint64_t *us_max)
++{
++	*orange = 0;
++	*us_avg = *us_min = *us_max = 0;
++	struct ogpu_alloc a = { .size = OT_BUF_SIZE };
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
++	if (err != 0) {
++		printf("OCEAN GPUFREQ: triangle: alloc failed (%d)\n", err);
++		return false;
++	}
++	vm_offset_t va = od_buf[a.handle - 1].va;
++	uint64_t pa = a.gpu_addr, sum = 0, lo = ~0ull, hi = 0;
++	(void)od_tri_fill(va, pa);
++	unsigned k;
++	for (k = 0; k < n && err == 0; k++) {
++		struct ogpu_submit s = { .handle = a.handle, .offset = OT_IB_OFF, .ndw = sizeof(ot_stream) / 4,
++			                 .timeout_ms = 2000 };
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		sum += ns;
++		lo = MIN(lo, ns);
++		hi = MAX(hi, ns);
++	}
++	flush_dcache64((addr64_t)pa, OT_BUF_SIZE, TRUE);
++	*orange = od_tri_orange((const uint32_t *)(va + OT_RT_OFF));
++	if (k != 0) {
++		*us_avg = sum / k / 1000u;
++		*us_min = lo / 1000u;
++		*us_max = hi / 1000u;
++	}
++	uint32_t h = a.handle;
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	return err == 0 && k == n && *orange > 25000 && *orange < 40000;
++}
++
++#define OD_DC(v)        (v) / 10, ((v) < 0 ? -(v) : (v)) % 10
++#define OD_TRIS         50u
++
++/* one level of the sweep / hold: the self-test, OD_TRIS triangles, the temperature */
++static bool
++od_freq_check(const char *what, unsigned lvl)
++{
++	delay(10000);
++	bool st = od_selftest();
++	unsigned orange = 0;
++	uint64_t avg = 0, lo = 0, hi = 0;
++	bool tri = st && ocean_gpu_ready() && od_tribench(OD_TRIS, &orange, &avg, &lo, &hi);
++	int dc = 0;
++	int tv = ocean_gpu_temp(&dc);
++	uint32_t hz = ocean_gpufreq_hz(lvl);
++	printf("OCEAN GPUFREQ: %s level %u (%u.%03u MHz): self-test %s, triangle %s (%u orange), %u submits %llu us each "
++	    "(min %llu max %llu), tsens15 %d.%d C%s\n", what, lvl, hz / 1000000, hz / 1000 % 1000, st ? "ok" : "FAILED",
++	    tri ? "ok" : "FAILED", orange, OD_TRIS, avg, lo, hi, OD_DC(tv == 0 ? dc : 0), tv == 0 ? "" : " (not valid)");
++	return st && tri && ocean_gpu_ready();
++}
++
++/* oceangpufreq=2: votes at XO, then 133.3 -> 200 -> 320 -> 400 MHz and back to 19.2 */
++static void
++od_freqsweep(void)
++{
++	static const unsigned seq[] = { 7, 6, 5, 4, 5, 6, 7, 8 };
++	printf("OCEAN GPUFREQ: sweep: RPM votes at 19.2 MHz, then levels 7 6 5 4 5 6 7 8 (133.3 -> 400 MHz and back), "
++	    "the M4 self-test and %u triangles at each\n", OD_TRIS);
++	int dc = 0;
++	(void)ocean_gpu_temp(&dc);
++	int e = ocean_gpufreq_votes();
++	if (e != 0 || !od_freq_check("sweep 0/8 (votes only)", 8)) {
++		printf("OCEAN GPUFREQ: sweep stopped at the votes (%d); the GPU stays at 19.2 MHz\n", e);
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++		int tv = ocean_gpu_temp(&dc);
++		if (tv == 0 && dc > 1000) {
++			printf("OCEAN GPUFREQ: sweep stopped: TSENS 15 %d.%d C (> 100 C)\n", OD_DC(dc));
++			(void)ocean_gpufreq_set(8);
++			return;
++		}
++		e = ocean_gpufreq_set(seq[i]);
++		char what[24];
++		snprintf(what, sizeof(what), "sweep %u/8", i + 1);
++		if (e != 0 || !od_freq_check(what, seq[i])) {
++			printf("OCEAN GPUFREQ: sweep stopped at level %u (%d); back to level 8: %d\n", seq[i], e,
++			    ocean_gpufreq_set(8));
++			return;
++		}
++	}
++	printf("OCEAN GPUFREQ: sweep done: 19.2-400 MHz all passed; the GPU is back at 19.2 MHz\n");
++}
++
++/* oceangpufreq=3NN: switch to level NN, check it, keep it for user space */
++static void
++od_freqhold(unsigned lvl)
++{
++	int e = ocean_gpufreq_hold(lvl);
++	if (e != 0) {
++		printf("OCEAN GPUFREQ: hold level %u: not switched (%d); the GPU stays at 19.2 MHz\n", lvl, e);
++		return;
++	}
++	if (!od_freq_check("hold", lvl)) {
++		printf("OCEAN GPUFREQ: hold level %u failed its check; back to level 8: %d\n", lvl, ocean_gpufreq_set(8));
++		return;
++	}
++	printf("OCEAN GPUFREQ: holding level %u for user space (TSENS 15 checked every second)\n", lvl);
++}
++
+ void
+ ocean_gpudev_init(void)
+ {
+@@ -1559,6 +1701,12 @@ ocean_gpudev_init(void)
+ 	if ((recover & 3u) == 3u && ocean_gpu_ready()) {
+ 		od_hangtest();
+ 	}
++	uint32_t freq = ocean_gpufreq_mode();   /* 0 (default): nothing */
++	if (freq == 2 && ocean_gpu_ready()) {
++		od_freqsweep();
++	} else if (freq >= 300 && ocean_gpu_ready()) {
++		od_freqhold(freq - 300);
++	}
+ 	lck_mtx_unlock(&od_lock);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+index b4f2866..f56625f 100644
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -21,7 +21,15 @@
+  *               {"req", len} {msg id, set, resource type, id, data len} and
+  *               key/length/value triplets; ACK {"req", 12} {"msg#", 4, id},
+  *               or with an extra {"err", len, text} record.
+- * Boot-arg oceanrpm=1 enables it. Only votes the caller asks for are sent.
++ * Boot-arg oceanrpm=1 enables it (and the crypto vote); oceangpufreq >= 2
++ * (GPU DVFS, ocean_gpu.c) opens it too, without the crypto vote. Only votes
++ * the caller asks for are sent, one transaction at a time under or_lock.
++ *   CX rail     "smpa" 2 (pm8953 S2 level, VDD_CX), key "vlvl" = RPM level
++ *               (64 LOW_SVS ... 256 NOM ... 384 TURBO; the DT's
++ *               regulator-max-microvolt is 0x180), after "swen" = 1 once.
++ *   BIMC        apps-wide: "bslv" 0 (slv-ebi) "bw" = the sum of every
++ *               client's ab, "clk2" 0 "KHz" = the largest ib / 8 bytes;
++ *               clients: the crypto vote (pil-tz's), the GPU.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -30,11 +38,14 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_param.h>
++#include <kern/locks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int ocean_rpm_open(void);
+ int ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len);
+ void ocean_rpm_crypto_bus_vote(void);
++int ocean_rpm_cx_level(uint32_t lvl);
++int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
+ 
+ #define OR_SMEM_PA      0x86300000u
+ #define OR_SMEM_SIZE    0x100000u
+@@ -46,6 +57,10 @@ void ocean_rpm_crypto_bus_vote(void);
+ static vm_offset_t or_smem, or_ipc, or_hc, or_fifo;
+ static uint32_t or_fifo_size, or_msg_id = 2;
+ static int or_state;    /* 0 not tried, 1 open, -1 failed */
++static LCK_GRP_DECLARE(or_lck_grp, "ocean_rpm");
++static LCK_MTX_DECLARE(or_lock, &or_lck_grp);
++static int or_send_locked(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len,
++    uint32_t *us_out);
+ 
+ static uint32_t
+ or_r(vm_offset_t a)
+@@ -144,16 +159,18 @@ or_item(uint32_t item, uint32_t *size)
+ #define F_TAIL  0x24u
+ #define F_HEAD  0x28u
+ 
+-int
+-ocean_rpm_open(void)
++static int
++or_open_locked(void)
+ {
+ 	int on = 0;
++	uint32_t gpufreq = 0;
+ 	if (or_state != 0) {
+ 		return or_state > 0 ? 0 : -1;
+ 	}
+ 	or_state = -1;
+ 	(void)PE_parse_boot_argn("oceanrpm", &on, sizeof(on));
+-	if (!on) {
++	(void)PE_parse_boot_argn("oceangpufreq", &gpufreq, sizeof(gpufreq));
++	if (!on && gpufreq < 2) {
+ 		return -1;
+ 	}
+ 	or_smem = ml_io_map(OR_SMEM_PA, OR_SMEM_SIZE);
+@@ -226,6 +243,15 @@ ocean_rpm_open(void)
+ 	return 0;
+ }
+ 
++int
++ocean_rpm_open(void)
++{
++	lck_mtx_lock(&or_lock);
++	int r = or_open_locked();
++	lck_mtx_unlock(&or_lock);
++	return r;
++}
++
+ static void
+ or_fifo_write(uint32_t *pos, const uint32_t *w, uint32_t n)
+ {
+@@ -243,9 +269,28 @@ or_fifo_read(uint32_t *pos)
+ 	return v;
+ }
+ 
++static uint32_t
++or_us_since(uint64_t t0)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return (uint32_t)MIN(ns / 1000u, 0xffffffffull);
++}
++
+ /* one key with a 4- or 8-byte value; 0 = ACKed, else -1 (logged) */
+ int
+ ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len)
++{
++	lck_mtx_lock(&or_lock);
++	int r = or_send_locked(set, type, id, key, val, len, NULL);
++	lck_mtx_unlock(&or_lock);
++	return r;
++}
++
++/* or_lock held; *us_out (if given): microseconds from the doorbell to the answer */
++static int
++or_send_locked(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len,
++    uint32_t *us_out)
+ {
+ 	if (or_state != 1 || (len != 4 && len != 8)) {
+ 		return -1;
+@@ -276,14 +321,21 @@ ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const voi
+ 	or_w(CH0(F_HEAD), head);
+ 	or_w(CH0(F_FHEAD), 1);
+ 	or_ring();
++	uint64_t t0 = mach_absolute_time();
+ 
+-	/* the ACK */
+-	for (int ms = 0; ms < 500; ms++) {
++	/* the ACK: polled every 20 us, for up to 500 ms */
++	for (;;) {
+ 		uint32_t rh = or_r(CH1(F_HEAD)), rt = or_r(CH1(F_TAIL));
+ 		if (rh == rt) {
+-			delay(1000);
++			if (or_us_since(t0) >= 500000u) {
++				break;
++			}
++			delay(20);
+ 			continue;
+ 		}
++		if (us_out != NULL) {
++			*us_out = or_us_since(t0);
++		}
+ 		uint32_t pkt = or_fifo_read(&rt);
+ 		for (int k = 0; k < 4; k++) {
+ 			(void)or_fifo_read(&rt);
+@@ -320,6 +372,14 @@ ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const voi
+ 
+ #define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+ 
++/* the BIMC aggregator: per client ab / ib (bytes/s), and what the RPM last ACKed (~0: unknown) */
++#define OR_CLIENTS      2u              /* 0 crypto, 1 GPU */
++#define OR_CRYPTO_AB    393600000ull
++#define OR_CRYPTO_IB    3936000000ull
++static uint64_t or_ab[OR_CLIENTS], or_ib[OR_CLIENTS];
++static uint64_t or_sent_bw = ~0ull;
++static uint32_t or_sent_khz = ~0u;
++
+ /*
+  * What Linux's msm_bus sends for the qseecom/pil crypto client (CRYPTO_CORE0
+  * -> EBI, ab 393.6 MB/s, ib 3.936 GB/s) on this DT: "bw" (bytes/s, 64-bit)
+@@ -345,18 +405,126 @@ ocean_rpm_crypto_bus_vote(void)
+ 	} fab[] = {
+ 		{ FOURCC('c', 'l', 'k', '1'), 0 }, { FOURCC('c', 'l', 'k', '1'), 1 }, { FOURCC('c', 'l', 'k', '2'), 0 },
+ 	};
+-	if (ocean_rpm_open() != 0) {
++	int on = 0;
++	(void)PE_parse_boot_argn("oceanrpm", &on, sizeof(on));
++	if (!on) {
++		return;                 /* oceangpufreq alone opens the channel, but sends no crypto vote */
++	}
++	lck_mtx_lock(&or_lock);
++	if (or_open_locked() != 0) {
++		lck_mtx_unlock(&or_lock);
+ 		return;
+ 	}
+-	uint64_t bw = 393600000ull;
++	uint64_t bw = OR_CRYPTO_AB;
+ 	unsigned acked = 0, total = 0;
+ 	for (unsigned i = 0; i < sizeof(path) / sizeof(path[0]); i++, total++) {
+-		acked += ocean_rpm_send(0, path[i].type, path[i].id, FOURCC('b', 'w', 0, 0), &bw, 8) == 0;
++		bool ok = or_send_locked(0, path[i].type, path[i].id, FOURCC('b', 'w', 0, 0), &bw, 8, NULL) == 0;
++		acked += ok;
++		if (path[i].type == FOURCC('b', 's', 'l', 'v') && path[i].id == 0 && ok) {
++			or_sent_bw = bw;        /* slv-ebi: what the aggregator starts from */
++		}
+ 	}
+ 	uint32_t khz = 492000;
+ 	for (unsigned i = 0; i < sizeof(fab) / sizeof(fab[0]); i++, total++) {
+-		acked += ocean_rpm_send(0, fab[i].type, fab[i].id, FOURCC('K', 'H', 'z', 0), &khz, 4) == 0;
++		bool ok = or_send_locked(0, fab[i].type, fab[i].id, FOURCC('K', 'H', 'z', 0), &khz, 4, NULL) == 0;
++		acked += ok;
++		if (fab[i].type == FOURCC('c', 'l', 'k', '2') && ok) {
++			or_sent_khz = khz;      /* BIMC */
++		}
+ 	}
++	or_ab[0] = OR_CRYPTO_AB;
++	or_ib[0] = OR_CRYPTO_IB;
++	lck_mtx_unlock(&or_lock);
+ 	printf("OCEAN RPM: crypto bus vote: %u of %u requests acknowledged\n", acked, total);
+ }
++
++/*
++ * The apps CX vote: smpa 2 vlvl, active set, clamped to [OR_CX_FLOOR,
++ * OR_CX_MAX]. OR_CX_MAX is the DT's regulator-max-microvolt for this rail
++ * (TURBO) and is never exceeded. OR_CX_FLOOR (NOM) stands for the other
++ * apps CX consumers (USB, eMMC, display) until their needs are computed.
++ * 0 = ACKed (or the same level already ACKed), -1 = not sent / NACK.
++ */
++#define OR_CX_FLOOR     0x100u
++#define OR_CX_MAX       0x180u
++static uint32_t or_cx_sent;             /* 0: nothing sent yet */
++static bool or_swen_sent;
++
++int
++ocean_rpm_cx_level(uint32_t lvl)
++{
++	lvl = MAX(MIN(lvl, OR_CX_MAX), OR_CX_FLOOR);
++	lck_mtx_lock(&or_lock);
++	int r = or_open_locked();
++	uint32_t us = 0;
++	if (r == 0 && !or_swen_sent) {
++		uint32_t one = 1;
++		r = or_send_locked(0, FOURCC('s', 'm', 'p', 'a'), 2, FOURCC('s', 'w', 'e', 'n'), &one, 4, &us);
++		printf("OCEAN RPM: cx swen 1 %s (%u us)\n", r == 0 ? "ack" : "NACK", us);
++		or_swen_sent = r == 0;
++	}
++	if (r == 0 && lvl != or_cx_sent) {
++		r = or_send_locked(0, FOURCC('s', 'm', 'p', 'a'), 2, FOURCC('v', 'l', 'v', 'l'), &lvl, 4, &us);
++		printf("OCEAN RPM: cx vlvl %#x %s (%u us)\n", lvl, r == 0 ? "ack" : "NACK", us);
++		if (r == 0) {
++			or_cx_sent = lvl;
++		}
++	}
++	lck_mtx_unlock(&or_lock);
++	return r;
++}
++
++/*
++ * One apps client's DDR need (client 1 = GPU; 0 = crypto is set by the
++ * crypto vote). Sends slv-ebi bw = sum of ab and BIMC KHz = max ib / 8 /
++ * 1000 when they changed, so no client can lower another's share. On a
++ * NACK the client's previous values are kept and -1 returned.
++ */
++int
++ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib)
++{
++	if (client == 0 || client >= OR_CLIENTS) {
++		return -1;
++	}
++	lck_mtx_lock(&or_lock);
++	int r = or_open_locked();
++	if (r != 0) {
++		lck_mtx_unlock(&or_lock);
++		return r;
++	}
++	uint64_t old_ab = or_ab[client], old_ib = or_ib[client];
++	or_ab[client] = ab;
++	or_ib[client] = ib;
++	uint64_t bw = 0, top = 0;
++	for (unsigned c = 0; c < OR_CLIENTS; c++) {
++		bw += or_ab[c];
++		top = MAX(top, or_ib[c]);
++	}
++	uint32_t khz = (uint32_t)(top / 8u / 1000u), us_bw = 0, us_clk = 0;
++	int rb = 0, rc = 0;
++	bool sb = bw != or_sent_bw, sc = false;
++	if (sb) {
++		rb = or_send_locked(0, FOURCC('b', 's', 'l', 'v'), 0, FOURCC('b', 'w', 0, 0), &bw, 8, &us_bw);
++		if (rb == 0) {
++			or_sent_bw = bw;
++		}
++	}
++	if (rb == 0 && khz != or_sent_khz) {
++		sc = true;
++		rc = or_send_locked(0, FOURCC('c', 'l', 'k', '2'), 0, FOURCC('K', 'H', 'z', 0), &khz, 4, &us_clk);
++		if (rc == 0) {
++			or_sent_khz = khz;
++		}
++	}
++	if (rb != 0 || rc != 0) {
++		or_ab[client] = old_ab;
++		or_ib[client] = old_ib;
++		r = -1;
++	}
++	lck_mtx_unlock(&or_lock);
++	printf("OCEAN RPM: bimc client %u ab %llu ib %llu: bw %llu %s (%u us), clk2 %u kHz %s (%u us)\n", client, ab, ib,
++	    bw, !sb ? "unchanged" : rb == 0 ? "ack" : "NACK", us_bw, khz, rb != 0 ? "not sent" : !sc ? "unchanged" :
++	    rc == 0 ? "ack" : "NACK", us_clk);
++	return r;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

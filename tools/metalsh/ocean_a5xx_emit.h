@@ -186,6 +186,10 @@ struct oa5_draw_state {
    uint8_t cull_mode;                          /* MTLCullMode: 0 none, 1 front, 2 back */
    bool front_cw;                              /* GRAS_SU_CNTL.FRONT_CW (window-space winding) */
    bool provoking_first;                       /* false: last vertex provokes (as M7) */
+   bool vp_cached;                             /* the stream's previous draw had this viewport: no WFI and no
+                                                  viewport / viewport-scissor writes (Mesa emits them only
+                                                  when the viewport is dirty); tools/oceanmetal's GMEM
+                                                  recordings, where every draw runs once per bin */
 };
 
 struct oa5_draw {

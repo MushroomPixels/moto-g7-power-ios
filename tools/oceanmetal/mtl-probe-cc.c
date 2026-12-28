@@ -155,6 +155,9 @@ struct vp6 {
 struct region {
 	uint64_t x, y, z, w, h, d;
 };
+struct sc4 {
+	uint64_t x, y, w, h;
+};
 
 /* the scene: buffers, textures, pipelines, the uniforms CA's blur shaders read (decoded from their
  * code in the shader cache: offsets as float2 from byte 0, weights as halves from byte 64, the
@@ -577,6 +580,261 @@ setup(struct cc *c, id dev)
 	       c->down && c->blur;
 }
 
+/* ------------------------------------------------------------ GMEM against sysmem (docs/metal-gmem.md) */
+
+static void
+set_gmem(id dev, int mode)
+{
+	((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEM:"), mode);
+}
+
+static void
+set_gmem_fetch_test(id dev, uint32_t every)
+{
+	if (responds(dev, "oceanSetGMEMFetchTest:")) {
+		((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetGMEMFetchTest:"), every);
+	}
+}
+
+/* GMEM passes run so far (objects.c g_gm_ctr: GMEM, recorded but in memory, bins, fetch resolves, ...) */
+static void
+gmem_ctr(id dev, uint64_t out[8])
+{
+	for (int i = 0; i < 8; i++) {
+		out[i] = 0;
+	}
+	if (responds(dev, "oceanGMEMCounters:count:")) {
+		((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanGMEMCounters:count:"), out, 8);
+	}
+}
+
+/* a texture with a pattern no two neighbouring pixels share (premultiplied, alpha A) */
+static id
+pattern_tex(id dev, uint32_t w, uint32_t h, uint32_t a)
+{
+	id t = new_tex(dev, w, h);
+	uint32_t *b = t ? malloc((size_t)w * h * 4u) : NULL;
+	if (b == NULL) {
+		return t;
+	}
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t x = 0; x < w; x++) {
+			uint32_t r = (x * 7u + y * 3u) % (a + 1), g = (x * 13u) % (a + 1), bl = (y * 5u + x) % (a + 1);
+			b[y * w + x] = a << 24 | r << 16 | g << 8 | bl;
+		}
+	}
+	struct region rg = { 0, 0, 0, w, h, 1 };
+	((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(t,
+	    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), rg, 0, b, (uint64_t)w * 4u);
+	free(b);
+	return t;
+}
+
+/* what the frame left: the screen surface (W x H) and the blurred texture (QW x QH) */
+static void
+grab(struct cc *c, uint32_t *screen, uint32_t *blur)
+{
+	(void)IOSurfaceLock(c->surf, 1, NULL);
+	const uint8_t *base = IOSurfaceGetBaseAddress(c->surf);
+	size_t bpr = IOSurfaceGetBytesPerRow(c->surf);
+	for (uint32_t y = 0; y < H; y++) {
+		mcpy(screen + (size_t)y * W, base + y * bpr, W * 4u);
+	}
+	(void)IOSurfaceUnlock(c->surf, 1, NULL);
+	struct region rg = { 0, 0, 0, QW, QH, 1 };
+	((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(c->q4a,
+	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), blur, QW * 4u, rg, 0);
+}
+
+static int
+one_frame(struct cc *c, id q, int v)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id cb = frame(c, q, v);
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	int ok = msg_u64(cb, "status") == CB_COMPLETED;
+	objc_autoreleasePoolPop(pool);
+	return ok;
+}
+
+/* pixels that differ between A and B (N of them), the first one reported */
+static uint32_t
+diff(const char *what, const uint32_t *a, const uint32_t *b, uint32_t w, uint32_t h)
+{
+	uint32_t n = 0, first = ~0u;
+	for (uint32_t i = 0; i < w * h; i++) {
+		if (a[i] != b[i]) {
+			first = n++ ? first : i;
+		}
+	}
+	if (n) {
+		say("mtl-probe: GMEM: ");
+		say(what);
+		sayu(": ", n);
+		sayu(" pixels differ, the first at ", first % w);
+		sayu(",", first / w);
+		sayx(": sysmem ", a[first]);
+		sayx(", GMEM ", b[first]);
+		say("\n");
+	}
+	return n;
+}
+
+/* the odd-sized target (722 x 1522, as CA's backdrop with a border) with a Load pass whose draws
+ * are scissored to a small rectangle (a dirty region: one GMEM bin); its pixels into OUT */
+static int
+odd_frame(struct cc *c, id dev, id q, id t, uint32_t *out)
+{
+	enum { OW = 722, OH = 1522 };
+	void *pool = objc_autoreleasePoolPush();
+	id cb = msg_id(q, "commandBuffer");
+	id enc = pass(c, cb, t, OW, OH, LOAD_CLEAR);
+	image_state(c, enc, c->wall);
+	quads(c, enc, 0, 1, 1, 256, 512, OW, OH);
+	set_obj(enc, "setFragmentTexture:atIndex:", c->icon, 3);
+	quads(c, enc, Q_ICON, N_ICON, 1, 128, 128, OW, OH);
+	msg_v(enc, "endEncoding");
+	enc = pass(c, cb, t, OW, OH, LOAD_LOAD);
+	image_state(c, enc, c->icon);
+	struct sc4 sc = { 100, 200, 300, 60 };          /* MTLScissorRect x, y, width, height */
+	((void (*)(id, SEL, struct sc4))objc_msgSend)(enc, S("setScissorRect:"), sc);
+	quads(c, enc, Q_ICON, N_ICON, 1, 128, 128, OW, OH);
+	msg_v(enc, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	int ok = msg_u64(cb, "status") == CB_COMPLETED;
+	struct region rg = { 0, 0, 0, OW, OH, 1 };
+	((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(t,
+	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), out, OW * 4u, rg, 0);
+	objc_autoreleasePoolPop(pool);
+	(void)dev;
+	return ok;
+}
+
+/*
+ * The same frames with every pass in memory (OCEANMETAL_GMEM 0) and every pass in GMEM (2),
+ * pixel for pixel: the CC frame (Clear / Load / DontCare passes, 720x1520 and 180x380 targets,
+ * the screen an IOSurface), the final pass alone (Clear), the full frame with a resolve before
+ * every 4th draw (the framebuffer-fetch path's mid-bin resolve, -oceanSetGMEMFetchTest:), the
+ * odd-sized target with a scissored Load pass; patterned textures, so a bin at the wrong place
+ * shows. Then the timing of "full", "no blur" and "final pass only" with GMEM 1 (the driver's
+ * own choice, as backboardd with OCEANMETAL_GMEM=1) against the sysmem numbers above.
+ *   mtl-probe: GMEM: CC frame full: 1094400 + 68400 pixels identical, 7 of 7 passes in GMEM (288 bins): ok
+ *   mtl-probe: GMEM: CC frame (full ...): GPU exec X ms in GMEM, Y ms in memory (-Z %)
+ *   mtl-probe: CA frame: GMEM against sysmem: PASS
+ */
+static int
+gmem_cases(struct cc *c, id dev, id q, const double *exec_sys)
+{
+	if (!responds(dev, "oceanSetGMEM:")) {
+		say("mtl-probe: GMEM: no -oceanSetGMEM: (an older driver): skipped\n");
+		return 1;
+	}
+	id wall0 = c->wall, icon0 = c->icon;
+	id pwall = pattern_tex(dev, 256, 512, 0xff), picon = pattern_tex(dev, 128, 128, 0x80);
+	c->wall = pwall;
+	c->icon = picon;
+	enum { OW = 722, OH = 1522 };
+	id odd = new_tex(dev, OW, OH);
+	uint32_t *sa = malloc((size_t)W * H * 4u), *sb = malloc((size_t)W * H * 4u);
+	uint32_t *ba = malloc((size_t)QW * QH * 4u), *bb = malloc((size_t)QW * QH * 4u);
+	uint32_t *oa = malloc((size_t)OW * OH * 4u), *ob = malloc((size_t)OW * OH * 4u);
+	int ok = pwall && picon && odd && sa && sb && ba && bb && oa && ob;
+	static const struct { const char *name; int v; uint32_t fetch; } cs[] = {
+		{ "CC frame full (B copy D H V H V F)", V_FULL, 0 },
+		{ "CC frame final pass only (Clear)", V_FINAL, 0 },
+		{ "CC frame full, a bin resolve before every 4th draw (the fetch path)", V_FULL, 4 },
+	};
+	for (unsigned k = 0; ok && k < sizeof(cs) / sizeof(cs[0]); k++) {
+		uint64_t c0[8], c1[8];
+		set_gmem(dev, 0);
+		set_gmem_fetch_test(dev, 0);
+		int r = one_frame(c, q, cs[k].v);
+		grab(c, sa, ba);
+		set_gmem(dev, 2);
+		set_gmem_fetch_test(dev, cs[k].fetch);
+		gmem_ctr(dev, c0);
+		r &= one_frame(c, q, cs[k].v);
+		gmem_ctr(dev, c1);
+		grab(c, sb, bb);
+		set_gmem_fetch_test(dev, 0);
+		uint32_t n = diff(cs[k].name, sa, sb, W, H) + diff("(the blurred texture)", ba, bb, QW, QH);
+		uint64_t gp = c1[0] - c0[0], bins = c1[2] - c0[2], fr = c1[3] - c0[3];
+		int good = r && n == 0 && gp > 0 && (!cs[k].fetch || fr > 0);
+		say("mtl-probe: GMEM: ");
+		say(cs[k].name);
+		sayu(": ", (uint64_t)W * H - (n < W * H ? n : 0));
+		sayu(" + ", (uint64_t)QW * QH);
+		say(" pixels compared, ");
+		sayu("", n);
+		sayu(" differ; ", gp);
+		sayu(" passes in GMEM (", bins);
+		sayu(" bins, ", fr);
+		say(" fetch resolves)");
+		say(!r ? ": a command buffer FAILED\n" : good ? ": ok\n" : ": WRONG\n");
+		ok &= good;
+	}
+	if (ok) {
+		uint64_t c0[8], c1[8];
+		set_gmem(dev, 0);
+		int r = odd_frame(c, dev, q, odd, oa);
+		set_gmem(dev, 2);
+		gmem_ctr(dev, c0);
+		r &= odd_frame(c, dev, q, odd, ob);
+		gmem_ctr(dev, c1);
+		uint32_t n = diff("722x1522, a scissored Load pass", oa, ob, OW, OH);
+		int good = r && n == 0 && c1[0] - c0[0] == 2;
+		sayu("mtl-probe: GMEM: 722x1522 target, Clear pass + a Load pass scissored to 300x60: ", (uint64_t)n);
+		sayu(" of ", (uint64_t)OW * OH);
+		sayu(" pixels differ; passes in GMEM ", c1[0] - c0[0]);
+		sayu(", bins ", c1[2] - c0[2]);
+		say(!r ? ": a command buffer FAILED\n" : good ? " (the Load pass: 1 bin, a restore): ok\n" : ": WRONG\n");
+		ok &= good;
+	}
+	/* timing with the driver's own choice (backboardd's OCEANMETAL_GMEM=1) */
+	c->wall = wall0;
+	c->icon = icon0;
+	static const int tv[3] = { V_FULL, V_NOBLUR, V_FINAL };
+	for (int i = 0; ok && i < 3; i++) {
+		double gpu = 0, exec = 0, piped = 0, mb = 0;
+		set_gmem(dev, 1);
+		int r = run(c, dev, q, tv[i], &gpu, &exec, &piped, &mb);
+		set_gmem(dev, 0);
+		say("mtl-probe: GMEM: CC frame (");
+		say(g_vname[tv[i]]);
+		say("): GPU exec");
+		say_f(" ", exec, 3);
+		say(" ms in GMEM,");
+		say_f(" ", exec_sys[tv[i]], 3);
+		say(" ms in memory");
+		if (exec > 0 && exec_sys[tv[i]] > 0) {
+			say_f(" (", 100.0 * (exec - exec_sys[tv[i]]) / exec_sys[tv[i]], 1);
+			say(" %)");
+		}
+		say_f("; GPU ", gpu, 3);
+		say_f(" ms, pipelined ", piped, 3);
+		say(r ? " ms/frame\n" : " ms/frame: a command buffer FAILED\n");
+		ok &= r;
+	}
+	set_gmem(dev, 0);
+	id objs[] = { pwall, picon, odd };
+	for (unsigned i = 0; i < 3; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	free(sa);
+	free(sb);
+	free(ba);
+	free(bb);
+	free(oa);
+	free(ob);
+	say("mtl-probe: CA frame: GMEM against sysmem: ");
+	say(ok ? "PASS\n" : "FAIL\n");
+	return ok;
+}
+
 int
 mtl_probe_cc(id dev, id q, void (*say_fn)(const char *))
 {
@@ -642,6 +900,7 @@ mtl_probe_cc(id dev, id q, void (*say_fn)(const char *))
 		sayx(" (want ", WALL);
 		say(pic ? " within 3): ok\n" : " within 3): WRONG\n");
 		ok &= pic;
+		ok &= gmem_cases(&c, dev, q, exec);
 	} else {
 		say("mtl-probe: CC frame: setup failed (textures, IOSurface or pipelines)\n");
 	}

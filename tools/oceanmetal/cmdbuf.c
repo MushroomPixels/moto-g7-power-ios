@@ -1403,6 +1403,9 @@ cb_finish(struct om_cb *c, int ok, int async)
 		step_drop(st);
 	}
 	log_commit(c, ok, async);
+	if (!ok) {
+		om_gm_cb_failed(c);     /* objects.c: GMEM passes off after one failed on the GPU */
+	}
 	om_gt_finish(c, ok);    /* gputime.c: the passes' GPU time, before the frame line and the handlers */
 	fl_frame(c, ok);
 	om_life_cb_done(c, ok);                 /* life.c: OCEANMETAL_TEST_HANG_AT's report */

@@ -490,6 +490,7 @@ struct m8_enc {
 	 * draw, and its pipeline (a draw continues the pass when nothing came in between) */
 	uint32_t cont_end, cont_steps;
 	uint64_t cont_pipe;             /* its m8_pipe serial, 0: none */
+	float gm_vp[6];                 /* a GMEM recording: the previous recorded draw's viewport */
 	/* objects this encoder's command buffer already keeps (m_keep) and lists (om_cb_use_*) */
 	id kept[KEEP_MAX];
 	uint32_t nkept;
@@ -1211,6 +1212,32 @@ static int g_ds0_ok;
 
 static void m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf);
 
+/* the pixels a draw with state DS can touch in a W x H target, [x0, x1) x [y0, y1): its scissor
+ * and its viewport's bounds as the emitter clamps them (emit_draw_state), rounded outwards */
+static void
+gm_draw_rect(const struct oa5_draw_state *ds, uint32_t w, uint32_t h, uint32_t r[4])
+{
+	uint32_t sx0 = ds->scissor[0], sy0 = ds->scissor[1];
+	uint32_t sx1 = ds->scissor[2] ? ds->scissor[0] + ds->scissor[2] : w;
+	uint32_t sy1 = ds->scissor[3] ? ds->scissor[1] + ds->scissor[3] : h;
+	sx1 = sx1 > w ? w : sx1;
+	sy1 = sy1 > h ? h : sy1;
+	double ax = ds->vp_scale[0] < 0 ? -ds->vp_scale[0] : ds->vp_scale[0];
+	double ay = ds->vp_scale[1] < 0 ? -ds->vp_scale[1] : ds->vp_scale[1];
+	double fx0 = ds->vp_translate[0] - ax, fx1 = ds->vp_translate[0] + ax;
+	double fy0 = ds->vp_translate[1] - ay, fy1 = ds->vp_translate[1] + ay;
+	uint32_t vx0 = fx0 <= 0 ? 0 : fx0 >= w ? w : (uint32_t)fx0;
+	uint32_t vy0 = fy0 <= 0 ? 0 : fy0 >= h ? h : (uint32_t)fy0;
+	uint32_t vx1 = fx1 <= 0 ? 0 : fx1 >= w ? w : (uint32_t)fx1 + ((double)(uint32_t)fx1 < fx1);
+	uint32_t vy1 = fy1 <= 0 ? 0 : fy1 >= h ? h : (uint32_t)fy1 + ((double)(uint32_t)fy1 < fy1);
+	vx1 = vx1 > w ? w : vx1;
+	vy1 = vy1 > h ? h : vy1;
+	r[0] = sx0 > vx0 ? sx0 : vx0;
+	r[1] = sy0 > vy0 ? sy0 : vy0;
+	r[2] = sx1 < vx1 ? sx1 : vx1;
+	r[3] = sy1 < vy1 ? sy1 : vy1;
+}
+
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
@@ -1228,6 +1255,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
 	id cb = NULL;
 	struct om_res_view rt;
+	int gm = om_enc_gm(enc);        /* the pass records its draws for GMEM (objects.c, gmem.c) */
 	if (!om_enc_pass(enc, &cb, &rt)) {
 		return;
 	}
@@ -1384,6 +1412,55 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		} else {
 			logm("draw: prebaking the program failed: ", msg, ": emitted per draw");
 		}
+	}
+	/* a pass recording for GMEM: the draw state and draw without sysmem prep and fini, into the
+	 * recording's segment (objects.c om_enc_gm_space); its first draw has the program */
+	if (!fail && gm) {
+		int fetch = om_m8_fb_barrier(&p);
+		uint32_t rect[4];
+		gm_draw_rect(&ds, rt.w, rt.h, rect);
+		struct oa5_ring gr;
+		int placed = 0;
+		/* the previous recorded draw had this viewport: no WFI before it (emit_draw_state) */
+		float vp[6] = { ds.vp_translate[0], ds.vp_translate[1], ds.vp_translate[2], ds.vp_scale[0], ds.vp_scale[1],
+			ds.vp_scale[2] };
+		ds.vp_cached = st->cont_pipe != 0 && !memcmp(vp, st->gm_vp, sizeof(vp));
+		for (int tries = 0; tries < 3 && !placed; tries++) {
+			uint32_t room = 0;
+			uint32_t *w = om_enc_gm_space(enc, fetch, &room);
+			if (w == NULL) {
+				break;
+			}
+			oa5_ring_init(&gr, w, room, NULL, 0);
+			gr.markers = true;
+			uint64_t e0 = mach_absolute_time();
+			int bad = om_m8_emit_body(&gr, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL,
+			    st->cont_pipe != 0 && st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch));
+			OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
+			if (!bad) {
+				om_enc_gm_put(enc, gr.n, rect, fetch);
+				placed = 1;
+			} else if (!om_enc_gm_next(enc)) {
+				break;
+			}
+		}
+		if (placed) {
+			os_unfair_lock_unlock(&lock);
+			if (p.fs.e) {
+				om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
+			}
+			if (fetch) {
+				OM_PERF_ADD(fb_barriers, 1);
+			}
+			st->cont_pipe = P->serial;
+			st->cont_end = ~0u;     /* nothing in memory to continue */
+			memcpy(st->gm_vp, vp, sizeof(vp));
+			m8_dump(st, P, &p, &rt, &dd, gr.n);
+			st->ndraws++;
+			return;
+		}
+		st->cont_pipe = 0;      /* the recording ended: this draw starts a pass in memory */
+		ds.vp_cached = false;
 	}
 	/* straight into the command buffer's stream; continuing the pass when this encoder's
 	 * previous M8 draw is the last thing in it (no other draw, clear or CPU step since) */

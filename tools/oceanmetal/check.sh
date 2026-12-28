@@ -54,6 +54,9 @@
 #   digests mkcache.py's own parser reproduces;
 # - om_slab.h (small buffers / textures in shared 1 MB slabs, slab-host.c): no overlap, slab handles freed
 #   once and only when empty, re-opens, boot 125's 251 small resources in a handful of handles;
+# - GMEM render passes (gmem.c, gmem-host.c, docs/metal-gmem.md): gmem_regs.h is what gen-a5xx-regs.py
+#   makes, freedreno's bin layout, the GMEM stream's bins / restores / clears / IB2s / resolves, the
+#   sysmem form; m8-check's pass: a recorded draw is the continued draw without its fini;
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
 # - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
 #   once per return address instead of on every call (note-host.c);
@@ -249,6 +252,24 @@ else
 fi
 rm -rf "$b2tmp"
 python3 -I "$here/b2d-check.py" "$re_root/build/mesa" || fail=1
+
+echo "== GMEM render passes (gmem.c, gmem-host.c; gmem_regs.h against a5xx.xml, docs/metal-gmem.md)"
+gmtmp=$(mktemp -d)
+if [ -f "$re_root/build/mesa/src/freedreno/registers/adreno/a5xx.xml" ]; then
+	python3 -I "$here/../metalsh/gen-a5xx-regs.py" "$re_root/build/mesa" "$gmtmp/gmem_regs.h" "$here/gmem.c" >/dev/null &&
+		cmp -s "$gmtmp/gmem_regs.h" "$here/gmem_regs.h" && echo "  gmem_regs.h: matches gen-a5xx-regs.py output for gmem.c" ||
+		{ echo "  gmem_regs.h: DIFFERS from gen-a5xx-regs.py output for gmem.c (or a name not in a5xx.xml)"; fail=1; }
+else
+	echo "  (no build/mesa: gmem_regs.h not regenerated)"
+fi
+if cc -std=c11 -O1 -Wall -Wextra -Werror -I "$here" -I "$here/../metalsh" "$here/gmem-host.c" "$here/gmem.c" \
+	"$here/../metalsh/ocean_a5xx_emit.c" -o "$gmtmp/gmem-host"; then
+	"$gmtmp/gmem-host" || fail=1
+else
+	echo "  gmem-host did not build"
+	fail=1
+fi
+rm -rf "$gmtmp"
 
 echo "== crash guard decision (om_guard.c og_decide, guard-host.c)"
 gtmp=$(mktemp -d)

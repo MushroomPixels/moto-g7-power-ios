@@ -355,6 +355,24 @@ om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
 	return r->error ? -1 : 0;
 }
 
+int
+om_m8_emit_body(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                const struct oa5_prebaked *pb, int same_prog, const struct oa5_draw_state *ds,
+                const struct oa5_draw *d, struct oa5_addr scratch16)
+{
+	if (om_m8_fb_barrier(p)) {
+		oa5_emit_fb_read_barrier(r, scratch16);
+		oa5_emit_tex_invalidate(r);
+	}
+	if (pb) {
+		oa5_emit_draw_state_prebaked(r, fb, p, ds, pb, same_prog);
+	} else {
+		oa5_emit_draw_state(r, fb, p, ds);
+	}
+	oa5_emit_draw(r, p, d);
+	return r->error ? -1 : 0;
+}
+
 uint32_t
 om_m8_write_fini(uint32_t *dw, int markers, struct oa5_addr scratch16)
 {

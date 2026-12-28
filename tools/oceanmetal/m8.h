@@ -44,6 +44,15 @@ int om_cb_stream_next(id cb);
 /* the stream now holds N dwords (the last ones a new draw) */
 void om_cb_stream_done(id cb, uint32_t n);
 void om_cb_fail(id cb, const char *why);
+/* GMEM (objects.c, gmem.c, docs/metal-gmem.md): 1 when the encoder's pass records its M8 draws
+ * (begins the pass like om_enc_pass); then each draw goes where om_enc_gm_space says (FETCH: its
+ * FS reads the render target; *ROOM dwords at most), and om_enc_gm_put says how many it took and
+ * the pixels it can touch ([x0, x1) x [y0, y1)); om_enc_gm_next when it did not fit (0, like
+ * NULL from om_enc_gm_space: the recording ended, draw the usual way, no pass to continue) */
+int om_enc_gm(id enc);
+uint32_t *om_enc_gm_space(id enc, int fetch, uint32_t *room);
+void om_enc_gm_put(id enc, uint32_t n, const uint32_t rect[4], int fetch);
+int om_enc_gm_next(id enc);
 /* gputime.c (OCEANMETAL_GPU_TIME): an M8 draw went into CB's open pass, its fragment shader FS
  * (cache name) of FS_INSTRS instructions, through the generic fallback or not */
 void om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback);

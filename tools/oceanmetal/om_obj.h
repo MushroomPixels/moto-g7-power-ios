@@ -342,6 +342,9 @@ struct om_gt_pass {
 	const char *fs;         /* its longest fragment shader (cache name), NULL: no M8 draw */
 	uint32_t fs_instrs;     /* that shader's length (instructions, the cache's INSTRLEN) */
 	uint16_t w, h, draws, fallback;
+	uint16_t gm_bins;       /* run in GMEM (gmem.c): its bins; 0: in memory */
+	uint8_t load;           /* MTLLoadAction of colour attachment 0 */
+	uint8_t surf;           /* its texture is an IOSurface (CoreAnimation's swap surfaces), else offscreen */
 };
 struct om_cb {
 	int status;
@@ -411,6 +414,7 @@ struct om_cb {
 	 * whose finished frame the last GPU work of this command buffer blits into the panel's memory,
 	 * and that blit's timestamp slot */
 	uint32_t scan_pub, scan_slot;
+	uint32_t gm_passes;     /* render passes run in GMEM (objects.c gm_finish) */
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
@@ -419,6 +423,11 @@ int cb_hold(struct om_cb *c, id obj, struct om_res *r);
 int om_gt_enabled(void);
 void om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h);
 void om_gt_pass_end(struct om_cb *c);
+void om_gt_pass_load(struct om_cb *c, uint32_t load, int surf);        /* the open pass's loadAction, target */
+void om_gt_pass_gmem(struct om_cb *c, uint32_t bins);   /* the open pass runs in GMEM */
+/* objects.c: GMEM passes (gmem.c); OGPU_INFO's GMEM size; a command buffer with one failed */
+extern uint32_t g_gmem_bytes;
+void om_gm_cb_failed(struct om_cb *c);
 void om_gt_finish(struct om_cb *c, int ok);
 void om_gt_window_emit(void);   /* the "GPU passes" line of the frame-line window, then a new window */
 int om_gt_init(Class cb, Class dev);

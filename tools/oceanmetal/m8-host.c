@@ -436,6 +436,33 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 			splice(&e, &fb_, b3, fb_.n);
 		}
 		int ok = first_ok && same_stream(&c, &e) && fa.n - a7 == fini;
+		/* a GMEM recording's draw (om_m8_emit_body): B as it continues the pass, without the fini */
+		{
+			struct oa5_ring rx, rb;
+			oa5_ring_init(&rx, g_dw[0], MAXDW, g_rel[0], 4096);
+			oa5_ring_init(&rb, g_dw[1], MAXDW, g_rel[1], 4096);
+			rx.markers = rb.markers = true;
+			int body_ok = om_m8_emit_ex(&rx, &sc[b].fb, &sc[b].p, &pb[b], 1, same, &sc[b].ds, &sc[b].d,
+			                  A(B_SCRATCH, 0)) == 0 &&
+			              om_m8_emit_body(&rb, &sc[b].fb, &sc[b].p, &pb[b], same, &sc[b].ds, &sc[b].d,
+			                  A(B_SCRATCH, 0)) == 0 &&
+			              rx.n == rb.n + fini && rx.nrelocs >= rb.nrelocs && !memcmp(g_dw[0], g_dw[1], rb.n * 4u);
+			/* the same viewport as the draw before (vp_cached): only the WFI (1), the viewport (7)
+			 * and the viewport scissor (3) left out */
+			static struct oa5_draw_state dsc;
+			dsc = sc[b].ds;
+			dsc.vp_cached = true;
+			struct oa5_ring rc;
+			oa5_ring_init(&rc, g_dw[0], MAXDW, g_rel[0], 4096);
+			rc.markers = true;
+			body_ok &= om_m8_emit_body(&rc, &sc[b].fb, &sc[b].p, &pb[b], same, &dsc, &sc[b].d, A(B_SCRATCH, 0)) == 0 &&
+			           rc.n + 11 == rb.n;
+			if (!body_ok) {
+				printf("pass %s+%s: GMEM recording (om_m8_emit_body) is not the continued draw without its fini: WRONG\n",
+				    nm[a], nm[b]);
+			}
+			ok &= body_ok;
+		}
 		bad |= !ok;
 		printf("pass %s+%s: prebaked first draw %s (%u dwords / %u relocs); pass %u dwords / %u relocs against "
 		       "two draws %u + %u (%s): %s\n", nm[a], nm[b], first_ok ? "identical" : "DIFFERENT", fa.n, fa.nrel, c.n,

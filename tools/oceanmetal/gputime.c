@@ -112,7 +112,7 @@ om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h)
 		return;
 	}
 	c->gt_pass[c->ngt] = (struct om_gt_pass){ NULL, 0, (uint16_t)(w > 0xffffu ? 0xffffu : w),
-		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0 };
+		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0, 0, 0, 0 };
 	c->gt_slot[c->ngt++] = (uint16_t)s;
 	c->gt_gen = g_gt_gen;
 	c->gt_px += (uint64_t)w * h;
@@ -128,6 +128,25 @@ om_gt_pass_end(struct om_cb *c)
 	c->gt_open = 0;
 	if (!gt_put(c, g_gt_ga + 16ull * c->gt_slot[c->ngt - 1] + 8)) {
 		c->gt_lost = 1;
+	}
+}
+
+/* objects.c: the open pass's loadAction and whether its target is an IOSurface, and that it runs
+ * in GMEM in BINS bins (gmem.c) */
+void
+om_gt_pass_load(struct om_cb *c, uint32_t load, int surf)
+{
+	if (c->gt_open && c->ngt) {
+		c->gt_pass[c->ngt - 1].load = (uint8_t)(load < 3 ? load : 3);
+		c->gt_pass[c->ngt - 1].surf = surf != 0;
+	}
+}
+
+void
+om_gt_pass_gmem(struct om_cb *c, uint32_t bins)
+{
+	if (c->gt_open && c->ngt) {
+		c->gt_pass[c->ngt - 1].gm_bins = (uint16_t)(bins < 0xffffu ? bins : 0xffffu);
 	}
 }
 
@@ -157,8 +176,11 @@ om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback)
 /*
  * The "GPU passes" line: one per frame-line window (cmdbuf.c fl_emit calls om_gt_window_emit
  * after the frame line), from the timed command buffers that retired in it:
- *   GPU passes: N timed, X ms/frame; fallback passes F ms/frame (K); by FS: name A, name B, ...
- *   (ms/frame); slowest: T ms WxH D draws [G fallback] name(instructions), ...
+ *   GPU passes: N timed, X ms/frame; fallback passes F ms/frame (K); GMEM passes M ms/frame (J);
+ *   passes of 512x512 and up: load a, clear b, dontcare c; by FS: name A, name B, ... (ms/frame);
+ *   slowest: T ms WxH D draws LS [gmemB] [G fallback] name(instructions), ...
+ * L is the pass's loadAction (C clear, L load, D dontcare), S its target (S an IOSurface: a swap
+ * surface; T an offscreen texture), gmemB: it ran in GMEM in B bins (objects.c, gmem.c).
  * "by FS" sorts each pass by its longest fragment shader (a pass of blur steps is its blur
  * shader, a layer pass is fixed_frag_lph_cph, "generic" when it had a fallback draw, "clear"
  * when it only cleared) and adds up the passes' GPU time per name: where the GPU time goes.
@@ -167,7 +189,7 @@ om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback)
 #define GW_SLOW 3u
 static os_unfair_lock g_gw_lock;
 static struct {
-	uint64_t frames, ticks, fb_ticks, fb_passes, other;
+	uint64_t frames, ticks, fb_ticks, fb_passes, other, gm_ticks, gm_passes, load[4];
 	struct { const char *fs; uint64_t ticks; uint32_t passes; } cat[GW_CATS];
 	uint32_t ncat;
 	struct { uint64_t ticks; struct om_gt_pass p; } slow[GW_SLOW];
@@ -182,6 +204,13 @@ gw_pass(const struct om_gt_pass *p, uint64_t t)
 	if (p->fallback) {
 		g_gw.fb_ticks += t;
 		g_gw.fb_passes++;
+	}
+	if (p->gm_bins) {
+		g_gw.gm_ticks += t;
+		g_gw.gm_passes++;
+	}
+	if (p->w >= 512 && p->h >= 512) {
+		g_gw.load[p->load & 3]++;       /* the large passes' loadActions */
 	}
 	uint32_t i = 0;
 	while (i < g_gw.ncat && g_gw.cat[i].fs != fs && !om_streq(g_gw.cat[i].fs, fs)) {
@@ -237,7 +266,17 @@ om_gt_window_emit(void)
 		put_gms(&l, g_gw.fb_ticks / n);
 		put_s(&l, " ms/frame (");
 		put_u(&l, g_gw.fb_passes);
-		put_s(&l, "); by FS (ms/frame):");
+		put_s(&l, "); GMEM passes ");
+		put_gms(&l, g_gw.gm_ticks / n);
+		put_s(&l, " ms/frame (");
+		put_u(&l, g_gw.gm_passes);
+		put_s(&l, "); passes of 512x512 and up: load ");
+		put_u(&l, g_gw.load[1]);
+		put_s(&l, ", clear ");
+		put_u(&l, g_gw.load[2]);
+		put_s(&l, ", dontcare ");
+		put_u(&l, g_gw.load[0]);
+		put_s(&l, "; by FS (ms/frame):");
 		uint8_t done[GW_CATS] = { 0 };
 		for (uint32_t k = 0; k < 6 && k < g_gw.ncat; k++) {   /* the 6 largest */
 			uint32_t b = GW_CATS;
@@ -264,6 +303,13 @@ om_gt_window_emit(void)
 			put_s(&l, " ");
 			put_u(&l, p->draws);
 			put_s(&l, " draws ");
+			put_s(&l, p->load == 2 ? "C" : p->load == 1 ? "L" : "D");     /* loadAction */
+			put_s(&l, p->surf ? "S " : "T ");       /* IOSurface (swap surface) / offscreen texture */
+			if (p->gm_bins) {
+				put_s(&l, "gmem");
+				put_u(&l, p->gm_bins);
+				put_s(&l, " ");
+			}
 			if (p->fallback) {
 				put_u(&l, p->fallback);
 				put_s(&l, " fallback ");

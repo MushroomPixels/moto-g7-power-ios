@@ -1657,23 +1657,24 @@ emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const stru
    reg(r, REG5_GRAS_SC_SCREEN_SCISSOR_TL_0, 2,
        F5_GRAS_SC_SCREEN_SCISSOR_TL_0_X(sx0) | F5_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(sy0),
        F5_GRAS_SC_SCREEN_SCISSOR_BR_0_X(sx1 - 1) | F5_GRAS_SC_SCREEN_SCISSOR_BR_0_Y(sy1 - 1));
-   wfi(r);
-   reg(r, REG5_GRAS_CL_VPORT_XOFFSET_0, 6, F5_GRAS_CL_VPORT_XOFFSET_0(ds->vp_translate[0]),
-       F5_GRAS_CL_VPORT_XSCALE_0(ds->vp_scale[0]), F5_GRAS_CL_VPORT_YOFFSET_0(ds->vp_translate[1]),
-       F5_GRAS_CL_VPORT_YSCALE_0(ds->vp_scale[1]), F5_GRAS_CL_VPORT_ZOFFSET_0(ds->vp_translate[2]),
-       F5_GRAS_CL_VPORT_ZSCALE_0(ds->vp_scale[2]));
-   /* viewport scissor (fd_context viewport_scissor): the viewport's bounds */
-   double ax = ds->vp_scale[0] < 0 ? -ds->vp_scale[0] : ds->vp_scale[0];
-   double ay = ds->vp_scale[1] < 0 ? -ds->vp_scale[1] : ds->vp_scale[1];
-   uint32_t vx0 = clampu(ds->vp_translate[0] - ax, 0, fb->width), vx1 = clampu(ds->vp_translate[0] + ax, 0, fb->width);
-   uint32_t vy0 = clampu(ds->vp_translate[1] - ay, 0, fb->height),
-            vy1 = clampu(ds->vp_translate[1] + ay, 0, fb->height);
-   if (vx1 <= vx0 || vy1 <= vy0)
-      vx0 = vy0 = vx1 = vy1 = 1;
-   reg(r, REG5_GRAS_SC_VIEWPORT_SCISSOR_TL_0, 2,
-       F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(vx0) | F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(vy0),
-       F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_X(vx1 - 1) | F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_Y(vy1 - 1));
-
+   if (!ds->vp_cached) {
+      wfi(r);
+      reg(r, REG5_GRAS_CL_VPORT_XOFFSET_0, 6, F5_GRAS_CL_VPORT_XOFFSET_0(ds->vp_translate[0]),
+          F5_GRAS_CL_VPORT_XSCALE_0(ds->vp_scale[0]), F5_GRAS_CL_VPORT_YOFFSET_0(ds->vp_translate[1]),
+          F5_GRAS_CL_VPORT_YSCALE_0(ds->vp_scale[1]), F5_GRAS_CL_VPORT_ZOFFSET_0(ds->vp_translate[2]),
+          F5_GRAS_CL_VPORT_ZSCALE_0(ds->vp_scale[2]));
+      /* viewport scissor (fd_context viewport_scissor): the viewport's bounds */
+      double ax = ds->vp_scale[0] < 0 ? -ds->vp_scale[0] : ds->vp_scale[0];
+      double ay = ds->vp_scale[1] < 0 ? -ds->vp_scale[1] : ds->vp_scale[1];
+      uint32_t vx0 = clampu(ds->vp_translate[0] - ax, 0, fb->width), vx1 = clampu(ds->vp_translate[0] + ax, 0, fb->width);
+      uint32_t vy0 = clampu(ds->vp_translate[1] - ay, 0, fb->height),
+               vy1 = clampu(ds->vp_translate[1] + ay, 0, fb->height);
+      if (vx1 <= vx0 || vy1 <= vy0)
+         vx0 = vy0 = vx1 = vy1 = 1;
+      reg(r, REG5_GRAS_SC_VIEWPORT_SCISSOR_TL_0, 2,
+          F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(vx0) | F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(vy0),
+          F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_X(vx1 - 1) | F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_Y(vy1 - 1));
+   }
    if (!pb)
       emit_program(r, p, &vs, &fs, &l);
    else if (!skip_program)

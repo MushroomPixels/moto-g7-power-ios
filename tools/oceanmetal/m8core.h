@@ -135,6 +135,14 @@ int om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struc
 int om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
                   const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
                   const struct oa5_draw *d, struct oa5_addr scratch16);
+/* A draw recorded for a GMEM pass (objects.c, gmem.c): what om_m8_emit_ex emits for a draw that
+ * continues the pass (CONT 1), without the fini: the fb read barrier + texture cache invalidate
+ * when the FS reads the render target, the draw state (no program packets with PB and SAME_PROG),
+ * the draw. The pass's first draw must not skip the program: the bins run the recording again
+ * after its last draw. 0 or -1 (R->msg) */
+int om_m8_emit_body(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                    const struct oa5_prebaked *pb, int same_prog, const struct oa5_draw_state *ds,
+                    const struct oa5_draw *d, struct oa5_addr scratch16);
 /* 1 when a draw of P gets the framebuffer-fetch barrier (its FS's code reads the render target,
  * oa5_fs_reads_fb; a [[color(n)]] argument alone is not enough) */
 int om_m8_fb_barrier(const struct oa5_pipeline *p);

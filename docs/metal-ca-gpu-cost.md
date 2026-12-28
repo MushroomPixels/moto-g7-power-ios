@@ -100,7 +100,10 @@ So for CA's real workload the levers, in order:
 2. **The DDR vote** (§5).
 3. Fewer full-screen layers: dirty regions (§7), occlusion.
 
-## 4. GMEM (tiled) rendering: evaluation, not implemented
+## 4. GMEM (tiled) rendering: evaluation
+
+Implemented after boot 137 (`OCEANMETAL_GMEM`, fb-fetch passes by a resolve before each fetch draw):
+docs/metal-gmem.md.
 
 A506: 136 KB GMEM (Mesa `freedreno_devices.py`), one CCU. A 720x1520 BGRA8 target is 4.4 MB, so about 36
 bins of ~30k pixels (e.g. 224x144). In GMEM a pass reads its textures, blends in GMEM, and writes each

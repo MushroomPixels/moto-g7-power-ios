@@ -41,6 +41,7 @@
 #include "ocean_a5xx_emit.h"
 #include "omlife.h"
 #include "om_slab.h"
+#include "gmem.h"
 
 void
 logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2)
@@ -265,6 +266,7 @@ gpu_try_open(void)
 	}
 	g_open_retry_ms = 0;
 	g_fd = fd;
+	g_gmem_bytes = info.gmem_bytes;
 	/* patch 2105: OGPU_INFO's pad is the handles one client may hold (0 before: 256 for all) */
 	g_kernel_handles = info.pad >= 64 && info.pad <= 65536 ? info.pad : 256;
 	g_kernel_handles_own = info.pad >= 64 && info.pad <= 65536;
@@ -1170,6 +1172,15 @@ struct om_enc {
 	int ended;
 	void *m8;               /* render.c's state (buffers, textures, samplers, viewport, ...) */
 	id label;
+	/* GMEM (gmem.c, docs/metal-gmem.md): the pass's M8 draws recorded into stream segments the
+	 * CP skips (a CP_NOP each), run per bin out of GMEM (or once, in memory) at endEncoding */
+	int gm;                 /* 1: recording */
+	int gm_off;             /* recording ended early (the rest of the pass draws in memory) */
+	int gm_open;            /* a segment is open: its CP_NOP at position gm_hdr of chunk gm_chunk */
+	uint32_t gm_hdr, gm_chunk;
+	struct om_gm_seg gm_seg[OM_GM_MAXSEG];
+	uint32_t gm_nseg, gm_draws, gm_fetch;
+	uint32_t gm_x0, gm_y0, gm_x1, gm_y1;    /* what the draws can touch (scissor and viewport) */
 };
 
 /* The image of E->rt that the pass draws into: LEVEL, and SLICE (array layer,
@@ -1307,10 +1318,52 @@ enc_draw_params(const struct om_enc *e, int viewport, uint64_t fs)
 	return d;
 }
 
-/* First draw of the pass: the clear (loadAction Clear), emitted lazily so
- * that it comes before the pass's draws. */
+/* the loadAction Clear in memory: the M5 triangle over the target, the colour as its FS immediates */
 static int
-enc_begin(struct om_enc *e, struct om_cb *c)
+enc_emit_clear(struct om_enc *e, struct om_cb *c)
+{
+	uint32_t fs[32];
+	for (int i = 0; i < 32; i++) {
+		fs[i] = om_tri_fs[i];
+	}
+	/* UNORM targets: clamped to [0, 1]; float targets (RGBA16F, ...) take the value */
+	struct oa5_color_fmt cf;
+	int flt = oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 && cf.is_float;
+	fs[0] = flt ? om_f32((float)e->cc.r) : f32_unorm_clamped(e->cc.r);
+	fs[2] = flt ? om_f32((float)e->cc.g) : f32_unorm_clamped(e->cc.g);
+	fs[4] = flt ? om_f32((float)e->cc.b) : f32_unorm_clamped(e->cc.b);
+	fs[6] = flt ? om_f32((float)e->cc.a) : f32_unorm_clamped(e->cc.a);
+	uint32_t slot = 0;
+	uint64_t fga = c->nfs < CB_MAXCLEARS ? om_clear_fs(fs, &slot) : 0;
+	if (fga == 0) {
+		cb_fail(c, c->nfs < CB_MAXCLEARS ? "all 256 clear colour slots are in use"
+					       : "more than 16 clear colours in one command buffer");
+		return 0;
+	}
+	int seen = 0;
+	for (uint32_t i = 0; i < c->nfs; i++) {
+		seen |= c->fs_slot[i] == slot;
+	}
+	if (seen) {
+		om_clear_fs_unpin(slot);        /* one pin per command buffer */
+	} else {
+		c->fs_slot[c->nfs++] = slot;
+	}
+	struct om_draw d = enc_draw_params(e, OM_VP_COVER, fga);
+	if (!cb_emit(c, &d)) {
+		cb_fail(c, "command stream full");
+		return 0;
+	}
+	return 1;
+}
+
+static int gm_eligible(struct om_enc *e, struct om_cb *c);
+
+/* First draw of the pass: the clear (loadAction Clear), emitted lazily so that it comes before
+ * the pass's draws. GM (an M8 draw, om_enc_gm): the pass may record its draws for GMEM instead
+ * (gm_eligible); its clear then comes with the pass at endEncoding (gm_finish). */
+static int
+enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 {
 	if (e->rt == NULL || c->bad) {
 		return 0;
@@ -1331,43 +1384,355 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			return 0;
 		}
 		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
-		if (e->load == MTL_LOAD_CLEAR) {
-			uint32_t fs[32];
-			for (int i = 0; i < 32; i++) {
-				fs[i] = om_tri_fs[i];
-			}
-			/* UNORM targets: clamped to [0, 1]; float targets (RGBA16F, ...) take the value */
-			struct oa5_color_fmt cf;
-			int flt = oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 && cf.is_float;
-			fs[0] = flt ? om_f32((float)e->cc.r) : f32_unorm_clamped(e->cc.r);
-			fs[2] = flt ? om_f32((float)e->cc.g) : f32_unorm_clamped(e->cc.g);
-			fs[4] = flt ? om_f32((float)e->cc.b) : f32_unorm_clamped(e->cc.b);
-			fs[6] = flt ? om_f32((float)e->cc.a) : f32_unorm_clamped(e->cc.a);
-			uint32_t slot = 0;
-			uint64_t fga = c->nfs < CB_MAXCLEARS ? om_clear_fs(fs, &slot) : 0;
-			if (fga == 0) {
-				cb_fail(c, c->nfs < CB_MAXCLEARS ? "all 256 clear colour slots are in use"
-							       : "more than 16 clear colours in one command buffer");
-				return 0;
-			}
-			int seen = 0;
-			for (uint32_t i = 0; i < c->nfs; i++) {
-				seen |= c->fs_slot[i] == slot;
-			}
-			if (seen) {
-				om_clear_fs_unpin(slot);        /* one pin per command buffer */
-			} else {
-				c->fs_slot[c->nfs++] = slot;
-			}
-			struct om_draw d = enc_draw_params(e, OM_VP_COVER, fga);
-			if (!cb_emit(c, &d)) {
-				cb_fail(c, "command stream full");
-				return 0;
-			}
+		om_gt_pass_load(c, (uint32_t)e->load, om_root(e->rt)->surf != NULL);
+		if (gm && gm_eligible(e, c)) {
+			e->gm = 1;
+			e->gm_x0 = e->gm_y0 = ~0u;
+			e->gm_x1 = e->gm_y1 = 0;
+		} else if (e->load == MTL_LOAD_CLEAR && !enc_emit_clear(e, c)) {
+			return 0;
 		}
 		e->started = 1;
 	}
 	return 1;
+}
+
+static int
+enc_begin(struct om_enc *e, struct om_cb *c)
+{
+	return enc_begin_ex(e, c, 0);
+}
+
+/* ------------------------------------------------------------ GMEM passes (gmem.c) */
+
+/*
+ * OCEANMETAL_GMEM (docs/metal-gmem.md): 0 or unset, every render pass in memory (sysmem, bypass)
+ * as before, the streams unchanged; 1: a pass into a target of at least OM_GM_MIN_PX pixels
+ * records its M8 draws (CP_NOP-skipped segments of the stream) and runs them per bin out of
+ * GMEM at endEncoding, unless more than half of its draws read the render target (framebuffer
+ * fetch: each such draw costs a resolve of every bin; such a pass runs its recording once, in
+ * memory); 2: every pass that can (mtl-probe's GMEM cases). After a command buffer with a GMEM
+ * pass fails on the GPU, every pass is in memory for the rest of the process. -[MTLDevice
+ * oceanSetGMEM:] sets the mode at run time, -oceanGMEMCounters:count: reads g_gm_ctr.
+ */
+#define OM_GM_MIN_PX (256u * 256u)
+static int g_gm_mode = -1;
+static int g_gm_dead;
+static uint32_t g_gm_fetch_test;        /* mtl-probe: every Nth recorded draw starts a fetch segment */
+uint32_t g_gmem_bytes;          /* OGPU_INFO's gmem_bytes (0: no GMEM passes) */
+/* passes run in GMEM, recorded but run in memory, bins, fetch resolves, recordings ended early,
+ * restores (loadAction Load), fast clears, passes whose draws touch no pixel */
+static uint64_t g_gm_ctr[8];
+enum { GMC_GMEM, GMC_SYSMEM, GMC_BINS, GMC_FETCH, GMC_EARLY, GMC_LOAD, GMC_CLEAR, GMC_SKIPPED };
+
+static int
+gm_mode(void)
+{
+	int m = __atomic_load_n(&g_gm_mode, __ATOMIC_RELAXED);
+	if (m < 0) {
+		const char *v = getenv("OCEANMETAL_GMEM");
+		m = v && v[0] >= '1' && v[0] <= '2' && v[1] == 0 ? v[0] - '0' : 0;
+		__atomic_store_n(&g_gm_mode, m, __ATOMIC_RELAXED);
+		if (m) {
+			logf2("OCEANMETAL_GMEM: render passes run per bin out of GMEM (docs/metal-gmem.md)", ", mode ",
+			    (uint64_t)m, ", GMEM bytes ", g_gmem_bytes);
+		}
+	}
+	return m && !__atomic_load_n(&g_gm_dead, __ATOMIC_RELAXED) ? m : 0;
+}
+
+/* cmdbuf.c cb_finish: a command buffer that ran a GMEM pass failed (not at encode time) */
+void
+om_gm_cb_failed(struct om_cb *c)
+{
+	if (c->gm_passes && !c->bad && !__atomic_exchange_n(&g_gm_dead, 1, __ATOMIC_RELAXED)) {
+		om_log("OCEANMETAL_GMEM: a command buffer with a GMEM pass failed on the GPU: every pass in memory from now on: ",
+		    c->why ? c->why : "(no reason)");
+	}
+}
+
+/* the stream chunk being written is GPU memory of this open: IB2s can point into it */
+static int
+gm_chunk_ok(struct om_cb *c)
+{
+	return c->dw && c->dw_h && c->dw_gen == g_gpu_gen && c->dw_ga;
+}
+
+static int
+gm_eligible(struct om_enc *e, struct om_cb *c)
+{
+	int m = gm_mode();
+	struct oa5_color_fmt cf;
+	return m && !e->gm_off && g_gmem_bytes >= 64u * 1024u && oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 &&
+	       cf.cpp <= 8 && (m == 2 || (uint64_t)e->rt_w * e->rt_h >= OM_GM_MIN_PX) && cb_stream(c) && gm_chunk_ok(c);
+}
+
+/* the open segment ends: its CP_NOP holds its length (an empty one is taken back) */
+static void
+gm_close(struct om_enc *e, struct om_cb *c)
+{
+	if (!e->gm_open) {
+		return;
+	}
+	e->gm_open = 0;
+	if (e->gm_chunk != c->nchunks) {
+		return;         /* its chunk ended: complete since its last draw (om_enc_gm_put) */
+	}
+	uint32_t n = c->s.n - e->gm_hdr - 1;
+	if (n == 0) {
+		c->s.n = e->gm_hdr;
+		e->gm_nseg--;
+		return;
+	}
+	c->dw[e->gm_hdr] = om_gm_nop(n);
+	e->gm_seg[e->gm_nseg - 1].ndw = n;
+}
+
+static void gm_finish(struct om_enc *e, struct om_cb *c);
+
+/* render.c: the encoder's pass records its M8 draws (1) or draws them now (0); the pass's first
+ * draw decides (enc_begin_ex); 0 also when the pass cannot draw (om_enc_pass then says so) */
+int
+om_enc_gm(id enc)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c == NULL || e->ended || !enc_begin_ex(e, c, 1)) {
+		return 0;
+	}
+	return e->gm;
+}
+
+/* the recording ends now: what it holds runs (gm_finish), the rest of the pass draws in memory */
+static void
+gm_end_early(struct om_enc *e, struct om_cb *c, const char *why)
+{
+	static uint32_t nlog;
+	if (__atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 8) {
+		om_log("GMEM: a pass's recording ends early, the rest of it draws in memory (logged 8 times): ", why);
+	}
+	g_gm_ctr[GMC_EARLY]++;
+	gm_finish(e, c);
+	e->gm_off = 1;
+}
+
+/* where the next recorded draw goes (FETCH: its FS reads the render target: a segment of its
+ * own) and how many dwords it may take; NULL: the recording ended, draw in memory */
+uint32_t *
+om_enc_gm_space(id enc, int fetch, uint32_t *room)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c == NULL || !e->gm || c->bad) {
+		return NULL;
+	}
+	if (!cb_stream(c) || !gm_chunk_ok(c)) {
+		gm_end_early(e, c, "the stream chunk is not GPU memory");
+		return NULL;
+	}
+	uint32_t every = __atomic_load_n(&g_gm_fetch_test, __ATOMIC_RELAXED);
+	fetch = fetch || (every && e->gm_draws % every == every - 1);  /* -oceanSetGMEMFetchTest: */
+	if (e->gm_open && (fetch || e->gm_chunk != c->nchunks)) {
+		gm_close(e, c);
+	}
+	if (!e->gm_open) {
+		if (e->gm_nseg >= OM_GM_MAXSEG) {
+			gm_end_early(e, c, "more draw segments than OM_GM_MAXSEG");
+			return NULL;
+		}
+		if (c->s.cap - c->s.n < 256u && (!cb_stream_chain(c) || !gm_chunk_ok(c))) {
+			gm_end_early(e, c, "no new GPU stream chunk");
+			return NULL;
+		}
+		e->gm_open = 1;
+		e->gm_hdr = c->s.n;
+		e->gm_chunk = c->nchunks;
+		c->dw[c->s.n++] = om_gm_nop(0);
+		e->gm_seg[e->gm_nseg++] = (struct om_gm_seg){ c->dw_ga + 4ull * c->s.n, 0, (uint32_t)(fetch != 0) };
+	}
+	uint32_t used = c->s.n - e->gm_hdr - 1, chunk = c->s.cap - c->s.n, nop = OM_GM_NOP_MAX - used;
+	*room = chunk < nop ? chunk : nop;
+	return c->dw + c->s.n;
+}
+
+/* the draw put N dwords where om_enc_gm_space said; RECT: the pixels it can touch,
+ * [x0, x1) x [y0, y1); FETCH as there */
+void
+om_enc_gm_put(id enc, uint32_t n, const uint32_t rect[4], int fetch)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c == NULL || !e->gm_open) {
+		return;
+	}
+	c->s.n += n;
+	c->ndraws++;
+	uint32_t len = c->s.n - e->gm_hdr - 1;
+	c->dw[e->gm_hdr] = om_gm_nop(len);
+	e->gm_seg[e->gm_nseg - 1].ndw = len;
+	e->gm_draws++;
+	e->gm_fetch += fetch != 0;
+	if (rect[0] < rect[2] && rect[1] < rect[3]) {
+		e->gm_x0 = rect[0] < e->gm_x0 ? rect[0] : e->gm_x0;
+		e->gm_y0 = rect[1] < e->gm_y0 ? rect[1] : e->gm_y0;
+		e->gm_x1 = rect[2] > e->gm_x1 ? rect[2] : e->gm_x1;
+		e->gm_y1 = rect[3] > e->gm_y1 ? rect[3] : e->gm_y1;
+	}
+}
+
+/* the draw did not fit where om_enc_gm_space said: the segment ends, the next one starts in a
+ * new chunk when this one was the limit; 0: the recording ended, draw in memory */
+int
+om_enc_gm_next(id enc)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c == NULL || !e->gm || !e->gm_open) {
+		return 0;
+	}
+	uint32_t used = c->s.n - e->gm_hdr - 1, chunk = c->s.cap - c->s.n;
+	int chunk_limit = chunk <= OM_GM_NOP_MAX - used;
+	int first = e->gm_hdr == 0;     /* the segment started its chunk: a bigger chunk cannot help */
+	gm_close(e, c);
+	if (used == 0 && (!chunk_limit || first)) {
+		gm_end_early(e, c, "a draw larger than a segment / stream chunk");
+		return 0;
+	}
+	if (chunk_limit && (!cb_stream_chain(c) || !gm_chunk_ok(c))) {
+		gm_end_early(e, c, "no new GPU stream chunk");
+		return 0;
+	}
+	return 1;
+}
+
+/* the recorded pass runs: in GMEM, or in memory (the M5 clear before it when it clears) */
+static void
+gm_finish(struct om_enc *e, struct om_cb *c)
+{
+	if (!e->gm) {
+		return;
+	}
+	e->gm = 0;
+	gm_close(e, c);
+	if (c->bad) {
+		return;
+	}
+	struct om_gm_pass p;
+	memset(&p, 0, sizeof(p));
+	struct oa5_color_fmt cf;
+	if (oa5_color_format((uint32_t)e->rt->fmt, &cf) != 0) {
+		cb_fail(c, "GMEM pass: render target format");
+		return;
+	}
+	p.fb.width = e->rt_w;
+	p.fb.height = e->rt_h;
+	p.fb.nr_cbufs = 1;
+	p.fb.cbuf[0] = (struct oa5_surface){ (uint32_t)e->rt->fmt, e->rt_w, e->rt_h, e->rt_pitch, e->rt_pitch * e->rt_h,
+		{ 0, 0, e->rt->ga + e->rt_off } };
+	p.seg = e->gm_seg;
+	p.nseg = e->gm_nseg;
+	p.scratch = (struct oa5_addr){ 0, 0, om_gpu_scratch() };
+	p.load = e->load == MTL_LOAD_CLEAR ? OM_GM_CLEAR : e->load == 1 ? OM_GM_LOAD : OM_GM_DONTCARE;
+	if (p.load == OM_GM_CLEAR) {
+		double cc[4] = { e->cc.r, e->cc.g, e->cc.b, e->cc.a };
+		if (om_gm_clear_value((uint32_t)e->rt->fmt, cc, p.clear) != 0 || p.nseg == 0) {
+			/* no fast clear for the format here (or nothing recorded): cleared in memory, loaded */
+			if (!enc_emit_clear(e, c)) {
+				return;
+			}
+			p.load = OM_GM_LOAD;
+		}
+	}
+	/* the area: a clear covers the target, else what the draws can touch */
+	uint32_t x0 = 0, y0 = 0, x1 = e->rt_w, y1 = e->rt_h;
+	if (p.load != OM_GM_CLEAR) {
+		x0 = e->gm_x0;
+		y0 = e->gm_y0;
+		x1 = e->gm_x1 < e->rt_w ? e->gm_x1 : e->rt_w;
+		y1 = e->gm_y1 < e->rt_h ? e->gm_y1 : e->rt_h;
+		if (p.nseg == 0 || x0 >= x1 || y0 >= y1) {
+			g_gm_ctr[GMC_SKIPPED]++;        /* no recorded draw touches a pixel (any clear is done) */
+			return;
+		}
+	}
+	/* the restore (mem2gmem) reads in 32 x 32 blocks (fd5_layout.c pads a level's last rows for
+	 * it): a loading pass whose target memory ends before the next 32-row boundary (CA's 720x1520
+	 * surfaces: 3072 x 1520 bytes, no spare row) runs its last rows in memory (the tail) */
+	uint32_t gy1 = y1, ty0 = 0, ty1 = 0;
+	uint64_t rows32 = ((uint64_t)e->rt_h + 31u) & ~31ull;
+	if (p.load == OM_GM_LOAD && e->rt_off + rows32 * e->rt_pitch > e->rt->len && y1 > (e->rt_h & ~31u)) {
+		gy1 = e->rt_h & ~31u;
+		ty0 = y0 > gy1 ? y0 : gy1;
+		ty1 = y1;
+	}
+	struct om_gm_layout l;
+	int m = gm_mode();
+	int gmem = m && gy1 > y0 && om_gm_layout(x0, y0, x1, gy1, cf.cpp, g_gmem_bytes, &l) == 0 &&
+		   (m == 2 || 2u * e->gm_fetch <= e->gm_draws);
+	if (!gmem && p.load == OM_GM_CLEAR && !enc_emit_clear(e, c)) {
+		return;
+	}
+	uint32_t need = om_gm_emit_size(&p, gmem ? &l : NULL) + (gmem && ty1 ? om_gm_emit_size(&p, NULL) : 0);
+	if (!cb_stream_room(c, need)) {
+		cb_fail(c, "command stream full (GMEM pass)");
+		return;
+	}
+	struct oa5_ring r;
+	oa5_ring_init(&r, c->dw + c->s.n, c->s.cap - c->s.n, NULL, 0);
+	if ((gmem ? om_gm_emit(&r, &p, &l) != 0 || (ty1 && om_gm_emit_sysmem_rows(&r, &p, ty0, ty1) != 0)
+		  : om_gm_emit_sysmem(&r, &p) != 0)) {
+		om_log("GMEM pass: the emitter failed: ", r.msg);
+		cb_fail(c, "GMEM pass: the emitter failed (see the log)");
+		return;
+	}
+	c->s.n += r.n;          /* (c->ndraws: the recorded draws counted themselves) */
+	if (gmem) {
+		uint32_t bins = l.nbins_x * l.nbins_y, fs = 0;
+		for (uint32_t i = 0; i < p.nseg; i++) {
+			fs += p.seg[i].fetch != 0;
+		}
+		c->gm_passes++;
+		g_gm_ctr[GMC_GMEM]++;
+		g_gm_ctr[GMC_BINS] += bins;
+		g_gm_ctr[GMC_FETCH] += (uint64_t)bins * fs;
+		g_gm_ctr[GMC_LOAD] += p.load == OM_GM_LOAD;
+		g_gm_ctr[GMC_CLEAR] += p.load == OM_GM_CLEAR;
+		om_gt_pass_gmem(c, bins);
+	} else {
+		g_gm_ctr[GMC_SYSMEM]++;
+	}
+}
+
+/* -[MTLDevice oceanSetGMEM:(int)mode] (mtl-probe): OCEANMETAL_GMEM at run time (0, 1, 2); also
+ * clears the "failed on the GPU" latch */
+static void
+dev_oceanSetGMEM(id self, SEL _cmd, int mode)
+{
+	NOTE(self, _cmd);
+	__atomic_store_n(&g_gm_mode, mode < 0 ? 0 : mode > 2 ? 2 : mode, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_gm_dead, 0, __ATOMIC_RELAXED);
+}
+
+/* -[MTLDevice oceanSetGMEMFetchTest:(uint32_t)n] (mtl-probe): every Nth recorded draw of a pass
+ * starts a segment as a framebuffer-fetch draw does (a resolve of the bin before it in GMEM),
+ * though it reads nothing: the pixels must not change; 0 off */
+static void
+dev_oceanSetGMEMFetchTest(id self, SEL _cmd, uint32_t n)
+{
+	NOTE(self, _cmd);
+	__atomic_store_n(&g_gm_fetch_test, n, __ATOMIC_RELAXED);
+}
+
+/* -[MTLDevice oceanGMEMCounters:(uint64_t *)out count:(uint32_t)n]: g_gm_ctr in GMC_* order */
+static uint32_t
+dev_oceanGMEMCounters(id self, SEL _cmd, uint64_t *out, uint32_t n)
+{
+	NOTE(self, _cmd);
+	uint32_t k = n < 8 ? n : 8;
+	for (uint32_t i = 0; out && i < k; i++) {
+		out[i] = g_gm_ctr[i];
+	}
+	return k;
 }
 
 static void
@@ -1383,6 +1748,9 @@ enc_draw(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count, uint6
 	if (p && p->kind == PIPE_M8) {
 		om_m8_draw_primitives(self, p->m8, prim, start, count, inst, 0);
 		return;
+	}
+	if (e->gm) {
+		gm_end_early(e, c, "a built-in M5 triangle draw");
 	}
 	if (p == NULL || p->kind != PIPE_M5_TRIANGLE || prim != MTL_PRIM_TRIANGLE || start != 0 || count != 3 || inst != 1) {
 		logf2("drawPrimitives: only the built-in M5 triangle pipeline, Triangle, start 0, count 3, 1 instance; got prim ",
@@ -1412,6 +1780,7 @@ enc_endEncoding(id self, SEL _cmd)
 		return;
 	}
 	(void)enc_begin(e, c);  /* a pass with no draws still clears */
+	gm_finish(e, c);        /* a pass recorded for GMEM runs now */
 	if (e->started) {
 		om_gt_pass_end(c);      /* OCEANMETAL_GPU_TIME: its end timestamp */
 	}
@@ -1867,6 +2236,9 @@ om_objects_init(Class dev)
 	ok &= om_add(dev, "oceanSetLegacyCommits:", (void *)dev_oceanSetLegacyCommits, "v20@0:8B16");
 	ok &= om_add(dev, "oceanAsyncCommits", (void *)dev_oceanAsyncCommits, "B16@0:8");
 	ok &= om_add(dev, "oceanPerfCounters", (void *)dev_oceanPerfCounters, "^v16@0:8");
+	ok &= om_add(dev, "oceanSetGMEM:", (void *)dev_oceanSetGMEM, "v20@0:8i16");
+	ok &= om_add(dev, "oceanGMEMCounters:count:", (void *)dev_oceanGMEMCounters, "I28@0:8^Q16I24");
+	ok &= om_add(dev, "oceanSetGMEMFetchTest:", (void *)dev_oceanSetGMEMFetchTest, "v20@0:8I16");
 	/* M8: libraries/functions, pipelines from the shader cache, samplers,
 	 * render encoder state and draws (library.c, render.c) */
 	ok &= om_m8_init(dev, g_cls[K_RENC]);

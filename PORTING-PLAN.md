@@ -479,3 +479,15 @@ ogpu-pipe (M7), mtl-probe and OceanMetal.bundle (installed via tools/ocean-ogpu-
   read-only on /private/var/ocean/dev and runs the jobs in its devpayload.conf;
   `--devpayload-ext=OceanMetal` points /System/Library/Extensions/OceanMetal.bundle into it.
   Checked offline only (fsck, boot image layout, loader on a fake root); first phone boot pending.
+
+## Boot 84 (2026-12-27): Metal finds the driver; error decode, IRQ default, GPU API 2
+Kernel 2076-2080 (CI run 52193080329), boot-args `oceangpu=6 oceansmmu=3 oceanrecover=3 oceanmetal=1`.
+- **2076:** `SWEET FB: IOAcceleratorES MetalPluginName = OceanMetal`; mtl-probe's first
+  MTLCreateSystemDefaultDevice() returns OceanMTLDevice "Adreno 506 (ocean)" without the direct load.
+- **2077:** recovery test 1 decodes as "no error, only the CP busy: it is waiting (CP_WAIT_REG_MEM ...)";
+  test 2 as "CP opcode error: the PFP did not know packet/opcode 0xd00dfeed" (CP_INT 0x1, read before the
+  clear). After each recovery RBBM_STATUS reads 0x1 idle 10 us after ME_INIT + WAIT_FOR_IDLE.
+- **2078:** IRQ fences on without oceanirq ("interrupts (default, oceanirq=0 polls)").
+- **2080:** API 2 self-test: 4 async submits + fence waits work; ogpu-pipe (old ABI) still passes M7
+  and its client close frees cleanly. Framebuffer import self-test returned 45 (ENOTSUP): open.
+- SMMU fault test and M5 panel triangle unchanged (pass).

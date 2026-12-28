@@ -1,0 +1,40 @@
+ocean: AppleKeyStore aks_lock_device (sel 8 / 32) succeeds: the lock on power completes
+
+SpringBoard locks the device on a power press or auto-lock and got
+0xe00002c7 (unsupported) from selector 8 every time (boot 101 log).
+iOS 16.7 AppleKeyStore.framework (dyld cache 20H392) aks_lock_device(handle,
+flag) is IOConnectCallMethod(sel = flag ? 32 : 8, one scalar in (the bag
+handle, sign-extended), no output) and returns its result. Without a passcode
+a locked device keeps its class keys, so both now succeed and the lock state
+stays as it is (unlocked, no passcode), as on an iPhone with no passcode.
+
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 73d9267..7255c09 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -34,6 +34,15 @@ enum {
+ 	kAKSSetSystem        = 5,
+ 	kAKSLoadBag          = 6,
+ 	kAKSGetLockState     = 7,
++	/*
++	 * aks_lock_device(handle, flag) (iOS 16.7 AppleKeyStore.framework, dyld cache 20H392):
++	 * IOConnectCallMethod(sel = flag ? 32 : 8, in = { (int64)handle }, no output), its result
++	 * returned as is. SpringBoard calls it with the system bag (0) when the device locks (power
++	 * key, auto-lock). Without a passcode a locked device keeps its class keys: success, and
++	 * the lock state stays "unlocked" (as on an iPhone with no passcode).
++	 */
++	kAKSLockDevice       = 8,
++	kAKSLockDeviceFlag   = 32,
+ 	kAKSUnlockDevice     = 9,
+ 	kAKSWrapKey          = 10,
+ 	kAKSUnwrapKey        = 11,
+@@ -188,6 +197,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSUnloadBag:
+ 	case kAKSSetSystem:
+ 	case kAKSUnlockDevice:
++	case kAKSLockDevice:
++	case kAKSLockDeviceFlag:
+ 	case kAKSUnlockBag:
+ 	case kAKSLockBag:
+ 	case kAKSAssertHold:

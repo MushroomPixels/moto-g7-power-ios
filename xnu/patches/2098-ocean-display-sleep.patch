@@ -1,0 +1,712 @@
+ocean: display sleep: KTD3136 backlight off/on over BLSP2 I2C, black frame, no copies or vsync while off, tap to wake (oceansleep)
+
+Pressing power made iOS lock and ask for the display off (IOMobileFramebuffer
+RequestPowerChange, sel 12); sweetfb_stayon=1 ignored it, so iOS stopped
+drawing while the panel stayed lit (it looked frozen). There is no MDP/DSI
+driver for SDM632: the bootloader's video-mode pipe scans the framebuffer.
+
+Display off now takes effect on ocean (boot-arg oceansleep, default 1):
+- bsd/dev/ocean_backlight.c: the stock DT's backlight, a Kinetic KTD3136 at
+  0x36 on BLSP2 QUP1 I2C (i2c@7af5000, TLMM 18/19 function 3), HWEN on
+  PM8953 GPIO 4 (never touched). Clocks per mainline gcc-msm8953 (BLSP2 AHB
+  vote 0x45004 bit 20, RCG 0x0c00c XO, branch 0x0c008), only programmed if
+  off. A read-only probe 3 s after start logs registers 0x00-0x0a; only if
+  the ID matches (bits[5:3] = 011, datasheet rev 04c) is anything written,
+  and only bit 0 (backlight enable) of mode register 0x02: off ramps the
+  LEDs down with the I2C interface alive; on restores the bootloader's mode.
+  The SM5350 alternative (0x37) is probed, not driven. oceanbl=0: no I2C.
+- AppleCLCD: off sets ocean_display_asleep, turns the backlight off, and the
+  vsync tick writes one black frame (in case the backlight stayed on), then
+  stops vsync notifications and ticks at 10 Hz (oceansleep_vsync=1 keeps
+  vsync). Swaps meanwhile stay pending; nothing is copied (CPU or GPU path).
+  On restarts the timer, waits up to 150 ms for the newest frame to be
+  copied, then turns the backlight on (no stale flash).
+- sweetfb_stayon=1 no longer blocks off while oceansleep=1 (power and taps
+  wake it); sweetfb_stayon=2 still does. oceansleep=0 restores the old
+  behaviour exactly (in-place fade, vsync kept, stayon=1 honoured).
+- ocean_touch.c: while asleep touches do not reach iOS (a finger iOS still
+  sees is lifted first); a tap (< 400 ms, < 40 px) sends a short power press
+  through SweetHIDButtons, as the power key does (oceantapwake=0: off; 1.5 s
+  debounce). Injected taps (UDP 5141) take the same path. The poll slows from
+  10 to 40 ms while asleep. The keys thread (20 ms PON poll) is unchanged and
+  reaches iOS while asleep.
+
+Expected log: OCEAN BL: BLSP2 QUP1 I2C ..., OCEAN BL: ktd3136 0x36 answered:
+id 0x18 ...; on power: SWEET FB: display asleep: backlight off, N ms /
+SWEET FB: display asleep: black frame, vsync stopped (10 Hz timer); on wake:
+SWEET FB: display awake: backlight on, N ms.
+
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index d2cd5e5..47abd8d 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/ocean_keys.c			standard
+ bsd/dev/ocean_rpm.c			standard
+ bsd/dev/ocean_scm.c			standard
+ bsd/dev/ocean_touch.c			standard
++bsd/dev/ocean_backlight.c		standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+diff --git a/bsd/dev/ocean_backlight.c b/bsd/dev/ocean_backlight.c
+new file mode 100644
+index 0000000..4c20336
+--- /dev/null
++++ b/bsd/dev/ocean_backlight.c
+@@ -0,0 +1,396 @@
++/*
++ * ocean (Moto G7 Power, SDM632): the panel backlight, for display sleep.
++ *
++ * The panel (csot/tianma/ofilm 720x1520 video-mode LCD) is lit by a
++ * Kinetic KTD3136 LED driver (stock DT: ktd@36, compatible "ktd,ktd3136",
++ * 7-bit address 0x36) on BLSP2 QUP1 I2C (DT i2c@7af5000, 400 kHz, TLMM GPIO
++ * 18/19 function 3 "blsp_i2c5", 2 mA, pull-up). Its HWEN pin is PM8953 GPIO 4
++ * (DT bklt_en, output high); a second-source part, SM5350 (DT 0x37), is
++ * listed too. No MDP/DSI driver here: the bootloader left the panel lit and
++ * scanning its framebuffer, so "display off" is the backlight off plus a
++ * black frame (AppleCLCD in iokit/Kernel/arm/SweetFramebuffer.cpp).
++ *
++ * KTD3136 facts (Kinetic datasheet rev 04c, I2C register map):
++ *   0x00 device ID, bits[5:3] = 011 (reads 0x18)
++ *   0x02 mode: bits[7:3] full-scale current, bit 0 backlight enable
++ *        (clearing it ramps the LEDs down, the I2C interface stays alive)
++ *   0x04/0x05 current ratio LSB[2:0]/MSB (11 bits), 0x06 PWM, 0x07 on/off
++ *        ramp, 0x0a status (latched faults, cleared by reading)
++ * HWEN low would reset every register to its default (backlight mode off):
++ * it is never touched. The only write is bit 0 of register 0x02, and only
++ * after the ID matched; the rest of the bootloader's setup is left as is.
++ *
++ * I2C: QUP v2 FIFO mode with v2 tags, polled, as bsd/dev/ocean_touch.c
++ * (Linux i2c-qup.c layout). Clocks (mainline gcc-msm8953.c): BLSP2 AHB vote
++ * GCC 0x45004 bit 20, QUP1 I2C RCG 0x0c00c (CFG 0x0c010 = XO /1), branch
++ * 0x0c008. Boot-arg oceanbl=0: no backlight access (blank frames only).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++/* the display's power state as iOS last asked for it (AppleCLCD); read by the touch thread */
++volatile int ocean_display_asleep;
++
++void ocean_bl_init(void);
++int ocean_bl_power(int on);
++
++#define OB_QUP_PA       0x07af5000u
++#define OB_GCC_PA       0x01800000u
++#define OB_TLMM_PA      0x01000000u
++#define OB_KTD          0x36u
++#define OB_SM5350       0x37u
++
++#define QUP_CONFIG      0x000
++#define QUP_STATE       0x004
++#define QUP_IO_MODE     0x008
++#define QUP_SW_RESET    0x00c
++#define QUP_OPERATIONAL 0x018
++#define QUP_ERROR_FLAGS 0x01c
++#define QUP_OP_MASK     0x028
++#define QUP_HW_VERSION  0x030
++#define QUP_MX_OUT_CNT  0x100
++#define QUP_OUT_FIFO    0x110
++#define QUP_MX_WR_CNT   0x150
++#define QUP_MX_IN_CNT   0x200
++#define QUP_MX_RD_CNT   0x208
++#define QUP_IN_FIFO     0x218
++#define QUP_I2C_CLK_CTL 0x400
++#define QUP_I2C_STATUS  0x404
++#define QUP_I2C_MGEN    0x408
++
++#define ST_RESET        0u
++#define ST_RUN          1u
++#define ST_PAUSE        3u
++#define ST_VALID        (1u << 2)
++#define OP_IN_NOT_EMPTY (1u << 5)
++#define OP_OUT_NOT_EMPTY (1u << 4)
++#define OP_OUT_SVC      (1u << 8)
++#define OP_IN_SVC       (1u << 9)
++#define OP_MX_OUT_DONE  (1u << 10)
++#define OP_MX_IN_DONE   (1u << 11)
++#define I2C_STATUS_ERR  0x38000fcu
++#define I2C_BUS_ACTIVE  (1u << 8)
++
++#define TAG_START       0x81
++#define TAG_DATAWR      0x82
++#define TAG_DATAWR_STOP 0x83
++#define TAG_DATARD_STOP 0x87
++
++static LCK_GRP_DECLARE(ob_grp, "ocean_backlight");
++static LCK_MTX_DECLARE(ob_lock, &ob_grp);
++
++static vm_offset_t ob_qup, ob_gcc;
++static uint32_t ob_last_status, ob_last_err;
++static bool ob_ready;                   /* clocks, pins, QUP mapped */
++static bool ob_ktd;                     /* the KTD3136 answered with its ID */
++static uint8_t ob_mode;                 /* KTD3136 mode register as the bootloader left it */
++static int ob_chan;
++
++static bool
++ob_is_ocean(void)
++{
++	DTEntry root;
++	char const *compat;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", (void const **)&compat, &size) != kSuccess) {
++		return false;
++	}
++	for (unsigned int off = 0; off < size;) {
++		if (strncmp(compat + off, "motorola,ocean", size - off) == 0) {
++			return true;
++		}
++		off += (unsigned int)strnlen(compat + off, size - off) + 1;
++	}
++	return false;
++}
++
++static inline uint32_t
++qr(uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(ob_qup + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++qw(uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(ob_qup + off) = v;
++}
++
++static bool
++ob_wait_state(uint32_t want)
++{
++	for (int i = 0; i < 1000; i++) {
++		uint32_t s = qr(QUP_STATE);
++		if ((s & ST_VALID) && (s & 3u) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++ob_set_state(uint32_t st)
++{
++	if (!ob_wait_state(qr(QUP_STATE) & 3u)) {
++		return false;
++	}
++	qw(QUP_STATE, st);
++	return ob_wait_state(st);
++}
++
++/* One I2C transfer (ob_lock held): write wlen bytes, then (if rlen) a repeated start and rlen bytes. */
++static bool
++ob_xfer(uint8_t addr, const uint8_t *w, uint32_t wlen, uint8_t *r, uint32_t rlen)
++{
++	uint8_t tx[16];
++	uint32_t n = 0;
++	if (wlen + 8 > sizeof(tx) || rlen > 16 || (wlen == 0 && rlen == 0)) {
++		return false;
++	}
++	if (wlen) {
++		tx[n++] = TAG_START;
++		tx[n++] = (uint8_t)(addr << 1);
++		tx[n++] = rlen ? TAG_DATAWR : TAG_DATAWR_STOP;
++		tx[n++] = (uint8_t)wlen;
++		for (uint32_t i = 0; i < wlen; i++) {
++			tx[n++] = w[i];
++		}
++	}
++	if (rlen) {
++		tx[n++] = TAG_START;
++		tx[n++] = (uint8_t)((addr << 1) | 1);
++		tx[n++] = TAG_DATARD_STOP;
++		tx[n++] = (uint8_t)rlen;
++	}
++
++	qw(QUP_SW_RESET, 1);
++	if (!ob_wait_state(ST_RESET)) {
++		return false;
++	}
++	qw(QUP_CONFIG, 0x207u | (rlen ? 0u : (1u << 7)));      /* mini core I2C, N = 8 bits */
++	qw(QUP_I2C_MGEN, 1);                                     /* v2 tags */
++	qw(QUP_IO_MODE, 0xc000u);                                /* FIFO in and out, pack/unpack */
++	qw(QUP_OP_MASK, 0);
++	qw(QUP_MX_OUT_CNT, 0);
++	qw(QUP_MX_IN_CNT, 0);
++	qw(QUP_MX_WR_CNT, n);
++	qw(QUP_MX_RD_CNT, rlen ? rlen + 2 : 0);
++	if (!ob_set_state(ST_RUN)) {
++		return false;
++	}
++	qw(QUP_I2C_CLK_CTL, 0x000e001cu);                        /* 400 kHz from 19.2 MHz */
++	if (!ob_set_state(ST_PAUSE)) {
++		return false;
++	}
++	for (uint32_t i = 0; i < n; i += 4) {
++		uint32_t word = 0;
++		for (uint32_t b = 0; b < 4 && i + b < n; b++) {
++			word |= (uint32_t)tx[i + b] << (8 * b);
++		}
++		qw(QUP_OUT_FIFO, word);
++	}
++	if (!ob_set_state(ST_RUN)) {
++		return false;
++	}
++	uint8_t rx[24];
++	uint32_t got = 0, want = rlen ? rlen + 2 : 0;
++	bool ok = true;
++	for (int t = 0; t < 2000; t++) {
++		uint32_t st = qr(QUP_I2C_STATUS), err = qr(QUP_ERROR_FLAGS);
++		if ((st & I2C_STATUS_ERR) || (err & 0x7cu)) {
++			ob_last_status = st;
++			ob_last_err = err;
++			ok = false;
++			break;
++		}
++		uint32_t op = qr(QUP_OPERATIONAL);
++		while (got < want && (qr(QUP_OPERATIONAL) & OP_IN_NOT_EMPTY)) {
++			uint32_t word = qr(QUP_IN_FIFO);
++			for (uint32_t b = 0; b < 4 && got < want; b++) {
++				rx[got++] = (uint8_t)(word >> (8 * b));
++			}
++		}
++		if (got >= want && !(op & OP_OUT_NOT_EMPTY) && !(st & I2C_BUS_ACTIVE)) {
++			break;
++		}
++		if (t == 1999) {
++			ob_last_status = st;
++			ob_last_err = 0xffffffffu;      /* timeout (20 ms) */
++			ok = false;
++		}
++		delay(10);
++	}
++	qw(QUP_OPERATIONAL, OP_OUT_SVC | OP_IN_SVC | OP_MX_OUT_DONE | OP_MX_IN_DONE);
++	qw(QUP_ERROR_FLAGS, qr(QUP_ERROR_FLAGS));
++	(void)ob_set_state(ST_RESET);
++	if (ok && rlen) {
++		memcpy(r, rx + 2, rlen);        /* the first two bytes are the read tag */
++	}
++	return ok;
++}
++
++static bool
++ob_rd(uint8_t addr, uint8_t reg, uint8_t *v)
++{
++	return ob_xfer(addr, &reg, 1, v, 1);
++}
++
++static bool
++ob_wr(uint8_t addr, uint8_t reg, uint8_t v)
++{
++	uint8_t b[2] = { reg, v };
++	return ob_xfer(addr, b, 2, NULL, 0);
++}
++
++/* BLSP2 AHB vote, QUP1 I2C clock at XO, pins 18/19 to blsp_i2c5 (ob_lock held) */
++static void
++ob_clocks_and_pins(void)
++{
++	volatile uint32_t *g = (volatile uint32_t *)ob_gcc;
++	vm_offset_t pin[2] = { ml_io_map(OB_TLMM_PA + 18u * 0x1000u, 0x1000), ml_io_map(OB_TLMM_PA + 19u * 0x1000u, 0x1000) };
++	uint32_t vote0 = g[0x45004 / 4], rcg0 = g[0x0c00c / 4], cfg0 = g[0x0c010 / 4], cbcr0 = g[0x0c008 / 4];
++	uint32_t pin0[2] = { pin[0] ? *(volatile uint32_t *)pin[0] : 0, pin[1] ? *(volatile uint32_t *)pin[1] : 0 };
++
++	if (!(vote0 & (1u << 20))) {
++		g[0x45004 / 4] = g[0x45004 / 4] | (1u << 20);
++	}
++	if (cbcr0 & (1u << 31)) {                       /* branch off: (re)program the RCG first */
++		g[0x0c010 / 4] = 0x1u;                  /* XO, /1 */
++		g[0x0c00c / 4] |= 1u;                   /* update */
++		for (int i = 0; i < 100 && (g[0x0c00c / 4] & 1u); i++) {
++			delay(10);
++		}
++		g[0x0c008 / 4] |= 1u;
++		for (int i = 0; i < 100 && (g[0x0c008 / 4] & (1u << 31)); i++) {
++			delay(10);
++		}
++	}
++	for (int i = 0; i < 2; i++) {
++		if (pin[i] && (pin0[i] & 0x3cu) != (3u << 2)) {
++			*(volatile uint32_t *)pin[i] = (3u << 2) | 3u;   /* function 3 (blsp_i2c5), 2 mA, pull-up */
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("OCEAN BL: BLSP2 QUP1 I2C: ahb-vote %#x->%#x rcg %#x/%#x cbcr %#x->%#x pins %#x/%#x->%#x/%#x; QUP version %#x\n",
++	    vote0, g[0x45004 / 4], rcg0, cfg0, cbcr0, g[0x0c008 / 4], pin0[0], pin0[1],
++	    pin[0] ? *(volatile uint32_t *)pin[0] : 0, pin[1] ? *(volatile uint32_t *)pin[1] : 0, qr(QUP_HW_VERSION));
++}
++
++/* read only: who is on the bus, and what the bootloader left in it */
++static void
++ob_probe_locked(void)
++{
++	uint8_t r[11] = {};
++	bool ok = true;
++	for (uint8_t i = 0; i <= 0x0a && ok; i++) {
++		if (i == 0x09) {
++			continue;               /* (no register 0x09) */
++		}
++		ok = ob_rd(OB_KTD, i, &r[i]);
++	}
++	if (ok && (r[0] & 0x38u) == 0x18u) {
++		ob_ktd = true;
++		ob_mode = r[2];
++	}
++	printf("OCEAN BL: ktd3136 0x36 %s: id %#x mode %#x ctrl %#x ratio %#x/%#x (%u) pwm %#x ramp %#x/%#x status %#x%s (i2c %#x err %#x)\n",
++	    ok ? "answered" : "no answer", r[0], r[2], r[3], r[4], r[5], ((unsigned)r[5] << 3) | (r[4] & 7u), r[6], r[7],
++	    r[8], r[10], ob_ktd ? "" : " -- not a KTD3136, no writes", ob_last_status, ob_last_err);
++	if (!ob_ktd) {
++		uint8_t s[4] = {};
++		bool sok = ob_rd(OB_SM5350, 0x00, &s[0]) && ob_rd(OB_SM5350, 0x01, &s[1]) &&
++		    ob_rd(OB_SM5350, 0x10, &s[2]) && ob_rd(OB_SM5350, 0x16, &s[3]);
++		printf("OCEAN BL: sm5350 0x37 %s: %02x %02x %02x %02x (not driven: blank frames only)\n",
++		    sok ? "answered" : "no answer", s[0], s[1], s[2], s[3]);
++	}
++}
++
++/*
++ * The backlight on (1) or off (0). 1: done by the backlight chip; 0: no chip to drive (the
++ * caller blanks); -1: the chip did not take it. Sleeps (I2C, polled): not on the vsync workloop.
++ */
++int
++ocean_bl_power(int on)
++{
++	int ret = 0;
++	lck_mtx_lock(&ob_lock);
++	if (ob_ready && ob_ktd) {
++		uint8_t m = 0, back = 0;
++		bool ok = ob_rd(OB_KTD, 0x02, &m);
++		uint8_t want = on ? (uint8_t)(m | 1u) : (uint8_t)(m & ~1u);
++		if (ok && on && (m & 0xf8u) != (ob_mode & 0xf8u)) {
++			want = (uint8_t)(ob_mode | 1u);         /* the bootloader's full-scale current, enabled */
++		}
++		for (int i = 0; ok && i < 3; i++) {
++			if (m != want && !ob_wr(OB_KTD, 0x02, want)) {
++				continue;
++			}
++			if (ob_rd(OB_KTD, 0x02, &back) && back == want) {
++				break;
++			}
++		}
++		ret = ok && back == want ? 1 : -1;
++		printf("OCEAN BL: backlight %s: mode %#x -> %#x (read back %#x): %s\n", on ? "on" : "off", m, want, back,
++		    ret > 0 ? "done" : "FAILED");
++		if (ret < 0) {
++			printf("OCEAN BL: i2c %#x err %#x\n", ob_last_status, ob_last_err);
++		}
++	}
++	lck_mtx_unlock(&ob_lock);
++	return ret;
++}
++
++static void
++ob_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &deadline);   /* after the touch thread's setup (2 s) */
++	(void)assert_wait_deadline(&ob_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++	lck_mtx_lock(&ob_lock);
++	ob_clocks_and_pins();
++	ob_ready = true;
++	ob_probe_locked();
++	lck_mtx_unlock(&ob_lock);
++}
++
++void
++ocean_bl_init(void)
++{
++	static bool started;
++	int on = 1;
++	thread_t thread;
++
++	if (started || !ob_is_ocean()) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("oceanbl", &on, sizeof(on));
++	if (!on) {
++		printf("OCEAN BL: off (oceanbl=0): display sleep blanks only\n");
++		return;
++	}
++	ob_qup = ml_io_map(OB_QUP_PA, 0x1000);
++	ob_gcc = ml_io_map(OB_GCC_PA, 0x80000);
++	if (!ob_qup || !ob_gcc) {
++		printf("OCEAN BL: MMIO mapping failed\n");
++		return;
++	}
++	if (kernel_thread_start(ob_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/ocean_touch.c b/bsd/dev/ocean_touch.c
+index 10a83c4..35cb336 100644
+--- a/bsd/dev/ocean_touch.c
++++ b/bsd/dev/ocean_touch.c
+@@ -299,6 +299,77 @@ enum { OT_NONE, OT_NOVATEK, OT_ILITEK, OT_FTS };
+ 
+ static const uint32_t ot_nvt_bufs[] = { 0x11a00, 0x21c00, 0x11e00 };
+ 
++/*
++ * ocean (patch 2098): while the display is asleep (iOS asked for it off: ocean_display_asleep,
++ * bsd/dev/ocean_backlight.c) touches do not reach iOS; a finger iOS still sees down is lifted
++ * first. A tap (down and up within 400 ms, moved under 40 panel pixels) wakes the display the way
++ * the power key does: a short power press (boot-arg oceantapwake=0: no tap wake). Injected taps
++ * (ocean_input_inject) take the same path.
++ */
++extern volatile int ocean_display_asleep;
++static uint64_t ot_tw_at[10], ot_tw_woke;
++static int ot_tw_x[10], ot_tw_y[10], ot_tw_lx[10], ot_tw_ly[10];
++static bool ot_tw_down[10];
++
++static bool
++ot_tapwake_on(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("oceantapwake", &v, sizeof(v));
++		on = v != 0;
++	}
++	return on;
++}
++
++/* true: the touch was taken here (display asleep) */
++static bool
++ot_asleep_touch(int f, bool down, int x, int y, int last[10][3])
++{
++	if (!ocean_display_asleep) {
++		ot_tw_down[f] = false;
++		return false;
++	}
++	if (last[f][0]) {
++		last[f][0] = 0;
++		sweet_hid_touch(f, 0, last[f][1], last[f][2]);
++	}
++	uint64_t now = mach_absolute_time();
++	if (down && !ot_tw_down[f]) {
++		ot_tw_down[f] = true;
++		ot_tw_at[f] = now;
++		ot_tw_x[f] = ot_tw_lx[f] = x;
++		ot_tw_y[f] = ot_tw_ly[f] = y;
++		return true;
++	}
++	if (down) {
++		ot_tw_lx[f] = x;
++		ot_tw_ly[f] = y;
++		return true;
++	}
++	if (!ot_tw_down[f]) {
++		return true;
++	}
++	ot_tw_down[f] = false;
++	uint64_t ns = 0, since = 0;
++	absolutetime_to_nanoseconds(now - ot_tw_at[f], &ns);
++	absolutetime_to_nanoseconds(now - ot_tw_woke, &since);
++	int dx = ot_tw_lx[f] - ot_tw_x[f], dy = ot_tw_ly[f] - ot_tw_y[f];
++	bool tap = ns <= 400ull * NSEC_PER_MSEC && dx * dx + dy * dy < 40 * 40;
++	if (!tap || !ot_tapwake_on() || (ot_tw_woke != 0 && since < 1500ull * NSEC_PER_MSEC)) {
++		printf("OCEAN TOUCH: display asleep: touch %s ignored (%llu ms, moved %d,%d)\n",
++		    tap ? "tap" : "", ns / NSEC_PER_MSEC, dx, dy);
++		return true;
++	}
++	ot_tw_woke = now;
++	printf("OCEAN TOUCH: display asleep: tap at %d,%d (%llu ms): power press to wake\n", x, y, ns / NSEC_PER_MSEC);
++	sweet_hid_key(0, 1);
++	ot_sleep_ms(100);
++	sweet_hid_key(0, 0);
++	return true;
++}
++
+ static void
+ ot_report(int f, bool down, int x, int y, int last[10][3])
+ {
+@@ -308,6 +379,9 @@ ot_report(int f, bool down, int x, int y, int last[10][3])
+ 	if (down && (x < 0 || x >= 720 || y < 0 || y >= 1520)) {
+ 		return;         /* not a finger on the panel */
+ 	}
++	if (ot_asleep_touch(f, down, x, y, last)) {
++		return;
++	}
+ 	int sx = x * 1080 / 720, sy = y * 2400 / 1520;  /* SweetHIDTouch's frame */
+ 	if (last[f][0] == (int)down && (!down || (last[f][1] == sx && last[f][2] == sy))) {
+ 		return;
+@@ -660,7 +734,7 @@ ot_thread(void *arg __unused, wait_result_t wr __unused)
+ 						seen = true;
+ 					}
+ 				}
+-				if (!seen && last[f][0]) {
++				if (!seen && (last[f][0] || ot_tw_down[f])) {      /* (2098: a tap while asleep) */
+ 					ot_report(f, false, 0, 0, last);
+ 				}
+ 			}
+@@ -703,7 +777,7 @@ ot_thread(void *arg __unused, wait_result_t wr __unused)
+ 			nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &iv);
+ 			swipe_at = mach_absolute_time() + iv;
+ 		}
+-		ot_sleep_ms(10);
++		ot_sleep_ms(ocean_display_asleep ? 40 : 10);    /* 2098: 25 reads a second while asleep (enough for a tap) */
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ec91c3f..45dc3db 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -59,6 +59,10 @@ extern "C" int ocean_gpu_fbcopy(void *surface, uint32_t sw, uint32_t sh, uint32_
+ extern "C" int ocean_gpu_fbcopy_gpu_us(uint32_t seq, uint32_t *us);
+ extern "C" void ocean_gpu_fbcopy_off(const char *why);
+ extern "C" int ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out);  /* bsd/dev/ocean_gpu.c */
++/* ocean (patch 2098): display sleep -- the KTD3136 backlight and the state the touch thread reads */
++extern "C" void ocean_bl_init(void);                /* bsd/dev/ocean_backlight.c */
++extern "C" int ocean_bl_power(int on);
++extern "C" volatile int ocean_display_asleep;
+ 
+ /*
+  * topaz: a surface the MDP may still be fetching counts as in use, so
+@@ -297,6 +301,14 @@ public:
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	/*
++	 * ocean (patch 2098, boot-arg oceansleep, default 1): display off = backlight off (KTD3136 over
++	 * I2C, bsd/dev/ocean_backlight.c) + one black frame, no copies, and no vsync notifications
++	 * (timer at 10 Hz) until on again. oceansleep=0: the old in-place fade, vsync kept.
++	 */
++	bool          fSleep;
++	bool          fSleepVsync;    /* boot-arg oceansleep_vsync=1: keep sending vsync while off */
++	void          oceanPower(bool on);
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	/* topaz fade: cached copy of the last frame and a contiguous output frame */
+ 	IOBufferMemoryDescriptor *fFadeOrig;
+@@ -646,6 +658,16 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 
+ 	if (ocean) {
++		uint32_t sleepArg = 1, sleepVsync = 0;
++		(void)PE_parse_boot_argn("oceansleep", &sleepArg, sizeof(sleepArg));
++		(void)PE_parse_boot_argn("oceansleep_vsync", &sleepVsync, sizeof(sleepVsync));
++		fSleep = sleepArg != 0;
++		fSleepVsync = sleepVsync != 0;
++		if (fSleep) {
++			ocean_bl_init();
++		}
++		IOLog("SWEET FB: ocean display sleep %s (oceansleep=%u%s)\n", fSleep ? "on: backlight off + black, no copies" :
++		    "off: fade only", sleepArg, fSleepVsync ? ", vsync kept while off" : "");
+ 		fCopyLock = IOLockAlloc();
+ 		fStatLock = IOLockAlloc();
+ 		fStatCall = thread_call_allocate_with_options(&AppleCLCD::gpuWatch, this, THREAD_CALL_PRIORITY_KERNEL,
+@@ -681,7 +703,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+-	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++	/* ocean 2098: a display that is off has no refresh (as an iPhone's): no vsync once blanked */
++	bool quiet = fb->fSleep && fb->fPowerOff && fb->fFadeStep != 0 && !fb->fSleepVsync;
++	for (unsigned int i = 0; i < fb->fClients->getCount() && !quiet; i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+@@ -692,6 +716,27 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    frames - fb->fIntfFrames, fb->fIntf1[(0x800 + 0x0b0) / 4], fb->fIntf1[0x800 / 4]);
+ 		fb->fIntfFrames = frames;
+ 	}
++	if (fb->fPowerOff && fb->fSleep) {
++		/*
++		 * ocean 2098: one black frame (in case the backlight could not be turned off: an LCD
++		 * showing black), written once; then nothing is copied until on, and the timer only
++		 * ticks at 10 Hz. Swaps meanwhile stay pending (showPending): the newest is shown on wake.
++		 */
++		bool first = fb->fFadeStep == 0;
++		fb->fFadeStep = 1;
++		IOLockUnlock(fb->fLock);
++		if (first) {
++			for (uint32_t y = 0; y < fb->fHeight; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				for (uint32_t x = 0; x < fb->fWidth; x++) {
++					row[x] = 0;
++				}
++			}
++			IOLog("SWEET FB: display asleep: black frame, %s\n", fb->fSleepVsync ? "vsync kept" : "vsync stopped (10 Hz timer)");
++		}
++		sender->setTimeoutUS(fb->fSleepVsync ? SWEET_FB_VSYNC_US : 100000);
++		return;
++	}
+ 	if (fb->fPowerOff) {
+ 		/*
+ 		 * topaz: fade in cached memory and flip whole frames to the MDP.
+@@ -829,6 +874,35 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	sender->setTimeoutUS(fb->fVLock ? fb->vsyncNext() : SWEET_FB_VSYNC_US);
+ }
+ 
++/*
++ * ocean 2098: the display's power, from RequestPowerChange (backboardd's thread; may sleep).
++ * Off: the touch thread swallows touches (a tap wakes, bsd/dev/ocean_touch.c), the backlight
++ * goes off (8 ms ramp), and the vsync tick writes one black frame. On: the timer restarts at
++ * once, the newest frame is copied at the next tick (fDirty), then the backlight comes on, so
++ * the old frame does not flash.
++ */
++void
++AppleCLCD::oceanPower(bool on)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	int bl;
++	if (!on) {
++		ocean_display_asleep = 1;
++		bl = ocean_bl_power(0);
++	} else {
++		fVsync->setTimeoutUS(1000);
++		for (int i = 0; i < 15 && fDirty && !fPowerOff; i++) {
++			IOSleep(10);
++		}
++		bl = ocean_bl_power(1);
++		ocean_display_asleep = 0;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	IOLog("SWEET FB: display %s: backlight %s, %llu ms%s\n", on ? "awake" : "asleep",
++	    bl > 0 ? (on ? "on" : "off") : bl == 0 ? "not driven (no KTD3136 / oceanbl=0)" : "FAILED",
++	    ns / 1000000, on && fDirty ? " (newest frame not copied yet)" : "");
++}
++
+ /*
+  * boot-arg sweetfb_lock=1: when to send the next vsync. The panel runs at its own rate (about
+  * 127 frames a second, INTF_1's counter) and the 16.7 ms timer drifted across it: a frame
+@@ -2085,9 +2159,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			 * topaz: sweetfb_stayon=1 ignores display-off requests (auto-lock)
+ 			 * while there are no buttons or touch to wake the panel again.
+ 			 */
++			/*
++			 * ocean 2098: with display sleep (oceansleep=1, the default) the power key and taps
++			 * wake it, so sweetfb_stayon=1 no longer applies; sweetfb_stayon=2 still keeps it on.
++			 */
+ 			int stayon = 0;
+-			if (off && PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon)) && stayon) {
+-				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
++			if (off && PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon)) && stayon &&
++			    (!fFB->fSleep || stayon >= 2)) {
++				IOLog("SWEET FB: display off ignored (sweetfb_stayon=%d)\n", stayon);
+ 				break;
+ 			}
+ 			IOLockLock(fFB->fLock);
+@@ -2108,6 +2187,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 					fFB->setPanelLevel(level);
+ 				}
+ 			}
++			if (changed && fFB->fSleep) {
++				fFB->oceanPower(!off);
++			}
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;

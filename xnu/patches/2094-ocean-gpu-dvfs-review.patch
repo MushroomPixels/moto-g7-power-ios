@@ -1,0 +1,323 @@
+ocean: GPU DVFS review fixes R1-R4: RPM vote cache, unknown clock after a failed rollback, slumber vs entering submits, the hot wake
+
+The 2088/2089 review (docs/gpu-dvfs.md 8.1):
+
+R1 (ocean_rpm.c): after a vote that timed out or was NACKed the cached
+"what the RPM has" (or_cx_sent, or_sent_bw, or_sent_khz) is forgotten, so
+the next request to the same value is sent again instead of being skipped
+as already ACKed (the clock could go up with CX below its need).
+or_send_locked skips an answer carrying another message id (a late ACK to
+a message that timed out) instead of taking it as this message's NACK:
+"OCEAN RPM: late answer to message M skipped (waiting for N)".
+
+R2 (ocean_gpu.c): when the gfx3d RCG takes neither the new CFG nor the
+rollback, og_clk_to reports the level as unknown (OG_NLVL); the caller
+keeps the higher of the two levels' votes, counts the faster level as
+current and stops DVFS for the boot (og_freq_stuck: no more level changes,
+the governor and the thermal tick leave it alone):
+"OCEAN GPUFREQ: level O -> N: the gfx3d clock is in an unknown state
+(rollback failed): the votes for level L stay, no more level changes this
+boot".
+
+R3: og_gov_entering counts submits between og_gov_submit (wake) and their
+WPTR write; the governor tick does not slumber while one is there, so a
+submit held up longer than the 80 ms idle time no longer runs at 19.2 MHz.
+
+R4: at >= 95 C only levels faster than OG_HOT_LVL (7, 133 MHz) are
+refused; the wake from slumber to the thermal cap (7) goes through.
+
+R5 (low) is left for later.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 9f0765a..2f72b58 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -1747,7 +1747,8 @@ og_wait_locked(uint32_t seq, uint64_t deadline)
+ 	}
+ }
+ 
+-static void og_gov_submit(void);        /* GPU DVFS governor (patch 2089): wake from soft slumber */
++static bool og_gov_submit(void);        /* GPU DVFS governor (patch 2089): wake from soft slumber */
++static void og_gov_entered(void);
+ 
+ /* put an IB on the ring; *seq_out is its fence. timeout_ms (1..10000) is its time limit once it is the oldest */
+ int
+@@ -1756,7 +1757,7 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	if (ndw == 0 || ndw > 0xfffffu || (ib_pa & 3u) != 0 || timeout_ms == 0 || timeout_ms > 10000) {
+ 		return EINVAL;
+ 	}
+-	og_gov_submit();                        /* oceangpufreq=4: back to 320 MHz first if it slept */
++	bool gov = og_gov_submit();             /* oceangpufreq=4: back to 320 MHz first if it slept */
+ 	lck_mtx_lock(&og_sub_lock);
+ 	og_check_locked();
+ 	while (og_ready && !og_hung && og_seq - og_done >= OG_INFLIGHT - 1u) {
+@@ -1764,6 +1765,9 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	}
+ 	if (!og_ready || og_hung) {
+ 		lck_mtx_unlock(&og_sub_lock);
++		if (gov) {
++			og_gov_entered();
++		}
+ 		return og_hung ? EIO : ENXIO;
+ 	}
+ 	if (og_seq == og_done) {
+@@ -1794,6 +1798,9 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	og_gpu_w(0x807, og_wptr);
+ 	*seq_out = seq;
+ 	lck_mtx_unlock(&og_sub_lock);
++	if (gov) {
++		og_gov_entered();               /* R3: in flight now: og_gpu_idle sees it */
++	}
+ 	return 0;
+ }
+ 
+@@ -2302,8 +2309,10 @@ og_pll3_enter(unsigned n, unsigned from)
+ 
+ /*
+  * The gfx3d clock from level o to level n. *at: the level the RCG runs at
+- * afterwards (n; o or OG_PARK when it failed). us for the RCG, or -1.
++ * afterwards (n; o or OG_PARK when it failed; OG_NLVL when the rollback
++ * failed too and the clock is unknown: R2, patch 2094). us for the RCG, or -1.
+  */
++static bool og_freq_stuck;              /* R2: the clock is in an unknown state: no more changes this boot */
+ static int
+ og_clk_to(unsigned o, unsigned n, unsigned *at)
+ {
+@@ -2318,6 +2327,9 @@ og_clk_to(unsigned o, unsigned n, unsigned *at)
+ 			int back = og_rcg_set(P->cfg);
+ 			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
+ 			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			if (back < 0) {
++				*at = OG_NLVL;
++			}
+ 			return -1;
+ 		}
+ 		*at = n;
+@@ -2348,6 +2360,9 @@ og_clk_to(unsigned o, unsigned n, unsigned *at)
+ 		printf("OCEAN GPUFREQ: level %u -> %u: GPLL3 failed; gfx3d back to level %u (%#x): %s (cmd %#x)%s\n", o, n, fb,
+ 		    og_lvl[fb].cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD),
+ 		    back >= 0 ? "; GPLL3 off" : "; GPLL3 left on");
++		if (back < 0) {
++			*at = OG_NLVL;
++		}
+ 		return -1;
+ 	}
+ 	*at = n;
+@@ -2398,6 +2413,21 @@ og_level_is(unsigned a)
+ 	og_cur_level = a;
+ }
+ 
++/*
++ * R2 (patch 2094): a level change whose rollback failed too: the gfx3d clock
++ * is in an unknown state. The votes stay at the higher of the two levels'
++ * (nothing is lowered), og_cur_level stays the faster of the two (what the
++ * votes cover), and DVFS stops for the boot.
++ */
++static void
++og_freq_unknown(unsigned o, unsigned n)
++{
++	og_freq_stuck = true;
++	og_level_is(MIN(o, n));
++	printf("OCEAN GPUFREQ: level %u -> %u: the gfx3d clock is in an unknown state (rollback failed): the votes for level "
++	    "%u stay, no more level changes this boot\n", o, n, MIN(o, n));
++}
++
+ #define OG_SL_FORCE     1u      /* send the votes for n even if it is the current level */
+ #define OG_SL_QUIET     2u      /* no line on success, no clock measurement */
+ 
+@@ -2412,6 +2442,9 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 	if (n >= OG_NLVL) {
+ 		return EINVAL;
+ 	}
++	if (og_freq_stuck) {
++		return EIO;                     /* R2: the clock is unknown, the higher votes stay */
++	}
+ 	unsigned top = og_cap_now();
+ 	if (n < top) {
+ 		printf("OCEAN GPUFREQ: level %u (%u MHz) refused: the cap is level %u (%u MHz, %s)\n", n,
+@@ -2428,7 +2461,8 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 	const struct og_level *L = &og_lvl[n];
+ 	int dc = 0;
+ 	bool up = L->hz > og_lvl[o].hz || (flags & OG_SL_FORCE);
+-	if (up && n != OG_NLVL - 1 && ocean_gpu_temp(&dc) == 0 && dc >= OG_TRIP_DC) {
++	/* R4 (patch 2094): when hot only levels faster than OG_HOT_LVL are refused (the wake to 7 goes through) */
++	if (up && n < OG_HOT_LVL && ocean_gpu_temp(&dc) == 0 && dc >= OG_TRIP_DC) {
+ 		if (!(flags & OG_SL_QUIET)) {
+ 			printf("OCEAN GPUFREQ: level %u refused: TSENS 15 %d.%d C (>= 95 C)\n", n, OG_DC(dc));
+ 		}
+@@ -2450,6 +2484,10 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 		}
+ 		og_acc_set(L->acc);
+ 		us = og_clk_to(o, n, &at);
++		if (us < 0 && at == OG_NLVL) {
++			og_freq_unknown(o, n);          /* the votes for n (the higher) stay */
++			return EIO;
++		}
+ 		if (us < 0) {
+ 			og_votes_down(at);
+ 			og_level_is(at);
+@@ -2457,6 +2495,10 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 		}
+ 	} else {
+ 		us = og_clk_to(o, n, &at);
++		if (us < 0 && at == OG_NLVL) {
++			og_freq_unknown(o, n);          /* the votes for o (the higher) stay */
++			return EIO;
++		}
+ 		if (us < 0) {
+ 			if (at != o) {
+ 				og_votes_down(at);
+@@ -2556,7 +2598,7 @@ og_therm_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ 		printf("OCEAN GPUFREQ: thermal: TSENS 15 not valid 3 times in a row: cap level %u (200 MHz)\n", OG_UNSURE_TOP);
+ 	}
+ 	unsigned want = MAX(og_req_level, og_cap_now());
+-	if (want != cur) {
++	if (want != cur && !og_freq_stuck) {   /* (R2: a stuck clock is not touched again) */
+ 		int e = og_set_level_locked(want, 0);
+ 		printf("OCEAN GPUFREQ: thermal: level %u -> %u (asked %u, cap %u): %d\n", cur, want, og_req_level,
+ 		    og_cap_now(), e);
+@@ -2652,6 +2694,12 @@ static uint64_t og_gov_b0, og_gov_a0;           /* busy / always-on counters at
+ static uint64_t og_gov_wbusy, og_gov_wtotal;    /* the open window (us) */
+ static uint64_t og_gov_run;                     /* busy us over consecutive >= 85 % windows */
+ static unsigned og_gov_base, og_gov_hi, og_gov_low, og_gov_nsub, og_gov_zero;
++/*
++ * R3 (patch 2094): submits between og_gov_submit and their WPTR write. A
++ * submit held up there (sub-lock contention, a recovery) for more than the
++ * 80 ms idle time looked idle to the tick and was slumbered under.
++ */
++static uint32_t og_gov_entering;
+ 
+ static void
+ og_gov_counters(void)
+@@ -2744,12 +2792,12 @@ static void
+ og_gov_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+ 	lck_mtx_lock(&og_freq_lock);
+-	if (!og_gov_on || og_gov_asleep) {
++	if (!og_gov_on || og_gov_asleep || og_freq_stuck) {
+ 		lck_mtx_unlock(&og_freq_lock);
+-		return;                         /* the next submit re-arms it */
++		return;                         /* the next submit re-arms it (R2: none once stuck) */
+ 	}
+ 	uint64_t idle_ms = og_abs_ms(mach_absolute_time() - og_gov_last);
+-	if (idle_ms >= OG_GOV_IDLE_MS && og_gpu_idle()) {
++	if (idle_ms >= OG_GOV_IDLE_MS && __atomic_load_n(&og_gov_entering, __ATOMIC_ACQUIRE) == 0 && og_gpu_idle()) {
+ 		og_gov_slumber_locked(idle_ms);
+ 		if (og_gov_asleep) {
+ 			lck_mtx_unlock(&og_freq_lock);
+@@ -2832,14 +2880,25 @@ out:
+ 	og_gov_arm();
+ }
+ 
+-/* ocean_gpu_queue, before the ring is touched: note the submit, wake from soft slumber */
++/* R3: the submit og_gov_submit counted has reached the ring (or failed) */
+ static void
++og_gov_entered(void)
++{
++	(void)__atomic_fetch_sub(&og_gov_entering, 1u, __ATOMIC_RELEASE);
++}
++
++/*
++ * ocean_gpu_queue, before the ring is touched: note the submit, wake from
++ * soft slumber. true: counted in og_gov_entering (og_gov_entered after WPTR).
++ */
++static bool
+ og_gov_submit(void)
+ {
+-	if (og_freq_mode != OG_FREQ_GOV || !og_gov_on) {
+-		return;                         /* the default: nothing */
++	if (og_freq_mode != OG_FREQ_GOV || !og_gov_on || og_freq_stuck) {
++		return false;                   /* the default: nothing (R2: nor once the clock is unknown) */
+ 	}
+ 	lck_mtx_lock(&og_freq_lock);
++	(void)__atomic_fetch_add(&og_gov_entering, 1u, __ATOMIC_ACQ_REL);   /* (under og_freq_lock: before any tick decides) */
+ 	og_gov_last = mach_absolute_time();
+ 	og_gov_nsub++;
+ 	if (og_gov_asleep) {
+@@ -2863,6 +2922,7 @@ og_gov_submit(void)
+ 		og_gov_arm();
+ 	}
+ 	lck_mtx_unlock(&og_freq_lock);
++	return true;
+ }
+ 
+ /* og_freq_lock held, from the thermal tick: the last 10 s */
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+index 7e36bb4..f71e711 100644
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -354,6 +354,11 @@ or_send_locked(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const voi
+ 		or_w(CH1(F_TAIL), rt);
+ 		or_w(CH0(F_FTAIL), 1);
+ 		or_ring();
++		if (words >= 5 && a[0] == OR_REQ && a[2] == OR_MSGN && a[4] != mid) {
++			/* R1 (patch 2094): a late answer to an earlier message (one that timed out): not ours */
++			printf("OCEAN RPM: late answer to message %u skipped (waiting for %u)\n", a[4], mid);
++			continue;
++		}
+ 		bool ok = words >= 5 && a[0] == OR_REQ && a[1] == 12 && a[2] == OR_MSGN && a[4] == mid;
+ 		if (!ok) {
+ 			char err[48] = "";
+@@ -423,16 +428,16 @@ ocean_rpm_crypto_bus_vote(void)
+ 	for (unsigned i = 0; i < sizeof(path) / sizeof(path[0]); i++, total++) {
+ 		bool ok = or_send_locked(0, path[i].type, path[i].id, FOURCC('b', 'w', 0, 0), &bw, 8, NULL) == 0;
+ 		acked += ok;
+-		if (path[i].type == FOURCC('b', 's', 'l', 'v') && path[i].id == 0 && ok) {
+-			or_sent_bw = bw;        /* slv-ebi: what the aggregator starts from */
++		if (path[i].type == FOURCC('b', 's', 'l', 'v') && path[i].id == 0) {
++			or_sent_bw = ok ? bw : ~0ull;   /* slv-ebi: what the aggregator starts from (R1: unknown on failure) */
+ 		}
+ 	}
+ 	uint32_t khz = 492000;
+ 	for (unsigned i = 0; i < sizeof(fab) / sizeof(fab[0]); i++, total++) {
+ 		bool ok = or_send_locked(0, fab[i].type, fab[i].id, FOURCC('K', 'H', 'z', 0), &khz, 4, NULL) == 0;
+ 		acked += ok;
+-		if (fab[i].type == FOURCC('c', 'l', 'k', '2') && ok) {
+-			or_sent_khz = khz;      /* BIMC */
++		if (fab[i].type == FOURCC('c', 'l', 'k', '2')) {
++			or_sent_khz = ok ? khz : ~0u;   /* BIMC */
+ 		}
+ 	}
+ 	or_ab[0] = OR_CRYPTO_AB;
+@@ -470,6 +475,9 @@ ocean_rpm_cx_level(uint32_t lvl)
+ 	if (r == 0 && !or_swen_sent) {
+ 		uint32_t one = 1;
+ 		r = or_send_locked(0, FOURCC('s', 'm', 'p', 'a'), 2, FOURCC('s', 'w', 'e', 'n'), &one, 4, &us);
++		if (r != 0) {
++			or_cx_sent = 0;
++		}
+ 		printf("OCEAN RPM: cx swen 1 %s (%u us)\n", r == 0 ? "ack" : "NACK", us);
+ 		or_swen_sent = r == 0;
+ 	}
+@@ -478,9 +486,8 @@ ocean_rpm_cx_level(uint32_t lvl)
+ 		if (r != 0 || !or_quiet) {
+ 			printf("OCEAN RPM: cx vlvl %#x %s (%u us)\n", lvl, r == 0 ? "ack" : "NACK", us);
+ 		}
+-		if (r == 0) {
+-			or_cx_sent = lvl;
+-		}
++		/* R1 (patch 2094): after a NACK or no answer the RPM's level is unknown: send it again next time */
++		or_cx_sent = r == 0 ? lvl : 0;
+ 	}
+ 	lck_mtx_unlock(&or_lock);
+ 	return r;
+@@ -517,16 +524,12 @@ ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib)
+ 	bool sb = bw != or_sent_bw, sc = false;
+ 	if (sb) {
+ 		rb = or_send_locked(0, FOURCC('b', 's', 'l', 'v'), 0, FOURCC('b', 'w', 0, 0), &bw, 8, &us_bw);
+-		if (rb == 0) {
+-			or_sent_bw = bw;
+-		}
++		or_sent_bw = rb == 0 ? bw : ~0ull;      /* R1: unknown after a failure */
+ 	}
+ 	if (rb == 0 && khz != or_sent_khz) {
+ 		sc = true;
+ 		rc = or_send_locked(0, FOURCC('c', 'l', 'k', '2'), 0, FOURCC('K', 'H', 'z', 0), &khz, 4, &us_clk);
+-		if (rc == 0) {
+-			or_sent_khz = khz;
+-		}
++		or_sent_khz = rc == 0 ? khz : ~0u;
+ 	}
+ 	if (rb != 0 || rc != 0) {
+ 		or_ab[client] = old_ab;

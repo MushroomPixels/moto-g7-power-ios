@@ -573,6 +573,10 @@ og_freq_lock -> {og_sub_lock, or_lock}; no path takes them the other way.
 The exact diffs are in the review report of 2026-12-28 (kernel changes are not committed with this
 section).
 
+R1-R4 are fixed in xnu patch 2094 (`2094-ocean-gpu-dvfs-review.patch`); R5 is open. New lines: `OCEAN RPM:
+late answer to message M skipped (waiting for N)` (R1) and `OCEAN GPUFREQ: level O -> N: the gfx3d clock
+is in an unknown state (rollback failed): ... no more level changes this boot` (R2).
+
 ### 8.2 Checker
 
 `tools/ocean-dvfs-check.py LOG` reads a USB live log and prints PASS / WARN / FAIL lines and a verdict

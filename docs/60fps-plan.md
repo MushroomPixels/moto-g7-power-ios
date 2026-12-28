@@ -1,0 +1,324 @@
+# 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
+
+Status 2026-12-28. This is a plan made from boot 115's measurements. No code is changed by it. The
+analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+
+Sources:
+- the boot 115 log `device-info/logs/live-20261228-072639.txt`;
+- the UI run `device-info/ui-runs/20261228-073022/report.txt` (kernel 2082-2101, `oceangpufreq=304`,
+  i.e. 400 MHz held; Gold at 1401.6 MHz; `--m9-specialised` payload, `OCEANMETAL_FRAMELOG_S=2`);
+- boots 89-92 (DVFS sweep, ca-swap) and 103-114 (mtl-probe CA frame) in PORTING-PLAN.md;
+- docs/gpu-dvfs.md, docs/metal-m10.md, docs/metal-shader-perf.md, docs/m9-bringup.md, docs/gpu-uapi.md;
+- xnu 2102 (present on completion; not booted yet).
+
+**Answer in short.**
+- Boot 115 runs at 25-35 swaps/s. The cause is the render thread, not the GPU clock: encode plus
+  submit plus SwapEnd come to 15-25 ms, so CoreAnimation (CA) misses every other 60 Hz tick. Busy
+  screens are black because their command buffer overflows.
+- After xnu 2102 the GPU *window* (14-24 ms) becomes the limit. Most of that window is not shader
+  work. It holds:
+  - the 4.4 MB render-target cache clean inside the submit;
+  - the post-GPU invalidate;
+  - CPU blit steps in the middle of the command buffer;
+  - per-draw framebuffer-fetch drains;
+  - queueing.
+- A higher GPU clock saves only 8-22 % of the GPU time at 725 MHz. 400 MHz is enough for lock, home,
+  app switcher and Settings once those overheads leave the window. 510-560 MHz is cheap margin.
+  Control Center, Settings scroll and the keyboard need their GPU work cut by about 30 % *and* the top
+  level.
+- Order of work:
+  1. growable command buffers (correctness);
+  2. 2102 pacing;
+  3. take CPU work out of the GPU window and the submit;
+  4. drop `CA_FORCE_RESOURCE_SYNC`;
+  5. GPU blits / fewer barriers;
+  6. surface reuse, then dirty regions;
+  7. GPU DVFS S2-S6;
+  8. Gold at 1.8 GHz;
+  9. GMEM last.
+
+---
+
+## 1. What the stat lines contain
+
+These definitions come from the code (`tools/oceanmetal/cmdbuf.c` `fl_frame`, `s_submit`, `s_retired`).
+They matter for the budget.
+
+| field | from | to | includes |
+|---|---|---|---|
+| encode | first render encoder of the command buffer (`t_enc0`) | `commit` | CA's own CPU work while it encodes, the driver's per-draw work, **CPU waits inside the window** (`CA_FORCE_RESOURCE_SYNC`: `finish_image` waits for completion). It does not include CA's work before the first encoder, the swap-surface `IOSurfaceCreate`, or the texture import |
+| submit ioctl | around `OGPU_SUBMIT2` | | the kernel's clean + invalidate of every listed IOSurface (about 1 ms for the 4.4 MB render target; docs/gpu-uapi.md K5) |
+| GPU | just **before** the first submit ioctl (`t_gpu_start`) | retirement on the completion thread | the submit ioctl, waiting behind earlier submits, the GPU itself, **CPU blit steps between GPU ranges** (blit.c copies on the CPU, docs/metal-m10.md rule 3), the fence IRQ and the thread wake, the post-GPU `OGPU_SYNC_INVAL` of the render target (about 1 ms) |
+| wait | `commitAndWaitUntilSubmitted` calls that blocked until completion | | failed command buffers always block (rule 3); so do frames that wrote a copied (not imported) surface |
+| errors | command buffers that failed | | they submit nothing (GPU about 0.1 ms) but paid the full encode |
+| SWEET FPS | swaps per second | | `late` = came after the tick; `came X us after the tick` = one sample |
+| OCEAN FB (CPU copy) | per 300 frames | | SwapEnd (GPU wait + 5.5 MB invalidate on CA's render thread, before 2102), the CPU copy (3.0-3.4 ms), present latency |
+
+So "GPU ms" is an upper bound on GPU execution. Per completed frame:
+
+    GPU exec ≈ GPU − submit − 1 ms
+
+The 1 ms is the post-GPU invalidate. What remains still includes queueing and CPU blit steps. Section 5
+asks for a per-submit timestamp from the GPU's always-on counter, which would remove this uncertainty.
+
+## 2. Per-frame budget (boot 115, 400 MHz, Gold 1.4 GHz)
+
+Command:
+
+    tools/ocean-frame-budget.py device-info/logs/live-20261228-072639.txt \
+        --report device-info/ui-runs/20261228-073022/report.txt --md
+
+GPU and submit are per *completed* frame; encode is per frame.
+
+| step | frames ok/err | draws | encode ms (max) | submit ms | GPU ms (max) | blocking waits n × ms | swaps/s | late % | gap max ms | failures |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 01 lock screen | 143/0 | 7 | 5.5 (143) | 2.58 | 15.9 (104) | 10 × 18.9 | 31.9 | 80 | 106 | 8 handlers dropped |
+| 02 unlock | 52/0 | 45 | 13.1 (91) | 2.50 | 15.9 (28) | 4 × 13.7 | 25.0 | 100 | 117 | - |
+| 03 home pages | 40/85 | 68 | 12.4 (74) | 2.25 | 16.1 (21) | 87 × 1.2 | - | - | - | cb full 93 |
+| 04 Control Center | 19/8 | 56 | 11.2 (18) | 2.05 | 22.1 (27) | 9 × 3.6 | 19.7 | 100 | 331 | cb full 67 |
+| 05 notifications | 0/83 | 76 | 13.5 (27) | - | - | 83 × 1.1 | 36.9 | 100 | 40 | cb full 67 |
+| 06 app switcher | 99/18 | 54 | 9.4 (32) | 2.30 | 16.3 (31) | 25 × 5.0 | 24.3 | 98 | 434 | - |
+| 07 open Settings | 15/0 | 48 | 7.5 (13) | 1.92 | 12.7 (14) | 0 | 26.7 | 96 | 69 | cb full 18 |
+| 08 Settings scroll | 18/214 | 71 | 11.7 (37) | 5.09 | 24.5 (29) | 216 × 1.4 | 25.5 | 76 | 498 | cb full 201 |
+| 09 keyboard | 1/115 | 74 | 13.9 (42) | 2.38 | 41.8 (1 frame) | 115 × 1.5 | 24.3 | 86 | 466 | cb full 107 |
+| 10 back home | 224/94 | 54 | 12.7 (183) | 2.34 | 18.0 (62) | 108 × 3.6 | 28.8 | 97 | 359 | cb full 76, tex table 20, 114 handlers dropped, ENOSPC 14 |
+
+Notes on the table:
+- The lock-screen window starts at backboardd's first frame, so its maxima are boot frames.
+- In the steady state, CA makes one command buffer per displayed frame. In unlock, frames are 51 per
+  2 s and swaps 21-30 per s.
+- The busy screens (Control Center, Notification Center, Settings, keyboard) do 70-80 draws and about
+  49 000 dwords per frame against a 49 152-dword stream (`IB_MAX_DW`). That is about 650 dwords per
+  draw; the 50-draw host bench does 275.
+
+**Critical path.** There are three stages per frame, and each must stay under 16.7 ms. They overlap
+only where noted.
+
+1. **CA render thread (serial).** It runs CA's pre-encode work (unmeasured), then encode, then the
+   submit ioctl, then any blocking wait, then SwapEnd. With 2 swap pages, `can_update_`'s SwapWait
+   also waits until the page from two frames back has been copied.
+2. **GPU (overlaps the next frame's encode).** The submit is asynchronous: the next encode starts
+   while the GPU runs, and `commitAndWaitUntilSubmitted` returns at Scheduled (API 3 rule).
+3. **Present (on its own thread with 2102; at the tick before 2102).** Fence wait, then a 5.5 MB
+   invalidate (about 1 ms), then the CPU copy (3.0-3.4 ms avg, max 11 ms).
+
+| step | render thread now (enc + sub + wait share + SwapEnd) | with 2102 (SwapEnd 0) | GPU window | GPU exec est. | present | bound now → with 2102 | vsync fps now → with 2102 |
+|---|---|---|---|---|---|---|---|
+| 01 lock screen | 14.9 = 5.5 + 2.6 + 1.3 + 5.5 | 9.4 | 15.9 | 12.3 | 4.3 | 15.9 → 15.9 (GPU) | 60 → 60 |
+| 02 unlock | 22.1 = 13.1 + 2.5 + 1.1 + 5.5 | 16.6 | 15.9 | 12.4 | 4.3 | 22.1 → 16.6 (CPU) | 30 → 60 (no margin) |
+| 03 home pages | 22.2 = 12.4 + 2.2 + 0.8 + 6.8 | 15.4 | 16.1 | 12.9 | 4.3 | 22.2 → 16.1 (GPU) | 30 → 60 (no margin) |
+| 04 Control Center | 20.0 = 11.2 + 2.0 + 1.2 + 5.5 | 14.5 | 22.1 | 19.1 | 4.3 | 22.1 → 22.1 (GPU) | 30 → 30 |
+| 05 notifications | 20.0 = 13.5 + 0 + 1.1 + 5.5 | 14.6 | none completed | ? | 4.3 | 20.0 → ? | 30 → ? |
+| 06 app switcher | 17.6 = 9.4 + 2.3 + 1.1 + 4.8 | 12.8 | 16.3 | 13.0 | 4.0 | 17.6 → 16.3 (GPU) | 30 → 60 (no margin) |
+| 07 open Settings | 14.9 = 7.5 + 1.9 + 0 + 5.5 | 9.4 | 12.7 | 9.8 | 4.3 | 14.9 → 12.7 | 60 → 60 |
+| 08 Settings scroll | 23.6 = 11.7 + 5.1 + 1.3 + 5.5 | 18.1 | 24.5 | 18.4 | 4.3 | 24.5 → 24.5 (GPU) | 30 → 30 |
+| 09 keyboard | 19.4 = 13.9 + 2.4 + 1.5 + 1.7 | 17.8 | 41.8 (1 frame) | ? | 4.4 | 41.8 → 41.8 | 20 → 20 |
+| 10 back home | 24.9 = 12.7 + 2.3 + 1.2 + 8.6 | 16.2 | 18.0 | 14.7 | 4.4 | 24.9 → 18.0 (GPU) | 30 → 30 |
+
+The model checks out against the data. It predicts 30 fps for most steps today, and the kernel saw
+25-32 swaps/s. The swaps above 30 are uneven ticks: the old tick re-armed after its copy, at about
+50 Hz.
+
+With `--swapend none` the script prints the 2102 columns.
+
+**Targets for robust 60 fps.** The render thread must leave room for CA's unmeasured pre-encode work.
+
+| stage | target per frame |
+|---|---|
+| render thread | ≤ 12 ms (encode ≤ 9, submit ≤ 1, no blocking waits) |
+| GPU exec | ≤ 13 ms (a 14 ms window) |
+| present thread | ≤ 10 ms |
+
+## 3. GPU: how the time scales with the clock, and the clock 60 fps needs
+
+**Data points.**
+
+- **ca-swap** (boot 92 vs earlier 19.2 MHz runs): a clear plus one full-screen quad takes 4.3 ms at
+  400 MHz and 19.1 ms at 19.2 MHz. Fitting `T = a + b/f` gives:
+  - a = 3.55 ms that does not scale with the clock;
+  - b = 298 ms·MHz, about 0.3 M core cycles: 0.75 ms at 400 MHz.
+
+  The fixed share at 400 MHz is therefore **F = 0.83**. It is made of:
+  - the 2 × 4.4 MB of DDR traffic of sysmem bypass rendering (the clear writes the target; the blended
+    quad reads and writes it);
+  - submit and fence latency;
+  - the invalidate.
+
+  A full-screen layer is memory- and latency-bound, not ALU-bound.
+- **The boot 89 triangle stream:** 712 µs per submit at 19.2 MHz, about 300 µs at ≥ 133 MHz. So one
+  submit-to-fence round trip costs about 0.3 ms whatever the clock is. Every synchronous wait pays at
+  least that.
+- **mtl-probe, 50 image layers** (boot 103): 7.0 ms GPU at 400 MHz. That is about 0.1 ms per 128×128
+  layer plus one full-screen wallpaper.
+- **The hot CA shaders** (docs/metal-shader-perf.md §6) are 5-41 issue slots with 1024 fibres in
+  flight. ALU per pixel is small. The per-pixel cost is DDR: in sysmem bypass, every blended or
+  framebuffer-fetch pixel is read and written through the CCU.
+
+**What does not scale with the clock in backboardd's window:**
+- the submit (2-2.6 ms, CPU);
+- the post-invalidate (about 1 ms, CPU);
+- CPU blit steps (CPU);
+- DDR traffic (bus vote: BIMC 768 MHz at level 4, 844.8 at level 3, 931.2 at levels 0-2);
+- one per-draw drain per framebuffer-fetch draw (`oa5_emit_fb_read_barrier`: CCU flush + WFI, then a
+  UCHE invalidate + WFI for continued draws).
+
+**Projected GPU window per completed frame.** The model is `T(f) = T400 × (F + (1 − F) × 400/f)`. The
+script's `--fixed-frac` output, at 725 / 650 / 560 / 510 MHz:
+
+| step | GPU window @400 | F = 0.5 | F = 0.83 | GPU exec est. @400 → @725 (F 0.5 .. 0.83) |
+|---|---|---|---|---|
+| lock screen | 15.9 | 12.3 / 12.8 / 13.6 / 14.2 | 14.7 / 14.9 / 15.1 / 15.3 | 12.3 → 9.5 .. 11.4 |
+| unlock | 15.9 | 12.3 / 12.8 / 13.6 / 14.2 | 14.7 / 14.8 / 15.1 / 15.3 | 12.4 → 9.6 .. 11.5 |
+| home pages | 16.1 | 12.5 / 13.0 / 13.8 / 14.4 | 14.9 / 15.1 / 15.4 / 15.5 | 12.9 → 10.0 .. 11.9 |
+| Control Center | 22.1 | 17.1 / 17.8 / 18.9 / 19.7 | 20.4 / 20.6 / 21.0 / 21.3 | 19.1 → 14.8 .. 17.6 |
+| app switcher | 16.3 | 12.7 / 13.2 / 14.0 / 14.6 | 15.1 / 15.3 / 15.5 / 15.7 | 13.0 → 10.1 .. 12.0 |
+| open Settings | 12.7 | 9.9 / 10.3 / 10.9 / 11.4 | 11.8 / 11.9 / 12.1 / 12.3 | 9.8 → 7.6 .. 9.1 |
+| Settings scroll (18 ok frames) | 24.5 | 19.0 / 19.8 / 21.0 / 21.9 | 22.7 / 22.9 / 23.3 / 23.6 | 18.4 → 14.3 .. 17.0 |
+| back home | 18.0 | 14.0 / 14.6 / 15.5 / 16.1 | 16.7 / 16.9 / 17.2 / 17.4 | 14.7 → 11.4 .. 13.6 |
+
+**Clock needed per screen** (GPU exec ≤ 13 ms, after the non-GPU items of §4 leave the window):
+- **lock screen, open Settings, app switcher: 400 MHz** (already enough).
+- **unlock and home: 400 MHz works with no margin; 510-560 MHz gives about 1-2 ms of margin.**
+- **back home: 510-650 MHz.**
+- **Control Center and Settings scroll: 725 MHz plus about 15-30 % less GPU work.** The clock alone
+  gives 14.3-17.6 ms. The needed cuts are blur / backdrop copies and barriers (§4 items 5-6).
+- **keyboard and notifications:** unknown until their frames complete (growable command buffers).
+
+**Are 510-725 MHz (2088) or the governor (2089) needed?**
+- The stock levels give margin, not the fix. Under the F range they save 8-22 % of the GPU time.
+- They are cheap: the code exists and only test boots are needed. So run them in parallel with the
+  driver work.
+- At 37-40 °C on TSENS 15 at 400 MHz there is thermal room.
+- The governor is a power feature, not a performance one. For 60 fps, hold the top passing level
+  (`oceangpufreq=30N`). After S8, use `oceangpufreq=4` with the top level as cap; it must reach the
+  cap within 2-3 16 ms windows of an animation start (§8.3 S7/S8 check this).
+- What the measurements must settle is F itself (§5, boot B). If F is close to 0.83 on the real UI,
+  the bus vote matters more than the core clock. Stock allows bus index 10 (931.2 MHz BIMC) from
+  level 2 up, and up to index 10 at level 3 (range 6..10). That is still within the stock table.
+
+**Staged unlock of 510-725 MHz** (docs/gpu-dvfs.md §8.3, one boot each). Base boot-args as in boot 115
+(`oceangpu=6 oceansmmu=1 oceanrecover=1 oceanmetal=1 oceangpuallow=1 oceanrpm=1 sweetfb_hz=60
+sweetfps=1`). Needs xnu 2094 (R1-R4 fixed). The phone is on USB power, battery above 50 %, on a hard
+surface, not in a case. After each boot run
+`tools/ocean-dvfs-check.py $(ls -t device-info/logs/live-*.txt | head -1)`, and move on only on PASS.
+
+| boot | boot-args | gate (checker PASS plus) | then also run |
+|---|---|---|---|
+| S1 | `oceangpufreq=2` | sweep `8 7 6 5 4 5 6 7 8`, ≤ 1 %, `sweep done 19.2-400` | - |
+| S2 | `oceangpufreq=2 oceangpumax=3` | `gpll3 -> 510 MHz (VCO 1020) ... locked`, `/2` check 255 ok, 510 within 1 %, TSENS < 60 °C | - |
+| S3 | `oceangpufreq=303 oceangpumax=3` | hold ok at level 3, TSENS < 70 °C over ≥ 10 min | **the full UI scenario** (§5 boot C): GPU at 510 for the F fit |
+| S4 | `oceangpufreq=2 oceangpumax=2` | `cx vlvl 0x140 ack`, `/2` check 280 ok | - |
+| S5a / S5b | `oceangpufreq=2 oceangpumax=1`, then `=0` | `cx vlvl 0x180 ack`, `/2` checks 325 / 362.5, 650 / 725 within 1 %, `sweep done 19.2-650` / `-725` | - |
+| S6 | `oceangpufreq=300 oceangpumax=0` | hold ok at level 0; checker `--max-c 100`; 10-20 min of the UI scenario in a loop | **the UI scenario at 725** |
+| S7 | `oceangpufreq=4` | `gov: on`, all `: 0`, 10 s summaries, no `busy counter did not move` | the UI scenario: summaries show the cap during swipes |
+| S8 | `oceangpufreq=4 oceangpumax=3`, then `=0` | as S7, time at 510 (and 560-725) under load, back to 19.2 when idle | the UI scenario |
+
+**Stop conditions** (go back to the last passing boot-args; docs/gpu-dvfs.md §8.4):
+- any checker FAIL, `did NOT lock`, a `WRONG` /2 check, an RCG that did not take, or a measured clock
+  more than 1 % off;
+- no `sweep done` / `holding level` line (freeze or reboot): read the probe lines and the last level
+  line before any retry;
+- TSENS 15 ≥ 95 °C outside S6, or ≥ 100 °C in S6;
+- any RPM NACK / `no ACK` / `late answer` line, or USB / eMMC / display errors after a CX or bus vote;
+- a GPU recovery or timeout in a stage whose previous stage had none;
+- for the UI runs: more `errors` or `OCEAN GPU: ... hang` lines than the 400 MHz run of the same
+  scenario.
+
+Never change the table. Never pass a cap below 0. 725 MHz at CX 0x180 is the ceiling.
+
+## 4. Remaining work ranked by fps gain per effort
+
+Gains are per frame against the §2 budget. Effort: XS (a boot-arg or payload option), S (≤ 1 day),
+M (a few days), L (a week or more).
+
+| # | item | what it fixes (data) | gain | effort / risk | depends on |
+|---|---|---|---|---|---|
+| 1 | **Growable command buffers**, plus the texture-table arena, more than 16 completed handlers, and GPU handle pressure | Control Center, Notification Center, Settings and keyboard frames fail: 70-80 draws × ~650 dw overflow the 49 152-dw stream (cb full 93-201 per step). Also 20 `no memory for the texture table`, **130 completed / scheduled handlers dropped** (CA's handlers never run: a correctness bug and a pacing risk), 14 ENOSPC (256 handles) | busy screens from **0 visible fps to the 30-60 of the rest**. Every failed frame also blocks in `commitAndWaitUntilSubmitted` (83-216 waits per step) | S-M. The simplest form splits the stream into a second SUBMIT2 range at a draw boundary (restore + sysmem prep again); an IB chain is the alternative. Make the handler list a growable array. Agent on it | - |
+| 2 | **Frame pacing: xnu 2102** (present on GPU completion, fixed 60 Hz grid) | SwapEnd held CA's render thread 1.7-8.6 ms (GPU wait + invalidate); the tick ran at about 50 Hz and unevenly; 76-100 % of frames late, gaps of 250-498 ms | render thread −5 to −8.6 ms: unlock / home / app switcher / back home go from 30 to the GPU bound (§2) | XS: written, needs a boot. Risk: CA's display link on the new grid; SwapWait now waits for the present thread | - |
+| 3 | **CPU work out of the submit and the GPU window**: a "GPU-only render target" hint in SUBMIT2 (skip the kernel clean + invalidate of a surface the CPU never wrote), no post-GPU `OGPU_SYNC_INVAL` for swap surfaces (the present thread invalidates anyway, and the GPU copy needs none) | submit 1.9-2.6 ms (5.1 in scroll) on the render thread; about 1 ms more in every GPU window | render thread −1 to −2 ms; GPU window −2 to −3 ms | S-M (uapi flag; kernel and driver). Risk: a CPU writer the hint misses. CA's swap surfaces are written only by the GPU (OceanMetal's `replaceRegion:` and CPU blits must clear the hint) | - |
+| 4 | **Drop `CA_FORCE_RESOURCE_SYNC`** (measure first) | `finish_image` waits for completion inside the encode window. Each wait is ≥ 0.3 ms of round trip, plus waiting behind the previous frame's GPU work (up to 16 ms). This is the likeliest reason encode is 10-13 ms in backboardd vs 1.16 ms for mtl-probe's 50 draws | encode −2 to −8 ms if the waits are what they seem [inf: needs the wait counters of §5] | XS (payload option; add `M9_RESYNC=0` to `ocean-devpayload.sh`). Risk: image uploads racing the asynchronous submit (the reason it is on); the driver's rule 3 / 4 ordering should cover CPU blits | - |
+| 5 | **GPU blits instead of CPU blit steps** (texture→texture copies as a textured-quad draw or CP_BLIT, the 2092 sequence) | blit.c runs `copyFromTexture:` on the CPU *between* GPU ranges. The GPU drains, the CPU copies (at about 1-2 GB/s), then the GPU restarts. CA uses `copy_surface` for offscreen and backdrop work (docs/metal-ca-compositing.md §1.5) [inf: backdrops for blur]. Blur screens are the slow ones: Control Center 22 ms, keyboard 42, scroll 24.5 | GPU window −2 to −6 ms on material screens (Control Center, Notification Center, dock, keyboard, app switcher) [inf] | M. Risk: low (same results; the M9 tests cover copies) | counters (§5) to confirm the blit count |
+| 6 | **Fewer per-draw drains**: emit the framebuffer-fetch barrier (CCU flush + WFI + UCHE invalidate + WFI) only if the compiled FS really samples `fb_fetch_tex`, and only if the draw overlaps an earlier draw of the pass | CA's specialised FS take `[[color(0)]]`, so `FB_FETCH` is set even where the code does not read it (`TimgA2Xhf_Isrc` is `bary`, `samb t#3`, `end`). Each barrier drains the GPU: 45-79 draws per frame | GPU −1 to −4 ms (est.: 50 drains × 20-80 µs) | S (offline check with shstats / the cache flags, then an emitter flag). Risk: a missed fb read, which shows up as wrong pixels in the M8/M9 checks | - |
+| 7 | **Surface reuse** (CA's swap pool: 2 surfaces instead of one per frame) | `SWEET SURF: census` +32 made per census window: still a new 720x1520 surface for nearly every frame after 2093. Each frame pays `IOSurfaceCreate` + `OGPU_IMPORT` (1140 SMMU pages) + zero-fill + the K5 clean of fresh pages, outside the measured encode. Handle churn (ENOSPC 14) | render thread −2 to −4 ms [est., unmeasured]; enables item 9 | M (find the key that still mismatches: protection round-trip after 2093, pixel format, the passthrough bit; docs/m9-bringup.md §13). Agent on it | - |
+| 8 | **GPU clock 510-725 MHz** (S2-S6; governor S7-S8 later) | GPU window 13-24 ms at 400 | GPU −8 to −22 % (−1 to −5 ms) | XS-S per boot (code exists, 2094 review fixes). Risk: CX/bus votes (staged, stop conditions in §3) | - |
+| 9 | **Dirty regions** (`M9_DIRTY_REGIONS=1`) | CA redraws the whole 720x1520 every frame | GPU in proportion to the damage. Large for the clock tick, typing, the cursor and small animations; **none** for swipes, scrolls and unlock (full damage). Mostly power, plus margin while typing | XS (payload option) | item 7 (damage is tracked per buffer) |
+| 10 | **Gold 1401.6 → 1804.8 MHz** (stock max, corner 7, open-loop voltage from fuses ≤ the 990 mV ceiling, APM switch at 875 mV, mem-acc; PORTING-PLAN "Gold cores to 1.8 GHz") | CA's encode (most of the 10-13 ms is CA's own CPU work), SpringBoard / Settings commits, the present thread's copy | ×1.2-1.29 on CPU-bound work: encode −2 to −3 ms | M-L. Risk: the first voltage writes on this phone; CPR4 / APM / mem-acc order. Never above the stock corner ceiling; one boot per corner, as for the GPU | - |
+| 11 | **Panel path**: the GPU copy (`oceanfbgpu=1`, 2092) instead of the CPU copy | the present thread: 1 ms invalidate + 3.0-3.4 ms copy (max 11) per frame on a CPU core (about 25 % of one core at 60 fps; it competes with CA and the app on 4 cores) | CPU −4.3 ms per frame off the critical cores. The GPU gains about 1.5-2 ms of blit (8.8 MB) in exchange. Use it on CPU-bound screens; keep the CPU copy while GPU-bound | XS (boot-arg exists; single-layer frames only). Direct scanout (moving the panel's scan address, no copy, no tearing) needs MDP access ocean does not have: research, L | item 2 |
+| 12 | **GMEM rendering** (binning) | sysmem bypass: every blended / fb-fetch pixel goes to DDR. GMEM on the A506 is 136 KB (Mesa), so 720x1520 BGRA needs ≥ 33 bins | large for overdraw-heavy screens; uncertain for 50-80 draws × 33 bins of CP work | L. Risk: a new render path, and resolve clipping (docs/metal-m10.md "nothing written past the last row"). Consider it only for the small blur downsample targets first | items 5-6 |
+
+**Expected path to 60 fps**, from the §2 numbers. These are estimates and must be re-measured after
+each step.
+1. **Items 1 + 2.** Every screen draws. Lock screen and open Settings reach 60. Unlock, home and app
+   switcher reach 60 with no margin. Control Center, scroll and back home stay at 30, GPU-bound.
+2. **Items 3 + 4.** The render thread falls to about 8-12 ms (target met). The GPU window falls by
+   2-3 ms: unlock / home / app switcher / back home reach 60 with margin.
+3. **Items 5 + 6 + 8 (725 MHz).** The GPU work on material screens falls by 3-10 ms. Control Center
+   and Settings scroll come to about 11-15 ms, which is 60 or close to it.
+4. **Items 7, 9, 10, 11** make it robust: CPU margin, power and typing. Item 12 only if a screen is
+   still GPU-bound after item 3.
+
+## 5. Measurements for the next boots
+
+Run every UI scenario with `tools/ocean-usblog.sh` running. Then:
+
+    tools/ocean-ui.py run                       # default scenario, tools/ocean-ui-default.txt
+    R=$(ls -td device-info/ui-runs/*/ | head -1)report.txt
+    L=$(ls -t device-info/logs/live-*.txt | head -1)
+    tools/ocean-frame-budget.py "$L" --report "$R" --md
+    tools/ocean-dvfs-check.py "$L"              # every boot with oceangpufreq
+
+**Stat lines to compare per step** (the same 10 steps as boot 115):
+- `oceanmetal[... backboardd]: frames:`: errors → 0; GPU per ok frame; encode; submit ioctl; waits;
+  draws/frame.
+- `SWEET FPS:`: swaps/s, late, longest gap. With 2102 also the new `N shown; SwapWait N, avg U max U
+  us`.
+- `OCEAN FB: 300 frames by CPU copy: present latency ... (SwapEnd to copied once the GPU finished ...)`
+  and `SwapEnd avg` (expect about 0 with 2102). With `oceanfbgpu=1`, the `by GPU copy` line.
+- `SWEET SURF: census: N surfaces alive (M made, F freed)`: M per 2 s ≈ frames means no reuse yet; M
+  flat means item 7 works.
+- Counts of `command buffer will fail`, `more than 16: dropped`, `ENOSPC`, `fc-miss`.
+- `OCEAN GPUFREQ: hold level N: tsens15` (temperature per step).
+
+**Boots in order:**
+
+| boot | change | boot-args / payload | compare |
+|---|---|---|---|
+| A | xnu 2102 + growable command buffers (when ready) | as boot 115 | §2 table: render thread −SwapEnd; Control Center, Notification Center, Settings and keyboard get ok frames; SWEET FPS late % and gaps fall; fps per step |
+| B | **clock scaling, the F fit** | three boots of the same scenario at `oceangpufreq=304`, `=305` (320 MHz), `=306` (200 MHz) | `tools/ocean-frame-budget.py --compare L4:R4:400 --compare L5:R5:320 --compare L6:R6:200 --md` gives a, b and F per step, and the lowest level ≤ 14 ms. If F > 0.7, prioritise items 3, 5, 6 and the bus vote over the clock |
+| C | S2-S3 (510 MHz) | §3 table; the scenario during S3 | add the 510 run to `--compare`: the fit must predict it within about 10 % |
+| D | `CA_FORCE_RESOURCE_SYNC` off (item 4) | payload `M9_RESYNC=0` (to add) | encode per step; wait counters (below); any image corruption in the step screenshots |
+| E | GPU copy (item 11) | `oceanfbgpu=1` | `OCEAN FB: GPU copy self-test ... PASS`, the `by GPU copy` line, GPU per frame (+1.5-2 ms expected), fps on CPU-bound steps |
+| F | S4-S6 (560-725) | §3 table; the scenario at `oceangpufreq=300` | `--compare` with all levels; TSENS over a 10-20 min loop of the scenario |
+| G | dirty regions (item 9), after item 7 | `M9_DIRTY_REGIONS=1` | GPU per frame on the lock screen (clock tick) and the keyboard (typing) |
+
+**Counters to add before boot B** (small driver / kernel changes, so the budget stops being an
+estimate):
+1. In the `frames:` line or a `frames2:` line next to it:
+   - `blit steps/frame` and their CPU ms (blit.c `record`);
+   - `fb barriers/frame` (`oa5_emit_fb_read_barrier` calls);
+   - `render passes/frame`;
+   - `waitUntilCompleted` calls and their ms per frame (`om_perf` `wait_calls` / `wait_ticks`
+     exist);
+   - driver encode ms per frame (`draw_ticks` + `set` / `cb_new` / `renc_new`), against the
+     encode window. That splits CA's CPU time from ours.
+2. **GPU execution time per submit.** Have the kernel's SUBMIT2 bracket each IB with `CP_REG_TO_MEM`
+   of `RBBM_ALWAYSON_COUNTER` (0x4d2) at the start and end. Log `GPU exec avg A max M ms, queued avg
+   Q ms` per 2 s. This turns "GPU window" into exec + queue + CPU.
+3. The DVFS hold line (`hold level N: tsens15 ...`) also prints the RBBM busy % since the last line
+   (the counters 2089 sets up). Busy % × window / frames is a second GPU-exec estimate.
+4. The swap-surface time: `IOSurfaceCreate` + `newTextureWithDescriptor:iosurface:` + `OGPU_IMPORT`
+   ms per frame (surface.c), to size item 7.
+
+## 6. Uncertainties
+
+- F for the real UI is unknown. The 0.5-0.83 range is a model, bounded by ca-swap. Boot B measures
+  it.
+- That CPU blit steps are in CA's per-frame path is an inference, as is how much of the 10-13 ms
+  encode is `CA_FORCE_RESOURCE_SYNC` waits. Counter 1 settles both.
+- Settings scroll and keyboard GPU numbers come from 18 and 1 completed frames. They may be the
+  non-scrolling frames.
+- The lock-screen window includes the boot frames; its 7-draw 15.9 ms GPU window is the clearest sign
+  that the window is mostly not draws.
+- The CPU model assumes 2 swap pages and CA rendering on the display-link tick. A render thread over
+  16.7 ms costs a whole tick.
+- Thermal: 37-40 °C at 400 MHz held. The levels above 400 MHz have never run on this phone.

@@ -570,7 +570,11 @@ collect_buffers), which matches what the log shows (no surface ever reused), and
 the only context with `enforces_protection` = 1 (Context and SWContext return 0). Not proven:
 the frame's protection value is not visible from the driver.
 
-**Kernel requirements (SweetSurface, for the kernel agent)**:
+**Kernel requirements (SweetSurface, for the kernel agent)** (all three done in xnu patch 2093: the
+leak was trapRelease's kept views, which retained the SweetSurface and with it the pixels, up to 256
+per process; the state page now stays without the surface. Expect `SWEET SURF: census: N surfaces
+alive (M made, F freed), W MB wired in buffer surfaces` every 64 makes/frees with N and W flat,
+`protection 0x...` in the create lines, and `SWEET FB: SwapWait ...: done after U us` lines):
 1. Memory of a surface every process has released must be freed. Boot 108 leaked one swap
    surface per frame. Check `trapRelease` -> `sweet_surface_put` -> `SweetSurface::free` for a
    surface that was (a) shown by SweetFramebuffer (fPendHold / fShowHold / fRetireHold must each

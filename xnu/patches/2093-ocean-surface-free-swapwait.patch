@@ -1,0 +1,331 @@
+ocean: IOSurface memory freed after release, protection options round-trip, a real SwapWait
+
+Boot 108 froze after ~227 frames: backboardd made a 5.3 MB 720x1520 swap
+surface every frame and none was freed; wired memory grew 136 -> 1347 MB.
+
+1. The leak: trapRelease kept the released view (its read-only state page
+   stays mapped for IOSurfaceClientGetSeed, the last 256 per process), and
+   the view still retained the SweetSurface, so the surface's pixels lived
+   on with it: up to 256 x 5.3 MB per process. The kept view now drops the
+   surface; its state page stays alive through the mapping (which holds the
+   descriptor). The surface is freed once the table's users, the display's
+   holds (fPendHold / fShowHold / fRetireHold drop theirs when replaced) and
+   /dev/oceangpu imports (od_reap -> ocean_gpu_surface_release) let go.
+   A census line every 64 surfaces made or freed:
+   "SWEET SURF: census: N surfaces alive (M made, F freed), W MB wired in
+   buffer surfaces".
+
+2. kIOSurfaceProtectionOptions (u64, "IOSurfaceProtectionOptions") from the
+   create dictionary is kept and returned at lock result + 0x60 (sel 0, the
+   4/34 lookups, wraps), which IOSurfaceGetProtectionOptions reads.
+   CoreAnimation's MetalContext compares it with the frame's protection
+   before reusing a swap surface (allocate_buffer, current_page_surface,
+   the free list, collect_buffers); it read 0 always. The create log line
+   shows it.
+
+3. SwapWait (sel 6, swap id; IOMFBDisplay::can_update_ calls it for a page
+   before reusing its surface) returned at once. It now returns when the
+   display no longer reads that swap's surface: its CPU copy or a newer
+   one's is done (vsync tick; replaced frames are never read), its GPU copy's
+   fence (patch 2092) or a newer GPU copy's, on topaz when the MDP latched
+   the next frame. At most 100 ms, then success anyway (logged); at once
+   while the display is off or for an id never handed out.
+   "SWEET FB: SwapWait ID (copied C, last L[, GPU copy]): done after U us"
+   for the first 8, and every late one up to 16, then every 100th.
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3c0bf3d..ec91c3f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -353,6 +353,17 @@ public:
+ 	struct { uint32_t seq; uint64_t at; } fGpuRecs[16];
+ 	unsigned      fGpuRecFirst, fGpuRecN;
+ 	static void   gpuWatch(thread_call_param_t p0, thread_call_param_t p1);
++	/*
++	 * Patch 2093: SwapWait (sel 6). fCopiedID: the newest swap whose CPU copy is done (every older
++	 * one is no longer read either: replaced frames are never read again); fGpuSwaps: the swap
++	 * ids of the last GPU copies and their fences. Both under fLock.
++	 */
++	uint32_t      fCopiedID;
++	uint32_t      fDirectID;              /* topaz: the swap the MDP shows (showDirect) */
++	struct { uint32_t id, seq; } fGpuSwaps[8];
++	unsigned      fGpuSwapNext;
++	void          swapDone(uint32_t id);
++	IOReturn      swapWait(uint32_t id);
+ };
+ 
+ /*
+@@ -753,13 +764,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+ 	uint64_t pendAt = 0;
+-	uint32_t gpuGen = 0;
++	uint32_t gpuGen = 0, recID = 0;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			pendAt = fb->fPendAt;
+ 			gpuGen = fb->fGpuGen;
++			memcpy(&recID, rec + 0x50, sizeof(recID));     /* the swap id (SwapBegin) */
+ 			fb->fDirty = false;
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+ 			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+@@ -809,6 +821,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			memcpy(fb->fShowHold, taken, sizeof(taken));
+ 		}
+ 		IOLockUnlock(fb->fLock);
++		if (!stale) {
++			fb->swapDone(recID);
++		}
+ 		sweet_hold_set(gone, false);
+ 	}
+ 	sender->setTimeoutUS(fb->fVLock ? fb->vsyncNext() : SWEET_FB_VSYNC_US);
+@@ -1079,6 +1094,79 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	showPending(rec, held);
+ }
+ 
++/* Patch 2093: the CPU copy of swap id is done: it and every older swap are no longer read. */
++void
++AppleCLCD::swapDone(uint32_t id)
++{
++	IOLockLock(fLock);
++	if ((int32_t)(id - fCopiedID) > 0) {
++		fCopiedID = id;
++	}
++	IOLockUnlock(fLock);
++	IOLockWakeup(fLock, &fCopiedID, false);
++}
++
++/*
++ * Patch 2093: SwapWait (sel 6, CoreAnimation's IOMFBDisplay::can_update_ for every page but the one
++ * shown last, before it reuses the page's surface): return once the display no longer reads that
++ * swap's surface. A GPU-copied swap: its copy's fence (or a later GPU copy's: a CPU frame replaced
++ * by a GPU frame is never read). Otherwise until a CPU copy of it or of a newer swap is done. At
++ * most 100 ms (then success anyway, logged); at once while the display is off or the swap was never
++ * recorded as newer than what was shown.
++ */
++IOReturn
++AppleCLCD::swapWait(uint32_t id)
++{
++	static uint32_t waits_logged, late;
++	uint64_t t0 = mach_absolute_time();
++	AbsoluteTime deadline;
++	clock_interval_to_deadline(100, kMillisecondScale, &deadline);
++	uint32_t seq = 0;
++	bool done = false;
++	IOLockLock(fLock);
++	for (;;) {
++		if (fPowerOff || id == 0 || (int32_t)(id - fCopiedID) <= 0 || (int32_t)(id - fSwapID) > 0) {
++			done = true;
++			break;
++		}
++		/* the oldest GPU copy of this swap or a newer one */
++		uint32_t best = 0;
++		for (unsigned i = 0; i < 8; i++) {
++			if (fGpuSwaps[i].seq != 0 && (int32_t)(fGpuSwaps[i].id - id) >= 0 &&
++			    (best == 0 || (int32_t)(fGpuSwaps[i].id - fGpuSwaps[best - 1].id) < 0)) {
++				best = i + 1;
++			}
++		}
++		if (best != 0) {
++			seq = fGpuSwaps[best - 1].seq;
++			break;
++		}
++		if (IOLockSleepDeadline(fLock, &fCopiedID, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			break;
++		}
++	}
++	IOLockUnlock(fLock);
++	if (!done && seq != 0) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		uint32_t left = ns >= 100000000ull ? 1u : 100u - (uint32_t)(ns / 1000000ull);
++		int err = ocean_gpu_wait(seq, left, NULL);
++		done = err != ETIMEDOUT;
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (!done) {
++		late++;
++	}
++	if (waits_logged < 8 || (!done && (late <= 16 || (late % 100) == 0))) {
++		waits_logged++;
++		IOLog("SWEET FB: SwapWait %u (copied %u, last %u%s): %s after %llu us%s\n", id, fCopiedID, fSwapID,
++		    seq != 0 ? ", GPU copy" : "", done ? "done" : "still read after 100 ms, success anyway", ns / 1000,
++		    done ? "" : " (counted)");
++	}
++	return kIOReturnSuccess;
++}
++
+ /*
+  * ocean (patch 2092): show a frame through the GPU copy. Taken for one enabled layer whose
+  * surface a SUBMIT2 wrote last (no CPU write lock since: ocean_gpu_surface_gpu_drawn) and which
+@@ -1134,6 +1222,9 @@ AppleCLCD::gpuPresent(const uint8_t *rec, SweetSurface **held)
+ 	__atomic_store_n(&fGpuSeq, seq, __ATOMIC_RELEASE);
+ 	IOLockLock(fLock);
+ 	fGpuGen++;
++	fGpuSwaps[fGpuSwapNext].id = get32(rec, 0x50);
++	fGpuSwaps[fGpuSwapNext].seq = seq;
++	fGpuSwapNext = (fGpuSwapNext + 1) % 8;
+ 	memcpy(dropped, fPendHold, sizeof(dropped));    /* a CPU frame not shown yet: older, not shown at all */
+ 	bzero(fPendHold, sizeof(fPendHold));
+ 	fDirty = false;
+@@ -1278,6 +1369,10 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+ 		IOLockUnlock(fLock);
+ 		sweet_hold_set(shown, false);
+ 		sweet_hold_set(retired, false);
++		/* patch 2093: the MDP latched this one, so it stopped reading the one before (a scanned
++		 * pool surface is read for as long as it is shown; a copied one only until then) */
++		swapDone(fDirectID);
++		fDirectID = get32(rec, 0x50);
+ 		if ((++sweet_fb_swap_count % 1000) == 0) {
+ 			IOLog("SWEET FB: %llu swaps (direct)\n", sweet_fb_swap_count);
+ 		}
+@@ -2017,6 +2112,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
++		if (args->scalarInputCount >= 1) {
++			ret = fFB->swapWait((uint32_t)args->scalarInput[0]);
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 904abdd..684bdeb 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -114,6 +114,22 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
++static uint32_t      sweet_surface_made, sweet_surface_freed;  /* SweetSurface objects (patch 2093: census) */
++
++/*
++ * Patch 2093: every 64 surfaces made or freed, how many are alive and the
++ * wired bytes of buffer surfaces. Boot 108 made one 5.3 MB surface a frame
++ * and freed none (the released views kept them, see trapRelease).
++ */
++static void
++sweet_surface_census(void)
++{
++	uint32_t made = sweet_surface_made, freed = sweet_surface_freed;
++	if (((made + freed) & 63u) == 0) {
++		IOLog("SWEET SURF: census: %u surfaces alive (%u made, %u freed), %llu MB wired in buffer surfaces\n",
++		    made - freed, made, freed, (unsigned long long)(sweet_surface_wired >> 20));
++	}
++}
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+@@ -287,6 +303,7 @@ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ void
+ SweetSurface::free()
+ {
++	OSIncrementAtomic((volatile SInt32 *)&sweet_surface_freed);
+ 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+@@ -306,6 +323,7 @@ SweetSurface::free()
+ 	OSSafeReleaseNULL(state);
+ 	sweet_scanout_free_slot(scanoutSlot);
+ 	scanoutSlot = -1;
++	sweet_surface_census();         /* (wired is down by now) */
+ 	OSObject::free();
+ }
+ 
+@@ -424,6 +442,8 @@ sweet_surface_alloc(void)
+ 		OSSafeReleaseNULL(s);
+ 		return NULL;
+ 	}
++	OSIncrementAtomic((volatile SInt32 *)&sweet_surface_made);
++	sweet_surface_census();
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, SWEET_UPAGE, SWEET_UPAGE);
+ 	if (s->state == NULL) {
+@@ -600,6 +620,8 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
++	OSNumber *prot = OSDynamicCast(OSNumber, props->getObject("IOSurfaceProtectionOptions"));
++	s->protection = prot != NULL ? prot->unsigned64BitValue() : 0;     /* patch 2093: IOSurfaceGetProtectionOptions */
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+ 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+@@ -918,6 +940,7 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 	put32(out, 0x44, s->cacheMode);
+ 	put32(out, 0x50, s->parentID);
+ 	put32(out, 0x54, 1);
++	put64(out, 0x60, s->protection);        /* IOSurfaceClient + 0xc8: IOSurfaceGetProtectionOptions */
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+ 		uint8_t *p = out + 0x68 + i * 0x80;
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+@@ -1174,9 +1197,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u protection %#llx -> 0x%x\n",
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), (unsigned long long)s->protection, ret);
+ 	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+@@ -1714,6 +1737,7 @@ IOReturn
+ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
+ {
+ 	unsigned int index;
++	SweetSurface *gone = NULL;
+ 	IOLockLock(fLock);
+ 	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index, true);
+ 	if (ref == NULL) {
+@@ -1732,6 +1756,14 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		sweet_surface_put(ref->surface);
+ 		ref->released = true;
+ 		ref->detached = false;
++		/*
++		 * Patch 2093: the kept view keeps only the state page (its mapping holds the page's
++		 * descriptor), not the surface: holding the surface kept its pixels too, 256 of them
++		 * per process. Boot 108: backboardd made a 5.3 MB swap surface a frame and wired
++		 * memory grew by 1.2 GB until CoreAnimation stopped.
++		 */
++		gone = ref->surface;
++		ref->surface = NULL;
+ 		if (fZombies != NULL && fZombies->setObject(ref)) {
+ 			if (fZombies->getCount() > 256) {
+ 				fZombies->removeObject(0);
+@@ -1740,6 +1772,9 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 		fRefs->removeObject(index);
+ 	}
+ 	IOLockUnlock(fLock);
++	if (gone != NULL) {
++		gone->release();                /* (outside fLock: the last release frees the memory) */
++	}
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 1b7805b..63e33fd 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -33,6 +33,7 @@ public:
+ 	uint16_t bytesPerElement;
+ 	uint8_t  elementWidth, elementHeight;
+ 	uint32_t cacheMode, planeCount, parentID;
++	uint64_t protection;            /* IOSurfaceProtectionOptions (lock result + 0x60, patch 2093) */
+ 	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
+ 
+ 	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
+@@ -53,7 +54,7 @@ public:
+ 	uint32_t                  oceanDrawnSeed; /* ocean: the lock seed when a SUBMIT2 last wrote it (patch 2092) */
+ 	bool                      oceanDrawn;   /* ocean: a SUBMIT2 wrote it (the GPU copy needs oceanDrawnSeed unchanged) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; oceanDrawnSeed = 0; oceanDrawn = false; gpuPool = false; poolSize = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; oceanDrawnSeed = 0; oceanDrawn = false; protection = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */

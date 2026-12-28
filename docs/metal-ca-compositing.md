@@ -615,3 +615,19 @@ pre-specialised `frag.TimgA2Xhfc_Iybr` (pipelinelib function 141).
   mtl-probe: YCBCR PASS
   ```
   Not yet run on the phone (needs a boot with xnu 2091).
+- **Boot 111** ran it: the planes are right (2 planes, Y bpr 768 at 0, CbCr 360x760 bpr 768 at
+  1179648, both `'i'`), the colours not: 3718 / 3524 / 4678 of 1094400 pixels right, first wrong
+  pixel (0, 0) 0xff008700 / 0xff008800 / 0xff004d00 against 0xff004200 / 0xff003900 / 0xff001900.
+  Offline, the three counts equal **exactly** the pixels whose reference is within 3/255 of the
+  matrix applied to Y = Cb = Cr = 0, and the logged pixels are that value (BT.601 full: G = 0.531,
+  video: 0.532, BT.709 video: 0.302); with Cr = 0 only, Y = 0 only, swapped Cb/Cr or the Y plane read
+  as CbCr the counts differ by thousands. So the conversion (the matrix layout in FS buffer 3, its
+  halves, the video-range offsets, lod_bias, the reference and its BGRA order) is right and **both
+  plane textures sample as 0**. The compiled shader (cache entry of TimgA2Xhfc_Iybr/A1) is as the AIR:
+  `samb` of t#3 at texcoord0A and t#5 at texcoord0B with s#0 and bias c0.x, the matrix halves from
+  c4.x..c5.y, three `mad.f16` chains. Same symptom as the CA frame timing test in that boot
+  (TimgA2Xhf_Isrc/A1: transparent black = the clear colour under source-over): both are
+  `fc_framebuffer_fetch` uber sets (OSC_F_FB_FETCH, `fb_fetch_tex` 30), so their textures go through
+  the emitter's indirect descriptor table in render.c's arena, unlike M8 `tex` (direct
+  CP_LOAD_STATE4, PASS). The test now also prints how many pixels equal the all-zero input's colour
+  and the first wrong pixel's Y/Cb/Cr.

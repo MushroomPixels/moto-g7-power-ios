@@ -431,7 +431,9 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	uint64_t st = msg_u64(cb, "status");
 
 	/* compare every pixel with the CPU reference */
-	uint64_t good = 0, n = (uint64_t)YW * YH, first = ~0ull;
+	uint64_t good = 0, n = (uint64_t)YW * YH, first = ~0ull, zeros = 0;
+	int z[3];
+	reference(c, 0, 0, 0, z);       /* what every pixel is if both planes sample as 0 (boot 111) */
 	int maxerr = 0;
 	uint32_t got_first = 0, want_first = 0;
 	uint8_t *d = IOSurfaceGetBaseAddress(dst);
@@ -449,6 +451,12 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 				ok &= dv <= TOL;
 			}
 			good += (uint64_t)ok;
+			int zd = 0;
+			for (int ch = 0; ch < 3; ch++) {
+				int dv = (int)r[4 * x + 2 - ch] - z[ch];
+				zd |= dv > TOL || dv < -TOL;
+			}
+			zeros += (uint64_t)!zd;
 			if (!ok && first == ~0ull) {
 				first = (uint64_t)y * YW + x;
 				got_first = (uint32_t)r[4 * x] | (uint32_t)r[4 * x + 1] << 8 | (uint32_t)r[4 * x + 2] << 16 |
@@ -468,6 +476,19 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 		sayu(" y ", first / YW);
 		sayx(" pixel ", got_first);
 		sayx(" want ", want_first);
+	}
+	if (good != n) {
+		sayu(" [", zeros);
+		say(" pixels equal the matrix applied to Y = Cb = Cr = 0");
+		say(zeros == n ? ": both plane textures sample as 0 (texture state / descriptors, not the conversion)]"
+			       : "]");
+		if (first != ~0ull) {
+			uint32_t fx = (uint32_t)(first % YW), fy = (uint32_t)(first / YW);
+			sayu(" [first wrong pixel's input Y ", pat_y(fx, fy));
+			sayu(" Cb ", pat_cb(fx / 2, fy / 2));
+			sayu(" Cr ", pat_cr(fx / 2, fy / 2));
+			say("]");
+		}
 	}
 	if (!zero_copy) {
 		say(" (not the zero-copy import)");

@@ -593,3 +593,14 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
 - **Boot 101:** UI at @2x (360x760 pt, 1:1 pixels), iPhone X split status bar around the notch.
   mtl-probe aborted on its first retire: completion thread free()d an inline segment list (fixed a9e4cb3).
 - **Boot 102:** shader sweep 453 PASS / 5 FAIL / 0 HANG of 458 (round 3: sweep input/reference bugs).
+
+## Boots 103-104 (2026-12-28): the iOS lock screen composited on the Adreno (M9)
+- **Boot 103 (mtl-probe, driver a9e4cb3):** M6/M8/M9/M11, drawable, CA first frame, RGBA16F level, BGR5A1,
+  nil attachment PASS; M10 clear async 2151 commits/s. CA-shaped timing: 50 image layers into 720x1520
+  in 11.1 ms (GPU 7.0, encode 3.9, commit 1.9), 9.8 ms pipelined - but the specialised image-layer
+  pipeline output is black (bug, being fixed). Two-plane 420f IOSurfaces report bytesPerRow 0 per plane
+  (kernel SweetSurface; being fixed). Single-plane surface sampling PASS.
+- **Boot 104 (M9 payload, 21c6d7c swap wait + OCEANMETAL_DUMP):** backboardd composites the lock screen on
+  the GPU through OceanMetal: guard cleared after 30 commits, frames complete (4 draws, generic shader,
+  ~97 ms per frame), GPU readbacks of the swap surfaces contain the clock/date, and the panel shows the
+  lock screen (white clock, date, battery, camera button, home indicator) at @2x. No wallpaper (poster).

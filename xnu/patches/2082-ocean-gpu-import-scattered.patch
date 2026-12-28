@@ -1,0 +1,677 @@
+ocean: GPU K1: scattered IOSurface imports through an SMMU VA window
+
+With oceansmmu=1, OGPU_IMPORT_SURFACE no longer needs physically
+contiguous memory: the surface's descriptor is prepared (wired), its 4 KB
+physical pages are collected (getPhysicalSegment) and mapped one by one
+into a contiguous range of a GPU VA window, and gpu_addr is that address.
+The window is 0x10000000-0x3fffffff (L1 slot 0): the phone's DRAM starts
+at 0x40000000 and ends below 4 GB, so it never collides with the identity
+map of RAM, which now refuses ranges inside it. First-fit range list (256
+ranges), a 4 KB unmapped guard page after each. Every surface import uses
+the window when translation is on (no overlap rule for surfaces any more);
+the framebuffer import stays an identity map. Without SMMU translation a
+scattered surface is still ENOTSUP. Freeing keeps the deferred logic: the
+range is unmapped, the TLB invalidated and the VA given back only once the
+GPU retired every submit queued before the FREE.
+
+OGPU_MAP of a surface maps it through its own descriptor (scattered or
+not); OGPU_SYNC works page by page on VA-mapped imports and skips memory
+xnu does not manage (a SYNC on the framebuffer would have panicked in
+phystokv).
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 7d51669..20987c2 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -819,10 +819,32 @@ static uint64_t *og_pt_l3[4][512];
+ static uint32_t og_pt_tables, og_pt_pages;
+ static LCK_MTX_DECLARE(og_pt_lock, &og_lck_grp);
+ 
++/*
++ * GPU VA window (patch 2082) for mappings that are not the identity:
++ * scattered IOSurfaces imported through /dev/oceangpu get a contiguous GPU
++ * address range here, page by page onto their physical pages. The phone's
++ * DRAM starts at 0x40000000 (/proc/iomem: System RAM 0x40000000-0xffffffff,
++ * no RAM above 4 GB), so GPU addresses 0x10000000-0x3fffffff (L1 slot 0,
++ * 768 MB) never collide with the identity map of RAM; ocean_gpu_smmu_map
++ * refuses an identity range inside the window. The window starts at 256 MB
++ * so a small bad pointer still faults. First fit over a sorted range list,
++ * each range followed by one unmapped 4 KB guard page.
++ */
++#define OG_VA_BASE      0x10000000ull
++#define OG_VA_END       0x40000000ull
++#define OG_VA_MAX       256u
++static struct { uint64_t base, size; } og_va[OG_VA_MAX];        /* sorted by base; size includes the guard */
++static unsigned og_va_n;
++
+ bool ocean_gpu_smmu_on(void);
+ int ocean_gpu_smmu_map(uint64_t pa, uint64_t size);
+ void ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size);
+ uint32_t ocean_gpu_smmu_fault(uint64_t *far, uint32_t *fsynr0, bool clear);
++uint64_t ocean_gpu_va_alloc(uint64_t size);
++void ocean_gpu_va_free(uint64_t gva);
++int ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages);
++uint64_t ocean_gpu_smmu_pte(uint64_t gva);
++void ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval);
+ 
+ bool
+ ocean_gpu_smmu_on(void)
+@@ -870,6 +892,49 @@ og_smmu_tlbi(void)
+ 	return false;
+ }
+ 
++/* one 4 KB leaf: GPU address va -> pa (map) or nothing; og_pt_lock held */
++static int
++og_pte_set(uint64_t va, uint64_t pa, bool map)
++{
++	unsigned i1 = (unsigned)(va >> 30), i2 = (unsigned)(va >> 21) & 511u, i3 = (unsigned)(va >> 12) & 511u;
++	uint64_t tpa;
++	if (og_pt_l2[i1] == NULL) {
++		if (!map) {
++			return 0;
++		}
++		uint64_t *t = og_pt_alloc(&tpa);
++		if (t == NULL) {
++			return ENOMEM;
++		}
++		og_pt_l2[i1] = t;
++		og_pt_l1[i1] = tpa | OG_PTE_TABLE;
++		og_pt_clean(&og_pt_l1[i1]);
++	}
++	if (og_pt_l3[i1][i2] == NULL) {
++		if (!map) {
++			return 0;
++		}
++		uint64_t *t = og_pt_alloc(&tpa);
++		if (t == NULL) {
++			return ENOMEM;
++		}
++		og_pt_l3[i1][i2] = t;
++		og_pt_l2[i1][i2] = tpa | OG_PTE_TABLE;
++		og_pt_clean(&og_pt_l2[i1][i2]);
++	}
++	volatile uint64_t *e = &og_pt_l3[i1][i2][i3];
++	uint64_t want = map ? (pa | OG_PTE_PAGE) : 0;
++	if (*e != want) {
++		if (map && *e != 0) {
++			printf("OCEAN GPU: SMMU: page %#llx already mapped (to %#llx)\n", va, *e & 0xfffffff000ull);
++		}
++		og_pt_pages += map ? (*e == 0 ? 1u : 0u) : (*e != 0 ? (uint32_t)-1 : 0u);
++		*e = want;
++		og_pt_clean(e);
++	}
++	return 0;
++}
++
+ /* identity-map (or unmap) [pa, pa + size) in 4 KB pages; called with og_pt_lock held */
+ static int
+ og_smmu_set(uint64_t pa, uint64_t size, bool map)
+@@ -882,41 +947,9 @@ og_smmu_set(uint64_t pa, uint64_t size, bool map)
+ 		return EINVAL;
+ 	}
+ 	for (uint64_t a = start; a < end; a += 0x1000) {
+-		unsigned i1 = (unsigned)(a >> 30), i2 = (unsigned)(a >> 21) & 511u, i3 = (unsigned)(a >> 12) & 511u;
+-		uint64_t tpa;
+-		if (og_pt_l2[i1] == NULL) {
+-			if (!map) {
+-				continue;
+-			}
+-			uint64_t *t = og_pt_alloc(&tpa);
+-			if (t == NULL) {
+-				return ENOMEM;
+-			}
+-			og_pt_l2[i1] = t;
+-			og_pt_l1[i1] = tpa | OG_PTE_TABLE;
+-			og_pt_clean(&og_pt_l1[i1]);
+-		}
+-		if (og_pt_l3[i1][i2] == NULL) {
+-			if (!map) {
+-				continue;
+-			}
+-			uint64_t *t = og_pt_alloc(&tpa);
+-			if (t == NULL) {
+-				return ENOMEM;
+-			}
+-			og_pt_l3[i1][i2] = t;
+-			og_pt_l2[i1][i2] = tpa | OG_PTE_TABLE;
+-			og_pt_clean(&og_pt_l2[i1][i2]);
+-		}
+-		volatile uint64_t *e = &og_pt_l3[i1][i2][i3];
+-		uint64_t want = map ? (a | OG_PTE_PAGE) : 0;
+-		if (*e != want) {
+-			if (map && *e != 0) {
+-				printf("OCEAN GPU: SMMU: page %#llx already mapped\n", a);
+-			}
+-			og_pt_pages += map ? 1u : (*e != 0 ? (uint32_t)-1 : 0u);
+-			*e = want;
+-			og_pt_clean(e);
++		int err = og_pte_set(a, a, map);
++		if (err != 0) {
++			return err;
+ 		}
+ 	}
+ 	return 0;
+@@ -928,6 +961,11 @@ ocean_gpu_smmu_map(uint64_t pa, uint64_t size)
+ 	if ((og_smmu_flags & 1u) == 0) {
+ 		return 0;
+ 	}
++	if (pa < OG_VA_END && pa + size > OG_VA_BASE) {
++		printf("OCEAN GPU: SMMU: identity map of %#llx + %#llx refused: inside the GPU VA window %#llx..%#llx\n", pa,
++		    size, OG_VA_BASE, OG_VA_END);
++		return EINVAL;
++	}
+ 	lck_mtx_lock(&og_pt_lock);
+ 	int err = og_smmu_set(pa, size, true);
+ 	if (err != 0) {
+@@ -958,6 +996,135 @@ ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size)
+ 	lck_mtx_unlock(&og_pt_lock);
+ }
+ 
++/* a GPU address range of size bytes (4 KB pages) in the VA window, or 0 */
++uint64_t
++ocean_gpu_va_alloc(uint64_t size)
++{
++	uint64_t need = ((size + 0xfffull) & ~0xfffull) + 0x1000u;     /* + guard page */
++	if (size == 0 || need > OG_VA_END - OG_VA_BASE) {
++		return 0;
++	}
++	uint64_t gva = 0;
++	lck_mtx_lock(&og_pt_lock);
++	if (og_va_n < OG_VA_MAX) {
++		uint64_t at = OG_VA_BASE;
++		unsigned i = 0;
++		for (; i <= og_va_n; i++) {
++			uint64_t next = i < og_va_n ? og_va[i].base : OG_VA_END;
++			if (next - at >= need) {
++				break;
++			}
++			if (i < og_va_n) {
++				at = og_va[i].base + og_va[i].size;
++			}
++		}
++		if (i <= og_va_n) {
++			memmove(&og_va[i + 1], &og_va[i], (og_va_n - i) * sizeof(og_va[0]));
++			og_va[i].base = at;
++			og_va[i].size = need;
++			og_va_n++;
++			gva = at;
++		}
++	}
++	lck_mtx_unlock(&og_pt_lock);
++	return gva;
++}
++
++/* give a range back (unmap it first: ocean_gpu_smmu_unmap(gva, size)) */
++void
++ocean_gpu_va_free(uint64_t gva)
++{
++	lck_mtx_lock(&og_pt_lock);
++	for (unsigned i = 0; i < og_va_n; i++) {
++		if (og_va[i].base == gva) {
++			memmove(&og_va[i], &og_va[i + 1], (og_va_n - i - 1) * sizeof(og_va[0]));
++			og_va_n--;
++			break;
++		}
++	}
++	lck_mtx_unlock(&og_pt_lock);
++}
++
++/*
++ * Map npages 4 KB pages at GPU address gva (from ocean_gpu_va_alloc) onto
++ * pa[0..npages), then invalidate the TLB. Translation must be on: without it
++ * the GPU would use gva as a physical address (ENOTSUP).
++ */
++int
++ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages)
++{
++	if (!og_smmu_live || og_pt_l1 == NULL) {
++		return ENOTSUP;
++	}
++	if (npages == 0 || (gva & 0xfffull) != 0 || gva < OG_VA_BASE || gva + (uint64_t)npages * 0x1000u > OG_VA_END) {
++		return EINVAL;
++	}
++	int err = 0;
++	lck_mtx_lock(&og_pt_lock);
++	uint32_t i = 0;
++	for (; i < npages && err == 0; i++) {
++		if ((pa[i] & 0xfffull) != 0 || pa[i] >= (1ull << 40)) {
++			err = EINVAL;
++			break;
++		}
++		err = og_pte_set(gva + (uint64_t)i * 0x1000u, pa[i], true);
++	}
++	if (err != 0) {
++		for (uint32_t j = 0; j <= i && j < npages; j++) {
++			(void)og_pte_set(gva + (uint64_t)j * 0x1000u, 0, false);
++		}
++	}
++	(void)og_smmu_tlbi();
++	lck_mtx_unlock(&og_pt_lock);
++	if (err != 0) {
++		printf("OCEAN GPU: SMMU: map of %u pages at %#llx failed (%d)\n", npages, gva, err);
++	}
++	return err;
++}
++
++/* the level-3 entry for gva (0: unmapped), for the self-tests */
++uint64_t
++ocean_gpu_smmu_pte(uint64_t gva)
++{
++	uint64_t e = 0;
++	lck_mtx_lock(&og_pt_lock);
++	unsigned i1 = (unsigned)(gva >> 30) & 3u, i2 = (unsigned)(gva >> 21) & 511u, i3 = (unsigned)(gva >> 12) & 511u;
++	if (og_pt_l1 != NULL && gva < (1ull << 32) && og_pt_l2[i1] != NULL && og_pt_l3[i1][i2] != NULL) {
++		e = og_pt_l3[i1][i2][i3];
++	}
++	lck_mtx_unlock(&og_pt_lock);
++	return e;
++}
++
++/*
++ * CPU cache maintenance by physical address: clean (CPU wrote, the GPU
++ * reads) or clean + invalidate (the GPU wrote, the CPU reads next). Only
++ * memory xnu manages is touched: anything else (the boot framebuffer at
++ * 0x90001000, carve-outs) has no cacheable kernel alias, and
++ * phystokv would panic on it.
++ */
++extern boolean_t pmap_valid_address(uint64_t addr);
++
++void
++ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval)
++{
++	while (len > 0) {
++		uint64_t n = PAGE_SIZE - (pa & PAGE_MASK);
++		if (n > len) {
++			n = len;
++		}
++		if (pmap_valid_address(pa & ~(uint64_t)PAGE_MASK)) {
++			if (inval) {
++				flush_dcache64((addr64_t)pa, (unsigned int)n, TRUE);
++			} else {
++				clean_dcache64((addr64_t)pa, (unsigned int)n, TRUE);
++			}
++		}
++		pa += n;
++		len -= n;
++	}
++}
++
+ /* CB0 FSR (0 = no fault), FAR and FSYNR0; clear = write the FSR bits back (W1C) */
+ uint32_t
+ ocean_gpu_smmu_fault(uint64_t *far, uint32_t *fsynr0, bool clear)
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 49048e1..cbd4caa 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -23,8 +23,10 @@
+  *   OGPU_SUBMIT_ASYNC queue an IB, return its fence number at once
+  *   OGPU_WAIT         sleep until a fence number is reached (the fence
+  *                     interrupt with oceanirq=1), with a timeout
+- *   OGPU_IMPORT       an IOSurface (physically contiguous) or the
+- *                     framebuffer as a GPU buffer
++ *   OGPU_IMPORT       an IOSurface or the framebuffer as a GPU buffer; with
++ *                     oceansmmu=1 a surface (scattered or not) is mapped page
++ *                     by page into the GPU VA window (patch 2082), without
++ *                     it only physically contiguous surfaces work
+  *   OGPU_VERSION      2
+  * A freed buffer stays allocated and GPU-mapped until the GPU has retired
+  * every submit queued before the free.
+@@ -48,6 +50,7 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/task.h>
++#include <kern/kalloc.h>
+ #include <IOKit/IOBSD.h>
+ #include <kern/clock.h>
+ #include <mach/vm_param.h>
+@@ -68,6 +71,11 @@ extern int ocean_gpu_smmu_map(uint64_t pa, uint64_t size);
+ extern void ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size);
+ extern uint32_t ocean_gpu_smmu_fault(uint64_t *far, uint32_t *fsynr0, bool clear);
+ extern uint32_t ocean_gpu_smmu_irq_fault(uint64_t *far, uint32_t *fsynr0, uint32_t *count);
++extern uint64_t ocean_gpu_va_alloc(uint64_t size);
++extern void ocean_gpu_va_free(uint64_t gva);
++extern int ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages);
++extern uint64_t ocean_gpu_smmu_pte(uint64_t gva);
++extern void ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval);
+ void ocean_gpudev_init(void);
+ 
+ struct ogpu_info {
+@@ -157,11 +165,14 @@ extern int ocean_gpu_finish(uint32_t seq, uint32_t *status_out);
+ extern void *ocean_gpu_task_map(uint64_t pa, uint64_t size, int cached, uint64_t *addr);
+ extern void ocean_gpu_task_unmap(void *map);
+ extern int ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref);
++extern int ocean_gpu_surface_pages(void *ref, uint64_t *pages, uint32_t max);
++extern void *ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr);
+ extern void ocean_gpu_surface_release(void *ref);
+ 
+ #define OD_MAXBUF       256
+ #define OD_MAXSIZE      (32u << 20)     /* per buffer */
+ #define OD_MAXTOTAL     (128u << 20)    /* allocated buffers, freed ones the GPU may still use included */
++#define OD_MAXIMPORT    (64u << 20)     /* per surface import through the GPU VA window */
+ #define OD_MAXCLIENT    8               /* opens at a time: minors of the cloning node */
+ #define OD_KERNEL       0xffu           /* owner of the self-tests' buffers; their pointers are kernel addresses */
+ 
+@@ -179,6 +190,9 @@ static struct {
+ 	void *utask;
+ 	uint64_t uaddr;
+ 	void *surface;          /* OD_SURFACE: retained SweetSurface */
++	uint64_t gva;           /* GPU address: pa (identity map), or in the VA window when pages != NULL */
++	uint64_t *pages;        /* VA-mapped import (patch 2082): the 4 KB physical pages behind gva, kalloc_data */
++	uint32_t npages;
+ } od_buf[OD_MAXBUF];
+ static struct {
+ 	bool open;
+@@ -198,7 +212,13 @@ od_reap(void)
+ 		if (od_buf[h].state != OD_ZOMBIE || !ocean_gpu_retired(od_buf[h].zseq)) {
+ 			continue;
+ 		}
+-		ocean_gpu_smmu_unmap(od_buf[h].pa, od_buf[h].size);
++		if (od_buf[h].pages != NULL) {
++			ocean_gpu_smmu_unmap(od_buf[h].gva, od_buf[h].size);   /* + TLB invalidate */
++			ocean_gpu_va_free(od_buf[h].gva);
++			kfree_data(od_buf[h].pages, (vm_size_t)od_buf[h].npages * sizeof(uint64_t));
++		} else {
++			ocean_gpu_smmu_unmap(od_buf[h].pa, od_buf[h].size);
++		}
+ 		if (od_buf[h].kind == OD_OWN) {
+ 			kmem_free(kernel_map, od_buf[h].va, od_buf[h].size);
+ 			od_total -= od_buf[h].size;
+@@ -251,6 +271,7 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 	od_buf[h].kind = OD_OWN;
+ 	od_buf[h].va = va;
+ 	od_buf[h].pa = bpa;
++	od_buf[h].gva = bpa;
+ 	od_buf[h].size = sz;
+ 	od_total += sz;
+ 	clean_dcache64((addr64_t)od_buf[h].pa, (unsigned int)sz, TRUE);    /* the zeroes, for the GPU */
+@@ -373,7 +394,9 @@ od_map(struct ogpu_map *m, unsigned owner)
+ 		}
+ 	} else {
+ 		uint64_t addr = 0;
+-		void *map = ocean_gpu_task_map(od_buf[h].pa, od_buf[h].size, (m->flags & OGPU_MAP_CACHED) != 0, &addr);
++		int cached = (m->flags & OGPU_MAP_CACHED) != 0;
++		void *map = od_buf[h].kind == OD_SURFACE ? ocean_gpu_surface_task_map(od_buf[h].surface, cached, &addr) :
++		    ocean_gpu_task_map(od_buf[h].pa, od_buf[h].size, cached, &addr);
+ 		if (map == NULL) {
+ 			return ENOMEM;
+ 		}
+@@ -386,6 +409,32 @@ od_map(struct ogpu_map *m, unsigned owner)
+ 	return 0;
+ }
+ 
++/*
++ * Clean (or clean + invalidate) [off, off + len) of buffer h by physical
++ * address: page by page for a VA-mapped import. Memory xnu does not manage
++ * (the boot framebuffer) is skipped by ocean_gpu_cache: it has no cached alias.
++ */
++static void
++od_cache(unsigned h, uint64_t off, uint64_t len, bool inval)
++{
++	if (od_buf[h].pages == NULL) {
++		ocean_gpu_cache(od_buf[h].pa + off, len, inval);
++		return;
++	}
++	while (len > 0) {
++		uint64_t i = off >> 12, in = off & 0xfffull, n = 0x1000u - in;
++		if (n > len) {
++			n = len;
++		}
++		if (i >= od_buf[h].npages) {
++			break;
++		}
++		ocean_gpu_cache(od_buf[h].pages[i] + in, n, inval);
++		off += n;
++		len -= n;
++	}
++}
++
+ static int
+ od_sync(const struct ogpu_sync *y, unsigned owner)
+ {
+@@ -394,12 +443,7 @@ od_sync(const struct ogpu_sync *y, unsigned owner)
+ 	    y->offset >= od_buf[h].size || y->len > od_buf[h].size - y->offset || y->len > 0xffffffffu) {
+ 		return EINVAL;
+ 	}
+-	addr64_t pa = (addr64_t)(od_buf[h].pa + y->offset);
+-	if (y->op & OGPU_SYNC_INVAL) {
+-		flush_dcache64(pa, (unsigned int)y->len, TRUE);         /* clean + invalidate */
+-	} else {
+-		clean_dcache64(pa, (unsigned int)y->len, TRUE);
+-	}
++	od_cache((unsigned)h, y->offset, y->len, (y->op & OGPU_SYNC_INVAL) != 0);
+ 	return 0;
+ }
+ 
+@@ -408,13 +452,62 @@ static bool
+ od_overlaps(uint64_t pa, uint64_t size)
+ {
+ 	for (unsigned h = 0; h < OD_MAXBUF; h++) {
+-		if (od_buf[h].state != OD_EMPTY && pa < od_buf[h].pa + od_buf[h].size && od_buf[h].pa < pa + size) {
++		if (od_buf[h].state != OD_EMPTY && od_buf[h].pages == NULL && pa < od_buf[h].pa + od_buf[h].size &&
++		    od_buf[h].pa < pa + size) {
+ 			return true;
+ 		}
+ 	}
+ 	return false;
+ }
+ 
++/* runs of physically consecutive pages, for the log */
++static uint32_t
++od_runs(const uint64_t *pages, uint32_t n)
++{
++	uint32_t r = n != 0;
++	for (uint32_t i = 1; i < n; i++) {
++		r += pages[i] != pages[i - 1] + 0x1000u;
++	}
++	return r;
++}
++
++/*
++ * A VA-mapped import (patch 2082): pages (4 KB physical pages, kalloc_data,
++ * owned by the buffer from here on, also on failure) get a contiguous range
++ * in the GPU VA window. Needs SMMU translation (oceansmmu=1).
++ */
++static int
++od_import_pages(uint8_t kind, uint64_t *pages, uint32_t npages, void *ref, unsigned owner, uint32_t *handle,
++    uint64_t *gva_out)
++{
++	vm_size_t asize = (vm_size_t)npages * sizeof(uint64_t);
++	uint64_t size = (uint64_t)npages * 0x1000u;
++	int h = od_slot();
++	uint64_t gva = h < 0 ? 0 : ocean_gpu_va_alloc(size);
++	int err = h < 0 ? ENOSPC : gva == 0 ? ENOMEM : ocean_gpu_smmu_map_pages(gva, pages, npages);
++	if (err != 0) {
++		if (gva != 0) {
++			ocean_gpu_va_free(gva);
++		}
++		kfree_data(pages, asize);
++		ocean_gpu_surface_release(ref);
++		return err;
++	}
++	bzero(&od_buf[h], sizeof(od_buf[h]));
++	od_buf[h].state = OD_LIVE;
++	od_buf[h].owner = (uint8_t)owner;
++	od_buf[h].kind = kind;
++	od_buf[h].pa = pages[0];
++	od_buf[h].gva = gva;
++	od_buf[h].size = (vm_size_t)size;
++	od_buf[h].surface = ref;
++	od_buf[h].pages = pages;
++	od_buf[h].npages = npages;
++	*handle = (uint32_t)h + 1;
++	*gva_out = gva;
++	return 0;
++}
++
+ static int
+ od_import(struct ogpu_import *im, unsigned owner)
+ {
+@@ -427,6 +520,44 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 			return err;
+ 		}
+ 		kind = OD_SURFACE;
++		/*
++		 * With SMMU translation every surface (scattered or not) gets a range
++		 * in the GPU VA window, page by page; gpu_addr is that GPU address.
++		 */
++		if (ocean_gpu_smmu_on()) {
++			if (size == 0 || size > OD_MAXIMPORT) {
++				ocean_gpu_surface_release(ref);
++				return size == 0 ? ENOTSUP : EFBIG;
++			}
++			uint32_t max = (uint32_t)((size + 0xfffull) >> 12);
++			uint64_t *pages = kalloc_data((vm_size_t)max * sizeof(uint64_t), Z_WAITOK | Z_ZERO);
++			if (pages == NULL) {
++				ocean_gpu_surface_release(ref);
++				return ENOMEM;
++			}
++			int n = ocean_gpu_surface_pages(ref, pages, max);
++			if (n != (int)max) {
++				kfree_data(pages, (vm_size_t)max * sizeof(uint64_t));
++				ocean_gpu_surface_release(ref);
++				return ENOTSUP;         /* a segment not 4 KB aligned */
++			}
++			uint32_t runs = od_runs(pages, max);
++			uint64_t gva = 0;
++			err = od_import_pages(kind, pages, max, ref, owner, &im->handle, &gva);
++			if (err != 0) {
++				return err;
++			}
++			im->pad = 0;
++			im->gpu_addr = gva;
++			im->size = (uint64_t)max * 0x1000u;
++			printf("OCEAN GPU: client %u imported IOSurface %u: %u pages in %u physical runs (first %#llx) at GPU "
++			    "address %#llx + %#llx as handle %u\n", owner, im->id, max, runs, pages[0], gva, im->size, im->handle);
++			return 0;
++		}
++		if (pa == 0) {
++			ocean_gpu_surface_release(ref);
++			return ENOTSUP;                 /* scattered: needs oceansmmu=1 */
++		}
+ 	} else if (im->kind == OGPU_IMPORT_FRAMEBUFFER) {
+ 		PE_Video video;
+ 		PE_current_console(&video);
+@@ -461,6 +592,7 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 	od_buf[h].owner = (uint8_t)owner;
+ 	od_buf[h].kind = kind;
+ 	od_buf[h].pa = pa;
++	od_buf[h].gva = pa;
+ 	od_buf[h].size = (vm_size_t)size;
+ 	od_buf[h].surface = ref;
+ 	im->handle = (uint32_t)h + 1;
+@@ -1065,7 +1197,8 @@ ocean_gpudev_init(void)
+ 	(void)devfs_make_node_clone(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, od_clone, "oceangpu");
+ 	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), API %u: up to %u clients (root or %s), mapping, async "
+ 	    "submits and fence waits, imports; GPU addresses are %s\n", od_major, OGPU_API_VERSION, OD_MAXCLIENT,
+-	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity, mapped buffers only)" : "physical");
++	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity for buffers, IOSurface imports in the VA window "
++	    "0x10000000-0x3fffffff)" : "physical");
+ 	uint32_t stage = 0, smmu = 0, recover = 0;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("oceansmmu", &smmu, sizeof(smmu));
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ccde669..fafdb63 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1755,10 +1755,16 @@ ocean_gpu_task_unmap(void *map)
+ }
+ 
+ /*
+- * A surface's pixels as one physical range: 0 and a retained reference, ENOENT
+- * (no such surface) or ENOTSUP (not physically contiguous, or wrapped task
+- * memory, which the task could unmap; the SMMU map is an identity map).
++ * A surface for the GPU: 0 and a retained, prepared (wired) reference, with
++ * *pa its physical address when the pixels are one physically contiguous
++ * range or 0 when they are scattered (patch 2082: imported page by page
++ * through the GPU VA window, ocean_gpu_surface_pages). ENOENT: no such
++ * surface. ENOTSUP: no memory, or wrapped task memory, which the task could
++ * unmap.
+  */
++extern "C" int ocean_gpu_surface_pages(void *ref, uint64_t *pages, uint32_t max);
++extern "C" void *ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr);
++
+ int
+ ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref)
+ {
+@@ -1766,27 +1772,74 @@ ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref)
+ 	if (s == NULL) {
+ 		return ENOENT;
+ 	}
+-	if (s->memory == NULL || s->wrapped) {
++	if (s->memory == NULL || s->wrapped || s->memory->getLength() == 0) {
+ 		s->release();
+ 		return ENOTSUP;
+ 	}
+-	IOByteCount len = s->memory->getLength(), seg = 0;
+-	addr64_t p = s->memory->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+-	if (p == 0 || seg < len || len == 0) {
++	if (s->memory->prepare() != kIOReturnSuccess) {
+ 		s->release();
+ 		return ENOTSUP;
+ 	}
+-	*pa = p;
++	IOByteCount len = s->memory->getLength(), seg = 0;
++	addr64_t p = s->memory->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++	*pa = (p != 0 && seg >= len) ? p : 0;
+ 	*size = len;
+ 	*ref = s;
+ 	return 0;
+ }
+ 
++/*
++ * The 4 KB physical pages of an imported surface, in order: how many were
++ * written (all of them: (length + 4095) / 4096), or -1 when a segment does
++ * not start on a 4 KB boundary or max is too small.
++ */
++int
++ocean_gpu_surface_pages(void *ref, uint64_t *pages, uint32_t max)
++{
++	SweetSurface *s = (SweetSurface *)ref;
++	IOByteCount len = s->memory->getLength(), off = 0;
++	uint32_t n = 0;
++	while (off < len) {
++		IOByteCount seg = 0;
++		addr64_t p = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++		if (p == 0 || seg == 0 || (p & 0xfffu) != 0 || (off & 0xfffu) != 0) {
++			return -1;
++		}
++		if (seg > len - off) {
++			seg = len - off;
++		}
++		for (IOByteCount o = 0; o < seg; o += 0x1000u) {
++			if (n >= max) {
++				return -1;
++			}
++			pages[n++] = p + o;
++		}
++		off += seg;
++	}
++	return (int)n;
++}
++
++/* the whole surface mapped into the calling task through its own descriptor (scattered or not) */
++void *
++ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr)
++{
++	SweetSurface *s = (SweetSurface *)ref;
++	IOMemoryMap *m = s->memory->createMappingInTask(current_task(), 0,
++	    kIOMapAnywhere | (cached ? kIOMapDefaultCache : kIOMapWriteCombineCache));
++	if (m == NULL) {
++		return NULL;
++	}
++	*addr = m->getAddress();
++	return m;
++}
++
+ void
+ ocean_gpu_surface_release(void *ref)
+ {
+ 	if (ref != NULL) {
+-		((SweetSurface *)ref)->release();
++		SweetSurface *s = (SweetSurface *)ref;
++		(void)s->memory->complete();
++		s->release();
+ 	}
+ }
+ #endif /* SWEET */

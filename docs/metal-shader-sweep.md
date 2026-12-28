@@ -1,0 +1,211 @@
+# The CoreAnimation shader sweep (M7 at scale)
+
+Status 2026-12-27: built and checked offline on the PC. **Nothing has run on the phone.**
+M7 (docs/metal-m7-validation.md) ran 2 CoreAnimation shader pairs on the Adreno 506 and matched an
+LLVM-JIT CPU reference within 1/255 (boots 83-85). The sweep does the same for every vertex/fragment
+pairing the AOT shader cache (docs/metal-shader-cache.md) can draw, in one boot: **459 tests**, one file
+of 8.5 MB. The file holds code compiled from Apple's shaders and data derived from them, so it stays in
+`build/` and is never committed. The tools and this document are ours (MIT); the stream comes from the
+Mesa-derived emitter `tools/metalsh/ocean_a5xx_emit.c` (MIT).
+
+## 1. Files
+
+| file | what |
+|---|---|
+| `tools/oceangpu/gen-sweep.py` | pairs the cache's shaders, makes the inputs, runs `sweepref` per pair (in parallel), checks and packs the sweep file |
+| `tools/oceangpu/sweepref.cpp` | one test: the CPU reference (airref.cpp generalised) + the GPU stream (through sweep-emit.c) → one record |
+| `tools/oceangpu/sweep-emit.[ch]` | C glue to the emitter: buffer layout, emission, the address list |
+| `tools/oceangpu/build-sweep.sh` | builds `build/oceangpu/sweep/sweepref`, runs gen-sweep.py |
+| `tools/oceangpu/ogpu-sweep.c` | the phone client (freestanding, like ogpu-pipe.c), built by `tools/oceangpu/build.sh` |
+| `build/oceangpu/sweep/ocean-sweep.bin` (+ `.txt` report, `work/` per-test scenes and logs) | the sweep. Not committed |
+
+## 2. Running it
+
+PC (inputs are read only; `OCEAN_BUILD` points at a checkout whose `build/` has them):
+
+```
+tools/metalsh/build.sh && python3 -I tools/metalsh/mkcache.py      # once: air2ir3 + the shader cache
+tools/oceangpu/build-sweep.sh                                       # -> build/oceangpu/sweep/ocean-sweep.bin (+ .txt)
+#   (from a worktree: OCEAN_BUILD=/path/to/main/checkout/build tools/oceangpu/build-sweep.sh)
+tools/oceangpu/build.sh                                             # -> build/oceangpu/ogpu-sweep (and the others)
+tools/ocean-devpayload.sh build/devpayload-sweep.img \
+    build/oceangpu/ogpu-sweep build/oceangpu/sweep/ocean-sweep.bin --wait "bin/ogpu-sweep"
+tools/mkboot-xnu.sh --devpayload=build/devpayload-sweep.img KERNEL build/ocean-xnu-bootNN.img   # same boot-args
+```
+
+The payload puts the client at `/private/var/ocean/dev/bin/ogpu-sweep` and the data at
+`/private/var/ocean/dev/ocean-sweep.bin` (the client's default path); the image is about 11 MB. Boot with
+`oceangpu=5` (or 6) and `oceanrecover=1`, so that a shader that hangs the GPU is recovered and the sweep goes
+on. `--oceanmetal` and other jobs can go in the same payload; use `--run` instead of `--wait` if later jobs
+must not wait for the sweep.
+
+`gen-sweep.py` options: `--only REGEX` (fragment functions), `--mesa` (Mesa's FOUR_QUADS FS thread size and
+varying mask instead of M7's, see docs/metal-shader-cache.md §5.2), `--selfcheck N`, `-j N`, `--keep`.
+`ogpu-sweep [FILE] [--first N] [--count N] [--budget SECONDS] [--timeout MS] [--verbose] [--console]`:
+`--verbose` adds a 32-row ASCII view (GPU | expected) for each failing test; `--console` writes to
+`/dev/console` instead of stdout (the payload's jobs already have stdout there).
+
+## 3. What a test is
+
+**Pairing.** Every fragment entry of the cache (465: 451 pipelinelib + QuartzCore's `default.metallib`) is
+paired with the cached vertex entry that writes all its varyings by Metal varying name with the same type,
+preferring vertex-input shaders, the same library family, and the fewest extra outputs (the rule of the
+cache doc's 463/465 stream check). Vertex entries that no pairing picked get one extra test each, with the
+simplest fragment function whose varyings they write. Skipped (28): 5 sample 3D textures, 4 read
+`[[point_coord]]`, 2 write textures (`inplace_copy_*`), 17 pairs of vertex-pulling path/stroke shaders whose
+geometry the generic inputs do not place inside the clip volume (§7).
+
+**Scene.** A 32 × 32 RGBA8Unorm target (pitch 128), one triangle (1.75, 1.25), (30.25, 3.75),
+(4.75, 30.25) in pixels, Metal viewport (0, 0, 32, 32, 0, 1), `mvp_matrix` = pixel → NDC with power-of-two
+entries (as M7), position z 0.25, w 1. Every render target the fragment function writes or reads
+(`[[color(n)]]` inputs: 162 tests use framebuffer fetch) is bound; targets start filled with a hash pattern
+(seeded per test and target), which is also what framebuffer fetch reads.
+
+**Inputs**, deterministic (hash of function, field and component):
+- vertex buffer (Metal buffer 30): position Float4, texcoords Float2 (crossing |tc| = 1 so circle masks have
+  an edge inside the triangle), colour UChar4Normalized, point size Float;
+- every buffer argument, filled field by field from the AIR `air.struct_type_info` (nested structs, arrays,
+  unions overlap): `mvp_matrix` as above, other matrices near identity, `texture_matrix`/`texmat*` (1, 1, 0, 0),
+  `lod_bias` 0, `*rect*`/`*clamp*`/`*coord*` float4 = a clamp rectangle (0.25, 0.3125, 0.75, 0.8125), `*range*`
+  2-vectors (1/16, 15/16), other floats in [0.2, 0.8] (multiples of 1/256, exact in half), integers 1;
+  data of vertex-pulling shaders (device buffers, `CA::OGL::*` structs) in pixel coordinates [4, 28],
+  retried with narrower ranges (up to 6 input sets) when the reference rejects the geometry;
+- textures: 32 × 32, smooth patterns (neighbours differ by ≤ 8/255), alternately RGBA8Unorm and BGRA8Unorm;
+- API samplers alternately nearest and linear, clamp to edge; constexpr samplers as the AIR encodes them (§5).
+
+## 4. The CPU reference (`sweepref.cpp`)
+
+airref.cpp (M7) generalised; the AIR modules are unmodified except fast-math flags and the triple.
+- Intrinsics: all of airref's, plus `pow/powr`, `exp/log`, `atan2`, `sin/cos`, `sign`, `fma`, `round`, integer
+  `clamp`, `unpack_unorm4x8`, `get_width/height_texture_2d`, `read_texture_2d`, `sample_texture_2d` with texel
+  offsets, all address modes, nearest and bilinear filtering and pixel coordinates; `dfdx/dfdy/fwidth`.
+- Vertex stage: vertex inputs (MTLVertexFormat Float…Float4, UChar4Normalized), `vertex_id`, `instance_id`,
+  constant and device buffers (bound to the scene's bytes, zero-padded to 64 KB).
+- Fragment stage: perspective, no-perspective and flat varyings (provoking vertex 0, as the emitter is set),
+  `[[position]]`, `[[color(n)]]` inputs, up to 4 colour outputs (only written channels compared).
+- Derivatives: each 2 × 2 quad touching the triangle runs in all four lanes (helper lanes extrapolate the
+  varyings); the values every derivative call sees are recorded per lane, and the quad is re-run until they
+  are stable. dfdx/dfdy are coarse (ir3 emits `dsx`/`dsy` for `ddx`); the quad is also run with fine
+  derivatives and pixels whose result then changes by more than the tolerance are "don't care".
+- Per-pixel mask: 0 untouched (must keep the pattern exactly), 1 covered (compared within the tolerance,
+  1/255 per channel), 2 don't care: centre within 1/64 px of an edge, a nearest sample within 1/64 texel of a
+  texel boundary (but not exactly on it), NaN output, derivative-mode dependent, or divergent derivative calls.
+  Average per test: 389 covered, 19 don't care.
+- A test is skipped when a vertex leaves the clip volume (no clipper), the triangle is degenerate, fewer than
+  16 pixels are comparable, or an intrinsic or argument kind has no implementation.
+
+## 5. The stream (`sweep-emit.c`)
+
+- `oa5_emit_restore`, `sysmem_prep`, the fb-read barrier for framebuffer fetch, `oa5_emit_draw_state`,
+  `oa5_emit_draw` (3 vertices), `sysmem_fini`, with the M7 compat flags (FS TWO_QUADS, varying mask with
+  position: the state validated on hardware). Blending off, write mask RGBA, provoking vertex first.
+- Everything is in one GPU buffer: IB (0x0, up to 32 KB), VS and FS code, scratch, vertex buffer, buffers
+  (256-aligned; an index bound to identical bytes in both stages shares memory, since SSBO state is shared),
+  textures (4 KB-aligned, pitch aligned to 64), indirect descriptor tables (216 tests use `.s2en`), border
+  colours, then the render targets. Average 55 KB, IB 714 dwords (max 858).
+- Addresses: the emitter writes descriptor-table addresses as absolute values and lists only IB
+  relocations. sweep-emit emits twice, with the buffer at GPU address 0 and at 0x123400000; every dword that
+  differs must be either an emitter relocation (checked against the probe value) or a low/high address pair
+  inside a descriptor table, which becomes a relocation. Anything else is an error.
+- Constexpr samplers: the AIR i64 is decoded as bits 0-8 s/t/r address (MSL order clamp_to_zero, clamp_to_edge,
+  repeat, mirrored_repeat, clamp_to_border), 9-10 mag, 11-12 min, 13-14 mip filter, 15 pixel coordinates,
+  19-22 anisotropy 1, high word 0x807bff00 (lod 0 … 65504). Inferred from the 7 values CA uses (the dither
+  texture is the only repeat one; `asg_75` offsets by half texels: pixel coordinates); unknown bits reject.
+- **Finding, vertex id:** air2ir3 loads `[[vertex_id]]` as `SYSTEM_VALUE_VERTEX_ID` (slot 9) but
+  `ocean_a5xx_emit.c` (like fd5 after Mesa's NIR lowering) only looks for `VERTEX_ID_ZERO_BASE` (12), so
+  `VFD_CONTROL_1.REGID4VTX` stays unset for the 26 vertex-pulling VS entries. sweep-emit relabels slot 9 as 12
+  in a private copy of the cache (the sweep draws from vertex 0, where both are equal; 13 tests). The emitter,
+  or air2ir3, should do this for real.
+
+## 6. File format (version 1, little endian)
+
+Header (64 bytes): `u32 magic 0x5057534f 'OSWP', version 1, ntests, header_size 64, index_off, file_size,
+W, H; char ident[32]` (build date and git revision). Index at `index_off`: `ntests × {u32 off, u32 size}`.
+Records are 64-aligned, in order of risk (plain shaders first; framebuffer fetch, branches, `ldc`, vertex
+pulling last), so a hang late in the run costs little.
+
+Record (offsets relative to the record):
+
+| off | field |
+|---|---|
+| 0 | u32 magic 0x5457534f 'OSWT', u32 size, u32 flags, u32 tolerance |
+| 16 | char name[96] (`fs<vs`, e.g. `pl070:fixed_frag_lph_cph<pl005:fixed_vert_lph_spc`) |
+| 112 | u32 buf_size (ALLOC), ib_off, ib_ndw, timeout_ms, nchunks, chunks_off, nrelocs, relocs_off, nrt, W, H, pitch |
+| 160 | 4 × {u32 rt_off (in the GPU buffer), chanmask, expect_off, pattern seed} |
+| 224 | u32 mask_off, covered, dontcare, distinct colours in color(0) |
+
+Chunks `{u32 dst, len, src, kind}` build the buffer image in order: kind 0 copies `len` bytes from the record
+at `src`, 1 fills with the pattern (`pattern(i, seed)` per dword, the same xorshift-multiply hash in
+sweepref.cpp and ogpu-sweep.c), 2 fills with the value `src`. Relocations `{u32 at, offset, hi, orv}`: the
+dword at byte `at` becomes `(hi ? (gpu + offset) >> 32 : (u32)(gpu + offset)) | orv`. Expected images are
+`W × H` u32 per target (R in the low byte), the mask `W × H` bytes. Flags: 1 fbfetch, 2 deriv, 4 vs_ssbo,
+8 linear, 16 transcendental, 32 flat, 64 branch, 128 ldc, 256 indirect (`.s2en`), 512 mrt, 1024 kill,
+2048 vertex_id.
+
+## 7. Offline checks and numbers
+
+- `gen-sweep.py`: 465 fragment + 46 vertex entries → **459 tests** (444 fragment pairings + 15 for vertex
+  functions no pairing used), 29 distinct vertex entries; 28 skipped, 0 errors; 3.8–7 s with `-j 16`.
+  Features: fbfetch 162, indirect textures 216, linear filtering 176, derivatives 76, transcendentals 85,
+  branches 34, `ldc` 28, MRT 21, vertex pulling 13 (10 with VS SSBOs), flat 7, kill 0.
+- Every stream decoded again with gen-pipe.py's a5xx.xml-checked decoder (packet parity, every register
+  named): 459/459. The two emissions per test agree everywhere except the listed addresses.
+- The reference against itself: 8 tests re-run, records bit-identical.
+- `pl070<pl005` and `pl004<pl003` are the M7 pairs (`tex`, `grad`) in the new scene: the grad stream has
+  M7's 618 dwords / 18 relocations.
+- A host build of ogpu-sweep.c against a fake `/dev/oceangpu` (scratch, not in the tree) that "renders" the
+  expected images: 459/459 PASS, 0 relocation mismatches; with ±1 errors injected: PASS with off-by-1
+  counts; with +3, a changed untouched pixel and a failed SUBMIT: FAIL / extra / HANG lines, the summary,
+  the per-feature table and the ASCII view as below.
+- 28 tests have a constant colour(0) (e.g. `attachment_clear`, gradient fills whose `t` clamps, fwidth
+  masks fully inside): they still check compilation, state and coverage, but not much arithmetic.
+
+## 8. Expected output (USB console)
+
+```
+ogpu-sweep: started (CoreAnimation shader sweep via air2ir3)
+ogpu-sweep: /private/var/ocean/dev/ocean-sweep.bin: 459 tests, 8552960 bytes, built 2026-12-28 <rev>
+ogpu-sweep: INFO 0x0 chip 0x5000600 ready 0x1
+ogpu-sweep: 0/459 PASS qc:downsample_4_frag_lpf<qc:asg_vert_lpf cov 329 exact 329 off 0 bad 0 miss 0 extra 0 max 0 flags 0x0 ms 3
+...
+ogpu-sweep: 17/459 FAIL <name> cov 408 exact 300 off 20 bad 88 miss 0 extra 0 max 37 flags 0x8 ms 3
+ogpu-sweep:   first mismatch rt 0 x 8 y 6 expected 0xff173e4e got 0xff173e80
+ogpu-sweep: 230/459 HANG <name> submit -60 rbbm 0x... flags 0x101 ms 1100
+...
+ogpu-sweep: summary: 459 run, P PASS, F FAIL, H HANG, 0 ERROR, S s
+ogpu-sweep: max error per test: 0:a 1:b 2:c 3:d 4-7:e 8-15:f 16-63:g 64+:h
+ogpu-sweep: failed/run by feature: fbfetch x/162 deriv x/76 vs_ssbo x/10 linear x/176 transc x/85 flat x/7 branch x/34 ldc x/28 indirect x/216 mrt x/21 kill 0/0 vertex_id x/13
+ogpu-sweep: all shaders match the CPU reference        (or: done (not all PASS))
+```
+
+`cov` counts compared pixels over all targets, `off` those within the tolerance but not exact, `bad` value
+mismatches, `miss` covered pixels the GPU left at the pattern, `extra` untouched pixels it changed. Time: per
+test an ALLOC, one WRITE of ~55 KB, a SUBMIT, 32 row READs per target and a FREE, a few ms; the whole sweep
+should take well under a minute without hangs. A hang costs the submit's 1 s limit plus the recovery. The
+client stops after `--budget` (900 s), 8 hangs in a row, or when the GPU is not ready 10 s after a test.
+
+How to read it: compare the per-feature table first. All `fbfetch` or `indirect` failing points at the
+descriptor tables / fb-read path (first exercised here); `vertex_id`/`vs_ssbo` at the VS SSBO state and the
+REGID4VTX relabel; `linear` alone at filtering precision (the reference is exact bilinear, the hardware uses
+fixed-point weights); `transc` with max error 2–3 at the GPU's approximations. Failures spread over plain
+shaders (`flags 0x0`) are compiler bugs, which is what the sweep is for.
+
+## 9. Gaps and risks
+
+- Nothing has run on hardware. The emitter state beyond M7 (MRT, fb fetch, descriptor tables, `ldc` UBOs,
+  VS SSBOs, flat varyings with provoking vertex first, BGRA textures, linear samplers, constexpr samplers) is
+  checked only for well-formedness and consistency.
+- Tolerance is 1/255 everywhere. Linear filtering and transcendental functions may legitimately need 2–3;
+  the max-error histogram will show it. Coarse vs fine derivative semantics of `dsx` are assumed.
+- The constexpr sampler decoding is inferred, not documented.
+- Not covered: 3D textures (LUT shaders), point sprites, writable textures, tile shaders and compute, the
+  QuartzCore uber shaders with function constants (`fixed_*_lp*`, 6 modules), and 17 path/stroke
+  vertex-pulling pairs (the generic inputs give no triangle inside the clip volume; they need CA's real path
+  data layout). 28 tests produce one colour.
+- Function-constant variants: a cache built with mkcache.py's CA sets (`--ca-set all`, the default now,
+  821 specialised entries, docs/metal-ca-variants.md) still works as input, but only its unspecialised
+  entries are swept (gen-sweep.py counts the others). Sweeping the variants needs the reference to
+  specialise the AIR's function constants the way air2ir3 `-fc` does. The numbers above are from a
+  `--ca-set none`-equivalent cache (514 entries).
+- One triangle of a 32 × 32 target per shader: no blending, depth, MSAA, instancing or indexed draws.
+- The emitter vertex-id mismatch (§5) is worked around here only.

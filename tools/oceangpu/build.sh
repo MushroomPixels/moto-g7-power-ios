@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build ogpu-test (M4), ogpu-api2 (API 2, docs/gpu-uapi.md) and ogpu-pipe (M7), freestanding arm64 iOS Mach-Os (no
+# Build ogpu-test (M4), ogpu-api2 (API 2, docs/gpu-uapi.md), ogpu-sweep (shader sweep,
+# docs/metal-shader-sweep.md) and ogpu-pipe (M7), freestanding arm64 iOS Mach-Os (no
 # SDK needed: libSystem comes from an empty stub, and the binaries get an
 # ad-hoc signature).
 #   tools/oceangpu/build.sh [OUT]       (default build/oceangpu/ogpu-test;
@@ -30,6 +31,9 @@ clang "${cflags[@]}" -c "$here/ogpu-test.c" -o "$obj"
 link "$out"
 clang "${cflags[@]}" -c "$here/ogpu-api2.c" -o "$obj"
 link "$(dirname "$out")/ogpu-api2"
+# ogpu-sweep reads its tests from a file at run time (gen-sweep.py / build-sweep.sh make it)
+clang "${cflags[@]}" -c "$here/ogpu-sweep.c" -o "$obj"
+link "$(dirname "$out")/ogpu-sweep"
 [[ -f $m7/ogpu_pipe.h && -f $m7/expect_grad.h && -f $m7/expect_tex.h ]] || "$here/build-m7.sh"
 clang "${cflags[@]}" -I "$m7" -c "$here/ogpu-pipe.c" -o "$obj"
 link "$(dirname "$out")/ogpu-pipe"

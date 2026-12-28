@@ -219,7 +219,7 @@ pairs(const struct osc_file *f, bool vtx)
       oa5_emit_restore(&r);
       oa5_emit_sysmem_prep(&r, &fb);
       if (fs->flags & OSC_F_FB_FETCH)
-         oa5_emit_fb_read_barrier(&r);
+         oa5_emit_fb_read_barrier(&r, A(B_SCRATCH, 0));
       oa5_emit_draw_state(&r, &fb, &p, &ds);
       uint32_t at = r.n;
       struct oa5_draw d = {3, 6, 3, 1, 0, 0, {OA5_NO_BO, 0, 0}, 0, 0}; /* vertexStart 6: vtxid_base */

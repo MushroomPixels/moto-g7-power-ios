@@ -51,6 +51,11 @@ void **om_enc_m8(id enc);
 void *om_enc_pipeline_m8(id enc);
 /* GPU address of the 16-byte CCU flush scratch (0 if the GPU is not open) */
 uint64_t om_gpu_scratch(void);
+/* OCEANMETAL_DUMP: append what texture TEX is (size, format, pitch, GPU address, IOSurface id and
+ * mode) to L; the dump's draw limit (0: off) */
+struct line;
+void om_dump_tex(struct line *l, id tex);
+uint32_t om_dump_limit(void);
 
 /* ---- library.c */
 

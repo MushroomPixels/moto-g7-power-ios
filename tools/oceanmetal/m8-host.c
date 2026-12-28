@@ -364,7 +364,7 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 	struct stream inval = { inval_dw, NULL, ir.n, 0 };
 	uint32_t bar_dw[32];
 	oa5_ring_init(&ir, bar_dw, 32, NULL, 0);
-	oa5_emit_fb_read_barrier(&ir);
+	oa5_emit_fb_read_barrier(&ir, A(B_SCRATCH, 0));
 	uint32_t nbar = ir.n;
 	static const int pairs[5][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 0, 2 }, { 2, 2 } };
 	static const char *const nm[3] = { "grad", "tex", "fetch" };

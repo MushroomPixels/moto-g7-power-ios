@@ -621,6 +621,79 @@ log_commit(struct om_cb *c, int ok, int async)
 
 static os_unfair_lock g_sched_lock;     /* g_sched, g_ibr, g_ib's contents, om_res.busy, g_health */
 
+/* OCEANMETAL_DUMP (objects.c om_dump_limit): at completion, after the CPU caches over them were
+ * invalidated, a few pixels of every render target the GPU wrote (level 0), and of a 16-pixel grid
+ * how many have non-zero colour / alpha: says whether the draws wrote anything into the surface
+ * the display shows */
+static void
+dump_targets(struct om_cb *c, int ok)
+{
+	static uint32_t g_nframes;
+	uint32_t lim = om_dump_limit();
+	if (lim == 0 || c->ntargets == 0 || __atomic_fetch_add(&g_nframes, 1, __ATOMIC_RELAXED) >= lim) {
+		return;
+	}
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		struct om_res *r = c->targets[i], *o = om_root(r);
+		if (!c->target_written[i] || r == NULL || o->cpu == NULL || !r->is_tex) {
+			continue;
+		}
+		uint32_t bpp = om_bpp(r), w = r->w, h = r->ht, pitch = r->level_pitch[0] ? r->level_pitch[0] : r->pitch;
+		const uint8_t *base = o->cpu + r->view_off + r->level_off[0];
+		if (w == 0 || h == 0 || (uint64_t)pitch * (h - 1) + (uint64_t)w * bpp > o->len - r->view_off) {
+			continue;
+		}
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "dump readback seq ");
+		put_u(&l, c->seq);
+		put_s(&l, ok ? " (Completed)" : " (Error)");
+		put_s(&l, " target ");
+		put_u(&l, i);
+		put_s(&l, ": ");
+		om_res_describe(&l, r);
+		static const uint32_t pts[5][2] = { { 1, 1 }, { 2, 2 }, { 3, 3 }, { 1, 3 }, { 3, 1 } };  /* quarters */
+		for (int k = 0; k < 5; k++) {
+			uint32_t x = w * pts[k][0] / 4, y = h * pts[k][1] / 4;
+			const uint8_t *p = base + (uint64_t)y * pitch + (uint64_t)x * bpp;
+			uint64_t v = 0;
+			for (uint32_t b = 0; b < bpp && b < 8; b++) {
+				v |= (uint64_t)p[b] << (8 * b);
+			}
+			put_s(&l, k ? " " : "; (");
+			put_u(&l, x);
+			put_s(&l, ",");
+			put_u(&l, y);
+			put_s(&l, ")=");
+			put_x(&l, v);
+		}
+		uint32_t tot = 0, col = 0, alpha = 0;
+		for (uint32_t y = 0; y < h; y += 16) {
+			for (uint32_t x = 0; x < w; x += 16) {
+				const uint8_t *p = base + (uint64_t)y * pitch + (uint64_t)x * bpp;
+				tot++;
+				if (bpp == 4) {
+					col += (p[0] | p[1] | p[2]) != 0;       /* BGRA / RGBA: the three colour bytes */
+					alpha += p[3] != 0;
+				} else {
+					uint32_t any = 0;
+					for (uint32_t b = 0; b < bpp; b++) {
+						any |= p[b];
+					}
+					col += any != 0;
+				}
+			}
+		}
+		put_s(&l, "; grid: colour ");
+		put_u(&l, col);
+		put_s(&l, " alpha ");
+		put_u(&l, alpha);
+		put_s(&l, " of ");
+		put_u(&l, tot);
+		line_emit(&l);
+	}
+}
+
 /* Completed or Error: IOSurface use counts, the resources (released now, as Metal does at
  * completion: a texture the client already dropped goes at once, and with it its OGPU_IMPORT
  * handle, of which the kernel has only 256 for everyone), log, waiters, completed handlers. */
@@ -628,6 +701,7 @@ static void
 cb_finish(struct om_cb *c, int ok, int async)
 {
 	id objs[CB_MAXTARGETS];
+	dump_targets(c, ok);
 	os_unfair_lock_lock(&g_sched_lock);     /* commitAndWaitUntilSubmitted reads the list under it */
 	uint32_t n = c->ntargets;
 	for (uint32_t i = 0; i < n; i++) {
@@ -1434,22 +1508,67 @@ cb_waitScheduled(id self, SEL _cmd)
  * Status, completed handlers and IOSurface use counts follow completion
  * either way.
  */
-static uint32_t g_nearly, g_nlate;
+static uint32_t g_nearly, g_nlate, g_nslow;
+
+/*
+ * SwapEnd waits 100 ms at most for the surface's submit, then shows it anyway, and the
+ * presenter copies it once, without waiting (patch 2084). Boot 100: CA's generic frames take
+ * longer than that on the GPU, so every frame was copied before the GPU drew it (black). So the
+ * early return is only taken while frames are fast: OCEANMETAL_SWAP_EARLY 0 never, 1 always
+ * (as before), unset/other: while the last measured frame (commit to completion, measured every
+ * 16th early frame) took under SWAP_FAST_MS. OCEANMETAL_DUMP also waits (its readback).
+ */
+#define SWAP_FAST_MS 50
+static uint32_t g_swap_last_ms = ~0u, g_swap_early_run;
+
+static int
+swap_early_mode(void)
+{
+	static int mode = -1;
+	int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+	if (m < 0) {
+		const char *e = getenv("OCEANMETAL_SWAP_EARLY");
+		m = e && e[0] == '0' && e[1] == 0 ? 0 : e && e[0] == '1' && e[1] == 0 ? 1 : 2;
+		__atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+	}
+	return m;
+}
 
 static BOOL
 cb_commitAndWait(id self, SEL _cmd)
 {
+	uint64_t t0 = om_now_ms();
 	cb_commit(self, _cmd);
 	struct om_cb *c = ST(self, K_CB);
+	int measure = 0;
 	if (c && c->job.owner == c) {   /* the asynchronous path took it */
 		cb_waitScheduled(self, _cmd);
 		struct om_resin in[CB_MAXTARGETS];
 		os_unfair_lock_lock(&g_sched_lock);
 		int early = om_submit_return_early(g_api, c->nsubmit, c->nsubmit2, c->job.failed, in, cb_resin(c, in));
 		os_unfair_lock_unlock(&g_sched_lock);
+		if (early) {
+			int mode = swap_early_mode();
+			uint32_t last = __atomic_load_n(&g_swap_last_ms, __ATOMIC_RELAXED);
+			if (om_dump_limit() || mode == 0 ||
+			    (mode == 2 && (last >= SWAP_FAST_MS || __atomic_fetch_add(&g_swap_early_run, 1, __ATOMIC_RELAXED) % 16 == 15))) {
+				early = 0;
+				measure = 1;
+				if (mode == 2 && last >= SWAP_FAST_MS && last != ~0u && g_nslow++ == 0) {
+					struct line l;
+					line_begin(&l);
+					put_s(&l, "commitAndWaitUntilSubmitted: waits for completion: a frame took ");
+					put_u(&l, last);
+					put_s(&l, " ms on the GPU, and SwapEnd shows a surface after 100 ms even if the GPU is not done "
+						  "(OCEANMETAL_SWAP_EARLY=1: return once queued anyway)");
+					line_emit(&l);
+				}
+			}
+		}
 		uint32_t *cnt = early ? &g_nearly : &g_nlate;
 		if ((*cnt)++ == 0) {
 			om_log(early ? "commitAndWaitUntilSubmitted: returns once queued (SUBMIT2: SwapEnd waits for the surface's submit)"
+				     : measure ? "commitAndWaitUntilSubmitted: waits for completion (frame time measured: OCEANMETAL_SWAP_EARLY, OCEANMETAL_DUMP)"
 				     : "commitAndWaitUntilSubmitted: waits for completion (no SUBMIT2, a failure, or a copied IOSurface written)",
 			    NULL);
 		}
@@ -1458,6 +1577,10 @@ cb_commitAndWait(id self, SEL _cmd)
 		}
 	}
 	cb_wait(self, _cmd);
+	if (measure) {
+		uint64_t ms = om_now_ms() - t0;
+		__atomic_store_n(&g_swap_last_ms, ms > 0xfffffffeu ? 0xfffffffeu : (uint32_t)ms, __ATOMIC_RELAXED);
+	}
 	return YES;
 }
 

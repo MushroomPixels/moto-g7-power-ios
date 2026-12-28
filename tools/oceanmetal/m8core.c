@@ -315,7 +315,7 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 	oa5_emit_restore(r);
 	oa5_emit_sysmem_prep(r, fb);
 	if (p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH)) {
-		oa5_emit_fb_read_barrier(r);
+		oa5_emit_fb_read_barrier(r, scratch16);
 	}
 	oa5_emit_draw_state(r, fb, p, ds);
 	oa5_emit_draw(r, p, d);
@@ -333,10 +333,10 @@ om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
 		oa5_emit_restore(r);
 		oa5_emit_sysmem_prep(r, fb);
 		if (fetch) {
-			oa5_emit_fb_read_barrier(r);
+			oa5_emit_fb_read_barrier(r, scratch16);
 		}
 	} else if (fetch) {
-		oa5_emit_fb_read_barrier(r);
+		oa5_emit_fb_read_barrier(r, scratch16);
 		oa5_emit_tex_invalidate(r);
 	}
 	if (pb) {

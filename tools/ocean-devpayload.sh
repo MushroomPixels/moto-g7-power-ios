@@ -73,7 +73,7 @@ have_caenv=0
 M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
 	CA_DISABLE_INPLACE_SHADERS=1 CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 CA_FORCE_RESOURCE_SYNC=1
 	CA_DISABLE_DIRTY_REGIONS=1 CA_DISABLE_ACCELERATED_HDR=1 CA_DISABLE_HDR_PREWARM=1
-	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10)
+	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10 OCEANMETAL_DUMP=1)
 # inject / caenv / kickstart / watch lines go to m9.conf, which the payload's own copy of
 # ocean-devload runs ("wait bin/ocean-devload --conf m9.conf" where the first of them was
 # given), so a root with an older one-time loader works too

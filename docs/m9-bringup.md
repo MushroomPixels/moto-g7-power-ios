@@ -474,3 +474,49 @@ mtl-probe: CA frame timing (generic fallback): ...
 The two lines side by side are the generic-versus-specialised decision in numbers. With
 `OCEANMETAL_DRAW_FULL=1` and/or `OCEANMETAL_FS_TWO_QUADS=1` in mtl-probe's environment the same test shows
 the old draw path and thread size.
+
+## 12. Boot 100: frames complete, the panel stays black
+
+Log: `device-info/logs/live-20261228-032647.txt`. backboardd (pid 499) composited on the GPU: the
+generic set (`fixed_frag_lph_cpf` entry 804, one BGRA8 attachment, 22347 instructions, framebuffer
+fetch), `guard: cleared after 30 commits`, frames of `4 draws, 3047 dwords` (the loadAction clear
+plus three 6-index quads), then one commit a minute (nothing changes). The panel copies
+(`build/oceangpu/boot100-screen*.png`) are opaque black, one colour.
+
+**Scale.** Not involved: the swap surfaces are 720x1520 BGRA with bytesPerRow 2880 (pixels, as the
+panel), imported zero-copy (`client 0 imported IOSurface N ... + 0x54c000`), and the screenshots are
+360x760 points.
+
+**Cause 1: the display copies the surface before the GPU drew it** [obs + inf]. Every frame logs
+`OCEAN GPU: swap: surface N still in use by GPU submit S after 100 ms (done S-1), shown anyway`
+(16 of 16 logged, surfaces 7 ... 24). `commitAndWaitUntilSubmitted` returned once queued
+(`om_submit_return_early`), relying on SwapEnd's wait (patch 2084). That wait is 100 ms at most; on
+timeout it does not invalidate the CPU caches, and the presenter copies the surface once (its own
+wait is 0 ms). CA makes a new IOSurface for nearly every frame (ids 7 ... 50: the old ones are still
+counted in use), so what was copied is a fresh zero-filled surface, i.e. black, and nothing copies
+it again after the GPU finishes. Fix (cmdbuf.c): the early return only while frames are fast. The
+driver measures commit-to-completion when it waits; under 50 ms it returns once queued again (and
+re-measures every 16th frame). `OCEANMETAL_SWAP_EARLY=0` always waits, `=1` restores the early
+return.
+
+**Cause 2 (not the black, but wrong): an SMMU write fault per draw.** 620 times
+`SMMU fault interrupt: CB0 FSR 0x2 FAR 0 FSYNR0 0x12 (write)`. The framebuffer-fetch barrier
+(`oa5_emit_fb_read_barrier`, before every draw whose FS reads the render target: the generic CA
+shader) is a `CCU_FLUSH_COLOR_TS` event with the memory-write bit and address 0. It now writes its
+timestamp to the CCU scratch (as `fd5_event_write` writes to `blit_mem`).
+
+**Diagnostics** (`OCEANMETAL_DUMP=N`, `--m9` sets 1 = 16 frames): per draw (the first 8 x N)
+`dump draw K: VS + FS (entry E, fb fetch) prim P n C; rt WxH fmt F pitch P ga A; vp x,y,w,h sc
+x,y,w,h; blend src/dst,src/dst op o,o mask M cull C; fs buffers I+off ...` and one
+`dump draw K: fs texture I: WxH fmt F pitch P ga A surface S plane P import|copy|repack` per bound
+texture; at completion of the first N command buffers, per written render target,
+`dump readback seq S (Completed) target I: <texture>; (x,y)=pixel at the four quarter points and the
+centre; grid: colour C alpha A of T` (16-pixel grid). It also makes `commitAndWaitUntilSubmitted`
+wait.
+
+**Next boot should show:** no SMMU fault lines; `commitAndWaitUntilSubmitted: waits for completion:
+a frame took N ms`; no `shown anyway` lines; the `dump readback` of the 720x1520 swap surface with
+non-zero colour in its grid, and the panel no longer black. If the grid is all zero colour with
+alpha set, the draws write black: the `dump draw` lines (viewport/scissor in pixels, blend, the
+bound textures and their surfaces) are where to look next (SpringBoard's content may also simply not
+be in the tree yet: three quads per frame).

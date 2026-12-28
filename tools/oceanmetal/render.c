@@ -879,6 +879,120 @@ fc_fallback_bind(id enc, struct m8_enc *st, id cb, const struct om_fc_fallback *
 }
 
 static void
+put_i(struct line *l, double v)
+{
+	if (v < 0) {
+		put_s(l, "-");
+		v = -v;
+	}
+	put_u(l, (uint64_t)(v + 0.5));
+}
+
+/* OCEANMETAL_DUMP: one line per draw (the first 8 x N), what decides what it writes */
+static void
+m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipeline *p,
+        const struct om_res_view *rt, const struct oa5_draw *d, uint32_t dw)
+{
+	static uint32_t g_ndump;
+	uint32_t lim = om_dump_limit();
+	uint32_t n = lim ? __atomic_fetch_add(&g_ndump, 1, __ATOMIC_RELAXED) : 0;
+	if (lim == 0 || n >= 8u * lim) {
+		return;
+	}
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "dump draw ");
+	put_u(&l, n);
+	put_s(&l, ": ");
+	put_s(&l, p->vs.e ? osc_str(p->vs.f, p->vs.e->name) : "?");
+	put_s(&l, " + ");
+	put_s(&l, p->fs.e ? osc_str(p->fs.f, p->fs.e->name) : "?");
+	put_s(&l, " (entry ");
+	put_u(&l, p->fs.e ? (uint64_t)(p->fs.e - p->fs.f->entries) : 0);
+	put_s(&l, p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH) ? ", fb fetch" : "");
+	put_s(&l, P->has_fb ? ", generic fallback" : "");
+	put_s(&l, ") prim ");
+	put_u(&l, d->primitive);
+	put_s(&l, " n ");
+	put_u(&l, d->vertex_count);
+	put_s(&l, d->index_type ? " idx" : " vtx");
+	put_s(&l, "; rt ");
+	put_u(&l, rt->w);
+	put_s(&l, "x");
+	put_u(&l, rt->h);
+	put_s(&l, " fmt ");
+	put_u(&l, rt->fmt);
+	put_s(&l, " pitch ");
+	put_u(&l, rt->pitch);
+	put_s(&l, " ga ");
+	put_x(&l, rt->ga);
+	put_s(&l, "; vp ");
+	if (st->vp_set) {
+		for (int i = 0; i < 4; i++) {
+			put_i(&l, st->vp[i]);
+			put_s(&l, i < 3 ? "," : "");
+		}
+	} else {
+		put_s(&l, "unset");
+	}
+	put_s(&l, " sc ");
+	if (st->sc_set) {
+		for (int i = 0; i < 4; i++) {
+			put_u(&l, st->sc[i]);
+			put_s(&l, i < 3 ? "," : "");
+		}
+	} else {
+		put_s(&l, "unset");
+	}
+	const struct oa5_blend *b = &p->blend[0];
+	put_s(&l, "; blend ");
+	if (b->enable) {
+		put_u(&l, b->src_rgb);
+		put_s(&l, "/");
+		put_u(&l, b->dst_rgb);
+		put_s(&l, ",");
+		put_u(&l, b->src_alpha);
+		put_s(&l, "/");
+		put_u(&l, b->dst_alpha);
+		put_s(&l, " op ");
+		put_u(&l, b->rgb_op);
+		put_s(&l, ",");
+		put_u(&l, b->alpha_op);
+	} else {
+		put_s(&l, "off");
+	}
+	put_s(&l, " mask ");
+	put_x(&l, b->write_mask);
+	put_s(&l, " cull ");
+	put_u(&l, st->cull);
+	put_s(&l, "; fs buffers");
+	for (int i = 0; i < 31; i++) {
+		if (st->buf[1][i].obj) {
+			put_s(&l, " ");
+			put_u(&l, (uint64_t)i);
+			put_s(&l, "+");
+			put_u(&l, st->buf[1][i].off);
+		}
+	}
+	put_s(&l, "; ");
+	put_u(&l, dw);
+	put_s(&l, " dwords");
+	line_emit(&l);
+	for (int i = 0; i < 31; i++) {
+		if (st->tex[1][i]) {
+			line_begin(&l);
+			put_s(&l, "dump draw ");
+			put_u(&l, n);
+			put_s(&l, ": fs texture ");
+			put_u(&l, (uint64_t)i);
+			put_s(&l, ": ");
+			om_dump_tex(&l, st->tex[1][i]);
+			line_emit(&l);
+		}
+	}
+}
+
+static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
 	id cb = NULL;
@@ -1066,6 +1180,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	st->cont_end = start + r.n;
 	st->cont_steps = nsteps;
 	st->cont_pipe = P->serial;
+	m8_dump(st, P, &p, &rt, &dd, r.n);
 	if (st->ndraws++ == 0) {
 		struct line l;
 		line_begin(&l);

@@ -164,7 +164,7 @@ emit_once(const struct osc_file *f, const struct se_scene *s, const struct layou
    oa5_emit_restore(r);
    oa5_emit_sysmem_prep(r, &fb);
    if (p->fs.e->flags & OSC_F_FB_FETCH)
-      oa5_emit_fb_read_barrier(r);
+      oa5_emit_fb_read_barrier(r, A(L->scratch));
    oa5_emit_draw_state(r, &fb, p, &ds);
    struct oa5_draw d = {3, 0, s->nvert, 1, 0, 0, {OA5_NO_BO, 0, 0}, 0, 0};
    oa5_emit_draw(r, p, &d);

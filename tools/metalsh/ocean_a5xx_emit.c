@@ -1786,12 +1786,15 @@ emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const stru
 }
 
 void
-oa5_emit_fb_read_barrier(struct oa5_ring *r)
+oa5_emit_fb_read_barrier(struct oa5_ring *r, struct oa5_addr scratch8)
 {
-   /* fd5_draw.c: in sysmem the fetch reads memory behind the colour cache */
+   /* fd5_draw.c: in sysmem the fetch reads memory behind the colour cache.
+    * The _TS event writes a timestamp (fd5_event_write's blit_mem): to the
+    * scratch, never to address 0 */
    pkt7(r, A5E_CP_EVENT_WRITE, 4);
    out(r, A5E_PC_CCU_FLUSH_COLOR_TS | (1u << 30));
-   out(r, 0), out(r, 0), out(r, 0);
+   addr64(r, scratch8);
+   out(r, 0);
    wfi(r);
 }
 

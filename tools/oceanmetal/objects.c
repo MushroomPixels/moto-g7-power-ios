@@ -965,6 +965,36 @@ enc_endEncoding(id self, SEL _cmd)
 
 /* ---- M8 hooks (m8.h): what library.c / render.c use */
 
+void
+om_dump_tex(struct line *l, id tex)
+{
+	om_res_describe(l, ST(tex, K_TEX));
+}
+
+/* OCEANMETAL_DUMP=N: log the first 8 x N draws (render.c) and read back the first N frames'
+ * render targets (cmdbuf.c commitAndWaitUntilSubmitted, which then waits for completion);
+ * 1 or anything else non-zero: 16 */
+uint32_t
+om_dump_limit(void)
+{
+	static uint32_t n = ~0u;
+	uint32_t v = __atomic_load_n(&n, __ATOMIC_RELAXED);
+	if (v != ~0u) {
+		return v;
+	}
+	const char *e = getenv("OCEANMETAL_DUMP");
+	uint64_t k = 0;
+	for (const char *p = e; p && *p >= '0' && *p <= '9' && k < 100000; p++) {
+		k = k * 10 + (uint64_t)(*p - '0');
+	}
+	v = e == NULL || *e == 0 || (e[0] == '0' && e[1] == 0) ? 0 : k > 1 ? (uint32_t)k : 16;
+	__atomic_store_n(&n, v, __ATOMIC_RELAXED);
+	if (v) {
+		logf2("OCEANMETAL_DUMP: per-draw state and render target readback", ": frames ", v, ", draws ", 8ull * v);
+	}
+	return v;
+}
+
 int
 om_res_view(id obj, struct om_res_view *v)
 {

@@ -205,8 +205,10 @@ void oa5_emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, c
                          const struct oa5_draw_state *ds);
 void oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struct oa5_draw *d);
 /* before a draw whose FS reads the render target (framebuffer fetch): make
- * earlier draws' colour writes visible to the texture unit (fd5_draw.c) */
-void oa5_emit_fb_read_barrier(struct oa5_ring *r);
+ * earlier draws' colour writes visible to the texture unit (fd5_draw.c).
+ * SCRATCH8: 8 bytes the CCU_FLUSH_COLOR_TS event writes its timestamp to
+ * (address 0 is an SMMU write fault per draw: boot 100) */
+void oa5_emit_fb_read_barrier(struct oa5_ring *r, struct oa5_addr scratch8);
 
 /* Pipeline-constant state, made once per pipeline: oa5_emit_draw_state's
  * program packets (shader configs and code addresses, varying linkage, VPC /

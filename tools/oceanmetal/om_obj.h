@@ -223,6 +223,9 @@ void res_dealloc(id self, SEL _cmd);   /* -dealloc of buffers and textures */
 /* IOSurface textures (surface.c) */
 int om_surf_gpu(struct om_res *r);      /* import, or allocate the copy */
 int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
+/* OCEANMETAL_DUMP: "WxH fmt F pitch P ga A" plus "surface S plane P import|copy|repack" */
+void om_res_describe(struct line *l, struct om_res *r);
+uint32_t om_dump_limit(void);           /* objects.c: OCEANMETAL_DUMP frames, 0 off */
 
 /* texture layout and formats (surface.c) */
 uint32_t om_format_bpp(uint64_t fmt);   /* 0: not supported */

@@ -1059,3 +1059,36 @@ om_surface_init(Class dev)
 	ok &= om_add(dev, "minimumTextureBufferAlignmentForPixelFormat:", (void *)dev_64_fmt, "Q24@0:8Q16");
 	return ok;
 }
+
+/* OCEANMETAL_DUMP (render.c draws, cmdbuf.c readback): what a texture is */
+void
+om_res_describe(struct line *l, struct om_res *r)
+{
+	if (r == NULL) {
+		put_s(l, "none");
+		return;
+	}
+	struct om_res *o = om_root(r);
+	put_u(l, r->w);
+	put_s(l, "x");
+	put_u(l, r->ht);
+	put_s(l, " fmt ");
+	put_u(l, r->fmt);
+	put_s(l, " pitch ");
+	put_u(l, r->pitch);
+	if (o->gpitch) {
+		put_s(l, " (GPU ");
+		put_u(l, o->gpitch);
+		put_s(l, ")");
+	}
+	put_s(l, " ga ");
+	put_x(l, o->ga + r->view_off);
+	if (o->surf) {
+		put_s(l, " surface ");
+		put_u(l, IOSurfaceGetID(o->surf));
+		put_s(l, " plane ");
+		put_u(l, o->plane);
+		put_s(l, o->surf_mode == OM_SURF_IMPORT ? " import" : o->surf_mode == OM_SURF_COPY ? " copy" :
+			 o->surf_mode == OM_SURF_REPACK ? " repack" : " (not on the GPU yet)");
+	}
+}

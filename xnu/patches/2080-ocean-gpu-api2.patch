@@ -1,0 +1,1430 @@
+ocean: GPU API 2: several clients, buffer mapping, async submits, fence waits, imports
+
+What a Metal driver needs from /dev/oceangpu (docs/gpu-uapi.md). Every
+version 1 ioctl keeps its number, layout and behaviour.
+
+Clients: /dev/oceangpu is a cloning devfs node, so every open gets its
+own minor (up to 8). Each buffer records its owner minor, another
+client's handle is EINVAL, and the last close of a minor (also on a
+crash) frees everything it owns. Open needs root or the com.ocean.gpu
+entitlement (IOCurrentTaskHasEntitlement), so the node is now 0666.
+
+OGPU_MAP (7): xnu's mmap() returns ENODEV for character devices, so the
+ioctl maps the buffer into the calling task itself: a physical-address
+IOMemoryDescriptor and createMappingInTask (kIOMapAnywhere, write-combined
+or cached), the same thing SweetSurface does for surfaces (helpers in
+SweetSurface.cpp). The address stays put until FREE or close, which
+release the IOMemoryMap. OGPU_SYNC (8) cleans or invalidates the CPU
+caches over a range, for cached mappings.
+
+OGPU_SUBMIT_ASYNC (9) / OGPU_WAIT (10): ocean_gpu.c now splits a submit
+into ocean_gpu_queue (ring entry, returns the fence number) and a wait
+that sleeps on the fence event (the CACHE_FLUSH_TS interrupt, or 1 ms
+steps with oceanirq=0) without holding the device lock. A submit's
+time limit runs from the moment it becomes the oldest unfinished one.
+A hang (over the limit, or an error interrupt and then no fence
+progress for 10 ms) is decoded and recovered as before, and it aborts
+every unfinished submit. Up to 255 submits can be in flight.
+OGPU_SUBMIT is queue + wait and returns ETIMEDOUT as before; the kernel
+self-tests still use it.
+
+Freed buffers stay allocated and SMMU-mapped until the GPU has retired
+every submit queued before the free. If the GPU is hung they are never
+released.
+
+OGPU_IMPORT (11): a physically contiguous IOSurface (by id, retained)
+or the boot framebuffer (PE_current_console) becomes a client buffer.
+It is SMMU identity-mapped, can be mapped into the process, synced and
+rendered into, and overlapping imports get EBUSY. Scattered surfaces
+need a GPU VA allocator (designed in docs/gpu-uapi.md) and get ENOTSUP
+until then. OGPU_VERSION (12) returns 2.
+
+Limits are now 256 buffers, 32 MB per buffer and 128 MB in total.
+od_asynctest runs after the M4 self-test on every start. It queues 4
+async submits, waits on the last, does a zero-timeout wait and a wait on
+a fence number never queued, then imports the framebuffer twice (EBUSY)
+and frees it.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 06f41de..7d51669 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -1032,12 +1032,13 @@ og_smmu_enable(void)
+ }
+ 
+ /*
+- * M4: submissions for /dev/oceangpu (bsd/dev/ocean_gpudev.c). One at a
+- * time under og_sub_lock: the ring gets CP_INDIRECT_BUFFER_PFE (the
++ * M4: submissions for /dev/oceangpu (bsd/dev/ocean_gpudev.c). Queued
++ * under og_sub_lock: the ring gets CP_INDIRECT_BUFFER_PFE (the
+  * caller's IB), CP_EVENT_WRITE CACHE_FLUSH_TS writing the sequence number to
+- * the fence slot (og_mem + 0x20) and CP_WAIT_FOR_IDLE, 10 dwords; then the
+- * fence is polled until it matches or the timeout ends (with oceanirq=1 the
+- * event carries the IRQ bit and the caller sleeps, below). A timeout leaves
++ * the fence slot (og_mem + 0x20) and CP_WAIT_FOR_IDLE, 10 dwords; waiters
++ * sleep until the fence passes their number (with oceanirq=1 the event
++ * carries the IRQ bit and wakes them; polling checks every 1 ms; see
++ * ocean_gpu_queue / ocean_gpu_wait below). A timeout leaves
+  * the GPU marked hung (later submits fail with EIO) after logging the CP
+  * state, unless oceanrecover=1 soft-resets and restarts it (og_recover).
+  */
+@@ -1215,38 +1216,6 @@ og_fence_read(void)
+ 	return *(volatile uint32_t *)(og_mem_va + OG_FENCE_OFF);
+ }
+ 
+-/* sleep until the fence reaches seq, an error interrupt or the deadline */
+-static uint32_t
+-og_wait_irq(uint32_t seq, uint32_t timeout_ms)
+-{
+-	uint64_t deadline;
+-	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+-	uint32_t got = og_fence_read();
+-	while (got != seq && (og_irq_status & OG_INT_ERRORS) == 0) {
+-		wait_result_t wr = assert_wait_deadline((event_t)&og_fence_ev, THREAD_UNINT, deadline);
+-		got = og_fence_read();
+-		if (got == seq || (og_irq_status & OG_INT_ERRORS) != 0) {
+-			if (wr == THREAD_WAITING) {
+-				(void)clear_wait(current_thread(), THREAD_AWAKENED);
+-			}
+-			break;
+-		}
+-		if (wr == THREAD_WAITING) {
+-			wr = thread_block(THREAD_CONTINUE_NULL);
+-		}
+-		got = og_fence_read();
+-		if (wr == THREAD_TIMED_OUT || mach_absolute_time() >= deadline) {
+-			break;
+-		}
+-	}
+-	/* an error interrupt: give the fence 10 ms in case the CP carried on */
+-	for (int i = 0; i < 100 && got != seq; i++) {
+-		delay(100);
+-		got = og_fence_read();
+-	}
+-	return got;
+-}
+-
+ /*
+  * Why a submit failed, read before any reset (RBBM_SW_RESET_CMD clears all
+  * of it: boot 82 read zeros after the reset). Live registers, combined with
+@@ -1437,18 +1406,201 @@ og_recover(const char *why)
+ 	return ok;
+ }
+ 
++/*
++ * Asynchronous submits (docs/gpu-uapi.md). ocean_gpu_queue puts an IB on the
++ * ring and returns its sequence number at once; ocean_gpu_wait sleeps until
++ * the fence passes it. Submits run one after the other (CP_WAIT_FOR_IDLE after
++ * each fence), so "done" is one number: og_done, everything up to it finished
++ * or was aborted. Each submit carries its own time limit, counted from when it
++ * became the oldest unfinished one (og_head_at): when the oldest is over its
++ * limit, or an error interrupt came and the fence stopped moving for 10 ms, the
++ * hang is handled as before (decode, oceanrecover=1 recovery or hung), every
++ * unfinished submit is aborted (og_abort_lo, og_abort_hi] and the waiters woken.
++ * Hang checks run in whoever holds og_sub_lock next: a queue or a wait. At most
++ * OG_INFLIGHT - 1 submits are in flight (10 ring dwords each).
++ */
++#define OG_INFLIGHT     256u
++static uint32_t og_done;                        /* finished or aborted up to here */
++static uint32_t og_abort_lo, og_abort_hi;       /* the last hang aborted (lo, hi] */
++static uint64_t og_head_at;                     /* when og_done + 1 became the oldest */
++static uint64_t og_err_at;                      /* an error interrupt seen at (0: none) */
++static uint32_t og_err_done;
++static uint64_t og_tmo[OG_INFLIGHT];            /* per submit: time limit (abs) */
++static uint64_t og_ib_pa[OG_INFLIGHT];
++static uint32_t og_ib_ndw[OG_INFLIGHT];
++static uint64_t og_q_t0[OG_INFLIGHT];           /* queue time and interrupt counts then, for the log */
++static uint32_t og_q_irqs0[OG_INFLIGHT], og_q_faults0[OG_INFLIGHT];
++
++static inline bool
++og_after(uint32_t a, uint32_t b)
++{
++	return (int32_t)(a - b) > 0;
++}
++
++/* read the fence, move og_done; og_sub_lock held */
++static uint32_t
++og_update_done(void)
++{
++	uint32_t f = og_fence_read();
++	if (og_after(f, og_done) && !og_after(f, og_seq)) {
++		og_done = f;
++		og_head_at = mach_absolute_time();
++	}
++	return og_done;
++}
++
++/* og_sub_lock held: handle a hang of the oldest unfinished submit, if there is one */
++static void
++og_check_locked(void)
++{
++	if (!og_ready || og_hung) {
++		return;
++	}
++	uint32_t done = og_update_done();
++	bool err = (og_irq_status & OG_INT_ERRORS) != 0;
++	if (done == og_seq) {
++		if (err) {
++			/* an error interrupt, but everything finished (the old code ignored it the same way) */
++			__atomic_fetch_and(&og_irq_status, ~OG_INT_ERRORS, __ATOMIC_SEQ_CST);
++		}
++		og_err_at = 0;
++		return;
++	}
++	uint32_t next = done + 1;
++	uint64_t now = mach_absolute_time();
++	if (err) {
++		uint64_t grace;
++		nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &grace);
++		if (og_err_at == 0 || og_err_done != done) {
++			og_err_at = now;        /* first seen, or the CP carried on: give it 10 ms again */
++			og_err_done = done;
++			return;
++		}
++		if (now - og_err_at < grace) {
++			return;
++		}
++	} else if (now - og_head_at < og_tmo[next % OG_INFLIGHT]) {
++		return;
++	}
++	uint32_t seen = og_irq_status;
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(now - og_head_at, &ns);
++	printf("OCEAN GPU: M4 submit %u (IB %#llx, %u dwords) %s after %llu ms: fence %#x (%u submits in flight)\n", next,
++	    og_ib_pa[next % OG_INFLIGHT], og_ib_ndw[next % OG_INFLIGHT],
++	    err ? "failed with an error interrupt" : "timed out", ns / 1000000, done, og_seq - done);
++	og_hang_decode(err ? "error interrupt" : "timeout", seen);
++	og_cp_state("submit timeout");
++	if ((og_recover_flags & 1u) == 0 || !og_recover(err ? "error interrupt" : "timeout")) {
++		og_hung = true;
++	}
++	og_abort_lo = done;
++	og_abort_hi = og_seq;
++	og_done = og_seq;
++	og_err_at = 0;
++	og_head_at = mach_absolute_time();
++	thread_wakeup((event_t)&og_fence_ev);
++}
++
++uint32_t ocean_gpu_last_seq(void);
++bool ocean_gpu_retired(uint32_t seq);
++int ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out);
++int ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out);
++int ocean_gpu_finish(uint32_t seq, uint32_t *status_out);
++
++/* the newest queued sequence number (0: none yet) */
++uint32_t
++ocean_gpu_last_seq(void)
++{
++	lck_mtx_lock(&og_sub_lock);
++	uint32_t s = og_seq;
++	lck_mtx_unlock(&og_sub_lock);
++	return s;
++}
++
++/* true when the GPU can no longer touch what submits up to seq used: they finished or were reset away */
++bool
++ocean_gpu_retired(uint32_t seq)
++{
++	lck_mtx_lock(&og_sub_lock);
++	og_check_locked();
++	bool r = !og_hung && !og_after(seq, og_update_done());
++	lck_mtx_unlock(&og_sub_lock);
++	return r;
++}
++
++/*
++ * Sleep on the fence event until seq is done, the deadline (0: none) passes or
++ * a hang aborts it. og_sub_lock held (dropped while asleep). 0 done, EIO
++ * aborted, ETIMEDOUT still running.
++ */
++static int
++og_wait_locked(uint32_t seq, uint64_t deadline)
++{
++	uint64_t ms1;
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms1);
++	for (;;) {
++		og_check_locked();
++		if (!og_after(seq, og_done)) {
++			return og_after(seq, og_abort_lo) && !og_after(seq, og_abort_hi) ? EIO : 0;
++		}
++		if (og_hung || !og_ready) {
++			return EIO;
++		}
++		uint64_t now = mach_absolute_time();
++		if (deadline != 0 && now >= deadline) {
++			return ETIMEDOUT;
++		}
++		/* wake for the deadline, the oldest submit's time limit, and every 1 ms when polling or after an error */
++		uint64_t until = og_head_at + og_tmo[(og_done + 1) % OG_INFLIGHT] + ms1;
++		if (deadline != 0 && deadline < until) {
++			until = deadline;
++		}
++		if ((!og_irq_on || og_err_at != 0) && now + ms1 < until) {
++			until = now + ms1;
++		}
++		wait_result_t wr = assert_wait_deadline((event_t)&og_fence_ev, THREAD_UNINT, until);
++		if (!og_after(seq, og_update_done())) {
++			if (wr == THREAD_WAITING) {
++				(void)clear_wait(current_thread(), THREAD_AWAKENED);
++			}
++			continue;
++		}
++		lck_mtx_unlock(&og_sub_lock);
++		if (wr == THREAD_WAITING) {
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++		lck_mtx_lock(&og_sub_lock);
++	}
++}
++
++/* put an IB on the ring; *seq_out is its fence. timeout_ms (1..10000) is its time limit once it is the oldest */
+ int
+-ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out, uint32_t *status_out)
++ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out)
+ {
+ 	if (ndw == 0 || ndw > 0xfffffu || (ib_pa & 3u) != 0 || timeout_ms == 0 || timeout_ms > 10000) {
+ 		return EINVAL;
+ 	}
+ 	lck_mtx_lock(&og_sub_lock);
++	og_check_locked();
++	while (og_ready && !og_hung && og_seq - og_done >= OG_INFLIGHT - 1u) {
++		(void)og_wait_locked(og_done + 1, 0);        /* the ring is full: wait for the oldest */
++	}
+ 	if (!og_ready || og_hung) {
+ 		lck_mtx_unlock(&og_sub_lock);
+ 		return og_hung ? EIO : ENXIO;
+ 	}
++	if (og_seq == og_done) {
++		og_head_at = mach_absolute_time();
++	}
+ 	uint32_t seq = ++og_seq;
++	uint64_t tmo;
++	nanoseconds_to_absolutetime((uint64_t)timeout_ms * NSEC_PER_MSEC, &tmo);
++	og_tmo[seq % OG_INFLIGHT] = tmo;
++	og_ib_pa[seq % OG_INFLIGHT] = ib_pa;
++	og_ib_ndw[seq % OG_INFLIGHT] = ndw;
++	og_q_t0[seq % OG_INFLIGHT] = mach_absolute_time();
++	og_q_irqs0[seq % OG_INFLIGHT] = og_irq_count;
++	og_q_faults0[seq % OG_INFLIGHT] = og_smmu_irq_count;
+ 	uint64_t fence_pa = og_mem_pa + OG_FENCE_OFF;
+ 	const uint32_t pk[] = {
+ 		og_pkt7(0x3f, 3), (uint32_t)ib_pa, (uint32_t)(ib_pa >> 32), ndw,
+@@ -1461,53 +1613,86 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 	}
+ 	clean_dcache64((addr64_t)og_ring_pa, OG_RING_BYTES, TRUE);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	uint32_t irqs0 = og_irq_count, faults0 = og_smmu_irq_count;
+-	__atomic_store_n(&og_irq_status, 0u, __ATOMIC_SEQ_CST);
+-	uint64_t t0 = mach_absolute_time();
++	__atomic_fetch_and(&og_irq_status, ~OG_INT_CACHE_FLUSH_TS, __ATOMIC_SEQ_CST);
+ 	og_gpu_w(0x807, og_wptr);
+-	uint32_t got = 0;
+-	if (og_irq_on) {
+-		got = og_wait_irq(seq, timeout_ms);
++	*seq_out = seq;
++	lck_mtx_unlock(&og_sub_lock);
++	return 0;
++}
++
++/*
++ * Wait for a queued submit: 0 finished, EIO aborted by a hang (or the GPU is
++ * hung), ETIMEDOUT still running after timeout_ms (0 = just look), EINVAL never
++ * queued. *done_out: everything up to it is finished or aborted.
++ */
++int
++ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out)
++{
++	uint64_t deadline = 0;
++	if (timeout_ms != 0) {
++		clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+ 	} else {
+-		for (uint32_t waited = 0; waited <= timeout_ms * 10u; waited++) {
+-			got = og_fence_read();
+-			if (got == seq) {
+-				break;
+-			}
+-			delay(100);
+-		}
++		deadline = 1;   /* already passed: one check, no sleep */
++	}
++	lck_mtx_lock(&og_sub_lock);
++	int err = EINVAL;
++	if (seq != 0 && !og_after(seq, og_seq)) {
++		err = og_wait_locked(seq, deadline);
++	}
++	if (done_out != NULL) {
++		*done_out = og_done;
++	}
++	lck_mtx_unlock(&og_sub_lock);
++	return err;
++}
++
++/*
++ * Wait for a submit with no deadline of its own (its time limit ends it) and
++ * log it as the synchronous path always did: 0, or ETIMEDOUT when it hung.
++ */
++int
++ocean_gpu_finish(uint32_t seq, uint32_t *status_out)
++{
++	lck_mtx_lock(&og_sub_lock);
++	int err = og_after(seq, og_seq) || seq == 0 ? EINVAL : og_wait_locked(seq, 0);
++	uint32_t got = og_fence_read();
++	unsigned k = seq % OG_INFLIGHT;
++	uint64_t t0 = og_q_t0[k];
++	uint32_t irqs0 = og_q_irqs0[k], faults0 = og_q_faults0[k];
++	lck_mtx_unlock(&og_sub_lock);
++	if (err == EINVAL) {
++		return err;
+ 	}
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	uint32_t st = og_r(og_gpu, 0x4f5u * 4);
+ 	if (status_out != NULL) {
+-		*status_out = st;
+-	}
+-	if (seq_out != NULL) {
+-		*seq_out = seq;
++		*status_out = og_r(og_gpu, 0x4f5u * 4);
+ 	}
+ 	uint32_t seen = og_irq_status;
+ 	/* every submit the first 8 times, with oceanirq=3, or when it failed */
+-	if (og_irq_on && (seq <= 8 || (og_irq_flags & 2u) || got != seq)) {
++	if (og_irq_on && (seq <= 8 || (og_irq_flags & 2u) || err != 0)) {
+ 		printf("OCEAN GPU: IRQ submit %u: fence %#x %s after %llu us; INT_0 bits %#x, %u GPU / %u SMMU fault "
+ 		    "interrupts in this submit (%u / %u total, %u storms masked)\n", seq, got,
+-		    got == seq ? ((seen & OG_INT_CACHE_FLUSH_TS) ? "signalled by the CACHE_FLUSH_TS interrupt" :
++		    err == 0 ? ((seen & OG_INT_CACHE_FLUSH_TS) ? "signalled by the CACHE_FLUSH_TS interrupt" :
+ 		    "reached without its interrupt") : "NOT reached", ns / 1000, seen, og_irq_count - irqs0,
+ 		    og_smmu_irq_count - faults0, og_irq_count, og_smmu_irq_count, sweet_gicv2_spi_storms);
+ 	}
+-	int ret = 0;
+-	if (got != seq) {
+-		printf("OCEAN GPU: M4 submit %u (IB %#llx, %u dwords) %s after %llu ms: fence %#x\n", seq, ib_pa, ndw,
+-		    (seen & OG_INT_ERRORS) ? "failed with an error interrupt" : "timed out", ns / 1000000, got);
+-		og_hang_decode((seen & OG_INT_ERRORS) ? "error interrupt" : "timeout", seen);
+-		og_cp_state("submit timeout");
+-		ret = ETIMEDOUT;
+-		if ((og_recover_flags & 1u) == 0 || !og_recover((seen & OG_INT_ERRORS) ? "error interrupt" : "timeout")) {
+-			og_hung = true;
+-		}
++	return err == 0 ? 0 : ETIMEDOUT;
++}
++
++/* queue and wait (the kernel self-tests) */
++int
++ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out, uint32_t *status_out)
++{
++	uint32_t seq = 0;
++	int err = ocean_gpu_queue(ib_pa, ndw, timeout_ms, &seq);
++	if (err != 0) {
++		return err;
+ 	}
+-	lck_mtx_unlock(&og_sub_lock);
+-	return ret;
++	if (seq_out != NULL) {
++		*seq_out = seq;
++	}
++	return ocean_gpu_finish(seq, status_out);
+ }
+ 
+ /*
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index b3e9418..757155a 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -2,8 +2,8 @@
+  * ocean (Moto G7 Power, SDM632): /dev/oceangpu, GPU milestone M4.
+  *
+  * A first kernel interface for user space to run Adreno 506 command
+- * buffers, created once M3 worked (boot-arg oceangpu=5). Root only, one
+- * open at a time. GPU addresses are PHYSICAL (the GPU SMMU is not set up
++ * buffers, created once M3 worked (boot-arg oceangpu=5). M4 was root only,
++ * one open at a time (API 2 below lifts that). GPU addresses are PHYSICAL (the GPU SMMU is not set up
+  * yet), so a command buffer can read and write any RAM: this is a bring-up
+  * tool, off unless the boot-arg asks for it.
+  *
+@@ -14,13 +14,27 @@
+  *   OGPU_READ    copy from a buffer to user memory (after invalidating)
+  *   OGPU_SUBMIT  run dwords of a buffer as an indirect buffer and wait for
+  *                its fence (ocean_gpu_submit in ocean_gpu.c)
++ * API 2 (patch 2080, docs/gpu-uapi.md): a cloning node, up to 8 opens, each
++ * owning its buffers (freed at close, also when the process dies); root or
++ * the com.ocean.gpu entitlement. More ioctls:
++ *   OGPU_MAP          map a buffer into the calling process (write-combined
++ *                     or cached), at a stable address until FREE / close
++ *   OGPU_SYNC         clean / invalidate the CPU caches over a range
++ *   OGPU_SUBMIT_ASYNC queue an IB, return its fence number at once
++ *   OGPU_WAIT         sleep until a fence number is reached (the fence
++ *                     interrupt with oceanirq=1), with a timeout
++ *   OGPU_IMPORT       an IOSurface (physically contiguous) or the
++ *                     framebuffer as a GPU buffer
++ *   OGPU_VERSION      2
++ * A freed buffer stays allocated and GPU-mapped until the GPU has retired
++ * every submit queued before the free.
+  * Buffers left at close are freed. With oceansmmu=1 the GPU SMMU translates
+  * (sparse identity map, ocean_gpu.c): a buffer is GPU-reachable only between
+  * ALLOC and FREE; oceansmmu=3 also runs a deliberate fault test (od_faulttest).
+  * With oceangpu=5 a self-test runs the
+  * same calls from the kernel once the device exists; oceangpu=6 also draws
+  * the first triangle (M5, od_tritest below), then again on the panel
+- * (od_panel_tri).
++ * (od_panel_tri). od_asynctest checks API 2 from the kernel at every start.
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -33,6 +47,8 @@
+ #include <sys/kauth.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
++#include <kern/task.h>
++#include <IOKit/IOBSD.h>
+ #include <kern/clock.h>
+ #include <mach/vm_param.h>
+ #include <vm/pmap.h>
+@@ -64,7 +80,7 @@ struct ogpu_alloc {
+ 	uint64_t size;          /* in: bytes (rounded up to pages) */
+ 	uint32_t handle;        /* out */
+ 	uint32_t pad;
+-	uint64_t gpu_addr;      /* out: physical address = GPU address */
++	uint64_t gpu_addr;      /* out: GPU address (= physical: no SMMU, or its identity map) */
+ };
+ struct ogpu_xfer {
+ 	uint32_t handle;
+@@ -77,35 +93,135 @@ struct ogpu_submit {
+ 	uint32_t handle;        /* buffer holding the IB */
+ 	uint32_t ndw;           /* IB size in dwords */
+ 	uint64_t offset;        /* IB start in the buffer, 4-byte aligned */
+-	uint32_t timeout_ms;    /* 1..10000 */
++	uint32_t timeout_ms;    /* 1..10000: the time limit once it is the oldest submit */
+ 	uint32_t seq;           /* out: fence sequence number */
+-	uint32_t rbbm_status;   /* out: RBBM_STATUS after the fence */
++	uint32_t rbbm_status;   /* out: RBBM_STATUS after the fence (0 for SUBMIT_ASYNC) */
+ 	uint32_t pad;
+ };
++/* version 2 (patch 2080): docs/gpu-uapi.md */
++struct ogpu_map {
++	uint32_t handle;
++	uint32_t flags;         /* OGPU_MAP_CACHED, else write-combined */
++	uint64_t addr;          /* out: address in the calling process */
++	uint64_t size;          /* out: bytes mapped (the whole buffer) */
++};
++struct ogpu_sync {
++	uint32_t handle;
++	uint32_t op;            /* OGPU_SYNC_CLEAN | OGPU_SYNC_INVAL */
++	uint64_t offset;
++	uint64_t len;
++};
++struct ogpu_wait {
++	uint32_t seq;           /* from SUBMIT / SUBMIT_ASYNC */
++	uint32_t timeout_ms;    /* 0 = just look; at most 60000 */
++	uint32_t result;        /* out: OGPU_WAIT_DONE / _BUSY / _ABORTED */
++	uint32_t done;          /* out: everything up to this sequence number has finished or was aborted */
++};
++struct ogpu_import {
++	uint32_t kind;          /* OGPU_IMPORT_SURFACE (id = IOSurface id) or OGPU_IMPORT_FRAMEBUFFER */
++	uint32_t id;
++	uint32_t handle;        /* out */
++	uint32_t pad;
++	uint64_t gpu_addr;      /* out */
++	uint64_t size;          /* out */
++};
+ #define OGPU_INFO       _IOR('g', 1, struct ogpu_info)
+ #define OGPU_ALLOC      _IOWR('g', 2, struct ogpu_alloc)
+ #define OGPU_FREE       _IOW('g', 3, uint32_t)
+ #define OGPU_WRITE      _IOW('g', 4, struct ogpu_xfer)
+ #define OGPU_READ       _IOW('g', 5, struct ogpu_xfer)
+ #define OGPU_SUBMIT     _IOWR('g', 6, struct ogpu_submit)
++#define OGPU_MAP        _IOWR('g', 7, struct ogpu_map)
++#define OGPU_SYNC       _IOW('g', 8, struct ogpu_sync)
++#define OGPU_SUBMIT_ASYNC _IOWR('g', 9, struct ogpu_submit)
++#define OGPU_WAIT       _IOWR('g', 10, struct ogpu_wait)
++#define OGPU_IMPORT     _IOWR('g', 11, struct ogpu_import)
++#define OGPU_VERSION    _IOR('g', 12, uint32_t)
++#define OGPU_MAP_CACHED         1u
++#define OGPU_SYNC_CLEAN         1u
++#define OGPU_SYNC_INVAL         2u
++#define OGPU_WAIT_DONE          0u
++#define OGPU_WAIT_BUSY          1u
++#define OGPU_WAIT_ABORTED       2u
++#define OGPU_IMPORT_SURFACE     1u
++#define OGPU_IMPORT_FRAMEBUFFER 2u
++#define OGPU_API_VERSION        2u
++#define OGPU_ENTITLEMENT        "com.ocean.gpu"
++
++extern uint32_t ocean_gpu_last_seq(void);
++extern bool ocean_gpu_retired(uint32_t seq);
++extern int ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out);
++extern int ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out);
++extern int ocean_gpu_finish(uint32_t seq, uint32_t *status_out);
++/* iokit/Kernel/arm/SweetSurface.cpp */
++extern void *ocean_gpu_task_map(uint64_t pa, uint64_t size, int cached, uint64_t *addr);
++extern void ocean_gpu_task_unmap(void *map);
++extern int ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref);
++extern void ocean_gpu_surface_release(void *ref);
+ 
+-#define OD_MAXBUF       64
+-#define OD_MAXSIZE      (16u << 20)     /* per buffer */
+-#define OD_MAXTOTAL     (64u << 20)
++#define OD_MAXBUF       256
++#define OD_MAXSIZE      (32u << 20)     /* per buffer */
++#define OD_MAXTOTAL     (128u << 20)    /* allocated buffers, freed ones the GPU may still use included */
++#define OD_MAXCLIENT    8               /* opens at a time: minors of the cloning node */
++#define OD_KERNEL       0xffu           /* owner of the self-tests' buffers; their pointers are kernel addresses */
+ 
++enum { OD_EMPTY = 0, OD_LIVE, OD_ZOMBIE };
++enum { OD_OWN = 0, OD_SURFACE, OD_FB };
+ static struct {
+-	vm_offset_t va;
++	uint8_t state;          /* OD_EMPTY / OD_LIVE / OD_ZOMBIE (freed, waiting for the GPU to retire zseq) */
++	uint8_t owner;          /* client minor, or OD_KERNEL */
++	uint8_t kind;           /* OD_OWN (allocated here), OD_SURFACE, OD_FB (imported) */
++	uint32_t zseq;
++	vm_offset_t va;         /* OD_OWN: kernel mapping */
+ 	uint64_t pa;
+ 	vm_size_t size;
++	void *umap;             /* IOMemoryMap in utask, or NULL */
++	void *utask;
++	uint64_t uaddr;
++	void *surface;          /* OD_SURFACE: retained SweetSurface */
+ } od_buf[OD_MAXBUF];
++static struct {
++	bool open;
++	int pid;
++	uint32_t allocs, submits;
++} od_client[OD_MAXCLIENT];
+ static uint64_t od_total;
+-static bool od_open;
+ static int od_major = -1;
+ static LCK_GRP_DECLARE(od_lck_grp, "ocean_gpudev");
+ static LCK_MTX_DECLARE(od_lock, &od_lck_grp);
+ 
++/* free what the GPU can no longer reach; od_lock held */
++static void
++od_reap(void)
++{
++	for (unsigned h = 0; h < OD_MAXBUF; h++) {
++		if (od_buf[h].state != OD_ZOMBIE || !ocean_gpu_retired(od_buf[h].zseq)) {
++			continue;
++		}
++		ocean_gpu_smmu_unmap(od_buf[h].pa, od_buf[h].size);
++		if (od_buf[h].kind == OD_OWN) {
++			kmem_free(kernel_map, od_buf[h].va, od_buf[h].size);
++			od_total -= od_buf[h].size;
++		} else if (od_buf[h].kind == OD_SURFACE) {
++			ocean_gpu_surface_release(od_buf[h].surface);
++		}
++		bzero(&od_buf[h], sizeof(od_buf[h]));
++	}
++}
++
+ static int
+-od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa)
++od_slot(void)
++{
++	for (unsigned h = 0; h < OD_MAXBUF; h++) {
++		if (od_buf[h].state == OD_EMPTY) {
++			return (int)h;
++		}
++	}
++	return -1;
++}
++
++static int
++od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ {
+ 	if (size == 0 || size > OD_MAXSIZE) {
+ 		return EINVAL;
+@@ -114,10 +230,8 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa)
+ 	if (od_total + sz > OD_MAXTOTAL) {
+ 		return ENOMEM;
+ 	}
+-	unsigned h;
+-	for (h = 0; h < OD_MAXBUF && od_buf[h].va != 0; h++) {
+-	}
+-	if (h == OD_MAXBUF) {
++	int h = od_slot();
++	if (h < 0) {
+ 		return ENOSPC;
+ 	}
+ 	vm_offset_t va = 0;
+@@ -131,38 +245,61 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa)
+ 		kmem_free(kernel_map, va, sz);
+ 		return err;
+ 	}
++	bzero(&od_buf[h], sizeof(od_buf[h]));
++	od_buf[h].state = OD_LIVE;
++	od_buf[h].owner = (uint8_t)owner;
++	od_buf[h].kind = OD_OWN;
+ 	od_buf[h].va = va;
+ 	od_buf[h].pa = bpa;
+ 	od_buf[h].size = sz;
+ 	od_total += sz;
+ 	clean_dcache64((addr64_t)od_buf[h].pa, (unsigned int)sz, TRUE);    /* the zeroes, for the GPU */
+-	*handle = h + 1;
++	*handle = (uint32_t)h + 1;
+ 	*pa = od_buf[h].pa;
+ 	return 0;
+ }
+ 
++/* a live buffer of owner, or -1 */
+ static int
+-od_free(uint32_t handle)
++od_find(uint32_t handle, unsigned owner)
+ {
+-	if (handle == 0 || handle > OD_MAXBUF || od_buf[handle - 1].va == 0) {
+-		return EINVAL;
++	if (handle == 0 || handle > OD_MAXBUF) {
++		return -1;
+ 	}
+ 	unsigned h = handle - 1;
+-	ocean_gpu_smmu_unmap(od_buf[h].pa, od_buf[h].size);     /* out of the GPU's reach first */
+-	kmem_free(kernel_map, od_buf[h].va, od_buf[h].size);
+-	od_total -= od_buf[h].size;
+-	od_buf[h].va = 0;
++	return od_buf[h].state == OD_LIVE && od_buf[h].owner == owner ? (int)h : -1;
++}
++
++/*
++ * The handle is gone at once and the process mapping removed; the memory and
++ * the SMMU mapping stay until the GPU has retired every submit queued so far
++ * (another submit may still use it), or for good when the GPU hung.
++ */
++static int
++od_free(uint32_t handle, unsigned owner)
++{
++	int h = od_find(handle, owner);
++	if (h < 0) {
++		return EINVAL;
++	}
++	if (od_buf[h].umap != NULL) {
++		ocean_gpu_task_unmap(od_buf[h].umap);
++		od_buf[h].umap = NULL;
++	}
++	od_buf[h].state = OD_ZOMBIE;
++	od_buf[h].zseq = ocean_gpu_last_seq();
++	od_reap();
+ 	return 0;
+ }
+ 
+-/* bounds-checked buffer range; false when invalid */
++/* bounds-checked range of an allocated (not imported) buffer; false when invalid */
+ static bool
+-od_range(uint32_t handle, uint64_t off, uint64_t len, vm_offset_t *va, uint64_t *pa)
++od_range(uint32_t handle, unsigned owner, uint64_t off, uint64_t len, vm_offset_t *va, uint64_t *pa)
+ {
+-	if (handle == 0 || handle > OD_MAXBUF || od_buf[handle - 1].va == 0) {
++	int h = od_find(handle, owner);
++	if (h < 0 || od_buf[h].kind != OD_OWN) {
+ 		return false;
+ 	}
+-	unsigned h = handle - 1;
+ 	if (len == 0 || off >= od_buf[h].size || len > od_buf[h].size - off) {
+ 		return false;
+ 	}
+@@ -171,17 +308,16 @@ od_range(uint32_t handle, uint64_t off, uint64_t len, vm_offset_t *va, uint64_t
+ 	return true;
+ }
+ 
+-/* kernel = true: user_ptr is a kernel address (self-test) */
+ static int
+-od_write(const struct ogpu_xfer *x, bool kernel)
++od_write(const struct ogpu_xfer *x, unsigned owner)
+ {
+ 	vm_offset_t va;
+ 	uint64_t pa;
+-	if (!od_range(x->handle, x->offset, x->len, &va, &pa) || x->len > 0xffffffffu) {
++	if (!od_range(x->handle, owner, x->offset, x->len, &va, &pa) || x->len > 0xffffffffu) {
+ 		return EINVAL;
+ 	}
+ 	int err = 0;
+-	if (kernel) {
++	if (owner == OD_KERNEL) {
+ 		memcpy((void *)va, (const void *)(uintptr_t)x->user_ptr, (size_t)x->len);
+ 	} else {
+ 		err = copyin((user_addr_t)x->user_ptr, (void *)va, (size_t)x->len);
+@@ -191,35 +327,169 @@ od_write(const struct ogpu_xfer *x, bool kernel)
+ }
+ 
+ static int
+-od_read(const struct ogpu_xfer *x, bool kernel)
++od_read(const struct ogpu_xfer *x, unsigned owner)
+ {
+ 	vm_offset_t va;
+ 	uint64_t pa;
+-	if (!od_range(x->handle, x->offset, x->len, &va, &pa) || x->len > 0xffffffffu) {
++	if (!od_range(x->handle, owner, x->offset, x->len, &va, &pa) || x->len > 0xffffffffu) {
+ 		return EINVAL;
+ 	}
+ 	flush_dcache64((addr64_t)pa, (unsigned int)x->len, TRUE);
+-	if (kernel) {
++	if (owner == OD_KERNEL) {
+ 		memcpy((void *)(uintptr_t)x->user_ptr, (const void *)va, (size_t)x->len);
+ 		return 0;
+ 	}
+ 	return copyout((const void *)va, (user_addr_t)x->user_ptr, (size_t)x->len);
+ }
+ 
++/* queue the IB (under od_lock, so a FREE after it waits for it) */
+ static int
+-od_submit(struct ogpu_submit *s)
++od_submit(struct ogpu_submit *s, unsigned owner)
+ {
+ 	vm_offset_t va;
+ 	uint64_t pa;
+-	if ((s->offset & 3u) != 0 || s->ndw == 0 || !od_range(s->handle, s->offset, (uint64_t)s->ndw * 4u, &va, &pa)) {
++	if ((s->offset & 3u) != 0 || s->ndw == 0 ||
++	    !od_range(s->handle, owner, s->offset, (uint64_t)s->ndw * 4u, &va, &pa)) {
++		return EINVAL;
++	}
++	s->rbbm_status = 0;
++	if (owner < OD_MAXCLIENT) {
++		od_client[owner].submits++;
++	}
++	return ocean_gpu_queue(pa, s->ndw, s->timeout_ms, &s->seq);
++}
++
++/* map a buffer (whole) into the calling process; once per buffer, the same address again after that */
++static int
++od_map(struct ogpu_map *m, unsigned owner)
++{
++	int h = od_find(m->handle, owner);
++	if (h < 0 || (m->flags & ~OGPU_MAP_CACHED) != 0) {
++		return EINVAL;
++	}
++	if (od_buf[h].umap != NULL) {
++		if (od_buf[h].utask != (void *)current_task()) {
++			return EBUSY;
++		}
++	} else {
++		uint64_t addr = 0;
++		void *map = ocean_gpu_task_map(od_buf[h].pa, od_buf[h].size, (m->flags & OGPU_MAP_CACHED) != 0, &addr);
++		if (map == NULL) {
++			return ENOMEM;
++		}
++		od_buf[h].umap = map;
++		od_buf[h].utask = (void *)current_task();
++		od_buf[h].uaddr = addr;
++	}
++	m->addr = od_buf[h].uaddr;
++	m->size = od_buf[h].size;
++	return 0;
++}
++
++static int
++od_sync(const struct ogpu_sync *y, unsigned owner)
++{
++	int h = od_find(y->handle, owner);
++	if (h < 0 || y->op == 0 || (y->op & ~(OGPU_SYNC_CLEAN | OGPU_SYNC_INVAL)) != 0 || y->len == 0 ||
++	    y->offset >= od_buf[h].size || y->len > od_buf[h].size - y->offset || y->len > 0xffffffffu) {
++		return EINVAL;
++	}
++	addr64_t pa = (addr64_t)(od_buf[h].pa + y->offset);
++	if (y->op & OGPU_SYNC_INVAL) {
++		flush_dcache64(pa, (unsigned int)y->len, TRUE);         /* clean + invalidate */
++	} else {
++		clean_dcache64(pa, (unsigned int)y->len, TRUE);
++	}
++	return 0;
++}
++
++/* an imported range must not overlap another buffer: the identity map has one page table entry per page */
++static bool
++od_overlaps(uint64_t pa, uint64_t size)
++{
++	for (unsigned h = 0; h < OD_MAXBUF; h++) {
++		if (od_buf[h].state != OD_EMPTY && pa < od_buf[h].pa + od_buf[h].size && od_buf[h].pa < pa + size) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static int
++od_import(struct ogpu_import *im, unsigned owner)
++{
++	uint64_t pa = 0, size = 0;
++	void *ref = NULL;
++	uint8_t kind;
++	if (im->kind == OGPU_IMPORT_SURFACE) {
++		int err = ocean_gpu_surface_import(im->id, &pa, &size, &ref);
++		if (err != 0) {
++			return err;
++		}
++		kind = OD_SURFACE;
++	} else if (im->kind == OGPU_IMPORT_FRAMEBUFFER) {
++		PE_Video video;
++		PE_current_console(&video);
++		pa = video.v_baseAddr;
++		size = (uint64_t)video.v_rowBytes * video.v_height;
++		if (pa == 0 || size == 0) {
++			return ENODEV;
++		}
++		kind = OD_FB;
++	} else {
+ 		return EINVAL;
+ 	}
+-	return ocean_gpu_submit(pa, s->ndw, s->timeout_ms, &s->seq, &s->rbbm_status);
++	if ((pa & PAGE_MASK) != 0) {
++		ocean_gpu_surface_release(ref);
++		return ENOTSUP;
++	}
++	size = round_page(size);
++	int h = od_slot();
++	int err = h < 0 ? ENOSPC : od_overlaps(pa, size) ? EBUSY : ocean_gpu_smmu_map(pa, size);
++	if (err != 0) {
++		ocean_gpu_surface_release(ref);
++		return err;
++	}
++	bzero(&od_buf[h], sizeof(od_buf[h]));
++	od_buf[h].state = OD_LIVE;
++	od_buf[h].owner = (uint8_t)owner;
++	od_buf[h].kind = kind;
++	od_buf[h].pa = pa;
++	od_buf[h].size = (vm_size_t)size;
++	od_buf[h].surface = ref;
++	im->handle = (uint32_t)h + 1;
++	im->pad = 0;
++	im->gpu_addr = pa;
++	im->size = size;
++	printf("OCEAN GPU: client %u imported %s %u: %#llx + %#llx as handle %u\n", owner,
++	    kind == OD_FB ? "the framebuffer" : "IOSurface", kind == OD_FB ? 0 : im->id, pa, size, im->handle);
++	return 0;
+ }
+ 
++/* no od_lock: it sleeps */
+ static int
+-od_ioctl_locked(u_long cmd, caddr_t data, bool kernel)
++od_wait(struct ogpu_wait *w)
+ {
++	if (w->timeout_ms > 60000) {
++		return EINVAL;
++	}
++	int err = ocean_gpu_wait(w->seq, w->timeout_ms, &w->done);
++	if (err == EINVAL) {
++		return EINVAL;
++	}
++	w->result = err == 0 ? OGPU_WAIT_DONE : err == ETIMEDOUT ? OGPU_WAIT_BUSY : OGPU_WAIT_ABORTED;
++	return 0;
++}
++
++/*
++ * owner: the client's minor, or OD_KERNEL (the self-tests: kernel pointers,
++ * SUBMIT waits here). For a client, SUBMIT only queues; od_ioctl_fn waits
++ * after dropping od_lock.
++ */
++static int
++od_ioctl_locked(u_long cmd, caddr_t data, unsigned owner)
++{
++	od_reap();
+ 	switch (cmd) {
+ 	case OGPU_INFO: {
+ 		struct ogpu_info *i = (struct ogpu_info *)data;
+@@ -231,56 +501,129 @@ od_ioctl_locked(u_long cmd, caddr_t data, bool kernel)
+ 	}
+ 	case OGPU_ALLOC: {
+ 		struct ogpu_alloc *a = (struct ogpu_alloc *)data;
+-		return od_alloc(a->size, &a->handle, &a->gpu_addr);
++		int err = od_alloc(a->size, &a->handle, &a->gpu_addr, owner);
++		if (err == 0 && owner < OD_MAXCLIENT) {
++			od_client[owner].allocs++;
++		}
++		return err;
+ 	}
+ 	case OGPU_FREE:
+-		return od_free(*(uint32_t *)data);
++		return od_free(*(uint32_t *)data, owner);
+ 	case OGPU_WRITE:
+-		return od_write((const struct ogpu_xfer *)data, kernel);
++		return od_write((const struct ogpu_xfer *)data, owner);
+ 	case OGPU_READ:
+-		return od_read((const struct ogpu_xfer *)data, kernel);
+-	case OGPU_SUBMIT:
+-		return od_submit((struct ogpu_submit *)data);
++		return od_read((const struct ogpu_xfer *)data, owner);
++	case OGPU_SUBMIT: {
++		struct ogpu_submit *s = (struct ogpu_submit *)data;
++		int err = od_submit(s, owner);
++		if (err == 0 && owner == OD_KERNEL) {
++			err = ocean_gpu_finish(s->seq, &s->rbbm_status);
++		}
++		return err;
++	}
++	case OGPU_SUBMIT_ASYNC:
++		return od_submit((struct ogpu_submit *)data, owner);
++	case OGPU_MAP:
++		return owner == OD_KERNEL ? EINVAL : od_map((struct ogpu_map *)data, owner);
++	case OGPU_SYNC:
++		return od_sync((const struct ogpu_sync *)data, owner);
++	case OGPU_IMPORT:
++		return od_import((struct ogpu_import *)data, owner);
++	case OGPU_VERSION:
++		*(uint32_t *)data = OGPU_API_VERSION;
++		return 0;
+ 	default:
+ 		return ENOTTY;
+ 	}
+ }
+ 
++/*
++ * /dev/oceangpu is a cloning node: every open gets its own minor (a client),
++ * so a close knows whose buffers to free. The clone hands out the first minor
++ * not open; two opens racing for it make the second fail with EBUSY.
++ */
+ static int
+-od_open_fn(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++od_clone(__unused dev_t dev, int action)
+ {
+-	if (!kauth_cred_issuser(kauth_cred_get())) {
++	if (action != DEVFS_CLONE_ALLOC) {
++		return 0;
++	}
++	lck_mtx_lock(&od_lock);
++	int m = 0;
++	for (int i = 0; i < OD_MAXCLIENT; i++) {
++		if (!od_client[i].open) {
++			m = i;
++			break;
++		}
++	}
++	lck_mtx_unlock(&od_lock);
++	return m;       /* all open: minor 0, whose open fails with EBUSY (returning -1 is ENOMEM from devfs) */
++}
++
++static int
++od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
++{
++	if (!kauth_cred_issuser(kauth_cred_get()) && !IOCurrentTaskHasEntitlement(OGPU_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
++	unsigned c = minor(dev);
++	if (c >= OD_MAXCLIENT) {
++		return ENXIO;
++	}
+ 	lck_mtx_lock(&od_lock);
+-	int err = od_open ? EBUSY : 0;
+-	od_open = true;
++	int err = od_client[c].open ? EBUSY : 0;
++	if (err == 0) {
++		od_client[c].open = true;
++		od_client[c].pid = proc_pid(p);
++		od_client[c].allocs = od_client[c].submits = 0;
++	}
+ 	lck_mtx_unlock(&od_lock);
+ 	return err;
+ }
+ 
++/* the last close of a client's open (also when the process died): its buffers go */
+ static int
+-od_close_fn(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
++	unsigned c = minor(dev);
++	if (c >= OD_MAXCLIENT) {
++		return 0;
++	}
+ 	lck_mtx_lock(&od_lock);
+-	unsigned freed = 0;
++	unsigned freed = 0, kept = 0;
+ 	for (uint32_t h = 1; h <= OD_MAXBUF; h++) {
+-		freed += od_free(h) == 0;
++		freed += od_free(h, c) == 0;
++	}
++	for (unsigned h = 0; h < OD_MAXBUF; h++) {
++		kept += od_buf[h].state == OD_ZOMBIE;
+ 	}
+-	od_open = false;
++	bool was = od_client[c].open;
++	od_client[c].open = false;
+ 	lck_mtx_unlock(&od_lock);
+-	if (freed != 0) {
+-		printf("OCEAN GPU: /dev/oceangpu closed, %u buffers freed\n", freed);
++	if (was && (freed != 0 || od_client[c].submits != 0)) {
++		printf("OCEAN GPU: /dev/oceangpu client %u (pid %d) closed: %u buffers freed, %u submits; %u freed buffers "
++		    "wait for the GPU\n", c, od_client[c].pid, freed, od_client[c].submits, kept);
+ 	}
+ 	return 0;
+ }
+ 
+ static int
+-od_ioctl_fn(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++od_ioctl_fn(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+ {
++	unsigned c = minor(dev);
++	if (c >= OD_MAXCLIENT) {
++		return ENXIO;
++	}
++	if (cmd == OGPU_WAIT) {
++		return od_wait((struct ogpu_wait *)data);
++	}
+ 	lck_mtx_lock(&od_lock);
+-	int err = od_ioctl_locked(cmd, data, false);
++	int err = od_client[c].open ? od_ioctl_locked(cmd, data, c) : EBADF;
+ 	lck_mtx_unlock(&od_lock);
++	if (err == 0 && cmd == OGPU_SUBMIT) {
++		struct ogpu_submit *s = (struct ogpu_submit *)data;
++		err = ocean_gpu_finish(s->seq, &s->rbbm_status);
++	}
+ 	return err;
+ }
+ 
+@@ -294,7 +637,7 @@ static const struct cdevsw od_cdevsw = {
+ 	.d_reset      = eno_reset,
+ 	.d_ttys       = NULL,
+ 	.d_select     = eno_select,
+-	.d_mmap       = eno_mmap,
++	.d_mmap       = eno_mmap,       /* (xnu's mmap() refuses character devices: OGPU_MAP instead) */
+ 	.d_strategy   = eno_strat,
+ 	.d_reserved_1 = eno_getc,
+ 	.d_reserved_2 = eno_putc,
+@@ -319,7 +662,7 @@ static void
+ od_selftest(void)
+ {
+ 	struct ogpu_alloc a = { .size = 4096 };
+-	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 	if (err != 0) {
+ 		printf("OCEAN GPU: M4 self-test: alloc failed (%d)\n", err);
+ 		return;
+@@ -330,20 +673,94 @@ od_selftest(void)
+ 		0x703d8003u, (uint32_t)dst, (uint32_t)(dst >> 32), 0x600d0004u,      /* CP_MEM_WRITE */
+ 	};
+ 	struct ogpu_xfer w = { .handle = a.handle, .offset = 0, .user_ptr = (uint64_t)(uintptr_t)ib, .len = sizeof(ib) };
+-	err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, true);
++	err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, OD_KERNEL);
+ 	struct ogpu_submit s = { .handle = a.handle, .offset = 0, .ndw = sizeof(ib) / 4, .timeout_ms = 1000 };
+ 	if (err == 0) {
+-		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
+ 	}
+ 	uint32_t got = 0;
+ 	struct ogpu_xfer r = { .handle = a.handle, .offset = 0x800, .user_ptr = (uint64_t)(uintptr_t)&got, .len = 4 };
+ 	if (err == 0) {
+-		err = od_ioctl_locked(OGPU_READ, (caddr_t)&r, true);
++		err = od_ioctl_locked(OGPU_READ, (caddr_t)&r, OD_KERNEL);
+ 	}
+ 	printf("OCEAN GPU: M4 self-test: submit %d (seq %u, RBBM_STATUS %#x), buffer word %#x%s\n", err, s.seq,
+ 	    s.rbbm_status, got, err == 0 && got == 0x600d0004u ? ": the submit path works" : "");
+ 	uint32_t h = a.handle;
+-	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++}
++
++/*
++ * API 2 from the kernel (always, after the M4 self-test): four SUBMIT_ASYNCs
++ * queued back to back, each CP_MEM_WRITE-ing its number into its own word, one
++ * OGPU_WAIT on the last (sleeping on the fence interrupt with oceanirq=1), a
++ * zero-timeout wait on the first, a wait on a number never queued (EINVAL),
++ * then the framebuffer imported and freed (its SMMU map and unmap).
++ */
++static void
++od_asynctest(void)
++{
++	struct ogpu_alloc a = { .size = 4096 };
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
++	if (err != 0) {
++		printf("OCEAN GPU: API 2 self-test: alloc failed (%d)\n", err);
++		return;
++	}
++	uint32_t ib[4][4];
++	for (unsigned i = 0; i < 4; i++) {
++		uint64_t dst = a.gpu_addr + 0x800u + 4u * i;
++		ib[i][0] = 0x703d8003u;         /* CP_MEM_WRITE */
++		ib[i][1] = (uint32_t)dst;
++		ib[i][2] = (uint32_t)(dst >> 32);
++		ib[i][3] = 0xa5c0u + i;
++	}
++	struct ogpu_xfer w = { .handle = a.handle, .offset = 0, .user_ptr = (uint64_t)(uintptr_t)ib, .len = sizeof(ib) };
++	err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, OD_KERNEL);
++	uint32_t seq[4] = { 0, 0, 0, 0 };
++	uint64_t t0 = mach_absolute_time(), t1 = t0, t2 = t0;
++	for (unsigned i = 0; i < 4 && err == 0; i++) {
++		struct ogpu_submit s = { .handle = a.handle, .offset = 16u * i, .ndw = 4, .timeout_ms = 1000 };
++		err = od_ioctl_locked(OGPU_SUBMIT_ASYNC, (caddr_t)&s, OD_KERNEL);
++		seq[i] = s.seq;
++	}
++	t1 = mach_absolute_time();
++	struct ogpu_wait wt = { .seq = seq[3], .timeout_ms = 1000 };
++	int werr = err == 0 ? od_wait(&wt) : err;
++	t2 = mach_absolute_time();
++	struct ogpu_wait w0 = { .seq = seq[0], .timeout_ms = 0 };
++	int w0err = err == 0 ? od_wait(&w0) : err;
++	struct ogpu_wait wbad = { .seq = seq[3] + 1000u, .timeout_ms = 0 };
++	int wbaderr = od_wait(&wbad);
++	uint32_t got[4] = { 0, 0, 0, 0 };
++	struct ogpu_xfer r = { .handle = a.handle, .offset = 0x800, .user_ptr = (uint64_t)(uintptr_t)got, .len = sizeof(got) };
++	(void)od_ioctl_locked(OGPU_READ, (caddr_t)&r, OD_KERNEL);
++	uint64_t qus = 0, wus = 0;
++	absolutetime_to_nanoseconds(t1 - t0, &qus);
++	absolutetime_to_nanoseconds(t2 - t1, &wus);
++	bool ok = err == 0 && werr == 0 && wt.result == OGPU_WAIT_DONE && w0err == 0 && w0.result == OGPU_WAIT_DONE &&
++	    wbaderr == EINVAL && got[0] == 0xa5c0u && got[1] == 0xa5c1u && got[2] == 0xa5c2u && got[3] == 0xa5c3u;
++	printf("OCEAN GPU: API 2 self-test: 4 async submits (seq %u..%u) queued in %llu us (%d); wait on the last: %d result %u "
++	    "done %u after %llu us; zero-timeout wait on the first: result %u; wait on %u (never queued): %d; words %#x %#x "
++	    "%#x %#x%s\n", seq[0], seq[3], qus / 1000, err, werr, wt.result, wt.done, wus / 1000, w0.result, wbad.seq,
++	    wbaderr, got[0], got[1], got[2], got[3], ok ? ": async submits and fence waits work" : "");
++	uint32_t h = a.handle;
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++
++	struct ogpu_import im = { .kind = OGPU_IMPORT_FRAMEBUFFER };
++	err = od_ioctl_locked(OGPU_IMPORT, (caddr_t)&im, OD_KERNEL);
++	struct ogpu_import im2 = { .kind = OGPU_IMPORT_FRAMEBUFFER };
++	int err2 = err == 0 ? od_ioctl_locked(OGPU_IMPORT, (caddr_t)&im2, OD_KERNEL) : -1;
++	if (err2 == 0) {
++		h = im2.handle;
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	}
++	int ferr = -1;
++	if (err == 0) {
++		h = im.handle;
++		ferr = od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	}
++	printf("OCEAN GPU: API 2 self-test: framebuffer import %d (handle %u, %#llx + %#llx), a second import %d (EBUSY "
++	    "expected), free %d%s\n", err, im.handle, im.gpu_addr, im.size, err2, ferr,
++	    err == 0 && err2 == EBUSY && ferr == 0 ? ": framebuffer import works" : "");
+ }
+ 
+ /*
+@@ -366,7 +783,7 @@ static void
+ od_tritest(void)
+ {
+ 	struct ogpu_alloc a = { .size = OT_BUF_SIZE };
+-	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 	if (err != 0) {
+ 		printf("OCEAN GPU: M5: alloc failed (%d)\n", err);
+ 		return;
+@@ -397,7 +814,7 @@ od_tritest(void)
+ 
+ 	struct ogpu_submit s = { .handle = a.handle, .offset = OT_IB_OFF, .ndw = sizeof(ot_stream) / 4,
+ 		                 .timeout_ms = 2000 };
+-	err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++	err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
+ 	flush_dcache64((addr64_t)pa, OT_BUF_SIZE, TRUE);
+ 	unsigned orange = 0, untouched = 0, other = 0;
+ 	uint32_t first_other = 0;
+@@ -427,7 +844,7 @@ od_tritest(void)
+ 		printf("OCEAN GPU: M5 |%s|\n", line);
+ 	}
+ 	uint32_t h = a.handle;
+-	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
+ }
+ 
+ /*
+@@ -455,7 +872,7 @@ od_panel_tri(void)
+ 	}
+ 	uint64_t rt_pa = fb + (uint64_t)OP_ROW0 * OP_PITCH;
+ 	struct ogpu_alloc a = { .size = 0x10000 };
+-	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 	if (err != 0) {
+ 		printf("OCEAN GPU: M5 panel: alloc failed (%d)\n", err);
+ 		return;
+@@ -479,7 +896,7 @@ od_panel_tri(void)
+ 		                 .timeout_ms = 2000 };
+ 	err = ocean_gpu_smmu_map(rt_pa, (uint64_t)OP_PITCH * OP_H);      /* the target, for this draw only */
+ 	if (err == 0) {
+-		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
+ 		ocean_gpu_smmu_unmap(rt_pa, (uint64_t)OP_PITCH * OP_H);
+ 	}
+ 	unsigned orange = 0;
+@@ -497,7 +914,7 @@ od_panel_tri(void)
+ 	    err == 0 && orange > OP_W * OP_H * 2 / 5 && orange < OP_W * OP_H * 3 / 5 ?
+ 	    ": the triangle is on the panel" : "");
+ 	uint32_t h = a.handle;
+-	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
+ }
+ 
+ 
+@@ -524,7 +941,7 @@ od_faulttest(void)
+ 	}
+ 	clean_dcache64((addr64_t)vpa, PAGE_SIZE, TRUE);
+ 	struct ogpu_alloc a = { .size = 4096 };
+-	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 	if (err != 0) {
+ 		kmem_free(kernel_map, victim, PAGE_SIZE);
+ 		printf("OCEAN GPU: SMMU fault test: alloc failed (%d)\n", err);
+@@ -539,12 +956,12 @@ od_faulttest(void)
+ 		0x703d8003u, (uint32_t)ok_pa, (uint32_t)(ok_pa >> 32), 0x600du,            /* CP_MEM_WRITE, mapped */
+ 	};
+ 	struct ogpu_xfer w = { .handle = a.handle, .offset = 0, .user_ptr = (uint64_t)(uintptr_t)ib, .len = sizeof(ib) };
+-	err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, true);
++	err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, OD_KERNEL);
+ 	struct ogpu_submit s = { .handle = a.handle, .offset = 0, .ndw = sizeof(ib) / 4, .timeout_ms = 1000 };
+ 	printf("OCEAN GPU: SMMU fault test: CP_MEM_WRITE to unmapped %#llx (FSR before %#x FAR %#llx)\n", bad_pa, fsr0,
+ 	    far0);
+ 	if (err == 0) {
+-		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++		err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
+ 	}
+ 	uint64_t far = 0;
+ 	uint32_t fsynr0 = 0;
+@@ -560,7 +977,7 @@ od_faulttest(void)
+ 	}
+ 	uint32_t got = 0;
+ 	struct ogpu_xfer r = { .handle = a.handle, .offset = 0x800, .user_ptr = (uint64_t)(uintptr_t)&got, .len = 4 };
+-	(void)od_ioctl_locked(OGPU_READ, (caddr_t)&r, true);
++	(void)od_ioctl_locked(OGPU_READ, (caddr_t)&r, OD_KERNEL);
+ 	flush_dcache64((addr64_t)vpa, PAGE_SIZE, TRUE);
+ 	unsigned changed = 0;
+ 	for (unsigned i = 0; i < PAGE_SIZE / 4; i++) {
+@@ -572,7 +989,7 @@ od_faulttest(void)
+ 	    s.rbbm_status, fsr, far, fsynr0, (fsynr0 >> 4) & 1u, changed, got, ocean_gpu_smmu_fault(NULL, NULL, false),
+ 	    caught ? ": translation fault caught, memory not written" : "");
+ 	uint32_t h = a.handle;
+-	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
+ 	if (err == 0) {
+ 		kmem_free(kernel_map, victim, PAGE_SIZE);       /* after a hang the page is kept: the GPU may still hold the write */
+ 	}
+@@ -596,7 +1013,7 @@ od_hangtest(void)
+ {
+ 	for (unsigned t = 1; t <= 2; t++) {
+ 		struct ogpu_alloc a = { .size = 4096 };
+-		int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, true);
++		int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL);
+ 		if (err != 0) {
+ 			printf("OCEAN GPU: recovery test %u: alloc failed (%d)\n", t, err);
+ 			return;
+@@ -609,17 +1026,17 @@ od_hangtest(void)
+ 		struct ogpu_xfer w = { .handle = a.handle, .offset = 0,
+ 			               .user_ptr = (uint64_t)(uintptr_t)(t == 1 ? hang : bad),
+ 			               .len = t == 1 ? sizeof(hang) : sizeof(bad) };
+-		err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, true);
++		err = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, OD_KERNEL);
+ 		struct ogpu_submit s = { .handle = a.handle, .offset = 0, .ndw = (uint32_t)(w.len / 4), .timeout_ms = 500 };
+ 		printf("OCEAN GPU: recovery test %u: %s (header %#x)\n", t,
+ 		    t == 1 ? "CP_WAIT_REG_MEM on a word that never matches" : "an invalid packet type", t == 1 ? hang[0] : bad[0]);
+ 		if (err == 0) {
+-			err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, true);
++			err = od_ioctl_locked(OGPU_SUBMIT, (caddr_t)&s, OD_KERNEL);
+ 		}
+ 		printf("OCEAN GPU: recovery test %u: broken submit %d (seq %u, RBBM_STATUS %#x); GPU %s\n", t, err, s.seq,
+ 		    s.rbbm_status, ocean_gpu_ready() ? "ready again" : "hung");
+ 		uint32_t h = a.handle;
+-		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, true);
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
+ 		if (!ocean_gpu_ready()) {
+ 			return;
+ 		}
+@@ -638,15 +1055,20 @@ ocean_gpudev_init(void)
+ 		printf("OCEAN GPU: M4: no character device major\n");
+ 		return;
+ 	}
+-	devfs_make_node(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "oceangpu");
+-	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), root only; GPU addresses are %s\n", od_major,
+-	    ocean_gpu_smmu_on() ? "translated by the SMMU (identity, mapped buffers only)" : "physical");
++	/* 0666: od_open_fn admits root and tasks with the OGPU_ENTITLEMENT entitlement only */
++	(void)devfs_make_node_clone(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, od_clone, "oceangpu");
++	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), API %u: up to %u clients (root or %s), mapping, async "
++	    "submits and fence waits, imports; GPU addresses are %s\n", od_major, OGPU_API_VERSION, OD_MAXCLIENT,
++	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity, mapped buffers only)" : "physical");
+ 	uint32_t stage = 0, smmu = 0, recover = 0;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("oceansmmu", &smmu, sizeof(smmu));
+ 	(void)PE_parse_boot_argn("oceanrecover", &recover, sizeof(recover));
+ 	lck_mtx_lock(&od_lock);
+ 	od_selftest();
++	if (ocean_gpu_ready()) {
++		od_asynctest();
++	}
+ 	if (stage >= 6 && ocean_gpu_ready()) {
+ 		od_tritest();
+ 		if (ocean_gpu_ready()) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index e17297a..ccde669 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -45,6 +45,7 @@
+ #include <libkern/c++/OSUnserialize.h>
+ #include <libkern/c++/OSSerialize.h>
+ #include <sys/proc.h>
++#include <sys/errno.h>
+ 
+ /* topaz GPU (TopazAdreno.cpp): the GPU pool below 4 GiB */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+@@ -1713,4 +1714,79 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
+ 	*targetP = this;
+ 	return &sweet_surface_traps[index];
+ }
++/*
++ * ocean: /dev/oceangpu (bsd/dev/ocean_gpudev.c, docs/gpu-uapi.md) maps GPU
++ * buffers into the calling task and imports surfaces as GPU buffers; the
++ * IOKit side of both is here. A mapping is a physical-address descriptor
++ * mapped with kIOMapAnywhere, write-combined unless cached is asked for;
++ * releasing the returned IOMemoryMap removes it from the task.
++ */
++extern "C" void *ocean_gpu_task_map(uint64_t pa, uint64_t size, int cached, uint64_t *addr);
++extern "C" void ocean_gpu_task_unmap(void *map);
++extern "C" int ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref);
++extern "C" void ocean_gpu_surface_release(void *ref);
++
++void *
++ocean_gpu_task_map(uint64_t pa, uint64_t size, int cached, uint64_t *addr)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)size,
++	    kIODirectionInOut);
++	if (md == NULL) {
++		return NULL;
++	}
++	IOMemoryMap *m = md->createMappingInTask(current_task(), 0,
++	    kIOMapAnywhere | (cached ? kIOMapDefaultCache : kIOMapWriteCombineCache));
++	md->release();
++	if (m == NULL) {
++		return NULL;
++	}
++	*addr = m->getAddress();
++	return m;
++}
++
++void
++ocean_gpu_task_unmap(void *map)
++{
++	IOMemoryMap *m = (IOMemoryMap *)map;
++	if (m != NULL) {
++		(void)m->unmap();
++		m->release();
++	}
++}
++
++/*
++ * A surface's pixels as one physical range: 0 and a retained reference, ENOENT
++ * (no such surface) or ENOTSUP (not physically contiguous, or wrapped task
++ * memory, which the task could unmap; the SMMU map is an identity map).
++ */
++int
++ocean_gpu_surface_import(uint32_t id, uint64_t *pa, uint64_t *size, void **ref)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL) {
++		return ENOENT;
++	}
++	if (s->memory == NULL || s->wrapped) {
++		s->release();
++		return ENOTSUP;
++	}
++	IOByteCount len = s->memory->getLength(), seg = 0;
++	addr64_t p = s->memory->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++	if (p == 0 || seg < len || len == 0) {
++		s->release();
++		return ENOTSUP;
++	}
++	*pa = p;
++	*size = len;
++	*ref = s;
++	return 0;
++}
++
++void
++ocean_gpu_surface_release(void *ref)
++{
++	if (ref != NULL) {
++		((SweetSurface *)ref)->release();
++	}
++}
+ #endif /* SWEET */

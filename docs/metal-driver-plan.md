@@ -15,10 +15,14 @@ shaders offline; nothing of the driver runs yet.
   at load time through the Objective-C runtime API (`objc_allocateClassPair`, `class_addMethod`,
   `class_addProtocol`) from C, linked against stub `.tbd` files, as tools/oceangpu already does
   for libSystem.
-- **Kernel:** an IOKit user client on the accelerator service replaces root-only /dev/oceangpu:
-  buffer/IOSurface mapping into the GPU address space (SMMU), submit, completion notification.
-  Until then the bundle can use /dev/oceangpu in root processes (backboardd runs as mobile? —
-  check) for bring-up.
+- **Kernel:** /dev/oceangpu API 2 (docs/gpu-uapi.md, patch 2080): several clients that each own
+  their buffers (freed at close or on a crash), buffers mapped into the process (`OGPU_MAP`, for
+  `MTLBuffer.contents`) at a stable GPU address (SMMU identity map), async submits with fence waits
+  that sleep on the GPU interrupt (`OGPU_SUBMIT_ASYNC` / `OGPU_WAIT`), and imports of contiguous
+  IOSurfaces and the framebuffer. Open needs root or the `com.ocean.gpu` entitlement. It uses ioctls,
+  not an IOKit user client, because xnu's mmap() refuses character devices; gpu-uapi.md has the
+  reasons. Still open: a GPU VA allocator for scattered IOSurfaces (designed in gpu-uapi.md), and
+  whether backboardd, which runs as mobile, can carry the entitlement.
 - **Shaders:** tools/metalsh/air2ir3 (AIR -> NIR -> ir3). First ahead of time on the PC for
   CoreAnimation's known functions, keyed by the metallib HASH tag + function-constant values,
   shipped as a cache file the driver loads; later cross-compiled into the bundle for runtime

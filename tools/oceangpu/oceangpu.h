@@ -2,8 +2,8 @@
  * /dev/oceangpu interface (kernel side: refs/xnu-8796/bsd/dev/ocean_gpudev.c,
  * patch xnu/patches/2069). Keep the two in step.
  *
- * GPU addresses are physical addresses (no GPU SMMU yet): root only,
- * boot-arg oceangpu=5, bring-up use only.
+ * GPU addresses are physical addresses (identity-mapped by the GPU SMMU
+ * with oceansmmu=1), boot-arg oceangpu=5, bring-up use only.
  */
 #ifndef OCEANGPU_H
 #define OCEANGPU_H
@@ -48,6 +48,53 @@ struct ogpu_submit {
 #define OGPU_WRITE      OGPU_IOC(OGPU_IN, 4, sizeof(struct ogpu_xfer))
 #define OGPU_READ       OGPU_IOC(OGPU_IN, 5, sizeof(struct ogpu_xfer))
 #define OGPU_SUBMIT     OGPU_IOC(OGPU_IN | OGPU_OUT, 6, sizeof(struct ogpu_submit))
+
+/*
+ * API 2 (patch 2080, docs/gpu-uapi.md): OGPU_VERSION answers 2 (ENOTTY before).
+ * Several opens, each owning its buffers; open needs root or the
+ * com.ocean.gpu entitlement. SUBMIT and SUBMIT_ASYNC share struct ogpu_submit.
+ */
+struct ogpu_map {
+	uint32_t handle;
+	uint32_t flags;         /* OGPU_MAP_CACHED, else write-combined */
+	uint64_t addr;          /* out: address in this process, stable until FREE / close */
+	uint64_t size;          /* out: bytes mapped (the whole buffer) */
+};
+struct ogpu_sync {
+	uint32_t handle;
+	uint32_t op;            /* OGPU_SYNC_CLEAN (CPU wrote, GPU reads) | OGPU_SYNC_INVAL (GPU wrote, CPU reads) */
+	uint64_t offset;
+	uint64_t len;
+};
+struct ogpu_wait {
+	uint32_t seq;           /* from SUBMIT / SUBMIT_ASYNC */
+	uint32_t timeout_ms;    /* 0 = just look; at most 60000 */
+	uint32_t result;        /* out: OGPU_WAIT_DONE / _BUSY / _ABORTED */
+	uint32_t done;          /* out: everything up to this number finished or was aborted */
+};
+struct ogpu_import {
+	uint32_t kind;          /* OGPU_IMPORT_SURFACE (id = IOSurface id) / OGPU_IMPORT_FRAMEBUFFER */
+	uint32_t id;
+	uint32_t handle;        /* out */
+	uint32_t pad;
+	uint64_t gpu_addr;      /* out */
+	uint64_t size;          /* out */
+};
+#define OGPU_MAP        OGPU_IOC(OGPU_IN | OGPU_OUT, 7, sizeof(struct ogpu_map))
+#define OGPU_SYNC       OGPU_IOC(OGPU_IN, 8, sizeof(struct ogpu_sync))
+#define OGPU_SUBMIT_ASYNC OGPU_IOC(OGPU_IN | OGPU_OUT, 9, sizeof(struct ogpu_submit))
+#define OGPU_WAIT       OGPU_IOC(OGPU_IN | OGPU_OUT, 10, sizeof(struct ogpu_wait))
+#define OGPU_IMPORT     OGPU_IOC(OGPU_IN | OGPU_OUT, 11, sizeof(struct ogpu_import))
+#define OGPU_VERSION    OGPU_IOC(OGPU_OUT, 12, sizeof(uint32_t))
+#define OGPU_MAP_CACHED         1u
+#define OGPU_SYNC_CLEAN         1u
+#define OGPU_SYNC_INVAL         2u
+#define OGPU_WAIT_DONE          0u
+#define OGPU_WAIT_BUSY          1u
+#define OGPU_WAIT_ABORTED       2u
+#define OGPU_IMPORT_SURFACE     1u
+#define OGPU_IMPORT_FRAMEBUFFER 2u
+#define OGPU_ENTITLEMENT        "com.ocean.gpu"
 
 /* PM4 packet headers (odd parity per field) */
 static inline uint32_t

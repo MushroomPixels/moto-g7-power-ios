@@ -1,9 +1,10 @@
 # GMEM (tiled) render passes for CoreAnimation on the A506
 
-Status 2026-12-28. Implemented and checked offline (`tools/oceanmetal/build.sh && tools/oceanmetal/check.sh`);
-**not run on the phone yet**. Switch: `OCEANMETAL_GMEM` (0 or unset: every pass in memory as before, 1:
-GMEM for the passes it pays for, 2: every pass that can). `tools/ocean-devpayload.sh --m9` sets
-`OCEANMETAL_GMEM=1` for backboardd; `M9_GMEM=0` leaves it out, `M9_GMEM=2` forces it.
+Status 2026-12-28. **Boot 142: correct (every probe case 0 pixels differ), but slower** for
+CoreAnimation's passes (§8). Now **off by default**: `tools/ocean-devpayload.sh --m9` no longer sets it;
+`M9_GMEM=1` / `M9_GMEM=2` do. Switch: `OCEANMETAL_GMEM` (0 or unset: every pass in memory, 1: GMEM
+only for passes with no fetch draw, no Load and at most `OCEANMETAL_GMEM_DRAWBINS` (96) draws x bins,
+2: every pass that can).
 
 Related: `docs/metal-ca-gpu-cost.md` (§3 the bandwidth model, §4 the evaluation this implements, §9 the
 "GPU passes" line), `docs/60fps-plan.md` (work list item 9), `docs/m9-bringup.md` §13 (dirty regions).
@@ -198,3 +199,51 @@ frame on these screens) gain less: each fetch draw costs a resolve.
 - Framebuffer fetch in GMEM is only checked by the resolve test, not with a shader that reads the target.
 - CPU: recording costs what drawing did; the GMEM wrapper is ≈ 11-12 k dwords per full-screen pass
   (≈ 45 KB written, ≈ 20-40 µs).
+
+## 8. Boot 142: why GMEM lost, and what would win
+
+Boot 142 (`device-info/logs/live-20261228-141758.txt`, UI run `device-info/ui-runs/20261228-142148/`),
+`OCEANMETAL_GMEM=1` in backboardd (the first heuristic: GMEM unless more than half the draws fetch).
+Correct: all four mtl-probe GMEM cases 0 pixels differ, no latch, no SMMU fault. Slower: backboardd's
+GPU exec median 25.4 ms (boot 137, sysmem: 19-21). Every large pass ran in GMEM, nearly all of them
+`LS` (Load into a swap surface: restore + resolve of 36 bins):
+
+| pass (720x1520, Load) | boot 137 sysmem | boot 142 GMEM (36 bins) |
+|---|---|---|
+| 3 draws `luma_boost_lph` | 4.0-4.2 ms | 5.2 ms |
+| 5 draws `fixed_frag_lph_cph(64)` | 7.1 ms | 9.7 ms |
+| 13-14 draws | 4.8-7.3 ms | 8.9-9.4 ms |
+| 27-35 draws | 6.8-7.3 ms | 11.2-19.4 ms |
+| 42-71 draws | 5.2-8.3 ms | 7.9-10.3 ms |
+
+Causes, in order:
+1. **No visibility pass**: every draw runs in all 36 bins. The probe's Clear pass of 97 draws (no
+   restore, no fetch) costs ≈ 7.5 ms more host GPU time in GMEM (17.6 against 10.1 ms): ≈ 2 µs per
+   draw and bin (draw state, texture / constant loads, the draw's setup, for a quad mostly outside the
+   bin). CA's passes are many small draws over one full-screen one, so this dominates.
+2. **Framebuffer fetch**: frames2 counted 5-14 fetch barriers per frame; each fetch draw in a GMEM pass
+   resolves every bin first (4.4 MB written + a drain per bin).
+3. **Load passes**: the restore reads the whole target once more; with few full-screen layers per pass
+   the blending bytes GMEM saves do not cover restore + resolve.
+
+The probe's "GPU exec 0.000 ms in GMEM" was the probe, not the driver: `mtl_probe_cc` switches GPU time
+off after its own timing and the GMEM timing ran after that (backboardd's GMEM passes were timed, the
+gmemN entries above). Fixed: the probe now times in memory, all GMEM and the driver's choice back to
+back with GPU time on:
+`mtl-probe: GMEM: CC frame (full): GPU exec A ms in memory, B ms all GMEM, C ms driver's choice (all GMEM
++X %); driver's choice: GMEM passes N, in memory M; GPU ... ms, pipelined ... ms/frame`.
+
+What would make GMEM a win, none of it done:
+- the **binning pass** (fd5_gmem.c emit_binning_pass: VSC pipes, `CP_SET_BIN_DATA5`, draws with
+  `USE_VISIBILITY`) so a bin skips the draws that miss it. It removes the draws' rasterisation per bin,
+  not the CP's state packets; whether that is most of the 2 µs is the open question;
+- **framebuffer fetch from GMEM** (TILE5_2 texture of the bin, the bin offset in the shader) instead of
+  a resolve per fetch draw;
+- **skipping the restore** when the first draw covers the bin opaquely (needs knowing the draw's
+  coverage and opacity: CA's backdrop draw is blended);
+- dirty regions (`M9_DIRTY_REGIONS=1`), which cut the sysmem bytes directly and do not need GMEM.
+
+Next boot: leave GMEM off (default). The probe's new timing lines (they run on every boot) measure
+GMEM against memory with working timestamps; `M9_GMEM=1` now keeps only fetch-free, restore-free passes
+of at most 96 draw-bins in GMEM (blur steps, small offscreen targets) and should be neutral; run it once
+only to confirm that.

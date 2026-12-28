@@ -1409,9 +1409,10 @@ enc_begin(struct om_enc *e, struct om_cb *c)
  * OCEANMETAL_GMEM (docs/metal-gmem.md): 0 or unset, every render pass in memory (sysmem, bypass)
  * as before, the streams unchanged; 1: a pass into a target of at least OM_GM_MIN_PX pixels
  * records its M8 draws (CP_NOP-skipped segments of the stream) and runs them per bin out of
- * GMEM at endEncoding, unless more than half of its draws read the render target (framebuffer
- * fetch: each such draw costs a resolve of every bin; such a pass runs its recording once, in
- * memory); 2: every pass that can (mtl-probe's GMEM cases). After a command buffer with a GMEM
+ * GMEM at endEncoding only when GMEM pays without a binning pass: no draw reads the render
+ * target (framebuffer fetch: a resolve of every bin per such draw), no Load (a restore), at
+ * most OCEANMETAL_GMEM_DRAWBINS draws x bins (gm_drawbins); the other recordings run once, in
+ * memory; 2: every pass that can (mtl-probe's GMEM cases). After a command buffer with a GMEM
  * pass fails on the GPU, every pass is in memory for the rest of the process. -[MTLDevice
  * oceanSetGMEM:] sets the mode at run time, -oceanGMEMCounters:count: reads g_gm_ctr.
  */
@@ -1439,6 +1440,23 @@ gm_mode(void)
 		}
 	}
 	return m && !__atomic_load_n(&g_gm_dead, __ATOMIC_RELAXED) ? m : 0;
+}
+
+/* OCEANMETAL_GMEM_DRAWBINS: mode 1's limit of recorded draws x bins for a pass (default 96: a
+ * 720x1520 Clear pass of 2 draws, or a small target) */
+static uint64_t
+gm_drawbins(void)
+{
+	static uint64_t v;
+	if (v == 0) {
+		const char *s = getenv("OCEANMETAL_GMEM_DRAWBINS");
+		uint64_t k = 0;
+		for (; s && *s >= '0' && *s <= '9' && k < 100000000; s++) {
+			k = k * 10 + (uint64_t)(*s - '0');
+		}
+		v = k ? k : 96;
+	}
+	return v;
 }
 
 /* cmdbuf.c cb_finish: a command buffer that ran a GMEM pass failed (not at encode time) */
@@ -1667,8 +1685,15 @@ gm_finish(struct om_enc *e, struct om_cb *c)
 	}
 	struct om_gm_layout l;
 	int m = gm_mode();
-	int gmem = m && gy1 > y0 && om_gm_layout(x0, y0, x1, gy1, cf.cpp, g_gmem_bytes, &l) == 0 &&
-		   (m == 2 || 2u * e->gm_fetch <= e->gm_draws);
+	int gmem = m && gy1 > y0 && om_gm_layout(x0, y0, x1, gy1, cf.cpp, g_gmem_bytes, &l) == 0;
+	/* mode 1, after boot 142 (docs/metal-gmem.md §8): without a visibility (binning) pass every
+	 * draw runs in every bin, about 2 us per draw and bin, and each fetch draw resolves every bin;
+	 * CA's Load passes of 3-70 draws got 25-60 % slower. Only passes with no fetch draw, no
+	 * restore and few draw-bins stay in GMEM. */
+	if (gmem && m == 1) {
+		uint64_t db = (uint64_t)e->gm_draws * l.nbins_x * l.nbins_y;
+		gmem = e->gm_fetch == 0 && p.load != OM_GM_LOAD && db <= gm_drawbins();
+	}
 	if (!gmem && p.load == OM_GM_CLEAR && !enc_emit_clear(e, c)) {
 		return;
 	}

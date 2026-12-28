@@ -792,31 +792,61 @@ gmem_cases(struct cc *c, id dev, id q, const double *exec_sys)
 		say(!r ? ": a command buffer FAILED\n" : good ? " (the Load pass: 1 bin, a restore): ok\n" : ": WRONG\n");
 		ok &= good;
 	}
-	/* timing with the driver's own choice (backboardd's OCEANMETAL_GMEM=1) */
+	/* timing: the same frames back to back in memory (0), every pass in GMEM (2) and the driver's
+	 * own choice (1, backboardd's OCEANMETAL_GMEM=1). Boot 142 read GPU exec 0 here: mtl_probe_cc
+	 * had turned the GPU-time switch off after its own timing */
 	c->wall = wall0;
 	c->icon = icon0;
+	BOOL gt = responds(dev, "oceanSetGPUTime:");
+	if (gt) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetGPUTime:"), YES);
+	}
 	static const int tv[3] = { V_FULL, V_NOBLUR, V_FINAL };
+	static const int modes[3] = { 0, 2, 1 };
+	static const char *const mname[3] = { "in memory", "all GMEM", "driver's choice" };
 	for (int i = 0; ok && i < 3; i++) {
-		double gpu = 0, exec = 0, piped = 0, mb = 0;
-		set_gmem(dev, 1);
-		int r = run(c, dev, q, tv[i], &gpu, &exec, &piped, &mb);
+		double ex[3] = { 0, 0, 0 }, gp[3] = { 0, 0, 0 }, pp[3] = { 0, 0, 0 };
+		uint64_t c0[8], c1[8];
+		int r = 1;
+		for (int m = 0; m < 3; m++) {
+			double mb = 0;
+			set_gmem(dev, modes[m]);
+			if (m == 2) {
+				gmem_ctr(dev, c0);
+			}
+			r &= run(c, dev, q, tv[i], &gp[m], &ex[m], &pp[m], &mb);
+			if (m == 2) {
+				gmem_ctr(dev, c1);
+			}
+		}
 		set_gmem(dev, 0);
 		say("mtl-probe: GMEM: CC frame (");
 		say(g_vname[tv[i]]);
 		say("): GPU exec");
-		say_f(" ", exec, 3);
-		say(" ms in GMEM,");
-		say_f(" ", exec_sys[tv[i]], 3);
-		say(" ms in memory");
-		if (exec > 0 && exec_sys[tv[i]] > 0) {
-			say_f(" (", 100.0 * (exec - exec_sys[tv[i]]) / exec_sys[tv[i]], 1);
+		for (int m = 0; m < 3; m++) {
+			say_f(m ? ", " : " ", ex[m], 3);
+			say(" ms ");
+			say(mname[m]);
+		}
+		if (ex[0] > 0 && ex[1] > 0) {
+			say_f(" (all GMEM ", 100.0 * (ex[1] - ex[0]) / ex[0], 1);
 			say(" %)");
 		}
-		say_f("; GPU ", gpu, 3);
-		say_f(" ms, pipelined ", piped, 3);
+		sayu("; driver's choice: GMEM passes ", c1[0] - c0[0]);
+		sayu(", in memory ", c1[1] - c0[1]);
+		say_f("; GPU ", gp[0], 3);
+		say_f(" / ", gp[1], 3);
+		say_f(" / ", gp[2], 3);
+		say_f(" ms, pipelined ", pp[0], 3);
+		say_f(" / ", pp[1], 3);
+		say_f(" / ", pp[2], 3);
 		say(r ? " ms/frame\n" : " ms/frame: a command buffer FAILED\n");
 		ok &= r;
 	}
+	if (gt) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetGPUTime:"), NO);
+	}
+	(void)exec_sys;
 	set_gmem(dev, 0);
 	id objs[] = { pwall, picon, odd };
 	for (unsigned i = 0; i < 3; i++) {

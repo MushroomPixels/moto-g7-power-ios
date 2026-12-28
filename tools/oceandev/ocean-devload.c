@@ -547,9 +547,24 @@ write_kick_marker(const char *name, const int *pids, int n)
 	const char *fake_bt = getenv("OD_BOOTTIME");
 	bt.sec = fake_bt ? atoll(fake_bt) : 0;
 #else
-	size_t btn = sizeof(bt);
-	if (sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) != 0) {
-		bt.sec = 0;
+	/*
+	 * The boot id: kern.bootsessionuuid (new every boot). kern.boottime is no good here:
+	 * the phone has no RTC, so every boot starts at the same time (boot 97 kept boot 94's
+	 * guard state). Falls back to kern.boottime. Same rule as om_guard.c.
+	 */
+	char bsu[64];
+	size_t bsn = sizeof(bsu) - 1;
+	if (sysctlbyname("kern.bootsessionuuid", bsu, &bsn, NULL, 0) == 0 && bsn > 8) {
+		unsigned long long h = 14695981039346656037ull;
+		for (size_t i = 0; i < bsn && bsu[i]; i++) {
+			h = (h ^ (unsigned char)bsu[i]) * 1099511628211ull;
+		}
+		bt.sec = (long long)(h >> 1);
+	} else {
+		size_t btn = sizeof(bt);
+		if (sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) != 0) {
+			bt.sec = 0;
+		}
 	}
 #endif
 	{

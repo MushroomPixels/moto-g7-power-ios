@@ -10,7 +10,7 @@
  *                     process the gate enables except the test clients
  *                     mtl-probe and ca-swap. It reads
  *                     /private/var/tmp/oceanmetal-guard-<prog>.txt
- *                       "boot=<kern.boottime s> fails=F armed=PID cleared=N"
+ *                       "boot=<boot id: hash of kern.bootsessionuuid> fails=F armed=PID cleared=N"
  *                     A record from an earlier boot counts as empty. If the
  *                     record is still armed, the process that armed it ended
  *                     before it cleared the record: one more failure, unless
@@ -318,10 +318,25 @@ om_guard_allow(void)
 		g_clear_n = 1;
 	}
 
+	/*
+	 * Boot id: a hash of kern.bootsessionuuid (new every boot); the phone has no RTC, so
+	 * kern.boottime is the same on every boot (boot 97 kept boot 94's two failures).
+	 * Falls back to kern.boottime. Must match tools/oceandev/ocean-devload.c's kick marker.
+	 */
 	struct { int64_t sec; int32_t usec; int32_t pad; } bt = { 0, 0, 0 };
-	size_t btn = sizeof(bt);
-	if (sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) != 0) {
-		bt.sec = 0;
+	char bsu[64];
+	size_t bsn = sizeof(bsu) - 1;
+	if (sysctlbyname("kern.bootsessionuuid", bsu, &bsn, NULL, 0) == 0 && bsn > 8) {
+		uint64_t h = 14695981039346656037ull;
+		for (size_t i = 0; i < bsn && bsu[i]; i++) {
+			h = (h ^ (unsigned char)bsu[i]) * 1099511628211ull;
+		}
+		bt.sec = (int64_t)(h >> 1);
+	} else {
+		size_t btn = sizeof(bt);
+		if (sysctlbyname("kern.boottime", &bt, &btn, NULL, 0) != 0) {
+			bt.sec = 0;
+		}
 	}
 	char text[256], kick_path[256];
 	uint32_t kicked[8];

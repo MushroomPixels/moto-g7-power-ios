@@ -5,7 +5,7 @@
 #   (e.g. the main checkout, when run in a git worktree)
 # - file type, platform, linked dylibs, initialiser section, LC_CODE_SIGNATURE;
 # - every undefined symbol binds to one of our stub .tbd files and is listed
-#   there (the .tbd files in tbd/ list exactly the symbols the three binaries
+#   there (the .tbd files in tbd/ list exactly the symbols the four binaries
 #   use; all were checked against the 20H392 dyld cache exports);
 # - with the local dyld cache tools (build/metalre, git-ignored): every import
 #   exists in the export trie of the real image (check-cache.py);
@@ -48,6 +48,8 @@
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
 # - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
 #   once per return address instead of on every call (note-host.c);
+# - the per-process gate's name matching (gate-host.c, om_gate.c) and mtl-app's
+#   re-signed code signature with its entitlements (sign-ents.py --verify);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -56,10 +58,11 @@ out=${1:-build/oceanmetal}
 bundle=$out/OceanMetal.bundle/OceanMetal
 probe=$out/mtl-probe
 caswap=$out/ca-swap
+app=$out/mtl-app
 re_root=${OM_RE_ROOT:-$here/../..}
 fail=0
 
-for bin in "$bundle" "$probe" "$caswap"; do
+for bin in "$bundle" "$probe" "$caswap" "$app"; do
 	echo "== $bin"
 	hdr=$(llvm-objdump --macho --private-headers "$bin")
 	echo "$hdr" | awk '/filetype/{getline; print "  header:", $0}'
@@ -91,7 +94,7 @@ for bin in "$bundle" "$probe" "$caswap"; do
 done
 
 if [ -f "$re_root/build/metalre/ann.py" ]; then
-	OM_RE_ROOT=$re_root python3 "$here/check-cache.py" "$bundle" "$probe" "$caswap" || fail=1
+	OM_RE_ROOT=$re_root python3 "$here/check-cache.py" "$bundle" "$probe" "$caswap" "$app" || fail=1
 else
 	echo "(build/metalre not present: skipped the dyld cache export check)"
 fi
@@ -192,6 +195,19 @@ else
 	fail=1
 fi
 rm -rf "$ntmp"
+
+echo "== per-process gate matching (om_gate.c, gate-host.c)"
+gatetmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/gate-host.c" -o "$gatetmp/gate-host"; then
+	"$gatetmp/gate-host" || fail=1
+else
+	echo "  gate-host did not build"
+	fail=1
+fi
+rm -rf "$gatetmp"
+
+echo "== mtl-app signature: code hashes, requirements and entitlements blobs (sign-ents.py --verify)"
+python3 -I "$here/sign-ents.py" --verify "$app" "$here/mtl-app.entitlements" || fail=1
 
 echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
 fccache=${OM_SHADER_CACHE:-$re_root/build/metalsh/ocean-shaders.cache}

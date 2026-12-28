@@ -48,6 +48,8 @@
  * principal class, returns no device, and CoreAnimation keeps its software
  * renderer. Boot-arg oceanmetal=2 (read from kern.bootargs) or
  * OCEANMETAL_ALLPROCS=1 in the environment registers it in every process;
+ * om_gate.c enables single apps by bundle identifier or program name
+ * (OCEANMETAL_APPS, the payload's oceanmetal-apps.plist; docs/metal-apps.md);
  * OCEANMETAL_DISABLE=1 registers nothing even in mtl-probe. The crash guard
  * (om_guard.c) registers nothing after two failed starts of a process on the
  * same boot (backboardd crash loop, docs/m9-bringup.md).
@@ -972,7 +974,10 @@ om_enabled_here(void)
 	if (e && e[0] == '1') {
 		return 1;
 	}
-	return bootarg_oceanmetal() >= 2;
+	if (bootarg_oceanmetal() >= 2) {
+		return 1;
+	}
+	return om_gate_app();   /* om_gate.c: this app or program listed (docs/metal-apps.md) */
 }
 
 __attribute__((constructor)) static void
@@ -984,8 +989,8 @@ oceanmetal_init(void)
 		return;
 	}
 	if (!om_enabled_here()) {
-		om_log("loaded but not enabled in this process (only mtl-probe; boot-arg oceanmetal=2 or "
-		       "OCEANMETAL_ALLPROCS=1 for all): no ", OM_CLASS " registered, Metal gets no device");
+		om_log("loaded but not enabled in this process (mtl-probe, OCEANMETAL_ALLPROCS=1, boot-arg oceanmetal=2, "
+		       "or listed in OCEANMETAL_APPS / oceanmetal-apps.plist): no ", OM_CLASS " registered, Metal gets no device");
 		return;
 	}
 	if (objc_getClass(OM_CLASS)) {

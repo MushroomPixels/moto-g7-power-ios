@@ -4,6 +4,7 @@
 #   build/oceanmetal/OceanMetal.bundle/ocean-shaders.cache        (if built: the AOT shader cache)
 #   build/oceanmetal/mtl-probe                                    (MH_EXECUTE)
 #   build/oceanmetal/ca-swap                                      (MH_EXECUTE, docs/ca-swap-test.md)
+#   build/oceanmetal/mtl-app                                      (MH_EXECUTE, docs/metal-apps.md; entitlements)
 # Freestanding arm64 iOS 16 Mach-Os, no SDK: prototypes in runtime.h, the
 # libraries are the stub .tbd files in tbd/, both are ad-hoc signed by lld.
 #   tools/oceanmetal/build.sh [OUTDIR]      (default build/oceanmetal)
@@ -42,7 +43,7 @@ inc=(-isystem "$here/sysinc" -I "$here/../oceangpu" -I "$here/../metalsh")
 
 clang "${cflags[@]}" -c "$here/oceanmetal.c" -o "$tmp/oceanmetal.o"
 objs=("$tmp/oceanmetal.o")
-for f in objects cmdbuf blit surface library render m8core m10core compute compute_emit tile events evcore drawable om_guard; do
+for f in objects cmdbuf blit surface library render m8core m10core compute compute_emit tile events evcore drawable om_guard transport om_gate; do
 	clang "${cflags[@]}" "${inc[@]}" -c "$here/$f.c" -o "$tmp/$f.o"
 	objs+=("$tmp/$f.o")
 done
@@ -86,6 +87,12 @@ clang "${cflags[@]}" -c "$here/ca-swap.c" -o "$tmp/ca-swap.o"
 ld64.lld "${ldflags[@]}" -o "$out/ca-swap" "$tmp/ca-swap.o" \
 	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd" \
 	"$tbd/IOMobileFramebuffer.tbd"
+# mtl-app (docs/metal-apps.md): an app-like CAMetalLayer client, re-signed with its entitlements
+clang "${cflags[@]}" -fblocks -c "$here/mtl-app.c" -o "$tmp/mtl-app.o"
+ld64.lld "${ldflags[@]}" -o "$out/mtl-app" "$tmp/mtl-app.o" \
+	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
+python3 -I "$here/sign-ents.py" "$out/mtl-app" "$out/mtl-app" "$here/mtl-app.entitlements" >/dev/null
 echo "$out/OceanMetal.bundle"
 echo "$out/mtl-probe"
 echo "$out/ca-swap"
+echo "$out/mtl-app"

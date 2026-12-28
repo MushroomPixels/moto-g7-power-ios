@@ -204,11 +204,11 @@ gpu_try_open(void)
 		return 0;
 	}
 	g_open_retry_ms = now + 500;
-	int fd = open("/dev/oceangpu", O_RDWR | O_CLOEXEC);
+	int fd = om_tx_open();      /* transport.c: /dev/oceangpu or the IOAcceleratorES user client */
 	if (fd < 0) {
 		if (!g_open_logged) {
 			g_open_logged = 1;
-			om_log("cannot open /dev/oceangpu (root only, boot-arg oceangpu=5, one open at a time): ",
+			om_log("cannot open the GPU (/dev/oceangpu: root, com.ocean.gpu or the allowlist; boot-arg oceangpu=5): ",
 			    "no GPU yet");
 		}
 		return 0;
@@ -219,7 +219,7 @@ gpu_try_open(void)
 			logf2("/dev/oceangpu: INFO failed or GPU not ready (retried every 500 ms, logged 4 times)", ": chip ",
 			    info.chip_id, ", ready ", info.ready);
 		}
-		(void)close(fd);
+		(void)om_tx_close(fd);
 		return 0;
 	}
 	g_open_retry_ms = 0;
@@ -232,7 +232,7 @@ gpu_try_open(void)
 	    !gpu_xfer(OGPU_WRITE, g_ctl.handle, CTL_VS, om_tri_vs, sizeof(om_tri_vs)) ||
 	    !gpu_xfer(OGPU_WRITE, g_ctl.handle, CTL_FS, om_tri_fs, sizeof(om_tri_fs))) {
 		om_log("/dev/oceangpu: allocating the control buffers failed", NULL);
-		(void)close(fd);        /* the kernel frees what was allocated */
+		(void)om_tx_close(fd);        /* the kernel frees what was allocated */
 		g_fd = -1;
 		g_api = 1;
 		g_ctl.handle = g_ring.handle = g_fsbuf.handle = 0;

@@ -6,5 +6,6 @@ current-version:       275
 compatibility-version: 1
 exports:
   - targets:           [ arm64-ios ]
-    symbols:           [ _IOObjectRetain, _IOObjectRelease, _IORegistryEntryGetRegistryEntryID, _IORegistryEntryGetName, _IOServiceMatching, _IOServiceGetMatchingService ]
+    symbols:           [ _IOObjectRetain, _IOObjectRelease, _IORegistryEntryGetRegistryEntryID, _IORegistryEntryGetName, _IOServiceMatching, _IOServiceGetMatchingService,
+                         _IOServiceOpen, _IOServiceClose, _IOConnectCallStructMethod ]
 ...

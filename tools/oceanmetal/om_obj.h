@@ -143,6 +143,18 @@ void *gpu_map(uint32_t h, int cached);
 int gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op);
 extern uint64_t g_gpu_ioctls;   /* gpu_sync / gpu_xfer calls (om_perf deltas) */
 int om_gpu_open(unsigned timeout_s);
+/* transport.c (docs/metal-apps.md): /dev/oceangpu or the IOAcceleratorES user client behind one
+ * interface. Every ioctl(g_fd, ...) of the driver goes through om_tx_ioctl (the macro below), so
+ * g_fd may be the user client's pseudo descriptor. */
+int om_tx_open(void);                   /* g_fd, or -1 with errno */
+int om_tx_close(int fd);
+int om_tx_ioctl(int fd, unsigned long req, void *arg);
+#ifndef OM_TX_SELF
+#define ioctl(fd, req, arg) om_tx_ioctl((fd), (req), (arg))
+#endif
+/* a CPU reader of an IOSurface waits for another client's last GPU write to it (OGPU_SURF_WAIT,
+ * API 4; nothing on older kernels) */
+void om_tx_surf_wait(void *surf);
 /* /dev/oceangpu died (EBADF): forget it and open a new client (gpu lock taken; nothing may be in
  * flight). Every handle of the old client is gone: g_gpu_gen counts the opens, res_stale. */
 int om_gpu_reopen(void);

@@ -55,6 +55,14 @@
 #                       the root had before boot 96 replaced the file), build/oceandev/ocean-putfile
 #                       ($OCEANDEV_DIR) -> bin/, and the line "wait bin/ocean-putfile ... 501 501 600"
 #                       that installs it as mobile's /private/var/mobile/Library/Preferences/com.apple.UIKit.plist
+#   --metal-apps "ID..." the per-process gate (docs/metal-apps.md): oceanmetal-apps.plist at the
+#                       payload root ({Apps = [ID...]}, bundle identifiers or program names,
+#                       "com.example.*" prefixes), read by OceanMetal.bundle in every Metal client:
+#                       the listed ones get the GPU (with boot-arg oceanmetal=1). Repeatable.
+#   --mtl-app[=DIR]     DIR's mtl-app (default build/oceanmetal) -> bin/mtl-app, "mtl-app" added to
+#                       --metal-apps, and "run bin/mtl-app --delay=$MTL_APP_DELAY --as-mobile
+#                       --seconds=60" (default delay 300: after --m9's backboardd restart): an
+#                       animated CAMetalLayer composited by backboardd. Use with --m9.
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
 # Then: tools/mkboot-xnu.sh --devpayload=OUT.img KERNEL [BOOT.img] [boot-args]
 # SPDX-License-Identifier: MIT
@@ -69,6 +77,7 @@ gens=()
 out=
 have_bundle=0
 have_caenv=0
+metal_apps=()
 # --m9's CoreAnimation options for backboardd (reasons: docs/m9-bringup.md, section 3)
 M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
 	CA_DISABLE_INPLACE_SHADERS=1 CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 CA_FORCE_RESOURCE_SYNC=1
@@ -170,6 +179,20 @@ plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
 		items+=("$putfile:bin/ocean-putfile" "$gen/com.apple.UIKit.plist:prefs/com.apple.UIKit.plist")
 		conf+=("wait bin/ocean-putfile /private/var/ocean/dev/prefs/com.apple.UIKit.plist /private/var/mobile/Library/Preferences/com.apple.UIKit.plist 501 501 600")
 		shift ;;
+	--metal-apps)
+		for id in $2; do
+			[[ $id =~ ^[A-Za-z0-9._-]+(\.\*)?$ ]] || { echo "ocean-devpayload: bad --metal-apps entry '$id'" >&2; exit 1; }
+			metal_apps+=("$id")
+		done
+		shift 2 ;;
+	--mtl-app|--mtl-app=*)
+		d=$root/build/oceanmetal
+		[ "$1" = --mtl-app ] || d=${1#--mtl-app=}
+		[ -f "$d/mtl-app" ] || { echo "ocean-devpayload: $d/mtl-app missing (run tools/oceanmetal/build.sh)" >&2; exit 1; }
+		items+=("$d/mtl-app:bin/mtl-app")
+		metal_apps+=(mtl-app)
+		conf+=("run bin/mtl-app --delay=${MTL_APP_DELAY:-300} --as-mobile --seconds=60")
+		shift ;;
 	--size) size=(--size "$2"); shift 2 ;;
 	-h|--help) usage ;;
 	-*) echo "ocean-devpayload: unknown option $1" >&2; usage ;;
@@ -177,6 +200,13 @@ plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
 	esac
 done
 [ -n "$out" ] || usage
+if [ ${#metal_apps[@]} -gt 0 ]; then
+	gen=$(mktemp -d)
+	gens+=("$gen")
+	python3 -I -c 'import plistlib, sys
+plistlib.dump({"Apps": sorted(set(sys.argv[2:]))}, open(sys.argv[1], "wb"))' "$gen/oceanmetal-apps.plist" "${metal_apps[@]}"
+	items+=("$gen/oceanmetal-apps.plist:oceanmetal-apps.plist")
+fi
 if [ ${#m9conf[@]} -gt 0 ]; then
 	loader=${OCEANDEV_LOADER:-${OCEANDEV_DIR:-$root/build/oceandev}/ocean-devload}
 	[ -f "$loader" ] || { echo "ocean-devpayload: $loader missing (run tools/oceandev/build.sh)" >&2; exit 1; }

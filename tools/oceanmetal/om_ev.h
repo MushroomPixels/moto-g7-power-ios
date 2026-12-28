@@ -26,6 +26,13 @@ struct om_evop {
 int om_ev_cb_add(struct om_cb *c, struct om_evop *op);
 void om_evop_free(struct om_evop *op);
 
+/* drawable.c's present at Scheduled (docs/metal-apps.md section 5): 1 the first time for C (add the
+ * scheduled handler once); the drawables C presents, retained into OUT (-1: no record, or more than
+ * MAX); every present op of C taken out of its record (NULL: none left, completion has them) */
+int om_ev_cb_first_hook(struct om_cb *c);
+int om_ev_cb_drawables(struct om_cb *c, id *out, int max);
+struct om_evop *om_ev_cb_take_presents(struct om_cb *c);
+
 /* drawable.c */
 int om_drawable_init(Class cb);
 /* the command buffer of OP completed (OK) or failed: present the drawable (on its completion queue) */

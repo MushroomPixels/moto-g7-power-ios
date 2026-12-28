@@ -72,7 +72,8 @@ Without `oceansmmu=1`, a command buffer can reach all of RAM.
   freed buffers wait for the GPU` for every client (since patch 2086, also when nothing was left).
 - **8 clients for backboardd and apps.** OceanMetal (`tools/oceanmetal/objects.c`, `gpu_try_open`)
   opens `/dev/oceangpu` once per process (`O_CLOEXEC`), not once per device or queue. So backboardd
-  and our test clients use one client each, and 8 is plenty. Apps (user `mobile`, not on the list)
+  and our test clients use one client each, and 8 is plenty. (Apps: docs/metal-apps.md, which also
+  specifies the app rule, an IOAcceleratorES user client and OGPU_SURF_WAIT for the kernel.) Apps (user `mobile`, not on the list)
   get EPERM. If apps are ever allowed in, each Metal app uses one more client. A refused open is
   retried once a second (`om_gpu_open`), which is why only the first 32 refusals are logged.
   The buffer limits are global, not per client: 256 handles (`OD_MAXBUF`) and 128 MB of

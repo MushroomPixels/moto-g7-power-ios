@@ -14,5 +14,6 @@ exports:
                          _dispatch_time, _mach_absolute_time, _mach_timebase_info,
                          _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
                          _pthread_create, _pthread_detach, ___error,
-                         _setenv, _execv, _fork, _pipe, _kill, __exit, _proc_listallpids, _proc_name, _getuid ]
+                         _setenv, _execv, _fork, _pipe, _kill, __exit, _proc_listallpids, _proc_name, _getuid, _setuid, _setgid,
+                         _mach_task_self_ ]
 ...

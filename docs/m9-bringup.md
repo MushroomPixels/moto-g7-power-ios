@@ -100,7 +100,8 @@ Left out on purpose:
 
 ## 4. Gate, guard and boot-args
 
-- **Gate** (`oceanmetal.c`): the device is registered in mtl-probe; in other processes only with
+- **Gate** (`oceanmetal.c`, `om_gate.c`; single apps: docs/metal-apps.md section 3): the device is
+  registered in mtl-probe, in processes listed by `--metal-apps` / `OCEANMETAL_APPS`, and otherwise only with
   boot-arg `oceanmetal=2` or `OCEANMETAL_ALLPROCS=1`. Recommended M9 boot: `oceanmetal=1` (the
   kernel publishes `MetalPluginName`) plus the caenv line, so the GPU has one CA client.
 - **Kernel**: `/dev/oceangpu` opens for backboardd (uid 501) only with `oceangpuallow=1`

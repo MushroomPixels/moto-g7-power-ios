@@ -182,6 +182,11 @@ evcore.c (no Objective-C) holds the waiter lists and the held-commit list; tools
 checks it on the PC (check.sh): waiter order and reach rules, and randomised rounds of command buffers
 on 3 queues, each leaving only after its waits were reached and in commit order per queue.
 
+**Since 2026-12-28** (docs/metal-apps.md section 5): `OCEANMETAL_PRESENT` picks the moment;
+`completion` above is what `auto` does on a kernel without `OGPU_SURF_WAIT`; `scheduled` presents from a
+scheduled handler when every presented drawable is a written IOSurface import and the command buffer
+has no CPU steps; `event` also sets a per-layer `IOSurfaceSharedEvent` on the drawable.
+
 ## 4. What the later milestone (backboardd compositing) adds
 
 - The render server consumes the layer's CAImageQueue: it samples the drawable IOSurfaces with the

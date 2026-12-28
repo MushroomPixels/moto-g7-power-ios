@@ -509,6 +509,9 @@ om_surf_sync(struct om_res *r, int to_gpu)
 	if (!r->h) {
 		return 1;
 	}
+	if (to_gpu && !r->import) {
+		om_tx_surf_wait(r->surf);       /* the CPU copy reads it: another client's GPU write first (metal-apps.md) */
+	}
 	int ok;
 	if (r->import) {
 		struct ogpu_sync sy = { r->h, to_gpu ? OGPU_SYNC_CLEAN : OGPU_SYNC_INVAL, r->hoff, r->len };

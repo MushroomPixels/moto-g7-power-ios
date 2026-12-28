@@ -86,6 +86,11 @@ kern_return_t IORegistryEntryGetRegistryEntryID(io_object_t entry, uint64_t *id)
 kern_return_t IORegistryEntryGetName(io_object_t entry, char name[128]);
 CFMutableDictionaryRef IOServiceMatching(const char *name);
 io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFMutableDictionaryRef matching);
+kern_return_t IOServiceOpen(io_service_t service, mach_port_t owningTask, uint32_t type, mach_port_t *connect);
+kern_return_t IOServiceClose(mach_port_t connect);
+kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint32_t selector, const void *in, size_t inSize,
+    void *out, size_t *outSize);
+extern mach_port_t mach_task_self_;     /* libsystem_kernel: mach_task_self() */
 
 /* IOSurface.framework */
 typedef struct __IOSurface *IOSurfaceRef;

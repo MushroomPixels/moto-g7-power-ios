@@ -353,6 +353,7 @@ struct om_evrec {
 	struct om_evrec *next;
 	struct om_cb *c;
 	struct om_evop *ops, **tail;
+	int hooked;             /* drawable.c added its scheduled handler (om_ev_cb_first_hook) */
 };
 static struct om_evrec *g_recs;         /* ev lock */
 static struct om_dcl g_dcl;             /* ev lock */
@@ -426,6 +427,81 @@ om_ev_cb_add(struct om_cb *c, struct om_evop *op)
 		return 0;
 	}
 	return 1;
+}
+
+static struct om_evrec *
+rec_find(struct om_cb *c)
+{
+	struct om_evrec *r = g_recs;
+	while (r && r->c != c) {
+		r = r->next;
+	}
+	return r;
+}
+
+int
+om_ev_cb_first_hook(struct om_cb *c)
+{
+	os_unfair_lock_lock(&g_ev_lock);
+	struct om_evrec *r = rec_find(c);
+	int first = r && !r->hooked;
+	if (r) {
+		r->hooked = 1;
+	}
+	os_unfair_lock_unlock(&g_ev_lock);
+	return first;
+}
+
+int
+om_ev_cb_drawables(struct om_cb *c, id *out, int max)
+{
+	int n = 0;
+	os_unfair_lock_lock(&g_ev_lock);
+	struct om_evrec *r = rec_find(c);
+	for (struct om_evop *op = r ? r->ops : NULL; op; op = op->next) {
+		if (op->kind == EVOP_PRESENT) {
+			if (n == max) {
+				n = max + 1;    /* too many: the caller leaves them to completion */
+				break;
+			}
+			out[n++] = objc_retain(op->obj);
+		}
+	}
+	os_unfair_lock_unlock(&g_ev_lock);
+	if (r == NULL || n > max) {
+		for (int i = 0; i < n && i < max; i++) {
+			objc_release(out[i]);
+		}
+		return -1;
+	}
+	return n;
+}
+
+struct om_evop *
+om_ev_cb_take_presents(struct om_cb *c)
+{
+	struct om_evop *pl = NULL, **pt = &pl;
+	os_unfair_lock_lock(&g_ev_lock);
+	struct om_evrec *r = rec_find(c);
+	for (struct om_evop **p = r ? &r->ops : NULL; p && *p;) {
+		struct om_evop *op = *p;
+		if (op->kind != EVOP_PRESENT) {
+			p = &op->next;
+			continue;
+		}
+		*p = op->next;
+		op->next = NULL;
+		*pt = op;
+		pt = &op->next;
+	}
+	if (r) {
+		r->tail = &r->ops;
+		while (*r->tail) {
+			r->tail = &(*r->tail)->next;
+		}
+	}
+	os_unfair_lock_unlock(&g_ev_lock);
+	return pl;
 }
 
 static void

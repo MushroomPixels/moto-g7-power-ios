@@ -1,0 +1,407 @@
+# M9: what backboardd's GPU compositing needs from OceanMetal and the kernel
+
+Collected 2026-12-27 by static analysis on the PC (iOS 16.7.16 / 20H392 dyld cache: QuartzCore,
+Metal, IOMobileFramebuffer), the phone's boot logs (`device-info/logs/live-20261227-185514.txt`) and
+our kernel sources (`refs/xnu-8796`: SweetFramebuffer.cpp, SweetSurface.cpp, ocean_gpu*.c). Names and
+facts only, no Apple code. It builds on docs/metal-ca-usage.md (renderer choice, `new_metal_context`
+queries, formats, shaders) and docs/metal-m6.md (what OceanMetal implements today); it lists only
+what M9 adds on top of M6 (queue, command buffer, buffer, texture, clear) and M8 (library,
+pipelines from the shader cache).
+
+Labels: **[obs]** seen in the binary or a log; **[inf]** inferred, not checked on the phone.
+
+Tools (git-ignored): `build/metalre-ca/` (`qc_calls2.txt` call sites, `qc_msg.txt` selector sends,
+`qc_metal_sels.txt` every Metal selector QuartzCore sends with its callers, `dis.py`). New for this
+note, in the session scratchpad: an extra BL/B scan of QuartzCore that resolves calls into other
+images (IOMobileFramebuffer, IOSurface, libdispatch), a scan for debug-option byte reads, and a
+method table of Metal's `_MTL*` base classes from `build/metalre/metal_classes.txt`.
+
+## 0. Top findings
+
+1. **The display path does not change shape.** With Metal, backboardd still allocates its own swap
+   IOSurfaces (today: ids 2 and 3, 720x1520 `BGRA`, 3072 bytes per row, 4,669,440 bytes [obs, log]),
+   still presents them with `IOMobileFramebufferSwapBegin` / `SwapSetLayer` / `SwapEnd` (our sel 4/5)
+   and `SwapWait` (sel 6). What changes: the GPU renders into those IOSurfaces through
+   `newTextureWithDescriptor:iosurface:plane:`, and it samples every app's IOSurface-backed layer
+   contents the same way. There is no `CAMetalLayer`/`CAMetalDrawable` in the compositor path; those
+   are only for apps.
+2. **CoreAnimation never waits for the GPU before it swaps.** `MetalContext::flush(true)` calls
+   `commitAndWaitUntilSubmitted` (or `commit` + `waitUntilScheduled`), then `IOMFBDisplay::finish_update`
+   calls `SwapEnd`. No completion wait sits between the two [obs]. On AGX the kernel makes the display
+   wait. Here either OceanMetal makes `commitAndWaitUntilSubmitted` wait for completion (bring-up), or
+   the kernel's `AppleCLCD::swap` waits for the GPU fence of the named surface (topaz already does that
+   with `topaz_surface_drawn`; ocean has no equivalent yet).
+3. **Every IOSurface the compositor touches must be GPU-addressable.** Today OceanMetal only has
+   `/dev/oceangpu` buffers with CPU shadow copies (no mmap, root only, single open). SweetSurface's
+   ordinary buffer surfaces are wired but not physically contiguous, and the GPU SMMU (when on) is an
+   identity map. An uncommitted `ocean_gpu_surface_import()` in SweetSurface.cpp (work in progress at
+   the time of writing) accepts only contiguous surfaces. M9 needs one of two things: contiguous
+   (below 4 GiB) allocation for surfaces the GPU uses, or a real IOVA mapping of scattered pages.
+4. **backboardd runs as `mobile`** (`UserName mobile` in com.apple.backboardd.plist [obs]). The
+   root-only, single-open `/dev/oceangpu` cannot serve it. M9 needs a multi-client kernel interface
+   (the planned IOAcceleratorES user client / gpu-uapi), or at least a mode bit and multi-open for
+   bring-up.
+5. **Only two `respondsToSelector:` checks** guard the Metal path: `supportsYCBCRPackedFormats12`
+   (new_metal_context) and `setOwnerWithIdentity:` (texture ownership) [obs: the only
+   `objc_opt_respondsToSelector` sites in Metal code]. Everything else is sent unconditionally. M6's
+   null sink (0/nil for unknown selectors) keeps that from crashing, but several 0/nil answers break
+   the frame (section 1.7).
+6. **Our objects are NSObject subclasses, not `_MTL*` subclasses** (only the device is a `_MTLDevice`).
+   Nothing from Metal's `_MTLCommandBuffer` / `_MTLCommandQueue` is inherited (`commitAndWaitUntilSubmitted`,
+   `GPUStartTime`..., `addScheduledHandler:`, `enqueue`). OceanMetal must implement all of them.
+7. **Completion handlers must really fire, asynchronously, on time.** CA's buffer pool, image
+   deletion (`addScheduledHandler:` in `delete_image`), its render-server fences and frame timing all
+   hang off them. M6 runs them synchronously inside `commit`. That is correct but stalls backboardd
+   for each frame's whole GPU time.
+8. **Cache coherency is new work for the kernel.** App backing stores are drawn by the CPU into cached
+   memory, and the GPU then reads them. The GPU writes swap surfaces that the kernel's swap copy
+   (write-combined kernel mapping) and cached user mappings read back. The surface use count trap is
+   a no-op today (`trapUseCount`). Only the framebuffer's hold counter (+0x18 of the state page, read
+   by `IOSurfaceIsInUse`) exists.
+
+## 1. Metal calls, in call order, beyond M6/M8
+
+The order follows each function's code; the order between functions is the frame order below
+([inf] where it goes through virtual calls). Device = OceanMTLDevice, Q = queue, CB = command
+buffer, RE = render encoder, BE = blit encoder.
+
+### 1.1 Start-up, once per backboardd (after `new_metal_context`, covered in metal-ca-usage.md §1)
+- `MetalContext::warmup_shaders` (pipeline warmup, on its own queue) [obs]:
+  - Device `newCommandQueue` (a second queue), then Q `commandBuffer`;
+  - `MTLRenderPassDescriptor renderPassDescriptor` + `setFineGrainedBackgroundVisibilityEnabled:`
+    (descriptor SPI; Metal's class);
+  - `texture2DDescriptorWithPixelFormat:...`, `setUsage:`, `setStorageMode:`,
+    `setAllowGPUOptimizedContents:` (descriptor; Metal's class);
+  - Device `newTextureWithDescriptor:` ×4;
+  - CB `renderCommandEncoderWithDescriptor:` ×2, RE `setRenderPipelineState:`, `endEncoding` ×3;
+  - CB `blitCommandEncoder`, BE `generateMipmapsForTexture:`,
+    `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:`;
+  - Device `supportsFeatureSet:` ×2;
+  - tile calls `tileWidth`, `tileHeight`, `setTileTexture:atIndex:`, `setTileBytes:length:atIndex:`,
+    `dispatchThreadsPerTile:` [inf: only on the tile-shader path; report `supportsTileShaders` NO].
+- The warmup block also runs `CAHDRProcessor::warmup_shaders` once. That calls
+  `MTLCreateSystemDefaultDevice` and `-[HDRProcessor initWithDevice:config:]` from HDRProcessing.framework
+  [obs]. That framework then builds its own Metal objects on our device [inf: not analysed; a
+  likely first crash after `new_metal_context` succeeds].
+- `HDRProcessorInternal::initialize_metal` (HDR tone mapping, when used): Device `newCommandQueue`,
+  Q `setLabel:`, `setSubmissionQueue:`, `setCompletionQueue:` [obs].
+- `IOMFBDisplay::get_ctx` creates one more Metal context the same way (`CAMetalContextCreate` +
+  `new_metal_context`) [obs].
+
+### 1.2 Display surface binding (once per swap IOSurface, cached per surface in a hash table)
+`MetalContext::get_surface` / `set_destination_iosurface` / `create_surface_from_iosurface` [obs]:
+1. `four_cc_to_mtl_format` (`BGRA` -> BGRA8Unorm).
+2. `is_viable_texture_from_iosurface`: checks the surface's row bytes against
+   `iosurfaceReadOnlyTextureAlignmentBytes` and the block size; on failure it logs "Failed to allocate
+   MTLTexture from IOSurface ..." and the surface is unusable.
+3. `MTLTextureDescriptor texture2DDescriptorWithPixelFormat:width:height:mipmapped:`, then
+   `setFramebufferOnly:` + `setRotation:` (descriptor SPI, display surfaces only), `setUsage:` (5),
+   `setProtectionOptions:`.
+4. **Device `newTextureWithDescriptor:iosurface:plane:`** (IOSurfaceRef, plane 0). Must return a
+   texture that renders into the IOSurface's own memory (no shadow copy), with `width`, `height`,
+   `pixelFormat`, `storageMode`, `usage`, `protectionOptions`, `iosurface`, `iosurfacePlane`,
+   `setLabel:`.
+5. `MetalContext::purge_iosurface_cache` drops the cached texture when the surface goes away.
+
+The same constructor is used for every IOSurface-backed layer content (app backing stores,
+`CAImageQueue` frames, snapshots), one texture per plane (`update_texture_plane`). Formats seen on
+the phone: `BGRA` (swap surfaces, most layers), `LA08` (many SpringBoard surfaces), `RGhA`
+(a 540x1140 wrapped client surface) [obs, logs]. `L008`, `A008`, `LA88` and the YCbCr bi-planar
+formats follow from the fourcc table in metal-ca-usage.md §3.
+
+### 1.3 Per frame
+1. **Render pass** (`MetalContext::set_surface`): `colorAttachments[0]` `setTexture:`,
+   `setLoadAction:`, `setStoreAction:`, `setClearColor:`, `setLevel:`; `setRenderTargetWidth:` /
+   `setRenderTargetHeight:`; reads the texture's `storageMode`. Switching surfaces while the old
+   one is in use goes through `flush` + CB `waitUntilCompleted`.
+2. **Command buffer** (`start_command_buffer`) [obs]:
+   - Q `commandBuffer`. A nil result logs and drops the frame;
+   - CB `setLabel:` "com.apple.coreanimation.command-buffer";
+   - CB `setProtectionOptions:` (SPI; also `protectionOptions` when the CB is reused);
+   - CB `enqueue`;
+   - CB `addCompletedHandler:`. The block reads CB `status`, `error` (`localizedDescription`) and
+     `label`, and logs an error.
+3. **Render encoder** (`start_render_encoder`): CB `renderCommandEncoderWithDescriptor:` (must be
+   non-nil), then `methodForSelector:` on it for the 8 hot selectors (metal-ca-usage.md §2), so
+   those must be real methods of the encoder class, not forwarded. Then RE `setLabel:`.
+4. **Fixed state** (`update_encoder_state`): `setViewport:`, `setVisibilityResultMode:offset:`,
+   `setFrontFacingWinding:`, `setCullMode:`, `setDepthBias:slopeScale:clamp:`, `setTriangleFillMode:`,
+   `setBlendColorRed:green:blue:alpha:`, `setDepthStencilState:` (the state from
+   `newDepthStencilStateWithDescriptor:` at init).
+5. **Draws** (`MetalContext::draw`, `MetalBufferPool`):
+   - `setScissorRect:`;
+   - Device `newSamplerStateWithDescriptor:`, cached per filter/address combination:
+     `setMinFilter:`, `setMagFilter:`, `setMipFilter:`, `setSAddressMode:`, `setTAddressMode:`,
+     `setMaxAnisotropy:`;
+   - `setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:` (SPI, unconditional),
+     `setFragmentTexture:atIndex:`, `setFragmentSamplerState:atIndex:`;
+   - `setRenderPipelineState:`;
+   - `setVertexBuffer:offset:atIndex:`, `setVertexBufferOffset:atIndex:`,
+     `setFragmentBuffer:offset:atIndex:`, `setFragmentBufferOffset:atIndex:`;
+   - `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:` (16-bit indices),
+     `drawPrimitives:vertexStart:vertexCount:(instanceCount:)`;
+   - debug groups `pushDebugGroup:` / `popDebugGroup` / `insertDebugSignpost:`.
+6. **End** (`stop_encoders`): RE/BE `endEncoding`.
+7. **Submit** (`MetalContext::flush(bool wait)`) [obs]:
+   - `MetalBufferPool::pool_flush`: buffer `length`, `setPurgeableState:`;
+   - `wait`: CB **`commitAndWaitUntilSubmitted`** (returns BOOL). On NO it falls back to
+     `addScheduledHandler:` + `commit` + `waitUntilScheduled`;
+   - no `wait`: `addScheduledHandler:` (CA's submitted callbacks) + `commit`;
+   - timing handlers (`addScheduledHandler:` / `addCompletedHandler:`) read `kernelStartTime`,
+     `kernelEndTime`, `GPUStartTime`, `GPUEndTime` (CFTimeInterval, host time base) for CA's frame
+     statistics.
+8. **`MetalContext::finish`** = `flush` + CB `waitUntilCompleted`. Used by `clear_surface`,
+   `finish_image`, `set_surface` and the destructor.
+9. **Swap** (`IOMFBDisplay::finish_update`, see §2): no Metal calls.
+
+### 1.4 Layer images (app contents that are not IOSurfaces)
+- `update_image` / `update_texture`, one of two paths chosen by a flag [obs]:
+  - Device `newTextureWithBytesNoCopy:length:descriptor:deallocator:` (SPI);
+  - or Device `newTextureWithDescriptor:` + `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`.
+
+  A nil result on either path means no texture (no fallback). Then
+  `update_texture_ownership` -> `setOwnerWithIdentity:` (optional, respondsToSelector-checked).
+- `copy_image_to_texture` (zero-copy linear textures) runs only when Device
+  `deviceLinearReadOnlyTextureAlignmentBytes` is non-zero [obs]. It then calls
+  `newBufferWithBytesNoCopy:length:options:deallocator:` (label "buffer-client-storage"),
+  `cpuCacheMode`/`setCpuCacheMode:`, `storageMode`/`setStorageMode:` and
+  `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`. **Override that query to 0**
+  to keep this path off.
+- `create_texture` (LUTs, gradients, small tables): `newTextureWithDescriptor:` +
+  `setMipmapLevelCount:` + `replaceRegion:mipmapLevel:withBytes:bytesPerRow:`.
+- `modify_subimage_impl`: `replaceRegion:mipmapLevel:withBytes:bytesPerRow:`.
+- `generate_mipmaps_for_texture`: BE `generateMipmapsForTexture:` (`can_generate_mipmaps_for_format`
+  decides first).
+- `newTextureViewWithPixelFormat:` (sRGB/linear reinterpretation): `update_image`,
+  `create_reinterpreted_surface`.
+- `delete_image`: `addScheduledHandler:` (frees the image when the CB is scheduled).
+- `finish_image`: CB `waitUntilCompleted`, and texture `waitUntilComplete` (resource SPI) when the
+  `CA_FORCE_RESOURCE_SYNC` flag (context flag bit 14) is set [obs].
+
+### 1.5 Offscreen work (blur, filters, masks, group opacity)
+- `create_surface`: `supportsExtendedXR10Formats`, `newTextureWithDescriptor:` (usage 5, storage
+  private 2), `protectionOptions`, `pixelFormat`.
+- `copy_surface`: CB `blitCommandEncoder` (via `start_blit_encoder`), BE `copyFromTexture:...`.
+- `MetalBufferPool::allocate_buffer`: `newBufferWithLength:options:`, `setLabel:`,
+  `setPurgeableState:`, `contents`, `length`. Heaps (`newHeapWithDescriptor:`, `setSize:`,
+  `setHazardTrackingMode:`) are used only for protected content (`create_external_buffer` with
+  protection options) [obs].
+- Reading back: `getBytes:bytesPerRow:fromRegion:mipmapLevel:` in `get_average_luma`,
+  `bind_overdrive` and `CAMetalTextureGetBytes`.
+- Compute: only `compute_surface_apl_dimming_factor` (OLED APL) [obs]. Tile pipelines: only
+  `tile_downsample_surface` and warmup. Both can be left out: no OLED features, no tile shaders.
+
+### 1.6 Queue SPI from `new_metal_context` (sent unconditionally)
+Q `setGPUPriority:`, `setBackgroundGPUPriority:`, `setSubmissionQueue:`, `setCompletionQueue:`
+(dispatch queues "com.apple.coreanimation.mtl_submission" / "...mtl_completion"). [inf] Handlers
+should run on the completion queue, never on the thread that called `commit`, because backboardd's
+render thread holds locks the handlers take.
+
+For reference, these are missing from Metal's own base classes too, so no Apple base would supply
+them [obs, metal_classes.txt]:
+- queue: `setGPUPriority:`, `setBackgroundGPUPriority:`, `setCompletionQueue:`;
+- command buffer: `protectionOptions`, `setProtectionOptions:`;
+- device: `registryID`, `newSamplerStateWithDescriptor:`, `newDepthStencilStateWithDescriptor:`,
+  `newHeapWithDescriptor:` and the NoCopy/linear constructors;
+- resource: `setPurgeableState:`, `newTextureViewWithPixelFormat:`, `setOwnerWithIdentity:`,
+  `waitUntilComplete`.
+
+### 1.7 Where M6's null sink (0/nil) is not good enough
+| call | bad answer | effect |
+|---|---|---|
+| Q `commandBuffer` | nil | frame dropped, logged |
+| CB `renderCommandEncoderWithDescriptor:` / `blitCommandEncoder` | nil | `methodForSelector:` on nil returns a NULL IMP; crash [inf] |
+| Device `newTextureWithDescriptor:iosurface:plane:` | nil | display surface or layer missing ("Failed to allocate MTLTexture from IOSurface") |
+| Device `newSamplerStateWithDescriptor:` | nil | wrong sampling (our encoder must then pick a default) |
+| Device `newBufferWithLength:options:` / buffer `contents` | nil/NULL | CA writes vertices through NULL: crash |
+| `newRenderPipelineStateWithDescriptor:error:`, `newFunctionWithDescriptor:error:`, `newLibraryWithURL:error:` | nil | `abort_with_payload` (M8) |
+| CB `commitAndWaitUntilSubmitted` | NO (0) | takes the slower `waitUntilScheduled` path; works |
+| CB `status` | 0 (NotEnqueued) | the completion block logs an error [inf] |
+| Device `maxTextureWidth2D`/`Height2D`, `maxFragmentTextures`/`Samplers`, `maxColorAttachments`, `minConstantBufferAlignmentBytes` | 0 | no renderable IOSurface size, no texture units, broken pool alignment (come from `_MTLDevice` limits via `featureProfile`; check the values) |
+| `setPurgeableState:` | 0 | fine for bring-up (return the old state, never really purge) |
+| `GPUStartTime` ... | 0 | statistics only |
+
+## 2. How the displayed surface flows
+
+### 2.1 CoreAnimation side (unchanged by Metal) [obs]
+- Allocation: `IOMFBDisplay::begin_update` -> `allocate_buffer` / `current_page_surface` ->
+  `Display::allocate_surface` -> `WindowServer::IOSurface::allocate_iosurface` -> `CAIOSurfaceCreate`
+  (`IOSurfaceCreate` with plane dictionaries and memory region "PurpleGfxMem"). Its pixel format comes
+  from `IOMFBDisplay::framebuffer_pixel_format`.
+- Compression: `CADeviceUseCompression` (MobileGestalt `ChipID`, CFPreferences
+  `CAEnableIOSurfaceCompression`) and `CADeviceUseFramebufferCompression`
+  (`CAEnableFramebufferCompression`). Compressed surfaces use the `&`-prefixed fourccs that our driver
+  cannot read. Today's surfaces are plain `BGRA`, so this resolves to off [obs, log]. Keep it off.
+- Present: `IOMFBDisplay::finish_update` -> `swap_set_layer` -> `IOMobileFramebufferSwapBegin`,
+  `SwapSetLayer` (layer, IOSurface, source and destination rects), `SwapSetTimestamps`,
+  `SwapSetBackgroundColor`, `SwapDirtyRegion` / `SwapActiveRegion`, `SwapSetColorRemapMode`,
+  `SwapEnd`. Then `SwapWait` in `can_update_` / `finish_update`. `present_surface`,
+  `finish_skylight_update` and `IOMFBFlipBook::swap_frame` use the same calls.
+- Vsync: `IOMobileFramebufferEnableVSyncNotifications` + `GetVSyncRunLoopSource`.
+  `IOMFBServer::vsync_callback` also calls `IOGPUDeviceSetDisplayParams` (dlsym'd from IOGPU, an AGX
+  timing hint). [inf] That finds no AGX device here and does nothing.
+- `CAMetalLayer`/`CAMetalDrawable` (`newTextureWithDescriptor:iosurface:plane:` with `setIsDrawable:`,
+  `MTLSharedEvent`, `IOSurfaceSignalEvent`) are only for app layers that use Metal. Not M9.
+
+### 2.2 Kernel side today (software path)
+- **No Apple IOSurface.kext.** IOSurface is built into our XNU as `SweetSurface.cpp`
+  (`IOCoreSurfaceRoot`, user client sels 0/4/5/9/10/11/12/13/20/27/34/35, traps 0..5). Surfaces are
+  wired kernel memory mapped into each task. On ocean they are ordinary `IOBufferMemoryDescriptor`s
+  (not contiguous, user mapping default-cached, kernel mapping write-combined). Topaz instead has a
+  contiguous GPU pool (`sweet_gpu_pool_eligible`, boot-arg `gpu=1`) and a scanout pool. The use
+  count traps are no-ops. `IOSurfaceIsInUse` reads the u64 at +0x18 of the state page, which only
+  the framebuffer's hold changes.
+- **SweetFramebuffer.cpp (`AppleCLCD`)**: sel 3 GetLayerDefaultSurface (the boot framebuffer
+  published as a physical surface), 4 SwapBegin, 5 SwapEnd (record 0x46c: surface id per layer at
+  +0x54, rects, layer mask at +0x104), 6 SwapWait, vsync notifications from a 60 Hz timer. On ocean
+  there is no MDP programming. SwapEnd records the frame, and the vsync tick copies the enabled
+  layers' surfaces by CPU into the panel memory at `sweetfb_hz` (default 10 Hz). A presented surface
+  is held "in use" until it is replaced.
+- **IOAcceleratorES**: an empty service, or with `oceanmetal=1` one with `MetalPluginName OceanMetal`.
+  No user client yet. GPU access is `/dev/oceangpu` (root only, single open, physical or
+  identity-SMMU addresses, synchronous submit, with asynchronous queue/wait in progress).
+
+### 2.3 What changes for the Metal path
+- The GPU writes the swap surfaces. Before the copy at the next tick, the swap must wait for the
+  GPU work that wrote the surface. Ocean needs an equivalent of topaz's `surface->drawn` fence +
+  `topaz_surface_drawn()` in `AppleCLCD::swap` / the copy path.
+- The GPU reads app surfaces. They must be GPU-mapped (contiguous or IOVA), cleaned from the CPU
+  cache before the GPU reads them, and counted "in use" while a command buffer that reads them is in
+  flight. Otherwise CABackingStore (`buffer_is_unused` -> `IOSurfaceIsInUse`) reuses a buffer the GPU
+  is still reading [inf].
+- Nothing in the IOMFB user client ABI changes. Direct scan-out of GPU frames (no CPU copy) stays
+  M10.
+
+## 3. Synchronisation CA depends on
+- **Command-buffer handlers** (all [obs]): `addCompletedHandler:` (every CB, plus timing),
+  `addScheduledHandler:` (submitted callbacks, image deletion, timing), `waitUntilScheduled`,
+  `waitUntilCompleted`, `commitAndWaitUntilSubmitted`. Scheduled must fire before completed, each
+  exactly once, with `status` 1..3 (Enqueued, Committed, Scheduled) moving to Completed (4) or Error (5).
+- **CA's render-server fences** (`EAGLServer::set_fence/test_fence/delete_fence` ->
+  `MetalContext::set_fence/test_fence`) are CA's own: a hash table from fence id to a command-buffer
+  serial that the completion path advances [inf: from the call graph]. There are no Metal fence
+  objects.
+- **Not used by the compositor** [obs: absent from QuartzCore's selector refs, metal-ca-usage.md §2]:
+  `MTLFence`, `MTLEvent` encode/wait, `newSharedEvent` in the render server.
+  `IOSurfaceSharedEvent`/`IOSurfaceSharedEventListener` and `notifyListener:atValue:block:` appear
+  only in `CAMetalLayer` present (apps).
+- **IOSurface use counts**: CA increments them while it holds a surface
+  (`Render::Surface` constructor/destructor, `CAImageQueueInsertImage`) and tests `IOSurfaceIsInUse`
+  for backing-store and image-queue reuse. In our kernel only the display hold feeds that counter.
+- **IOMFB**: `SwapWait` before reusing a page; the kernel's hold of the presented surface.
+- **GPU -> display**: none in CA (finding 2). Our driver or kernel must provide it.
+
+## 4. Knobs for bring-up
+**CA debug options** (207 names in `debug_option_env_vars` [obs]): read once by `init_debug` from
+the environment, or from the CFPreferences domain `com.apple.coreanimation` (integer values,
+`CFPreferencesCopyMultiple`). For backboardd (user mobile) that means `EnvironmentVariables` in
+`/System/Library/LaunchDaemons/com.apple.backboardd.plist` or
+`/var/mobile/Library/Preferences/com.apple.coreanimation.plist` [inf for the plist location].
+Useful ones:
+
+| option | effect for us |
+|---|---|
+| `CA_DISABLE_PRECOMPILED_PIPELINES` | skip the AGX pipelinelib entirely |
+| `CA_DISABLE_TILE_SHADERS`, `CA_DISABLE_INPLACE_SHADERS` | stay off imageblock / tile paths |
+| `CA_FORCE_GENERIC_SHADERS` / `CA_DISABLE_GENERIC_SHADERS` | fewer, larger uber-shader variants vs many specialised ones (shader-cache coverage) |
+| `CA_DISABLE_FRAMEBUFFER_COMPRESSION` | no compressed swap surfaces |
+| `CA_FORCE_RESOURCE_SYNC` | `finish_image` waits for completion (context flag bit 14) [obs] |
+| `CA_DISABLE_ENCODER_SHARING` | read in `get/set_metal_state` (shared encoder with clients) |
+| `CA_DISABLE_DIRTY_REGIONS` | full-frame redraw: simpler to verify |
+| `CA_DISABLE_DETACHED`, `CA_DISABLE_ASYNCHRONOUS` | fewer IOMFB layers / async paths |
+| `CA_DISABLE_ACCELERATED_HDR`, `CA_DISABLE_HDR_PREWARM`, `CA_DISABLE_APL_FILTER`, `CA_DISABLE_TONEMAPPING` | keep HDRProcessor/compute away (whether HDR_PREWARM gates the warmup block is not confirmed; its only read seen is in `ImageQueue::forward_dm`) |
+| `CA_COLOR_FLUSH`, `CA_COLOR_OFFSCREEN`, `CA_COLOR_OPAQUE`, `CA_PRINT_SHADERS`, `CA_PERF_HUD` | visual and log debugging |
+| `CA_DUMP_SURFACES`, `CA_DUMP_FRAMEBUFFERS` | `CAIOSurfaceWriteToFileWithSuffix` dumps (compare GPU vs SW frames) |
+| `CA_ENABLE_PERF_SIGNPOSTS` | per-CB timing logs in `flush` |
+| leave unset | `CA_ENABLE_MPS_BLURS`, `CA_FORCE_FP16_FRAMEBUFFER`, `CA_CAPTURE_FRAMES`, `CA_ENABLE_CACHE_DROP_HINTS` |
+
+**Other environment variables** [obs]: `CA_ENABLE_OGL` (GLES fallback), `CA_NO_ACCEL`, `CA_ENABLE_MEMORYLESS`
+(leave unset), `CA_MAX_TEXTURE_SIZE` (`iosurface_max_init`: caps the renderable IOSurface size).
+
+**CFPreferences booleans** [obs]: `CAEnableMetalWhippet` (default on; set false so apps keep CPU
+drawing and only backboardd uses the GPU), `CADynamicBackendSwitching`, `CAEnableIOSurfaceCompression`,
+`CAEnableFramebufferCompression` (set false).
+
+**Device answers that act as switches**: `deviceLinearReadOnlyTextureAlignmentBytes` 0 (no zero-copy
+linear textures), `supportsTileShaders`/`supportsMemorylessRenderTargets`/`supportsExtendedXR10Formats`/
+`supportsFamily:` NO, `newPipelineLibraryWithFilePath:error:` nil, `featureProfile` (drives every
+`_MTLDevice` limit).
+
+**Metal environment** (present in Metal's strings, effects not analysed): `METAL_FORCE_IMMEDIATE_SUBMISSION`,
+`METAL_DEVICE_WRAPPER_TYPE` / `MTL_DEBUG_LAYER` / `MTL_SHADER_VALIDATION` (wrap our objects; avoid
+during bring-up), `METAL_CAPTURE_ENABLED`.
+
+**Kernel boot-args**: `oceanmetal=1` (publish the plugin name), `sweetfb_hz` (copy rate),
+`sweetfb_nohold`, `oceanirq`, `oceansmmu`.
+
+Note: once `MetalPluginName` is published, `CAMetalLayer init`, UIKit and every Whippet process load
+OceanMetal.bundle. AppleMetalGLRenderer.bundle (GLES on Metal) is in the image too, so EAGLContext
+clients would also land on our device [inf].
+
+## 5. Prioritised checklist
+
+### Driver (tools/oceanmetal)
+1. **IOSurface textures**: `newTextureWithDescriptor:iosurface:plane:` that renders into and samples
+   from the surface's own memory (via a kernel import by IOSurface id, see K1). `iosurface`/`iosurfacePlane`,
+   BGRA8Unorm (+ sRGB view), R8/RG8 for `L008`/`LA08`, A8, RGBA16Float; honour the bytes per row,
+   ignore `rotation` 0 / `framebufferOnly`. Report `iosurfaceReadOnlyTextureAlignmentBytes` to match the
+   kernel's 64-byte row alignment.
+2. **Command buffer contract** on our NSObject classes: `enqueue`, `commit`,
+   `commitAndWaitUntilSubmitted` (BOOL YES), `addScheduledHandler:`/`addCompletedHandler:` (ordered,
+   once each, on the queue's completion queue), `waitUntilScheduled`/`waitUntilCompleted`, `status`,
+   `error`, `label`, `protectionOptions`/`setProtectionOptions:`, `GPUStartTime`/`GPUEndTime`/
+   `kernelStartTime`/`kernelEndTime`. Queue: `setGPUPriority:`, `setBackgroundGPUPriority:`,
+   `setSubmissionQueue:`, `setCompletionQueue:`, `setLabel:`.
+3. **Display sync for bring-up**: make `commitAndWaitUntilSubmitted` (and `commit` of a CB whose
+   attachment is an IOSurface) return only after the GPU finished. Replace it with the kernel fence
+   (K3) later.
+4. **Full render encoder state** from §1.3 (viewport, scissor, cull, winding, fill mode, depth bias,
+   blend color, depth-stencil state object, visibility mode as no-op), vertex/fragment buffers with
+   offsets, fragment textures + samplers (including the 4-argument SPI), indexed 16-bit draws,
+   instanced draws, debug groups; real methods for the 8 IMP-cached selectors.
+5. **Objects**: `newSamplerStateWithDescriptor:`, `newDepthStencilStateWithDescriptor:` (non-nil
+   object; no depth attachments are ever used), `registryID` (stable non-zero).
+6. **Blit encoder**: texture-to-texture copy, `generateMipmapsForTexture:` (or report it unusable via
+   pixel-format capabilities [inf]), `copyFromBuffer:...toBuffer:...`.
+7. **Images**: `newTextureWithBytesNoCopy:length:descriptor:deallocator:` (copy and call the
+   deallocator, or wrap), `replaceRegion:...slice:...`, `newTextureViewWithPixelFormat:`, `getBytes:...`,
+   3D textures for colour cubes/LUTs when filters need them, `setPurgeableState:` returning the old
+   state. `deviceLinearReadOnlyTextureAlignmentBytes` = 0.
+8. **Asynchronous completion**: handlers from the kernel's completion notification instead of inside
+   `commit` (needs K4). Until then the synchronous path is correct but slow.
+9. **Robustness**: survive HDRProcessing.framework's `initWithDevice:config:` (find what it asks
+   for, or keep it away with the HDR knobs). Log every unknown selector once.
+10. Later / NO: tile pipelines, compute (APL), heaps (protected only), MPS, `CAMetalLayer` drawables and
+   `MTLSharedEvent` (apps, M10+).
+
+### Kernel (refs/xnu-8796)
+1. **K1 GPU-visible IOSurfaces**: an import by IOSurface id that returns a GPU address. Either
+   allocate GPU-used surfaces contiguous below 4 GiB (ocean version of `sweet_gpu_pool_eligible`; the
+   720x1520 swap pair is 2 × 4.7 MB plus tile overrun room) or map scattered pages through real SMMU
+   page tables (docs/gpu-smmu-notes.md; 32-bit GPU VA). App surfaces need the same (a general IOVA
+   mapping is the lasting answer). Finish the uncommitted `ocean_gpu_surface_import()`.
+2. **K2 a client interface backboardd can open**: user `mobile`, several processes, buffers
+   mappable into the task (no CPU shadows), submit with a resource list (surface ids). That is the
+   IOAcceleratorES user client of the plan, or as a stopgap `/dev/oceangpu` with mode 0666 and
+   multi-open.
+3. **K3 GPU -> display fence**: record the last submission's fence on each surface the GPU writes
+   (ocean `drawn`). `AppleCLCD::swap` and the vsync copy wait for it (bounded, like
+   `topaz_surface_drawn(s, 100)`).
+4. **K4 completion notification** to user space (IRQ fences are on by default since 2078; the
+   asynchronous queue/wait is in progress): an IODataQueue or async mach message per command buffer
+   carrying start/end ticks and an error.
+5. **K5 cache maintenance for shared surfaces**: clean CPU-written surfaces before the GPU reads them
+   (at submit for the resource list, or on IOSurface unlock, trap 3), invalidate after GPU writes
+   before cached CPU reads (lock, trap 2). The swap copy reads through the write-combined kernel
+   mapping and needs no invalidate.
+6. **K6 in-flight use counts**: while a command buffer that references a surface runs, raise the +0x18
+   in-use counter (and make trap 0/1 real) so CA and apps do not recycle it.
+7. **K7 (M10)** GPU-written frames scanned out directly, triple buffering, no CPU copy.
+
+### Suggested order on the phone
+1. Driver items 1-5 + K1 + K2 stopgap. Run a standalone client that renders into a
+   720x1520 BGRA IOSurface and swaps it (sel 4/5) by hand.
+2. Item 3 + K3. Publish `oceanmetal=1` with `CAEnableMetalWhippet=false`,
+   `CA_DISABLE_PRECOMPILED_PIPELINES=1`, `CA_DISABLE_TILE_SHADERS=1`, `CA_DISABLE_DIRTY_REGIONS=1`,
+   the HDR knobs, and compression off. backboardd composites through Metal.
+3. Driver items 6-8 + K4-K6: correct images, blurs and offscreens, then asynchronous frames.

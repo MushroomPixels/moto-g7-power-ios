@@ -567,3 +567,13 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   disabled the device and CA rendered in software, as designed. Also seen: an RGBA16F mipmapped render
   target refused by the PM4 path, texture format 550 unsupported, first GPU open before /dev/oceangpu existed.
   Being debugged (symbolicated backtrace, missing formats).
+
+## Boots 95-96 (2026-12-28): S5 readback fixed, sweep 435/459, the status bar is back
+- **2090:** Gold PLL locked with "S5 readback try 1 of 8, 0 read errors" in both boots.
+- **Boot 95:** M11 apl_fast PASS (constexpr sampler slot fix, 2efacfe).
+- **Boot 96** (`oceanleanallow=biomed,duetexpertd`, payload writes com.apple.UIKit.plist with
+  UIStatusBarVisualProviderClassName = _UIStatusBarVisualProvider_LegacyPhone via ocean-putfile):
+  - the normal status bar (carrier, time, battery) replaces the red rdar:45025538 fallback bar;
+  - shader sweep 435 PASS / 24 FAIL / 0 HANG; mtl-probe M6, M8, M9, M11 PASS;
+  - duetexpertd runs and CollectionsPoster starts once, but no poster surfaces: wallpaper still black;
+  - UI still oversized (720 px panel at @3x = 240 pt): docs/display-scaling.md in progress.

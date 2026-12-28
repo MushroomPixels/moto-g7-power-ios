@@ -19,6 +19,7 @@ Tools (ours, MIT):
 | `tools/metalsh/mkcache.py` | compiles the CA sets by default (`--ca-set all`), takes name-based `--variants` lines, writes `<cache>.ca-variants` |
 | `tools/oceanmetal/fc-host.c` | host check, run by `check.sh`: library.c's digest of each CA set finds the entry mkcache wrote; `--miss`: the miss log and the generic fallback (§8) |
 | `tools/metalsh/fc-misses.py` | the driver's logged misses → a variants file for the next mkcache run (§8.1) |
+| `tools/ocean-variants-update.py` | after each boot: every log's misses → the accumulated `build/metalsh/ca-misses.variants` → a rebuilt cache, with a report of the new sets (§9.4) |
 
 ## 1. Top findings
 
@@ -51,6 +52,10 @@ Tools (ours, MIT):
 6. **The cache now holds all 821 CA sets, and all of them compile.** The cache has 1335 entries and is
    3,261,056 bytes, against 514 entries and 858,368 bytes before. library.c's digest finds every one of
    them (fc-host).
+7. **On OceanMetal backboardd asks for `fixed_frag_lph_cpf` only** [obs, boots 105-106]. Every specialised
+   pipeline it built used the float-colour fragment shader, so the 139 recorded `cph` sets never hit.
+   12 of the 17 misses were a recorded `cph` set as `cpf`. With the predicted sets (§9) the default cache
+   has 2120 CA sets, 2642 entries and 6,780,416 bytes, and covers all 17 logged misses.
 
 ## 2. What CA sets [obs]
 
@@ -178,7 +183,9 @@ Contents:
 |---|---|---|
 | `pipelinelib` | 451 | the recorded descriptors (an Apple GPU with memoryless attachments) |
 | `adreno` | 377 | OceanMetal's view. 1 generic fragment set (A1). 322 specialised fragment sets: the 442 recorded ones with `fc_attachment_count` 1, minus 94 that write attachment 1 (`fc_dest_index` 1) or read a memoryless one (`fc_memoryless_index` ≠ 0), minus 26 that become duplicates. The whole vertex space: `fixed_vert_lph_spc` with layout 0..2 × texcoord counts 0..3 × 0..3 (48), and `fixed_vert_lph_gen` with layout 0..2 × base colour 0/1 (6) |
-| `all` (mkcache default) | 821 | both. 7 vertex sets overlap |
+| `recorded` | 821 | pipelinelib + adreno. 7 vertex sets overlap (the old `all`) |
+| `predicted` | 1352 | §9: the sets CA asks for on OceanMetal beyond the recorded ones (1299 not in `recorded`) |
+| `all` (mkcache default) | 2120 | recorded + predicted |
 
 Normal UI compositing on our device: BGRA8 premultiplied layers, opacity, gradients, rounded
 corners/masks, filters off.
@@ -211,7 +218,8 @@ The matching vertex sets:
 |---|---|---|---|---|
 | `--ca-set none` (as before) | 514 | 858,368 | 500,168 | 0 |
 | `--ca-set adreno` | 891 | 1,880,768 | 781,216 | 377/377 |
-| `--ca-set all` (default) | **1335** | **3,261,056** | 1,212,432 | **821/821** |
+| `--ca-set recorded` (the old default) | 1335 | 3,261,056 | 1,212,432 | 821/821 |
+| `--ca-set all` (default, §9) | **2634** | **6,771,712** | 1,789,520 | **2120/2120** |
 
 - **All 821 variants compile with air2ir3.** The only failures in the cache are still the 4
   `tile_downsample_*` (imageblock).
@@ -435,3 +443,152 @@ line.
   Nothing of this has run on the GPU.
 - The 49 non-identical equivalence cases of §5 do not matter here: the fallback runs the same uber shader
   source, with the specification read at run time instead of folded.
+
+## 9. Predicted sets and the miss loop
+
+### 9.1 What the misses of boots 105-106 say [obs]
+
+The logs are `device-info/logs/live-20261228-044155.txt` and `-044906.txt` (backboardd with
+`CA_DISABLE_GENERIC_SHADERS`). They have 18 miss lines and 17 sets. All are `fixed_frag_lph_cpf`, all A1,
+and all fell back to the generic entry. Each was compared with the nearest recorded set (by the number
+of differing constants, ignoring `fc_attachment_count`):
+
+| what differs from a recorded set | misses | example (label as `cavariants.short_label`) |
+|---|---|---|
+| nothing but `cph` → `cpf` | 12 | `TimgA1Xc_Isrg` = `TimgA2Xhf_Isrg` |
+| `fc_extended_range` 1 → 0 (Apple's XR10 target, ours BGRA8) | 3 | `TcimA1Xc_Isqr` = `TcimA3Xhfcx_Isqr` |
+| a memoryless input as a sampled texture | 1 | `Tc4pA1Xc_Isrc` from `Tc4pA2Xhf_IsrcM1` |
+| one more substitution (shape, source kind, texture function) | 4 | `TimgA1Xc_Isqr` (recorded `_Icir`), `TmuaA1Xc_Iclr_Iclr` (recorded `Tlrp`), `TvcmA1Xc_Iclr` (recorded `_Isrc`), `TcimBdsoA1Xc_Icir` (recorded `_Isup`, XR) |
+
+Three rules hold for all 411 recorded specialised fragment sets without memoryless inputs. (27 of the
+other 31 break the first rule: a memoryless input is not an `fc_has_image_*`.) The predictor computes
+these constants instead of copying them:
+- `fc_has_lod_bias` = any `fc_has_image_*` (a plane is sampled);
+- `fc_dest_count` = 1 exactly when the shader reads the destination. That is when `fc_blend_function` ≠ 54,
+  when the texture function reads it itself (`bds` 14, `vcm` 45, `map` 48, `aup` 67), or when an image is
+  `dst` (36);
+- unused image slots (index ≥ `fc_image_count`) are all zero.
+
+The 13 RGBA16Float pipelines of pipelines.desc use the `u` form: `fc_unbounded_range` 1 and
+`fc_extended_range` 0, for example `TimgA2Xhfcu_Isrc`. The BGRA8 pipelines set neither bit (`Xhf`/`Xhfc`).
+
+### 9.2 The predicted set (`cavariants.py --set predicted`, `predicted_set`)
+
+The predictor starts from each of the 377 recorded specialised fragment sets (of 442) with `fc_dest_index` 0:
+1. It sets `fc_attachment_count` 1 and the function `fixed_frag_lph_cpf`.
+2. A memoryless input (`fc_memoryless_index`) becomes a sampled texture: `fc_memoryless_index` 0 and
+   `fc_has_image_NA` 1. Without memoryless targets, CA presumably hands the backdrop over as a texture
+   [inf, from one miss].
+3. It keeps that set and adds every set one substitution away. The slot templates are those of the
+   recorded sets: a sampled kind has one plane and one texcoord, a shape has one texcoord, and `clr` has
+   none. The coordinate function and filter stay. Colour operations are kept only between sampled kinds.
+   The substitutions:
+   - an analytic shape for another: `sqr` 9, `cir` 10, `sup` 11 (corner and mask styles);
+   - a source kind for another: `src` 0, `srg` 29, `xrg` 1, `alp` 17, `clr` 15. These are what a layer's
+     contents are: a BGRA8 or sRGB-tagged image, an XR image, an A8 mask or glyphs, a solid colour;
+   - a texture function for another of its family: `img`/`cim`; `mua`/`m1a`/`lrp`; the colour matrices
+     `c33 c3b c4b c4p c3a c4x vcm mpc`.
+4. Each set comes in two forms:
+   - BGRA8Unorm: `fc_extended_range` 0, `fc_unbounded_range` 0;
+   - RGBA16Float: `fc_unbounded_range` 1.
+
+   The XR10 form is not generated, because OceanMetal reports no XR formats.
+5. `fc_has_lod_bias`, `fc_dest_count` and the unused slots are derived (9.1).
+
+The result is **1352 sets**, 1299 of them not in `recorded`. Each count below is the same in the two forms:
+
+| source | sets per form |
+|---|---|
+| the recorded sets themselves | 183 |
+| from memoryless inputs | 8 |
+| slot substitutions | 371 |
+| texture-function substitutions | 114 |
+
+By texture function, over both forms:
+- `cim` 308, `img` 296, `mua` 266, `lrp` 126, `m1a` 92, `bds` 36;
+- each colour matrix 12;
+- the rest 2 to 20 each: fills, `ida`, `bim`, `spl`, `s1a`, `3dl`, `hue`, `opa`, `cma`, `aup`.
+
+**What it is for, by screen** [inf]. The table maps the layer features each screen has to the label codes:
+
+| screen | layers | label families |
+|---|---|---|
+| lock screen | wallpaper, clock and date text, notification platters, flashlight/camera buttons | `Timg/Tcim_Isrc/Isrg` (the wallpaper, scaled and with opacity), `Tcim_Ialp` (glyphs × colour), `Tmua_Isrc_Isup` and `Tbds_Isup_Isrc` (rounded platters over the backdrop), `Tvcm`/`Bvcm` (vibrant text and glyphs), `Xcn` (dithered materials) |
+| unlock animation | the lock screen sliding and fading, the wallpaper's zoom and blur | `Tlrp_Isrc_Isrc` and `Tmua/Tm1a` cross-fades, `Tcim` with opacity, the blur shaders (no constants) |
+| home screen | icons (squircle masks), folder backgrounds, badges, dock material, page dots | `Tmua_Isrc_Isup/Icir/Isqr` (masked icons), `Timg/Tcim_Isup/Icir` (badges and dots: shape × colour), `Tbds` (shaped backdrop), `Tc33`..`Tc4x`/`Tvcm` with `_Isrc`/`_Idst`/`_Iclr` (folder and dock materials), `Tcim_Ialp` (labels) |
+| app switcher | scaled app snapshots with rounded corners, shadows | `Tmua_Isrc_Isup`, `Tcim_Isrc` (opacity), `Tlrp` (snapshot cross-fade), fills (`A1Xc`) |
+| Control Center | blur and colour-matrix materials, module platters, toggles (circles), sliders, glyphs | the colour matrices on `Isrc`/`Idst`/`Iclr`, `Bvcm`/`Bvds` blends, `Tcim_Icir/Isup`, `Tbds_Icir/Isup_Isrc`, `Tcim_Ialp` |
+| notifications, alerts | platters, dimming, text, buttons | `Tbds_Isup_Isrc`, fills with `Bclr`/`Bpld`, `Tcim_Ialp`, `TcimBdso/Blso` (plus-darker/lighter text) |
+| keyboard | key caps (rounded rectangles), glyphs, the keyboard material | `Tcim_Isup/Isqr`, `Tcim_Ialp`, `Bvcm`, colour matrices |
+| app launch zoom | the icon growing into the app's snapshot, its corner radius animating | `Tlrp_Isrc_Isrc`, `Tmua_Isrc_Isup/Icir`, `Tm1a_Isup_Isup` |
+| scrolling lists with text | cells, separators, glyphs, images | fills, `Tcim_Ialp`, `Timg/Tcim_Isrc/Isrg`, `Tcma` lines (`Lln`) |
+
+All of these families are already in the recorded sets. The predictor adds their OceanMetal forms (`cpf`,
+non-XR, no memoryless) and their one-step neighbours. It does not predict:
+- sets with two substitutions;
+- other blend functions on a family;
+- other colour opcodes or coordinate functions.
+
+Those come through the miss loop (9.4).
+
+### 9.3 In the cache
+
+`mkcache.py --ca-set all` (the default) compiles `recorded` + `predicted`. `--ca-set recorded` is the old
+default. Every predicted name is checked against the CNST tables (`check_names`), and every set against
+library.c's digest (fc-host).
+
+| | entries | bytes | code | CA sets |
+|---|---|---|---|---|
+| `mkcache.py` (default, the 4 `tile_downsample` fail) | 2634 | 6,771,712 | 1,789,520 | 2120/2120 |
+| `tools/oceanmetal/mkcache-m11.sh` (+ M11 kernels, `--tile-fallback`, 0 failures) | 2642 | 6,780,416 | 1,794,264 | 2120/2120 |
+
+- All 2120 CA sets compile. Specialised fragment code is 32 to 31,270 dwords, median 96 (2066 entries).
+- The build takes 13 s on 16 threads.
+- fc-host: all 2120 sets are found by (HASH, digest). There are 1621 A1 fragment sets, and **3242 of 3242
+  pipelines** link with their `fixed_vert_lph_spc` set and prebake (each set with BGRA8Unorm and
+  RGBA16Float, source-over).
+- fc-host `--miss`: all 1621 A1 sets, treated as misses, fall back to the generic entry and link (§8.2).
+  fc-host now reads any number of variants lines. Before, it stopped at 2048.
+- The driver reads the whole cache into memory in each process (`slurp`): 6.8 MB instead of 3.3 MB.
+- All 17 logged misses are in it.
+
+### 9.4 After each boot: `tools/ocean-variants-update.py`
+
+```
+python3 -I tools/ocean-variants-update.py            # in a worktree: OM_RE_ROOT=<main checkout> for the logs
+```
+
+What it does:
+1. Reads every `device-info/logs/live-*.txt` (`--logs DIR`) and any further LOG given (for example a copy
+   of `/private/var/tmp/oceanmetal-fc-misses.txt`). It keeps the `fc-miss:` lines.
+2. `fc-misses.py --check` deduplicates them and checks each logged digest against QuartzCore's metallib.
+3. Merges them into **`build/metalsh/ca-misses.variants`** (`--variants FILE`). Sets are only added, so the
+   sets of deleted logs stay. The file holds Apple-derived values: it stays in build/ and is never
+   committed.
+4. Rebuilds the cache when a set is not in its `.ca-variants`:
+   `mkcache-m11.sh build/metalsh/ocean-shaders.cache --variants` that file. Options after `--` go to
+   mkcache.py. `--rebuild` always rebuilds, `--no-build` never does.
+5. Reports each new set with a label, its digest, the log it first appears in, and whether the cache
+   already had it. Then it checks that every accumulated set is in the cache. The exit status is 1 if one
+   is not, or if a digest does not match.
+
+After it, run `tools/oceanmetal/build.sh` and `check.sh`.
+
+mkcache.py now also writes the `--variants` lines of the uber shaders into `<cache>.ca-variants` once they
+compile. These are lines with every constant typed, as fc-misses.py writes them. So fc-host checks their
+digests and their fallback like those of the CA sets.
+
+Today (boots 105-106): 18 lines in 2 of 93 logs, 17 sets. All 17 are already in the cache through the
+predicted sets, so the tool does not rebuild. A made-up 18th set (`fc_clamp_color` 1) went through the
+whole loop: the cache got one more entry (`1 more from --variants files`), and fc-host found it.
+
+### 9.5 Gaps
+
+- The predictor is fitted to 17 misses from two boots, mostly of the lock screen and the home screen.
+  The screen table is an inference from what the label codes mean, not a trace of those screens.
+- 2-step neighbours (for example a substituted shape on a substituted texture function) are left to the
+  miss loop. Including them would roughly triple the set.
+- The `cph` sets (recorded and adreno) stay in the cache though backboardd did not use them. Other
+  processes or other settings (`CADeviceUseCIF10`, formats) may use them.
+- A miss still costs the generic fallback's ~31k-instruction shader for that boot (§8.2). A vertex or
+  non-A1 miss still fails.

@@ -191,10 +191,11 @@ miss_main(int argc, char **argv)
 		fprintf(stderr, "fc-host: cannot read %s\n", argv[3]);
 		return 1;
 	}
-	static char lines[2048][2048];
-	unsigned nl = 0;
+	/* every line: the cache holds a few thousand sets (recorded + predicted + miss logs) */
+	char **lines = NULL;
+	unsigned nl = 0, cap = 0;
 	char ln[8192];
-	while (nl < 2048 && fgets(ln, sizeof(ln), vf)) {
+	while (fgets(ln, sizeof(ln), vf)) {
 		char *h = strchr(ln, '#');
 		if (h) {
 			*h = 0;
@@ -203,8 +204,20 @@ miss_main(int argc, char **argv)
 		while (n && (ln[n - 1] == ' ' || ln[n - 1] == '\n')) {
 			ln[--n] = 0;
 		}
-		if (n && n < sizeof(lines[0])) {
-			memcpy(lines[nl++], ln, n + 1);
+		if (n) {
+			if (nl == cap) {
+				cap = cap ? 2 * cap : 4096;
+				char **nlines = realloc(lines, cap * sizeof(*lines));
+				if (!nlines) {
+					fprintf(stderr, "fc-host: out of memory\n");
+					return 1;
+				}
+				lines = nlines;
+			}
+			if (!(lines[nl++] = strdup(ln))) {
+				fprintf(stderr, "fc-host: out of memory\n");
+				return 1;
+			}
 		}
 	}
 	fclose(vf);

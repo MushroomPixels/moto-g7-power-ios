@@ -3,7 +3,7 @@
 """The function-constant sets CoreAnimation (iOS 16.7.16) asks for, as an mkcache.py variants file.
 
     python3 -I tools/metalsh/cavariants.py [--desc PIPELINES.DESC] [--metallib DEFAULT.METALLIB]
-                                           [--set adreno|pipelinelib|all] [-o OUT] [--dump]
+                                           [--set all|recorded|predicted|adreno|pipelinelib] [-o OUT] [--dump]
 
 Written from observation (docs/metal-ca-variants.md); contains no Apple code or data. Inputs,
 both from the iOS root image, never committed:
@@ -33,7 +33,14 @@ Sets (--set):
                  (fc_dest_index != 0 or fc_memoryless_index0/1 != 0);
                - the whole vertex space: fixed_vert_lph_spc with fc_vertex_layout 0..2 x
                  fc_texcoord_count0/1 0..3, fixed_vert_lph_gen with layout 0..2 x base_color 0/1.
-  all          both (default)
+  predicted    what CA asks for on OceanMetal beyond the recorded sets (predicted_set): from every
+               recorded specialised fragment set that writes attachment 0, the fixed_frag_lph_cpf form
+               (backboardd on OceanMetal asks for cpf only), memoryless inputs as sampled textures,
+               then at most one substitution of an analytic shape, a source kind or a texture
+               function by another of its family, in a BGRA8Unorm and an RGBA16Float form
+               (docs/metal-ca-variants.md section 9)
+  recorded     pipelinelib + adreno (the cache before the predicted sets)
+  all          recorded + predicted (default)
 
 Output lines (mkcache.py --variants): `<function> <name>:<type>=<value> ...  # <spec label>`,
 type being the MTLDataType name CA passes (bool, uchar, uint).
@@ -162,13 +169,178 @@ def adreno_set(funcs):
     return out
 
 
+# ---------------------------------------------------------------- predicted sets
+# What CA asks for on OceanMetal beyond the recorded sets, from the misses of boots
+# 105-106 (docs/metal-ca-variants.md section 9). Image-slot kinds by fc_image_function:
+SAMPLED = (0, 1, 2, 3, 6, 16, 17, 28, 29, 32, 33)   # one plane, one texcoord: src xrg sar sxr ara red alp sr1 srg grn blu
+SHAPES = (9, 10, 11)                                # analytic coverage, one texcoord: sqr cir sup
+SHAPE_LIKE = SHAPES + (13,)                         # + uec
+COLOUR = 15                                         # clr: no texture, no texcoord
+DEST = 36                                           # dst: the destination (framebuffer fetch)
+# substitution families (one member replaced by another)
+SOURCE_FAMILY = (0, 29, 1, 17, COLOUR)              # src srg xrg alp clr: what a layer's contents are
+TF_FAMILIES = ((1, 3),                              # img cim: an image, with or without layer opacity / colour
+               (5, 6, 7),                           # mua m1a lrp: two images, masked or cross-faded
+               (17, 18, 19, 20, 21, 23, 45, 49))    # c33 c3b c4b c4p c3a c4x vcm mpc: colour matrices (materials)
+TF_READS_DEST = (14, 45, 48, 67)                    # bds vcm map aup read the destination themselves
+SLOT_KEYS = ('image_function', 'coord_function', 'plane_count', 'texcoord_count', 'filter', 'color_inputs',
+             'color_opcodes', 'color_opaque', 'memoryless_index', 'has_color_trc', 'has_color_cube')
+
+
+def _finish(d):
+    """the constants CA derives from the others (they hold for all 411 recorded specialised
+    fragment sets without memoryless inputs): fc_has_lod_bias = any image plane is sampled, fc_dest_count = the
+    shader reads the destination (a blend function, a destination-reading texture function, or a
+    dst image); unused image slots are all zero"""
+    def g(k):
+        return d[k][1]
+
+    def s(k, v):
+        d[k] = (d[k][0], v)
+    n = g('fc_image_count')
+    for i in range(n, 2):
+        for k in SLOT_KEYS:
+            s(f'fc_{k}{i}', 0)
+        for c in 'ABC':
+            s(f'fc_has_image_{i}{c}', 0)
+    s('fc_has_lod_bias', int(any(g(f'fc_has_image_{i}{c}') for i in range(2) for c in 'ABC')))
+    s('fc_dest_count', int(g('fc_blend_function') != 54 or g('fc_texture_function') in TF_READS_DEST or
+                           any(g(f'fc_image_function{i}') == DEST for i in range(n))))
+    return d
+
+
+def _set_slot(d, i, f):
+    """slot I becomes image function F (a SAMPLED, SHAPE or COLOUR kind), keeping its coordinate
+    function and filter, and its colour operations when it stays sampled; None if not applicable"""
+    old = d[f'fc_image_function{i}'][1]
+    if old == f:
+        return None
+    d = dict(d)
+
+    def s(k, v):
+        d[k] = (d[k][0], v)
+    sampled = f in SAMPLED
+    s(f'fc_image_function{i}', f)
+    s(f'fc_plane_count{i}', 1 if sampled else 0)
+    s(f'fc_texcoord_count{i}', 0 if f == COLOUR else 1)
+    s(f'fc_has_image_{i}A', 1 if sampled else 0)
+    s(f'fc_has_image_{i}B', 0)
+    s(f'fc_has_image_{i}C', 0)
+    if f == COLOUR:
+        s(f'fc_coord_function{i}', 0)
+        s(f'fc_filter{i}', 0)
+    if not (sampled and old in SAMPLED):
+        for k in ('color_inputs', 'color_opcodes', 'color_opaque', 'has_color_trc', 'has_color_cube'):
+            s(f'fc_{k}{i}', 0)
+    return d
+
+
+def predicted_set(funcs):
+    """[(label, function, {name: (type, value)})]: CA's sets for OceanMetal (fc_attachment_count 1),
+    beyond the recorded ones. From every recorded specialised fragment set that does not write
+    attachment 1 (fc_dest_index 0):
+      - fixed_frag_lph_cpf: backboardd on OceanMetal asks for the float-colour form only (boots 105-106);
+      - a memoryless input (fc_memoryless_index, Apple's backdrop attachment) becomes a sampled
+        texture: without memoryless targets CA hands the backdrop over as a texture (the Tc4p miss);
+      - then at most one substitution: an analytic shape for another (sqr/cir/sup), a source kind for
+        another (src/srg/xrg/alp/clr), a texture function for another of its family (img/cim;
+        mua/m1a/lrp; the colour matrices);
+      - each in two target forms: BGRA8Unorm (fc_extended_range 0, fc_unbounded_range 0, Apple's
+        "Xhfc") and RGBA16Float (fc_unbounded_range 1, Apple's "Xhfcu"); the XR10 form ("x") is dropped.
+    fc_has_lod_bias and fc_dest_count are then derived (_finish)."""
+    base = {}
+    for label, fn, cs in funcs:
+        d = {n: (t, v) for n, t, v in cs}
+        if not fn.startswith('fixed_frag_') or d['fc_generic'][1] or d['fc_dest_index'][1]:
+            continue
+        lab = label.split('.')[-1]
+        d['fc_attachment_count'] = (d['fc_attachment_count'][0], 1)
+        for i in range(2):
+            if d[f'fc_memoryless_index{i}'][1]:
+                d[f'fc_memoryless_index{i}'] = (d[f'fc_memoryless_index{i}'][0], 0)
+                d[f'fc_has_image_{i}A'] = (d[f'fc_has_image_{i}A'][0], 1)
+        base.setdefault(_key(d), (lab, d))
+    cands = dict(base)
+    for lab, d in base.values():
+        n = d['fc_image_count'][1]
+        for i in range(n):
+            f = d[f'fc_image_function{i}'][1]
+            if d[f'fc_memoryless_index{i}'][1] or d[f'fc_plane_count{i}'][1] > 1:
+                continue
+            fam = SHAPES if f in SHAPES else SOURCE_FAMILY if f in SOURCE_FAMILY else ()
+            for g in fam:
+                e = _set_slot(d, i, g)
+                if e:
+                    cands.setdefault(_key(e), (f'{lab}~I{i}={g}', e))
+        tf = d['fc_texture_function'][1]
+        for fam in TF_FAMILIES:
+            if tf in fam:
+                for g in fam:
+                    if g != tf:
+                        e = dict(d)
+                        e['fc_texture_function'] = (e['fc_texture_function'][0], g)
+                        cands.setdefault(_key(e), (f'{lab}~T={g}', e))
+    out, seen = [], set()
+    for lab, d in cands.values():
+        for form, unb in (('bgra8', 0), ('rgba16f', 1)):
+            e = dict(d)
+            e['fc_extended_range'] = (e['fc_extended_range'][0], 0)
+            e['fc_unbounded_range'] = (e['fc_unbounded_range'][0], unb)
+            e = _finish(e)
+            k = _key(e)
+            if k not in seen:
+                seen.add(k)
+                out.append((f'predicted {lab}/A1/{form}', GEN_FRAG, e))
+    return out
+
+
+def _key(d):
+    return tuple(sorted((n, v) for n, (t, v) in d.items()))
+
+
+# the spec-label codes of pipelines.desc (docs/metal-ca-variants.md section 4)
+TF_CODES = {1: 'img', 2: 'ida', 3: 'cim', 5: 'mua', 6: 'm1a', 7: 'lrp', 11: 'spl', 12: 's1a', 13: 'cma', 14: 'bds',
+            16: 'bim', 17: 'c33', 18: 'c3b', 19: 'c4b', 20: 'c4p', 21: 'c3a', 23: 'c4x', 45: 'vcm', 48: 'map',
+            49: 'mpc', 51: 'hue', 54: 'opa', 67: 'aup', 88: '3dl'}
+BLEND_CODES = {0: 'clr', 1: 'cpy', 26: 'pld', 27: 'mpy', 28: 'ovl', 31: 'cdg', 32: 'cbn', 33: 'slt', 39: 'llt',
+               41: 'vcm', 42: 'vds', 46: 'dso', 47: 'lso'}
+IMG_CODES = {0: 'src', 1: 'xrg', 2: 'sar', 3: 'sxr', 6: 'ara', 9: 'sqr', 10: 'cir', 11: 'sup', 13: 'uec', 15: 'clr',
+             16: 'red', 17: 'alp', 20: 'ybr', 28: 'sr1', 29: 'srg', 32: 'grn', 33: 'blu', 35: 'y3p', 36: 'dst'}
+
+
+def short_label(fn, v):
+    """a pipelines.desc-like label of a fragment set {name: value} (an approximation, for reports):
+    T<texture function> B<blend> A<attachments> L<layout> X<c: cpf, x: XR, u: unbounded, n: noise>
+    _I<image function>... ; a vertex set as its function and counts"""
+    g = v.get
+    if not fn.startswith('fixed_frag_'):
+        return f'{fn} layout {g("fc_vertex_layout", 0)}' + (
+            f' base {g("fc_base_color", 0)}' if 'fc_base_color' in v else
+            f' texcoords {g("fc_texcoord_count0", 0)}/{g("fc_texcoord_count1", 0)}')
+    if g('fc_generic'):
+        return f'generic-A{g("fc_attachment_count", 0)}' + ('' if fn.endswith('cpf') else ' cph')
+    tf, bl = g('fc_texture_function', 0), g('fc_blend_function', 54)
+    s = (f'T{TF_CODES.get(tf, tf)}' if tf else '') + (f'B{BLEND_CODES.get(bl, bl)}' if bl != 54 else '')
+    s += f'A{g("fc_attachment_count", 0)}' + ('Lln' if g('fc_vertex_layout') == 1 else '')
+    s += 'X' + 'c' * fn.endswith('cpf') + 'x' * bool(g('fc_extended_range')) + 'u' * bool(g('fc_unbounded_range')) + \
+        'n' * bool(g('fc_has_noise_tex'))
+    for i in range(g('fc_image_count', 0)):
+        f = g(f'fc_image_function{i}', 0)
+        s += f'_I{IMG_CODES.get(f, f)}'
+        if g(f'fc_coord_function{i}'):
+            s += f'C{g(f"fc_coord_function{i}")}'
+    return s
+
+
 def variants(desc, which='all'):
     funcs = desc.functions()
     out = []
-    if which in ('pipelinelib', 'all'):
+    if which in ('pipelinelib', 'all', 'recorded'):
         out += [(label.split('.', 3)[-1], fn, {n: (t, v) for n, t, v in cs}) for label, fn, cs in funcs]
-    if which in ('adreno', 'all'):
+    if which in ('adreno', 'all', 'recorded'):
         out += adreno_set(funcs)
+    if which in ('predicted', 'all'):
+        out += predicted_set(funcs)
     seen, uniq = set(), []
     for label, fn, d in out:
         key = (fn, tuple(sorted((n, v) for n, (t, v) in d.items())))

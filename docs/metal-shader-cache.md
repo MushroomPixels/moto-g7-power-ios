@@ -29,7 +29,8 @@ python3 -I tools/metalsh/check-emit.py               # regenerates ocean_a5xx_re
 build/metalsh/emit-test build/metalsh/ocean-shaders.cache info
 ```
 
-`mkcache.py [-o OUT] [-j N] [--variants FILE]... [--tile-fallback] [--ca-set adreno|pipelinelib|all|none]
+`mkcache.py [-o OUT] [-j N] [--variants FILE]... [--tile-fallback]
+[--ca-set all|recorded|predicted|adreno|pipelinelib|none]
 [--desc PIPELINES.DESC] [--ubo-speculate all|used|none] [--air2ir3-flag FLAG]... [--air2ir3 PATH] [--work DIR]
 [LIB.metallib | DIR]...`.
 - Every function is compiled with `air2ir3 -ubo-speculate-all` unless `--ubo-speculate` says otherwise
@@ -37,16 +38,22 @@ build/metalsh/emit-test build/metalsh/ocean-shaders.cache info
 - By default it reads `build/metalre-sh/QuartzCore-default.metallib` and
   `build/metalre-sh/pl/libs/*.metallib` (the 451 pipelinelib functions).
 - It adds CoreAnimation's function-constant sets, decoded from `default.pipelinelib/pipelines.desc` by
-  `cavariants.py` (`docs/metal-ca-variants.md`). The default is `--ca-set all`.
+  `cavariants.py` (`docs/metal-ca-variants.md`). The default is `--ca-set all`: the recorded sets plus the
+  predicted ones (`docs/metal-ca-variants.md` §9). `--ca-set recorded` is the old default.
 - A variants file adds more specialisations, one per line: `<function name> KEY=VALUE ...`. KEY is an
   index or a CNST name, optionally `name:type`. VALUE is the bit pattern.
-- `<cache>.ca-variants` lists the CA sets that made it into the cache, for `tools/oceanmetal/fc-host.c`.
+- `<cache>.ca-variants` lists the CA sets that made it into the cache, and the variants-file sets of the
+  uber shaders, for `tools/oceanmetal/fc-host.c`.
+- `tools/ocean-variants-update.py` accumulates the boots' cache misses and rebuilds the cache with them
+  (`docs/metal-ca-variants.md` §9.4).
 
 ## 2. Cache contents (current build)
 
-- With the CA sets (default): **1335 entries**, 100 vertex, 1232 fragment, 3 kernel, of which 821 are
-  specialised. **3,232,384 bytes**, of which 1,184,840 bytes are code. All 821 CA sets compile
-  (`docs/metal-ca-variants.md` §5).
+- With the CA sets (default, recorded + predicted): **2634 entries**, 100 vertex, 2531 fragment, 3 kernel,
+  of which 2120 are specialised. **6,771,712 bytes**, of which 1,789,520 bytes are code. All 2120 CA sets
+  compile (`docs/metal-ca-variants.md` §9.3).
+- With `--ca-set recorded` (the previous default): 1335 entries, 821 specialised, 3,232,384 bytes, of which
+  1,184,840 bytes are code (`docs/metal-ca-variants.md` §5).
 - With `--ca-set none` (the counts below): **514 entries**: 46 vertex, 465 fragment, 3 kernel.
   **848,896 bytes**, of which 490,928 bytes are code.
   - 588 (library, function) aliases: 137 QuartzCore + 451 pipelinelib functions.

@@ -4,7 +4,8 @@
 C view: tools/metalsh/ocean_shader_cache.h).
 
     python3 -I tools/metalsh/mkcache.py [-o OUT.cache] [-j N] [--variants FILE]... [--tile-fallback]
-                                        [--ca-set adreno|pipelinelib|all|none] [--desc PIPELINES.DESC]
+                                        [--ca-set all|recorded|predicted|adreno|pipelinelib|none]
+                                        [--desc PIPELINES.DESC]
                                         [--ubo-speculate all|used|none] [--air2ir3-flag FLAG]...
                                         [--air2ir3 PATH] [--work DIR] [LIB.metallib | LIBDIR]...
 
@@ -20,7 +21,10 @@ one entry per function-constant variant:
 
 - CoreAnimation's sets (cavariants.py, docs/metal-ca-variants.md), generated from
   QuartzCore's default.pipelinelib/pipelines.desc when it is found (--desc), set
-  chosen with --ca-set (default all; none turns them off);
+  chosen with --ca-set: all (default) = recorded + predicted; recorded = pipelinelib +
+  adreno (the cache before the predicted sets); predicted = cavariants.py's
+  predicted_set, the cpf / non-XR / one-substitution sets CA asks for on OceanMetal;
+  none turns them off;
 - variants files (--variants, repeatable), one specialisation per line:
 
     <function name> KEY=VALUE [KEY=VALUE]...       # '#' starts a comment
@@ -29,6 +33,8 @@ one entry per function-constant variant:
   (fc_blend_function:uchar=54); names are resolved with the function's CNST table.
   VALUE is the bit pattern (decimal or 0x hex; float bits; vector element i at bit
   i * width, so uchar3 {5, 1, 6} is 0x060105).
+  Lines of CA's uber shaders with every constant typed (fc-misses.py's output) are
+  also written to <cache>.ca-variants once they compiled, for fc-host.
 
 A variant applies to every library function of that name that declares all its
 constants (the 451 pipelinelib functions are already specialised: none). --tile-fallback
@@ -494,12 +500,16 @@ def resolve_variant(f, kvs):
     return sorted(out.items())
 
 
+CA_UBER = ('fixed_frag_lph_cph', 'fixed_frag_lph_cpf', 'fixed_vert_lph_gen', 'fixed_vert_lph_spc')
+
+
 def main(argv):
     global TILE_FALLBACK, AIR2IR3, WORK, AIR2IR3_FLAGS
     speculate, extra_flags = 'all', []
     out = os.path.join(REPO, 'build/metalsh/ocean-shaders.cache')
     jobs_n = os.cpu_count() or 4
     variants = []
+    file_ca = []     # --variants lines of CA's uber shaders with CA's types (miss logs): also into .ca-variants
     ca_set, desc_path = 'all', None
     libs = []
     i = 1
@@ -516,6 +526,8 @@ def main(argv):
                 v = parse_variant_line(ln, f'{argv[i + 1]}:{n + 1}')
                 if v:
                     variants.append(v)
+                    if v[0] in CA_UBER and all(':' in t for t in ln.split('#')[0].split()[1:]):
+                        file_ca.append((v, ln.split('#')[0].strip(), ln.partition('#')[2].strip()))
             i += 2
         elif a == '--ca-set':
             ca_set, i = argv[i + 1], i + 2
@@ -678,7 +690,7 @@ def main(argv):
     # tools/oceanmetal/fc-host.c (library.c's digest of them must find these entries)
     have = {(w['name'], fc_digest(w['fcs'])) for w in ok}
     cnst = {w['name']: w['cnst'] for w in ok if w['cnst']}
-    ca_ok = 0
+    ca_ok, ca_keys = 0, set()
     with open(out + '.ca-variants', 'w') as cv:
         cv.write(f'# CoreAnimation function-constant sets ({ca_set}) compiled into {os.path.basename(out)}\n')
         for label, fn, d_ in ca:
@@ -687,8 +699,21 @@ def main(argv):
             if len(fcs) == len(d_) and (fn, fc_digest(fcs)) in have:
                 cv.write(cavariants.format_line(label, fn, d_))
                 ca_ok += 1
+                ca_keys.add((fn, fc_digest(fcs)))
+        # --variants sets of the uber shaders (e.g. tools/ocean-variants-update.py's accumulated misses),
+        # once each, so that fc-host checks library.c's digest of them too
+        file_ok = 0
+        for (fn, kvs), body, comment in file_ca:
+            ids = cnst.get(fn, {})
+            fcs = sorted((ids[k], v) for k, v in kvs if k in ids)
+            key = (fn, fc_digest(fcs))
+            if len(fcs) == len(kvs) and key in have and key not in ca_keys:
+                cv.write(f'{body}  # variants file{": " + comment if comment else ""}\n')
+                ca_keys.add(key)
+                file_ok += 1
     print(f'{out}: {len(uniq)} entries, {file_size} bytes (code {code}), {len(failed)} failed, '
-          f'{dups} duplicates; {ca_ok} of {len(ca)} CoreAnimation variants', file=sys.stderr)
+          f'{dups} duplicates; {ca_ok} of {len(ca)} CoreAnimation variants, {file_ok} more from --variants files',
+          file=sys.stderr)
     for w, err in failed:
         print(f'  FAIL {w["libname"]}:{w["name"]}: {err}', file=sys.stderr)
     return 0

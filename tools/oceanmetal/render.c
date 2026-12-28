@@ -155,6 +155,8 @@ om_code_heap(id dev, const struct osc_file *f, const struct osc_entry *e, id *bu
 struct m8_pipe {
 	struct oa5_pipeline p;
 	uint32_t vs_chunk, vs_off, fs_chunk, fs_off;
+	int has_fb;                     /* FS is a generic stand-in (library.c om_fc_fallback) */
+	struct om_fc_fallback fb;
 };
 
 static void
@@ -243,8 +245,13 @@ om_m8_pipeline_new(id dev, id desc, id *error)
 		return NULL;
 	}
 	char msg[192];
-	if (om_m8_pipeline_init(&P->p, f, vs, fs, 8, color, attr, layout, m_bool(desc, "isAlphaToCoverageEnabled"),
-	        g_compat, msg, sizeof(msg)) != 0) {
+	const struct om_fc_fallback *fb = om_function_fallback(ff);
+	if (fb) {
+		P->has_fb = 1;
+		P->fb = *fb;
+	}
+	if (om_m8_pipeline_init_ex(&P->p, f, vs, fs, 8, color, attr, layout, m_bool(desc, "isAlphaToCoverageEnabled"),
+	        g_compat, P->has_fb ? P->fb.unlinked_ok : NULL, msg, sizeof(msg)) != 0) {
 		pipe_error(error, msg);
 		free(P);
 		return NULL;
@@ -269,6 +276,7 @@ om_m8_pipeline_new(id dev, id desc, id *error)
 	put_s(&l, " colour attachment(s), format ");
 	put_u(&l, P->p.color_format[0]);
 	put_s(&l, P->p.blend[0].enable ? ", blending" : "");
+	put_s(&l, P->has_fb ? ", FS is the generic fallback (config buffer bound by the driver)" : "");
 	put_s(&l, ": ok");
 	line_emit(&l);
 	return P;
@@ -789,6 +797,50 @@ texture_view(id cb, id tex, struct oa5_texture *t)
 	return om_cb_use_texture(cb, tex);
 }
 
+/* the FS bindings of a generic stand-in (om_fc_fallback): buffer config_buffer =
+ * the requested set's FragmentShaderConfig, the constant buffers the set does
+ * not declare = qNaN (the specialised shader's unused_* values), the textures
+ * it does not declare = none; NULL or why it failed */
+static const char *
+fc_fallback_bind(id enc, struct m8_enc *st, id cb, const struct om_fc_fallback *fb, struct oa5_stage_bindings *b)
+{
+	for (int i = -1; i < 31; i++) {
+		if (i >= 0 && !(fb->nan_buffers >> i & 1)) {
+			continue;
+		}
+		id obj = NULL;
+		uint64_t off = 0;
+		uint8_t *cpu = NULL;
+		struct om_res_view v;
+		if (!arena_alloc(enc, st, 256, &obj, &off, &cpu) || !om_res_view(obj, &v) || !v.ga) {
+			return "no memory for the generic fallback's buffers";
+		}
+		if (i < 0) {
+			memset(cpu, 0, 256);
+			memcpy(cpu, fb->config, sizeof(fb->config));
+		} else {
+			uint32_t w = (fb->nan_half >> i & 1) ? 0x7e007e00u : 0x7fc00000u;
+			for (unsigned k = 0; k < 256; k += 4) {
+				memcpy(cpu + k, &w, 4);
+			}
+		}
+		struct oa5_buffer *ob = &b->buffers[i < 0 ? fb->config_buffer : i];
+		ob->gpu = ga_addr(v.ga + off);
+		ob->cpu = cpu;
+		ob->size = 256;
+		m_keep(cb, obj);
+		if (!om_cb_use_buffer(cb, obj)) {
+			return "too many resources in the command buffer (generic fallback)";
+		}
+	}
+	for (int i = 0; i < 31; i++) {
+		if (fb->null_textures >> i & 1) {
+			b->textures[i] = NULL;
+		}
+	}
+	return NULL;
+}
+
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
@@ -892,6 +944,9 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 				need_border |= om_m8_sampler_uses_border(&S->s);
 			}
 		}
+	}
+	if (P->has_fb && !fail) {
+		fail = fc_fallback_bind(enc, st, cb, &P->fb, &ds.fs);
 	}
 	/* border colours, indirect texture tables: arena memory */
 	id aobj = NULL;

@@ -45,10 +45,46 @@ int om_mlib_next(struct om_mlib *m, struct om_mlib_fn *fn);
 int om_mlib_fc_lookup(const struct om_mlib_fn *fn, const char *name, uint32_t *index, uint32_t *type);
 /* for logging: number of CNST records */
 uint32_t om_mlib_fc_count(const struct om_mlib_fn *fn);
+/* function constant INDEX of FN: its name and MTLDataType; 0 found, -1 not */
+int om_mlib_fc_name(const struct om_mlib_fn *fn, uint32_t index, const char **name, uint32_t *type);
 
 /* MTLDataType value (bytes at P, of TYPE) -> the cache's 32-bit encoding;
  * -1 for a type the cache cannot key (vectors, structs, ...) */
 int om_fc_value(uint32_t type, const void *p, uint32_t *out);
+
+/* ---- function-constant cache misses (library.c, built on the host with
+ * -DOM_FC_HOST; docs/metal-ca-variants.md section 8) */
+
+/* one MTLFunctionConstantValues entry into REC[*NREC] (0, or -1 with *WHY) */
+int om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_t type, const void *data,
+              struct osc_fc *rec, unsigned cap, unsigned *nrec, const char **why);
+/* the set as a tools/metalsh/mkcache.py --variants line (no newline); length */
+unsigned om_fc_variant_line(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned nrec, char *buf,
+                            unsigned cap);
+/* log a miss once per (function, digest): 1 logged, 0 repeat. OUTCOME goes
+ * into the line's comment. */
+int om_fc_miss_log(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned nrec, uint64_t digest,
+                   const char *outcome);
+/* the miss file: $OCEANMETAL_FC_MISS_LOG or /private/var/tmp/oceanmetal-fc-misses.txt ("" none) */
+const char *om_fc_miss_path(void);
+/* OCEANMETAL_FC_STRICT set (and not "0"): no fallback */
+int om_fc_strict(void);
+
+/* how a missed fixed_frag_lph_c{ph,pf} set runs on a cached generic one */
+struct om_fc_fallback {
+	const struct osc_entry *entry;  /* fixed_frag_lph_cpf with fc_generic 1 */
+	uint8_t config[64];             /* FragmentShaderConfig of the requested set (52 bytes, 0-padded) */
+	int8_t config_buffer;           /* the FS buffer it is bound to (config_buffer: 0) */
+	uint32_t nan_buffers;           /* FS constant buffers the request does not declare: bound to qNaN */
+	uint32_t nan_half;              /* ... of them, half-typed (0x7e00 halves, else 0x7fc00000 floats) */
+	uint32_t null_textures;         /* FS textures the request does not declare: bound to none */
+	const char *unlinked_ok[5];     /* NULL-terminated: varyings the request would not have read */
+	unsigned extra;                 /* fc_has_* that are 1 in the substitute and 0 in the request */
+};
+/* 0 and *OUT, or -1 with *WHY: REQ (one of the library's NFN functions FNS)
+ * with constants REC has no cache entry; can it run on a cached generic set? */
+int om_fc_fallback(const struct osc_file *c, const struct om_mlib_fn *fns, unsigned nfn, const struct om_mlib_fn *req,
+                   const struct osc_fc *rec, unsigned nrec, struct om_fc_fallback *out, const char **why);
 
 /* ---- pipeline */
 
@@ -63,6 +99,13 @@ int om_m8_pipeline_init(struct oa5_pipeline *p, const struct osc_file *f, const 
                         const struct osc_entry *fs, unsigned ncolor, const struct om_m8_color *color,
                         const struct oa5_vertex_attr attr[31], const struct oa5_vertex_layout layout[31],
                         int alpha_to_coverage, uint32_t compat, char *msg, unsigned msglen);
+/* the same, with the FS varyings that may stay unwritten by the VS
+ * (struct oa5_shader.unlinked_ok; the list must outlive P) */
+int om_m8_pipeline_init_ex(struct oa5_pipeline *p, const struct osc_file *f, const struct osc_entry *vs,
+                           const struct osc_entry *fs, unsigned ncolor, const struct om_m8_color *color,
+                           const struct oa5_vertex_attr attr[31], const struct oa5_vertex_layout layout[31],
+                           int alpha_to_coverage, uint32_t compat, const char *const *fs_unlinked_ok, char *msg,
+                           unsigned msglen);
 
 /* MTLSamplerDescriptor values -> emitter sampler */
 void om_m8_sampler_init(struct oa5_sampler *s, uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,

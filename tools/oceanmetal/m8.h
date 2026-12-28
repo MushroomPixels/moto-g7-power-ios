@@ -11,6 +11,7 @@
 
 struct osc_file;
 struct osc_entry;
+struct om_fc_fallback;
 
 /* ---- provided by objects.c */
 
@@ -51,6 +52,8 @@ const struct osc_file *om_shader_cache(void);
 /* the cache entry behind an OceanMTLFunction (NULL: no entry; *why says why) */
 const struct osc_entry *om_function_entry(id fn, const char **why);
 int om_is_function(id fn);
+/* non-NULL when that entry is the generic stand-in for a missed constant set */
+const struct om_fc_fallback *om_function_fallback(id fn);
 int om_library_init(Class dev);
 
 /* ---- render.c */

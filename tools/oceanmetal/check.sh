@@ -23,6 +23,11 @@
 #   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
 # - library.c's function-constant digest of CoreAnimation's constant sets finds
 #   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
+# - the miss path (fc-host --miss): the generic fallback of every cached A1
+#   specialised fragment set treated as a miss, its config/bindings/linkage,
+#   the refusals, OCEANMETAL_FC_STRICT, the deduplicated miss log, and
+#   tools/metalsh/fc-misses.py turning that log into a variants file whose
+#   digests mkcache.py's own parser reproduces;
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -101,6 +106,22 @@ if [ -f "$fccache" ] && [ -f "$fccache.ca-variants" ] && [ -f "$fclib" ]; then
 	if cc -O1 -Wall -Wextra -Werror -DOM_FC_HOST -I "$here" -I "$here/../metalsh" "$here/fc-host.c" \
 		"$here/library.c" "$here/m8core.c" "$here/../metalsh/ocean_a5xx_emit.c" -o "$fctmp/fc-host"; then
 		"$fctmp/fc-host" "$fccache" "$fclib" "$fccache.ca-variants" | tail -2 || fail=1
+		echo "== function-constant misses: generic fallback (om_fc_fallback), miss log, tools/metalsh/fc-misses.py"
+		if "$fctmp/fc-host" --miss "$fccache" "$fclib" "$fccache.ca-variants" "$fctmp/misses.txt"; then
+			# a console-style line of a set the cache has: parsed after "fc-miss: ", then excluded
+			echo "oceanmetal[1 backboardd]: fc-miss: $(grep -m1 '^fixed_frag_lph_cph' "$fccache.ca-variants" |
+				cut -d'#' -f1) # fc-miss digest=0000000000000000 test proc=backboardd" >>"$fctmp/misses.txt"
+			if python3 -I "$here/../metalsh/fc-misses.py" -o "$fctmp/misses.variants" \
+				--exclude "$fccache.ca-variants" --check "$fclib" "$fctmp/misses.txt" &&
+				[ "$(grep -c '^fixed_frag' "$fctmp/misses.variants")" = 2 ]; then
+				echo "fc-misses.py: 3 logged misses -> 2 new sets, digests as mkcache.py computes them: ok"
+			else
+				echo "fc-misses.py: FAILED"
+				fail=1
+			fi
+		else
+			fail=1
+		fi
 	else
 		echo "  fc-host did not build"
 		fail=1

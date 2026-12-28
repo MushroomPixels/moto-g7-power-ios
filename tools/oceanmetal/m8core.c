@@ -178,6 +178,24 @@ om_mlib_fc_lookup(const struct om_mlib_fn *fn, const char *name, uint32_t *index
 }
 
 int
+om_mlib_fc_name(const struct om_mlib_fn *fn, uint32_t index, const char **name, uint32_t *type)
+{
+	if (fn->cnst == NULL) {
+		return -1;
+	}
+	uint32_t pos = 0, t, ix;
+	const char *nm;
+	for (uint32_t k = 0, cnt = om_mlib_fc_count(fn); k < cnt && fc_iter(fn, &pos, &nm, &t, &ix); k++) {
+		if (ix == index) {
+			*name = nm;
+			*type = t;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+int
 om_fc_value(uint32_t type, const void *p, uint32_t *out)
 {
 	const uint8_t *b = p;
@@ -216,10 +234,22 @@ om_m8_pipeline_init(struct oa5_pipeline *p, const struct osc_file *f, const stru
                     const struct oa5_vertex_attr attr[31], const struct oa5_vertex_layout layout[31],
                     int alpha_to_coverage, uint32_t compat, char *msg, unsigned msglen)
 {
+	return om_m8_pipeline_init_ex(p, f, vs, fs, ncolor, color, attr, layout, alpha_to_coverage, compat, NULL, msg,
+	    msglen);
+}
+
+int
+om_m8_pipeline_init_ex(struct oa5_pipeline *p, const struct osc_file *f, const struct osc_entry *vs,
+                       const struct osc_entry *fs, unsigned ncolor, const struct om_m8_color *color,
+                       const struct oa5_vertex_attr attr[31], const struct oa5_vertex_layout layout[31],
+                       int alpha_to_coverage, uint32_t compat, const char *const *fs_unlinked_ok, char *msg,
+                       unsigned msglen)
+{
 	memset(p, 0, sizeof(*p));
 	p->vs.f = p->fs.f = f;
 	p->vs.e = vs;
 	p->fs.e = fs;
+	p->fs.unlinked_ok = fs_unlinked_ok;
 	p->vs.code.bo = p->fs.code.bo = OA5_NO_BO;
 	if (ncolor > 8) {
 		ncolor = 8;

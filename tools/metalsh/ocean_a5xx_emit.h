@@ -107,6 +107,13 @@ struct oa5_shader {
    const struct osc_file *f;
    const struct osc_entry *e;
    struct oa5_addr code;    /* where the caller uploaded osc_code() (64-byte aligned) */
+   /* FS only, may be NULL: NULL-terminated Metal varying names this FS may read
+    * although the VS does not write them (linked to no register, as Mesa's
+    * ir3_link_shaders does for unwritten varyings: the value is undefined).
+    * OceanMetal's function-constant fallback sets it for the inputs the
+    * requested specialisation would not have read (docs/metal-ca-variants.md section 8);
+    * any other unwritten varying fails the pipeline check. */
+   const char *const *unlinked_ok;
 };
 
 /* deviations from Mesa that tools/oceangpu/gen-pipe.py (M7) makes; only for

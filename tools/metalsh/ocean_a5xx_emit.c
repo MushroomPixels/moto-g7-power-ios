@@ -296,6 +296,7 @@ find_vfmt(uint32_t mtl)
 /* ------------------------------------------------------------------ shader queries */
 
 struct sh {
+   const char *const *unlinked_ok;
    const struct osc_file *f;
    const struct osc_entry *e;
    const struct osc_hw_input *in;
@@ -311,6 +312,7 @@ sh_init(struct sh *s, const struct oa5_shader *src)
    memset(s, 0, sizeof(*s));
    s->f = src->f;
    s->e = src->e;
+   s->unlinked_ok = src->unlinked_ok;
    if (!s->e)
       return;
    s->in = osc_hw_inputs(s->f, s->e, &s->nin);
@@ -402,6 +404,9 @@ vs_output_for(const struct sh *vs, const struct sh *fs, unsigned fs_slot, char *
       if (vs->b[i].kind == OSC_B_OUT_VARYING && !(vs->b[i].flags & OSC_BF_PREDICATED_OFF) &&
           !strcmp(osc_str(vs->f, vs->b[i].varying), name))
          return find_output(vs, VARYING_SLOT_VAR0 + vs->b[i].varying_slot);
+   for (const char *const *ok = fs->unlinked_ok; ok && *ok; ok++)
+      if (!strcmp(*ok, name))
+         return -1; /* allowed unwritten: no register */
    snprintf(msg, msglen, "varying %s is read by %s but not written by %s", name, osc_str(fs->f, fs->e->name),
             osc_str(vs->f, vs->e->name));
    return -2;

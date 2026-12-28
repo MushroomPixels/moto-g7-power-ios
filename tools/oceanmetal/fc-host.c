@@ -15,6 +15,26 @@
  * entry whose stored digest and FC records (id, value) match. Also checked:
  * no constants gives digest 0 and the no-constant entry; an undeclared name
  * and an unkeyable type are refused.
+ *
+ *   fc-host --miss CACHE DEFAULT.METALLIB VARIANTS MISSLOG
+ *
+ * The miss path (library.c om_fc_fallback / om_fc_miss_log, docs/
+ * metal-ca-variants.md section 8):
+ *  - every cached specialised fixed_frag_lph_c{ph,pf} set with
+ *    fc_attachment_count 1, treated as a miss, gets the generic A1 entry, and
+ *    the pipeline with its fixed_vert_lph_spc (same layout and texcoord
+ *    counts) links only with the fallback's unwritten-varying list;
+ *  - an uncached image-layer set: the FragmentShaderConfig bytes, the qNaN
+ *    buffers, the textures bound to none and the unwritten varyings are the
+ *    expected ones;
+ *  - refusals: fc_attachment_count 2, fc_framebuffer_fetch 0 (no cached
+ *    generic set has it), a vertex shader, a set without one of the
+ *    constants, fc_generic 1;
+ *  - OCEANMETAL_FC_STRICT;
+ *  - the miss line: logged once per set (MISSLOG gets 2 lines for 3 calls),
+ *    and it reads back (same parser as above) to the same digest.
+ * check.sh then turns MISSLOG into a variants file with
+ * tools/metalsh/fc-misses.py and checks it with mkcache.py's own parser.
  * SPDX-License-Identifier: MIT
  */
 #include <stdint.h>
@@ -24,9 +44,6 @@
 
 #include "m8core.h"
 #include "ocean_shader_cache.h"
-
-int om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_t type, const void *data,
-              struct osc_fc *rec, unsigned cap, unsigned *nrec, const char **why);
 
 static void *
 slurp(const char *path, size_t *len)
@@ -58,9 +75,388 @@ static const struct {
 
 #define MAXFN 256
 
+static void
+cpy(char *dst, size_t cap, const char *src)
+{
+	size_t n = strlen(src);
+	if (n >= cap) {
+		n = cap - 1;
+	}
+	memcpy(dst, src, n);
+	dst[n] = 0;
+}
+
+/* one variants line (comment already cut) -> function and records; 0, or -1 with MSG */
+static int
+parse_set(char *ln, const struct om_mlib_fn *fns, unsigned nfn, const struct om_mlib_fn **fnp, struct osc_fc *rec,
+          unsigned *nrec, char *msg, size_t msglen)
+{
+	char *save = NULL, *tok = strtok_r(ln, " \t\n", &save);
+	*nrec = 0;
+	*fnp = NULL;
+	if (!tok) {
+		snprintf(msg, msglen, "empty");
+		return -1;
+	}
+	for (unsigned i = 0; i < nfn; i++) {
+		if (strcmp(fns[i].name, tok) == 0) {
+			*fnp = &fns[i];
+		}
+	}
+	if (!*fnp || !(*fnp)->hash) {
+		snprintf(msg, msglen, "%s: not in the metallib", tok);
+		return -1;
+	}
+	const char *why = NULL;
+	while ((tok = strtok_r(NULL, " \t\n", &save))) {
+		char *colon = strchr(tok, ':'), *eq = strchr(tok, '=');
+		if (!colon || !eq || eq < colon) {
+			snprintf(msg, msglen, "%s: expected name:type=value", tok);
+			return -1;
+		}
+		*colon = *eq = 0;
+		unsigned t = 0;
+		while (t < sizeof(types) / sizeof(types[0]) && strcmp(types[t].name, colon + 1) != 0) {
+			t++;
+		}
+		if (t == sizeof(types) / sizeof(types[0])) {
+			snprintf(msg, msglen, "%s: unknown type %s", tok, colon + 1);
+			return -1;
+		}
+		/* the bytes CA hands to setConstantValue:type:withName: (a 4-byte slot) */
+		uint32_t v = (uint32_t)strtoul(eq + 1, NULL, 0);
+		uint8_t data[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+		if (om_fc_add(*fnp, tok, 0, types[t].type, data, rec, 64, nrec, &why) != 0) {
+			snprintf(msg, msglen, "%s: om_fc_add: %s", tok, why);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* LINE with constant NAME's value replaced by VAL (or the constant removed when VAL is NULL) */
+static void
+edit_set(char *out, size_t cap, const char *line, const char *name, const char *val)
+{
+	char key[80];
+	snprintf(key, sizeof(key), " %s:", name);
+	const char *at = strstr(line, key), *end = at ? strchr(at + 1, ' ') : NULL;
+	if (!at) {
+		snprintf(out, cap, "%s", line);
+		return;
+	}
+	const char *eq = strchr(at, '=');
+	if (!end) {
+		end = at + strlen(at);
+	}
+	if (val) {
+		snprintf(out, cap, "%.*s%s%s", (int)(eq + 1 - line), line, val, end);
+	} else {
+		snprintf(out, cap, "%.*s%s", (int)(at - line), line, end);
+	}
+}
+
+static int
+has_kv(const char *line, const char *kv)
+{
+	char k[96];
+	snprintf(k, sizeof(k), " %s ", kv);
+	char l[8192];
+	snprintf(l, sizeof(l), "%s ", line);
+	return strstr(l, k) != NULL;
+}
+
+static int
+miss_main(int argc, char **argv)
+{
+	if (argc != 5) {
+		fprintf(stderr, "usage: fc-host --miss CACHE DEFAULT.METALLIB VARIANTS MISSLOG\n");
+		return 2;
+	}
+	size_t clen = 0, mlen = 0;
+	void *cbuf = slurp(argv[1], &clen), *mbuf = slurp(argv[2], &mlen);
+	struct osc_file f;
+	struct om_mlib m;
+	if (!cbuf || osc_open(&f, cbuf, clen) != 0 || !mbuf || om_mlib_open(&m, mbuf, mlen) != 0) {
+		fprintf(stderr, "fc-host: cannot read %s or %s\n", argv[1], argv[2]);
+		return 1;
+	}
+	static struct om_mlib_fn fns[MAXFN];
+	unsigned nfn = 0;
+	while (nfn < MAXFN && om_mlib_next(&m, &fns[nfn]) == 1) {
+		nfn++;
+	}
+	FILE *vf = fopen(argv[3], "r");
+	if (!vf) {
+		fprintf(stderr, "fc-host: cannot read %s\n", argv[3]);
+		return 1;
+	}
+	static char lines[2048][2048];
+	unsigned nl = 0;
+	char ln[8192];
+	while (nl < 2048 && fgets(ln, sizeof(ln), vf)) {
+		char *h = strchr(ln, '#');
+		if (h) {
+			*h = 0;
+		}
+		size_t n = strlen(ln);
+		while (n && (ln[n - 1] == ' ' || ln[n - 1] == '\n')) {
+			ln[--n] = 0;
+		}
+		if (n && n < sizeof(lines[0])) {
+			memcpy(lines[nl++], ln, n + 1);
+		}
+	}
+	fclose(vf);
+	int bad = 0;
+	char msg[256], tmp[8192];
+	const struct om_mlib_fn *fn = NULL;
+	struct osc_fc rec[64];
+	unsigned nrec = 0;
+	struct om_fc_fallback fb;
+	const char *why = NULL;
+
+	/* 1. every cached A1 specialised fragment set, as if it missed */
+	unsigned nsets = 0, nfb = 0, nlink = 0, nneed = 0;
+	const struct osc_entry *generic = NULL;
+	for (unsigned i = 0; i < nl; i++) {
+		if ((strncmp(lines[i], "fixed_frag_lph_cph ", 19) && strncmp(lines[i], "fixed_frag_lph_cpf ", 19)) ||
+		    !has_kv(lines[i], "fc_attachment_count:uchar=1") || !has_kv(lines[i], "fc_generic:bool=0")) {
+			continue;
+		}
+		nsets++;
+		cpy(tmp, sizeof(tmp), lines[i]);
+		if (parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) != 0) {
+			printf("set %u: %s\n", i + 1, msg);
+			bad++;
+			continue;
+		}
+		if (om_fc_fallback(&f, fns, nfn, fn, rec, nrec, &fb, &why) != 0) {
+			printf("set %u: no fallback: %s\n", i + 1, why);
+			bad++;
+			continue;
+		}
+		nfb++;
+		if (generic && fb.entry != generic) {
+			printf("set %u: a different generic entry\n", i + 1);
+			bad++;
+		}
+		generic = fb.entry;
+		/* its vertex shader: fixed_vert_lph_spc, the same layout and texcoord counts */
+		uint32_t lay = 0, tc0 = 0, tc1 = 0, t, idx;
+		for (unsigned k = 0; k < nrec; k++) {
+			const char *nm;
+			if (om_mlib_fc_name(fn, rec[k].id, &nm, &t) == 0) {
+				lay = strcmp(nm, "fc_vertex_layout") ? lay : rec[k].value;
+				tc0 = strcmp(nm, "fc_texcoord_count0") ? tc0 : rec[k].value;
+				tc1 = strcmp(nm, "fc_texcoord_count1") ? tc1 : rec[k].value;
+			}
+		}
+		(void)idx;
+		snprintf(tmp, sizeof(tmp),
+		    "fixed_vert_lph_spc fc_generic:bool=0 fc_texcoord_count0:uchar=%u fc_texcoord_count1:uchar=%u "
+		    "fc_vertex_layout:uchar=%u", tc0, tc1, lay);
+		const struct om_mlib_fn *vfn;
+		struct osc_fc vrec[8];
+		unsigned nv;
+		const struct osc_entry *vs = NULL;
+		if (parse_set(tmp, fns, nfn, &vfn, vrec, &nv, msg, sizeof(msg)) == 0) {
+			vs = osc_find(&f, vfn->hash, osc_fc_digest(vrec, nv));
+		}
+		if (!vs) {
+			printf("set %u: no cached %s\n", i + 1, tmp);
+			bad++;
+			continue;
+		}
+		struct om_m8_color color[8];
+		memset(color, 0, sizeof(color));
+		color[0].pixel_format = 80;
+		color[0].blend.write_mask = 0xf;
+		struct oa5_vertex_attr attr[31];
+		struct oa5_vertex_layout layout[31];
+		memset(attr, 0, sizeof(attr));
+		for (int k = 0; k < 31; k++) {
+			layout[k] = (struct oa5_vertex_layout){ 0, 1, 1 };
+		}
+		attr[0] = (struct oa5_vertex_attr){ 31, 0, 0 };  /* position float4 */
+		attr[1] = (struct oa5_vertex_attr){ 29, 16, 0 }; /* texcoord0 float2 */
+		attr[2] = (struct oa5_vertex_attr){ 29, 24, 0 }; /* texcoord1 float2 */
+		attr[3] = (struct oa5_vertex_attr){ 27, 32, 0 }; /* color half4 */
+		attr[4] = (struct oa5_vertex_attr){ 28, 40, 0 }; /* point size float */
+		layout[0].stride = 44;
+		struct oa5_pipeline p;
+		char pm[192];
+		int with = om_m8_pipeline_init_ex(&p, &f, vs, fb.entry, 8, color, attr, layout, 0, 0, fb.unlinked_ok, pm,
+		    sizeof(pm));
+		if (with != 0) {
+			printf("set %u: fallback pipeline: %s\n", i + 1, pm);
+			bad++;
+			continue;
+		}
+		nlink++;
+		if (fb.unlinked_ok[0]) {
+			nneed++;
+			if (om_m8_pipeline_init(&p, &f, vs, fb.entry, 8, color, attr, layout, 0, 0, pm, sizeof(pm)) == 0 ||
+			    !strstr(pm, "not written")) {
+				printf("set %u: links without the unwritten-varying list (%s)\n", i + 1, pm);
+				bad++;
+			}
+		}
+	}
+	unsigned gn = 0;
+	const struct osc_fc *gf = generic ? osc_fcs(&f, generic, &gn) : NULL;
+	printf("fc-host --miss: %u cached A1 specialised fragment sets as misses: %u fall back to generic entry %d "
+	       "(%u constants), %u link with their fixed_vert_lph_spc (%u only with the unwritten-varying list)\n",
+	       nsets, nfb, generic ? (int)(generic - f.entries) : -1, gn, nlink, nneed);
+	(void)gf;
+	if (!nsets || nfb != nsets || nlink != nsets) {
+		bad++;
+	}
+
+	/* 2. an uncached image layer: TimgA2Xhf_Isrc/A1 with other colour opcodes */
+	const char *base = NULL;
+	for (unsigned i = 0; i < nl && !base; i++) {
+		if (!strncmp(lines[i], "fixed_frag_lph_cph ", 19) && has_kv(lines[i], "fc_attachment_count:uchar=1") &&
+		    has_kv(lines[i], "fc_texture_function:uchar=1") && has_kv(lines[i], "fc_image_count:uchar=1") &&
+		    has_kv(lines[i], "fc_image_function0:uchar=0") && has_kv(lines[i], "fc_coord_function0:uchar=0") &&
+		    has_kv(lines[i], "fc_filter0:uchar=0") && has_kv(lines[i], "fc_has_lut_tex:bool=0") &&
+		    has_kv(lines[i], "fc_texcoord_count0:uchar=1") && has_kv(lines[i], "fc_has_lod_bias:bool=1") &&
+		    has_kv(lines[i], "fc_has_noise_scale:bool=0") && has_kv(lines[i], "fc_has_ycbcr_matrix:bool=0") &&
+		    has_kv(lines[i], "fc_has_color_params:bool=0") && has_kv(lines[i], "fc_has_image_1A:bool=0")) {
+			base = lines[i];
+		}
+	}
+	char t1[4096], t2[4096];
+	if (!base) {
+		printf("fc-host --miss: no TimgA2Xhf_Isrc/A1-like set in %s\n", argv[3]);
+		return 1;
+	}
+	edit_set(t2, sizeof(t2), base, "fc_color_opcodes0", "0x20103");
+	edit_set(t1, sizeof(t1), t2, "fc_color_inputs0", "2");
+	cpy(tmp, sizeof(tmp), t1);
+	if (parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) != 0) {
+		printf("uncached set: %s\n", msg);
+		return 1;
+	}
+	uint64_t d1 = osc_fc_digest(rec, nrec);
+	int miss = osc_find(&f, fn->hash, d1) == NULL;
+	int fbr = om_fc_fallback(&f, fns, nfn, fn, rec, nrec, &fb, &why);
+	const uint8_t *cfg = fb.config;
+	uint32_t want_tex = 0x7fffu & ~(1u << 3); /* textures 0..14 except img_tex_0A (3) */
+	int cfg_ok = cfg[0] == 0 && cfg[4] == 3 && cfg[5] == 1 && cfg[6] == 2 && cfg[7] == 0 && cfg[8] == 2 &&
+	             cfg[10] == 1 && cfg[11] == 1 && cfg[12] == 0xff && cfg[28] == 0xff && cfg[32] == 0 && cfg[33] == 1 &&
+	             cfg[34] == 54 && cfg[36] == 1 && cfg[37] == 0 && cfg[40] == 0 && cfg[48] == 0;
+	for (unsigned k = 49; k < sizeof(fb.config); k++) {
+		cfg_ok &= cfg[k] == 0;
+	}
+
+	int bind_ok = fb.config_buffer == 0 && fb.nan_buffers == ((1u << 3) | (1u << 4) | (1u << 5)) &&
+	              fb.nan_half == ((1u << 3) | (1u << 5)) && fb.null_textures == want_tex;
+	int vary_ok = fb.unlinked_ok[0] && fb.unlinked_ok[1] && fb.unlinked_ok[2] && !fb.unlinked_ok[3] &&
+	              !strcmp(fb.unlinked_ok[0], "generated(10texcoord1ADv2_f)") &&
+	              !strcmp(fb.unlinked_ok[1], "generated(10texcoord0BDv2_f)") &&
+	              !strcmp(fb.unlinked_ok[2], "generated(10texcoord1BDv2_f)");
+	printf("fc-host --miss: uncached image-layer set (digest %016llx): miss %d, fallback %d (entry %d, %u extra "
+	       "fc_has_*), config %s, bindings %s (qNaN buffers %#x, half %#x, no textures %#x), unwritten "
+	       "varyings %s\n",
+	       (unsigned long long)d1, miss, fbr == 0, fbr == 0 ? (int)(fb.entry - f.entries) : -1, fb.extra,
+	       cfg_ok ? "ok" : "WRONG", bind_ok ? "ok" : "WRONG", fb.nan_buffers, fb.nan_half, fb.null_textures,
+	       vary_ok ? "ok" : "WRONG");
+	if (!miss || fbr != 0 || fb.entry != generic || !cfg_ok || !bind_ok || !vary_ok) {
+		bad++;
+	}
+
+	/* 3. refusals */
+	struct {
+		const char *what, *name, *val, *fn;
+	} rf[] = {
+		{ "fc_attachment_count 2", "fc_attachment_count", "2", NULL },
+		{ "framebuffer fetch 0", "fc_framebuffer_fetch", "0", NULL },
+		{ "fc_generic 1", "fc_generic", "1", NULL },
+		{ "a constant left out", "fc_noise_width", NULL, NULL },
+		{ "a vertex shader", NULL, NULL,
+		  "fixed_vert_lph_spc fc_generic:bool=0 fc_texcoord_count0:uchar=7 fc_texcoord_count1:uchar=0 "
+		  "fc_vertex_layout:uchar=0" },
+	};
+	unsigned nref = 0;
+	for (unsigned k = 0; k < sizeof(rf) / sizeof(rf[0]); k++) {
+		if (rf[k].fn) {
+			cpy(tmp, sizeof(tmp), rf[k].fn);
+		} else {
+			edit_set(tmp, sizeof(tmp), t1, rf[k].name, rf[k].val);
+		}
+		const char *w = NULL;
+		if (parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) == 0 &&
+		    osc_find(&f, fn->hash, osc_fc_digest(rec, nrec)) == NULL &&
+		    om_fc_fallback(&f, fns, nfn, fn, rec, nrec, &fb, &w) != 0) {
+			nref++;
+		} else {
+			printf("refusal \"%s\" did not happen\n", rf[k].what);
+		}
+	}
+	/* 4. OCEANMETAL_FC_STRICT */
+	int strict_ok = 1;
+	unsetenv("OCEANMETAL_FC_STRICT");
+	strict_ok &= om_fc_strict() == 0;
+	setenv("OCEANMETAL_FC_STRICT", "1", 1);
+	strict_ok &= om_fc_strict() == 1;
+	setenv("OCEANMETAL_FC_STRICT", "0", 1);
+	strict_ok &= om_fc_strict() == 0;
+	unsetenv("OCEANMETAL_FC_STRICT");
+	printf("fc-host --miss: %u/%zu refusals (attachment count 2, no framebuffer fetch, generic, incomplete, vertex), "
+	       "OCEANMETAL_FC_STRICT %s\n", nref, sizeof(rf) / sizeof(rf[0]), strict_ok ? "ok" : "WRONG");
+	if (nref != sizeof(rf) / sizeof(rf[0]) || !strict_ok) {
+		bad++;
+	}
+
+	/* 5. the miss log: once per set, and the line reads back to the same digest */
+	setenv("OCEANMETAL_FC_MISS_LOG", argv[4], 1);
+	remove(argv[4]);
+	cpy(tmp, sizeof(tmp), t1);
+	(void)parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg));
+	int l1 = om_fc_miss_log(fn, rec, nrec, d1, "fallback=generic-entry-test");
+	int l2 = om_fc_miss_log(fn, rec, nrec, d1, "fallback=generic-entry-test");
+	edit_set(t2, sizeof(t2), t1, "fc_vertex_layout", "1");
+	cpy(tmp, sizeof(tmp), t2);
+	(void)parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg));
+	uint64_t d2 = osc_fc_digest(rec, nrec);
+	int l3 = om_fc_miss_log(fn, rec, nrec, d2, "no fallback: test");
+	FILE *lf = fopen(argv[4], "r");
+	unsigned nlog = 0, back = 0;
+	while (lf && fgets(ln, sizeof(ln), lf)) {
+		nlog++;
+		char *h = strstr(ln, "  # fc-miss digest=");
+		uint64_t want = h ? strtoull(h + 19, NULL, 16) : 0;
+		if (h) {
+			*h = 0;
+		}
+		if (parse_set(ln, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) == 0 && osc_fc_digest(rec, nrec) == want &&
+		    (want == d1 || want == d2) && nrec == 58) {
+			back++;
+		}
+	}
+	if (lf) {
+		fclose(lf);
+	}
+	printf("fc-host --miss: miss log %s: calls logged %d %d %d (1 0 1 expected), %u lines, %u read back to "
+	       "their digest\n", argv[4], l1, l2, l3, nlog, back);
+	if (l1 != 1 || l2 != 0 || l3 != 1 || nlog != 2 || back != 2) {
+		bad++;
+	}
+	if (bad) {
+		printf("fc-host --miss: FAILED\n");
+		return 1;
+	}
+	printf("fc-host --miss: miss and fallback checks passed\n");
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "--miss") == 0) {
+		return miss_main(argc - 1, argv + 1);
+	}
 	if (argc != 4) {
 		fprintf(stderr, "usage: fc-host CACHE DEFAULT.METALLIB VARIANTS\n");
 		return 2;

@@ -142,6 +142,9 @@ int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new_, size_t
 #define O_WRONLY 0x0001
 #define O_NOCTTY 0x20000
 #define O_CLOEXEC 0x01000000
+#define O_APPEND 0x0008
+#define O_CREAT 0x0200
+int fchmod(int fd, uint16_t mode);       /* mode_t is u16 on Darwin */
 typedef struct os_unfair_lock_s {
 	uint32_t opaque;
 } os_unfair_lock;

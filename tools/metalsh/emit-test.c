@@ -166,8 +166,8 @@ pairs(const struct osc_file *f)
       }
       struct oa5_pipeline p;
       memset(&p, 0, sizeof(p));
-      p.vs = (struct oa5_shader){f, vs, A(B_VS, 0)};
-      p.fs = (struct oa5_shader){f, fs, A(B_FS, 0)};
+      p.vs = (struct oa5_shader){f, vs, A(B_VS, 0), NULL};
+      p.fs = (struct oa5_shader){f, fs, A(B_FS, 0), NULL};
       p.nr_cbufs = 1;
       p.color_format[0] = (fi & 1) ? 115 : 80; /* RGBA16Float / BGRA8Unorm */
       p.blend[0] = (struct oa5_blend){true, 0, 0, 1, 5, 1, 5, 0xf}; /* premultiplied source-over */

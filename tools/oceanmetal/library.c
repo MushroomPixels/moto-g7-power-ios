@@ -9,6 +9,14 @@
  * function without an entry is still returned (Metal semantics: the
  * function exists), and pipeline creation then fails with the reason.
  *
+ * A constant set without an entry (a miss) is logged once per set as a ready
+ * mkcache.py --variants line (/dev/console and the miss file, om_fc_miss_log;
+ * tools/metalsh/fc-misses.py makes the next variants file from it), and a
+ * specialised set of CoreAnimation's fragment uber shader runs on the cached
+ * generic set when that is correct (om_fc_fallback: render.c then binds the
+ * FragmentShaderConfig as FS buffer 0). OCEANMETAL_FC_STRICT=1 turns the
+ * fallback off. docs/metal-ca-variants.md section 8.
+ *
  * The cache (build/metalsh/ocean-shaders.cache, made by
  * tools/metalsh/mkcache.py on the PC, never committed) is read once, from
  * $OCEANMETAL_SHADER_CACHE or OceanMetal.bundle/ocean-shaders.cache next to
@@ -31,6 +39,24 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#ifdef OM_FC_HOST
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define fc_lock_t int
+#define fc_lock(l) ((void)(l))
+#define fc_unlock(l) ((void)(l))
+#define fc_progname() "fc-host"
+#else
+#include "runtime.h"
+#include "om.h"
+#define fc_lock_t os_unfair_lock
+#define fc_lock(l) os_unfair_lock_lock(l)
+#define fc_unlock(l) os_unfair_lock_unlock(l)
+#define fc_progname() getprogname()
+#endif
 #include "m8core.h"
 
 /* ------------------------------------------------------------ function constants (no ObjC) */
@@ -65,9 +91,6 @@ fc_value_bits(uint32_t type, const void *data, uint32_t *out)
 	*out = v;
 	return 0;
 }
-
-int om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_t type, const void *data,
-              struct osc_fc *rec, unsigned cap, unsigned *nrec, const char **why);
 
 /* one MTLFunctionConstantValues entry of function FN into REC[*NREC]: by
  * NAME (resolved with FN's CNST table) or, when NAME is NULL, by INDEX; TYPE
@@ -104,9 +127,561 @@ om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_
 	return 0;
 }
 
+/* ------------------------------------------------------------ misses: the log (no ObjC) */
+
+/* the MTLDataType names of tools/metalsh/cavariants.py (TYPE_NAMES) */
+static const char *
+fc_type_name(uint32_t t)
+{
+	switch (t) {
+	case 53: return "bool";
+	case 45: return "char";
+	case 46: return "char2";
+	case 47: return "char3";
+	case 48: return "char4";
+	case 49: return "uchar";
+	case 50: return "uchar2";
+	case 51: return "uchar3";
+	case 52: return "uchar4";
+	case 37: return "short";
+	case 38: return "short2";
+	case 41: return "ushort";
+	case 42: return "ushort2";
+	case 29: return "int";
+	case 33: return "uint";
+	case 16: return "half";
+	case 17: return "half2";
+	case 3: return "float";
+	default: return NULL;
+	}
+}
+
+static unsigned
+ap_s(char *b, unsigned n, unsigned cap, const char *s)
+{
+	for (; s && *s && n + 1 < cap; s++) {
+		b[n++] = *s;
+	}
+	b[n < cap ? n : cap - 1] = 0;
+	return n;
+}
+
+static unsigned
+ap_u(char *b, unsigned n, unsigned cap, uint64_t v)
+{
+	char t[24];
+	int i = 23;
+	t[i] = 0;
+	do {
+		t[--i] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	return ap_s(b, n, cap, &t[i]);
+}
+
+static unsigned
+ap_x(char *b, unsigned n, unsigned cap, uint64_t v, unsigned digits)
+{
+	char t[20];
+	unsigned i = 0;
+	int started = 0;
+	for (int sh = 60; sh >= 0; sh -= 4) {
+		unsigned d = (unsigned)(v >> sh) & 15;
+		if (d || started || (unsigned)sh < 4 * digits) {
+			t[i++] = "0123456789abcdef"[d];
+			started = 1;
+		}
+	}
+	t[i] = 0;
+	return ap_s(b, n, cap, t);
+}
+
+static int
+fc_streq(const char *a, const char *b)
+{
+	return a && b && strcmp(a, b) == 0;
+}
+
+/* One line of a tools/metalsh/mkcache.py --variants file for these records:
+ * "<function> <name>:<type>=<value>..." sorted by name, vectors in 0x hex,
+ * as cavariants.py format_line writes them (a constant the CNST table does
+ * not name is written by its index). Returns the length (cut at CAP). */
+unsigned
+om_fc_variant_line(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned nrec, char *buf, unsigned cap)
+{
+	const char *nm[64];
+	unsigned ord[64], n = nrec < 64 ? nrec : 64;
+	for (unsigned i = 0; i < n; i++) {
+		uint32_t t;
+		nm[i] = NULL;
+		(void)om_mlib_fc_name(fn, rec[i].id, &nm[i], &t);
+		ord[i] = i;
+	}
+	/* insertion sort by name (unnamed ones last, by index) */
+	for (unsigned i = 1; i < n; i++) {
+		unsigned k = ord[i], j = i;
+		while (j > 0) {
+			unsigned p = ord[j - 1];
+			int gt = nm[p] && nm[k] ? strcmp(nm[p], nm[k]) > 0 : nm[k] ? 1 : nm[p] ? 0 : rec[p].id > rec[k].id;
+			if (!gt) {
+				break;
+			}
+			ord[j] = p;
+			j--;
+		}
+		ord[j] = k;
+	}
+	unsigned o = ap_s(buf, 0, cap, fn->name);
+	for (unsigned i = 0; i < n; i++) {
+		const struct osc_fc *r = &rec[ord[i]];
+		const char *tn = fc_type_name(r->type);
+		o = ap_s(buf, o, cap, " ");
+		o = nm[ord[i]] ? ap_s(buf, o, cap, nm[ord[i]]) : ap_u(buf, o, cap, r->id);
+		if (tn) {
+			o = ap_s(buf, o, cap, ":");
+			o = ap_s(buf, o, cap, tn);
+		}
+		o = ap_s(buf, o, cap, "=");
+		if (tn && tn[strlen(tn) - 1] >= '2' && tn[strlen(tn) - 1] <= '4') {
+			o = ap_s(buf, o, cap, "0x");
+			o = ap_x(buf, o, cap, r->value, 1);
+		} else {
+			o = ap_u(buf, o, cap, r->value);
+		}
+	}
+	return o;
+}
+
+/* OCEANMETAL_FC_MISS_LOG, or the default: /private/var/tmp (= /tmp) is
+ * mode 1777, so both root daemons and mobile processes can create and
+ * append to it (the file is made 0666 by whoever creates it); empty: no file */
+const char *
+om_fc_miss_path(void)
+{
+	const char *p = getenv("OCEANMETAL_FC_MISS_LOG");
+	return p ? p : "/private/var/tmp/oceanmetal-fc-misses.txt";
+}
+
+int
+om_fc_strict(void)
+{
+	const char *s = getenv("OCEANMETAL_FC_STRICT");
+	return s && s[0] && !(s[0] == '0' && s[1] == 0);
+}
+
+#define FC_SEEN 512
+static fc_lock_t g_fc_seen_lock;
+static struct {
+	uint64_t fn, digest;
+} g_fc_seen[FC_SEEN];
+static unsigned g_nfc_seen;
+
 #ifndef OM_FC_HOST
-#include "runtime.h"
-#include "om.h"
+static void
+fc_console(const char *line, unsigned n)
+{
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	char pre[160];
+	unsigned k = ap_s(pre, 0, sizeof(pre), "oceanmetal[");
+	k = ap_u(pre, k, sizeof(pre), (uint64_t)getpid());
+	k = ap_s(pre, k, sizeof(pre), " ");
+	k = ap_s(pre, k, sizeof(pre), getprogname());
+	k = ap_s(pre, k, sizeof(pre), "]: fc-miss: ");
+	if (fd < 0 || write(fd, pre, k) != (ssize_t)k || write(fd, line, n) != (ssize_t)n) {
+		/* sandboxed: the short form through os_log (the line can be longer than om_log's buffer) */
+		om_log("fc-miss (no /dev/console; full line in the miss file): ", line);
+	}
+	if (fd >= 0) {
+		(void)close(fd);
+	}
+}
+#endif
+
+/* Log one function-constant cache miss: once per (function, digest) in this
+ * process. The line is a variants-file line plus a comment
+ * "# fc-miss digest=<16 hex> <outcome> proc=<name>"; it goes to the miss file
+ * (om_fc_miss_path) and, in the bundle, to /dev/console as
+ * "oceanmetal[pid name]: fc-miss: <line>". tools/metalsh/fc-misses.py takes
+ * either. Returns 1 when logged, 0 for a repeat. */
+int
+om_fc_miss_log(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned nrec, uint64_t digest,
+               const char *outcome)
+{
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (const char *p = fn->name; *p; p++) {
+		key = (key ^ (uint8_t)*p) * 0x100000001b3ull;
+	}
+	for (unsigned i = 0; fn->hash && i < 32; i++) {
+		key = (key ^ fn->hash[i]) * 0x100000001b3ull;
+	}
+	fc_lock(&g_fc_seen_lock);
+	for (unsigned i = 0; i < g_nfc_seen; i++) {
+		if (g_fc_seen[i].fn == key && g_fc_seen[i].digest == digest) {
+			fc_unlock(&g_fc_seen_lock);
+			return 0;
+		}
+	}
+	if (g_nfc_seen < FC_SEEN) {
+		g_fc_seen[g_nfc_seen].fn = key;
+		g_fc_seen[g_nfc_seen++].digest = digest;
+	}
+	fc_unlock(&g_fc_seen_lock);
+	static char line[4096];       /* under the lock below */
+	static fc_lock_t lock;
+	fc_lock(&lock);
+	unsigned n = om_fc_variant_line(fn, rec, nrec, line, sizeof(line) - 200);
+	n = ap_s(line, n, sizeof(line), "  # fc-miss digest=");
+	n = ap_x(line, n, sizeof(line), digest, 16);
+	n = ap_s(line, n, sizeof(line), " ");
+	n = ap_s(line, n, sizeof(line), outcome);
+	n = ap_s(line, n, sizeof(line), " proc=");
+	n = ap_s(line, n, sizeof(line), fc_progname());
+	n = ap_s(line, n, sizeof(line), "\n");
+	const char *path = om_fc_miss_path();
+	if (path[0]) {
+		int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+		if (fd >= 0) {
+			int r = fchmod(fd, 0666);
+			ssize_t w = write(fd, line, n);
+			(void)r;
+			(void)w;
+			(void)close(fd);
+		}
+	}
+#ifndef OM_FC_HOST
+	fc_console(line, n);
+#endif
+	fc_unlock(&lock);
+	return 1;
+}
+
+/* ------------------------------------------------------------ misses: the generic fallback (no ObjC) */
+
+/*
+ * CoreAnimation's fragment uber shader fixed_frag_lph_c{ph,pf} reads its
+ * per-draw specification either from the function constants (fc_generic 0:
+ * the static initialiser builds the FragmentShaderConfig from them) or, with
+ * fc_generic 1, from FS buffer 0 ("config_buffer", 52 bytes): the body only
+ * selects between the two pointers (docs/metal-ca-variants.md section 8). A
+ * specialised set S that is not cached can therefore run on a cached generic
+ * set G of fixed_frag_lph_cpf when the driver binds buffer 0 = the config S
+ * would have built, G's remaining constants equal S's (or, for the fc_has_*
+ * argument predicates, are a superset), and the arguments G declares but S
+ * does not are bound the way S's shader would have seen them.
+ */
+
+enum { CF_BYTE, CF_BOOL, CF_VEC3, CF_MINUS1 };
+static const struct {
+	const char *name;
+	uint8_t off, kind;
+} fb_cfg[] = {
+	/* FragmentShaderConfig::Image images[2] (16 bytes each) */
+	{ "fc_image_function0", 0, CF_BYTE }, { "fc_coord_function0", 1, CF_BYTE }, { "fc_filter0", 2, CF_BYTE },
+	{ "fc_color_opcodes0", 4, CF_VEC3 }, { "fc_color_inputs0", 8, CF_BYTE }, { "fc_color_opaque0", 9, CF_BOOL },
+	{ "fc_plane_count0", 10, CF_BYTE }, { "fc_texcoord_count0", 11, CF_BYTE },
+	{ "fc_memoryless_index0", 12, CF_MINUS1 },
+	{ "fc_image_function1", 16, CF_BYTE }, { "fc_coord_function1", 17, CF_BYTE }, { "fc_filter1", 18, CF_BYTE },
+	{ "fc_color_opcodes1", 20, CF_VEC3 }, { "fc_color_inputs1", 24, CF_BYTE }, { "fc_color_opaque1", 25, CF_BOOL },
+	{ "fc_plane_count1", 26, CF_BYTE }, { "fc_texcoord_count1", 27, CF_BYTE },
+	{ "fc_memoryless_index1", 28, CF_MINUS1 },
+	/* the rest; byte 40 has_vertex_color is 0 in the specialised config */
+	{ "fc_vertex_layout", 32, CF_BYTE }, { "fc_texture_function", 33, CF_BYTE },
+	{ "fc_blend_function", 34, CF_BYTE }, { "fc_destination_function", 35, CF_BYTE },
+	{ "fc_image_count", 36, CF_BYTE }, { "fc_dest_index", 37, CF_BYTE }, { "fc_dest_count", 38, CF_BYTE },
+	{ "fc_noise_width", 39, CF_BYTE }, { "fc_clamp_color", 41, CF_BOOL }, { "fc_extended_range", 42, CF_BOOL },
+	{ "fc_unbounded_range", 43, CF_BOOL }, { "fc_debug_xr", 44, CF_BOOL }, { "fc_has_premultiply", 45, CF_BOOL },
+	{ "fc_has_hdr_scale", 46, CF_BOOL }, { "fc_has_edr_factor", 47, CF_BOOL }, { "fc_has_lut_tex", 48, CF_BOOL },
+};
+#define FB_NCFG (sizeof(fb_cfg) / sizeof(fb_cfg[0]))
+
+/* the substitute's FS constant-buffer arguments other than config_buffer and
+ * uniforms: the fc_has_* that declares them (an undeclared one is a qNaN
+ * constant in the specialised shader, unused_* in ogl_metal_uber) */
+static const struct {
+	const char *arg, *has;
+} fb_bufs[] = {
+	{ "lod_bias", "fc_has_lod_bias" }, { "noise_scale", "fc_has_noise_scale" },
+	{ "ycbcr_matrix", "fc_has_ycbcr_matrix" }, { "colorP", "fc_has_color_params" },
+};
+
+/* request value of constant NAME (by the request function's CNST table) */
+static int
+req_value(const struct om_mlib_fn *req, const struct osc_fc *rec, unsigned nrec, const char *name, uint32_t *v)
+{
+	uint32_t idx, t;
+	if (om_mlib_fc_lookup(req, name, &idx, &t) != 0) {
+		return -1;
+	}
+	for (unsigned i = 0; i < nrec; i++) {
+		if (rec[i].id == idx) {
+			*v = rec[i].value;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static int
+starts(const char *s, const char *p)
+{
+	size_t n = strlen(p);
+	return strlen(s) >= n && memcmp(s, p, n) == 0;
+}
+
+static int
+in_cfg(const char *name)
+{
+	for (unsigned k = 0; k < FB_NCFG; k++) {
+		if (fc_streq(fb_cfg[k].name, name)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Choose the fallback for request REQ (a function of library FNS) with
+ * constants REC: 0 and *OUT, or -1 with *WHY (then the miss fails as before).
+ * Conditions (all of them; docs/metal-ca-variants.md section 8):
+ *  - REQ is fixed_frag_lph_cph or fixed_frag_lph_cpf and the library has
+ *    fixed_frag_lph_cpf (the substitute; CA's own get_generic uses it);
+ *  - every constant REQ declares is set, fc_generic = 0, and the constants
+ *    that only feed the config are the known 34 (fb_cfg);
+ *  - fc_attachment_count = 1, fc_dest_index = 0, fc_memoryless_index0/1 = 0
+ *    (the generic set writes dest_0..count-1; only count 1 is the same
+ *    output set as the specialised one);
+ *  - a cached entry of the substitute with fc_generic = 1 whose other
+ *    constants equal REQ's, except the fc_has_* that may be 1 where REQ has 0
+ *    (fewest such extras wins) and fc_vertex_layout (no effect when generic);
+ *  - every argument of that entry is known: config_buffer, uniforms, the
+ *    fb_bufs buffers, the two device buffers, textures named by an fc_has_*,
+ *    samplers, the four texcoord varyings and color, builtins. */
+int
+om_fc_fallback(const struct osc_file *c, const struct om_mlib_fn *fns, unsigned nfn, const struct om_mlib_fn *req,
+               const struct osc_fc *rec, unsigned nrec, struct om_fc_fallback *out, const char **why)
+{
+	memset(out, 0, sizeof(*out));
+	out->config_buffer = -1;
+	if (!fc_streq(req->name, "fixed_frag_lph_cph") && !fc_streq(req->name, "fixed_frag_lph_cpf")) {
+		*why = "no fallback: only CoreAnimation's fixed_frag_lph_c{ph,pf} has a generic form";
+		return -1;
+	}
+	const struct om_mlib_fn *sub = NULL;
+	for (unsigned i = 0; i < nfn; i++) {
+		if (fc_streq(fns[i].name, "fixed_frag_lph_cpf") && fns[i].hash && fns[i].cnst) {
+			sub = &fns[i];
+		}
+	}
+	if (sub == NULL) {
+		*why = "no fallback: the library has no fixed_frag_lph_cpf";
+		return -1;
+	}
+	/* every declared constant set, by a name we know */
+	if (nrec != om_mlib_fc_count(req)) {
+		*why = "no fallback: the set does not give every constant the function declares";
+		return -1;
+	}
+	for (unsigned i = 0; i < nrec; i++) {
+		const char *nm;
+		uint32_t t;
+		if (om_mlib_fc_name(req, rec[i].id, &nm, &t) != 0) {
+			*why = "no fallback: a constant index the function does not declare";
+			return -1;
+		}
+	}
+	uint32_t v;
+	static const struct {
+		const char *name;
+		uint32_t value;
+	} need[] = { { "fc_generic", 0 }, { "fc_attachment_count", 1 }, { "fc_dest_index", 0 },
+		     { "fc_memoryless_index0", 0 }, { "fc_memoryless_index1", 0 } };
+	for (unsigned k = 0; k < sizeof(need) / sizeof(need[0]); k++) {
+		if (req_value(req, rec, nrec, need[k].name, &v) != 0 || v != need[k].value) {
+			*why = "no fallback: needs fc_generic 0, fc_attachment_count 1, fc_dest_index 0, no memoryless input";
+			return -1;
+		}
+	}
+	/* the cached generic sets of the substitute */
+	const struct osc_entry *best = NULL;
+	unsigned best_extra = ~0u;
+	for (uint32_t i = 0; i < c->h->entry_count; i++) {
+		const struct osc_entry *e = &c->entries[i];
+		if (memcmp(e->func_hash, sub->hash, 32) != 0 || e->fc_digest == 0 || e->stage != OSC_STAGE_FRAGMENT) {
+			continue;
+		}
+		unsigned n = 0, extra = 0, ok = 1, generic = 0;
+		const struct osc_fc *f = osc_fcs(c, e, &n);
+		for (unsigned k = 0; ok && k < n; k++) {
+			const char *nm;
+			uint32_t t;
+			if (om_mlib_fc_name(sub, f[k].id, &nm, &t) != 0) {
+				ok = 0;
+			} else if (fc_streq(nm, "fc_generic")) {
+				generic = f[k].value == 1;
+			} else if (fc_streq(nm, "fc_vertex_layout")) {
+				/* with fc_generic 1 it has no effect: it feeds only the specialised
+				 * config (the generic shader reads layout from config_buffer) and
+				 * has_point_coord, which fc_generic forces on */
+				continue;
+			} else if (req_value(req, rec, nrec, nm, &v) != 0) {
+				ok = 0;
+			} else if (starts(nm, "fc_has_")) {
+				ok = f[k].value >= v;
+				extra += f[k].value > v;
+			} else {
+				ok = f[k].value == v;
+			}
+		}
+		/* each request constant that does not only feed the config must be in the set */
+		for (unsigned k = 0; ok && k < nrec; k++) {
+			const char *nm;
+			uint32_t t, id;
+			if (om_mlib_fc_name(req, rec[k].id, &nm, &t) != 0 || fc_streq(nm, "fc_generic") || in_cfg(nm)) {
+				continue;
+			}
+			unsigned j = 0;
+			while (j < n && !(om_mlib_fc_lookup(sub, nm, &id, &t) == 0 && f[j].id == id)) {
+				j++;
+			}
+			ok = j < n;
+		}
+		if (ok && generic && extra < best_extra) {
+			best = e;
+			best_extra = extra;
+		}
+	}
+	if (best == NULL) {
+		*why = "no fallback: no cached generic fixed_frag_lph_cpf set with the same fixed constants";
+		return -1;
+	}
+	out->entry = best;
+	out->extra = best_extra;
+	/* buffer 0: the FragmentShaderConfig the specialised static initialiser builds */
+	for (unsigned k = 0; k < FB_NCFG; k++) {
+		if (req_value(req, rec, nrec, fb_cfg[k].name, &v) != 0) {
+			*why = "no fallback: a config constant is missing";
+			return -1;
+		}
+		uint8_t *d = &out->config[fb_cfg[k].off];
+		switch (fb_cfg[k].kind) {
+		case CF_BOOL:
+			d[0] = v != 0;
+			break;
+		case CF_VEC3:
+			d[0] = (uint8_t)v, d[1] = (uint8_t)(v >> 8), d[2] = (uint8_t)(v >> 16);
+			break;
+		case CF_MINUS1:
+			d[0] = (uint8_t)(v - 1);
+			break;
+		default:
+			d[0] = (uint8_t)v;
+		}
+	}
+	/* the substitute's arguments */
+	uint32_t tc0 = 0, tc1 = 0;
+	(void)req_value(req, rec, nrec, "fc_texcoord_count0", &tc0);
+	(void)req_value(req, rec, nrec, "fc_texcoord_count1", &tc1);
+	unsigned nb = 0, nun = 0;
+	const struct osc_binding *b = osc_bindings(c, best, &nb);
+	for (unsigned i = 0; i < nb; i++) {
+		const char *an = osc_str(c, b[i].name), *vn = osc_str(c, b[i].varying);
+		if (b[i].flags & (OSC_BF_UNUSED | OSC_BF_OUTPUT | OSC_BF_PREDICATED_OFF)) {
+			continue;
+		}
+		switch (b[i].kind) {
+		case OSC_B_BUFFER_CONSTANT: {
+			if (b[i].index < 0 || b[i].index >= 31) {
+				*why = "no fallback: a buffer argument without an index";
+				return -1;
+			}
+			if (fc_streq(an, "config_buffer")) {
+				out->config_buffer = (int8_t)b[i].index;
+				continue;
+			}
+			if (fc_streq(an, "uniforms")) {
+				continue;
+			}
+			unsigned k = 0;
+			while (k < sizeof(fb_bufs) / sizeof(fb_bufs[0]) && !fc_streq(fb_bufs[k].arg, an)) {
+				k++;
+			}
+			if (k == sizeof(fb_bufs) / sizeof(fb_bufs[0]) || req_value(req, rec, nrec, fb_bufs[k].has, &v) != 0) {
+				*why = "no fallback: the generic shader has a constant buffer argument of unknown meaning";
+				return -1;
+			}
+			if (!v) {
+				const char *ty = osc_str(c, b[i].type);
+				out->nan_buffers |= 1u << b[i].index;
+				if (starts(ty, "half")) {
+					out->nan_half |= 1u << b[i].index;
+				}
+			}
+			continue;
+		}
+		case OSC_B_BUFFER_DEVICE:
+			/* the specialised shader has a null pointer there and dereferences it only
+			 * where the config says the table is used, as the generic one does */
+			if (fc_streq(an, "gamma_luts") || fc_streq(an, "asg_77_weights")) {
+				continue;
+			}
+			*why = "no fallback: the generic shader has a device buffer argument of unknown meaning";
+			return -1;
+		case OSC_B_TEXTURE: {
+			char hn[64];
+			unsigned o = ap_s(hn, 0, sizeof(hn), "fc_has_");
+			(void)ap_s(hn, o, sizeof(hn), starts(an, "img_tex_") ? "image_" : an);
+			if (starts(an, "img_tex_")) {
+				(void)ap_s(hn, (unsigned)strlen(hn), sizeof(hn), an + 8);
+			}
+			if (b[i].index < 0 || b[i].index >= 31 || req_value(req, rec, nrec, hn, &v) != 0) {
+				*why = "no fallback: the generic shader has a texture argument of unknown meaning";
+				return -1;
+			}
+			if (!v) {
+				out->null_textures |= 1u << b[i].index; /* the specialised one has the null texture */
+			}
+			continue;
+		}
+		case OSC_B_FRAGMENT_INPUT: {
+			static const char *const tc[4] = { "generated(10texcoord0ADv2_f)", "generated(10texcoord1ADv2_f)",
+				"generated(10texcoord0BDv2_f)", "generated(10texcoord1BDv2_f)" };
+			/* vry_has_texcoord{0,1}{A,B}: count != 0 for A, count > 1 for B */
+			int used[4] = { tc0 != 0, tc1 != 0, tc0 > 1, tc1 > 1 };
+			if (fc_streq(vn, "generated(5colorDv4_Dh)")) {
+				continue;
+			}
+			unsigned k = 0;
+			while (k < 4 && !fc_streq(vn, tc[k])) {
+				k++;
+			}
+			if (k == 4) {
+				*why = "no fallback: the generic shader reads a varying of unknown meaning";
+				return -1;
+			}
+			if (!used[k] && nun < 4) {
+				out->unlinked_ok[nun++] = vn;
+			}
+			continue;
+		}
+		case OSC_B_SAMPLER:
+		case OSC_B_POSITION_IN:
+		case OSC_B_POINT_COORD:
+		case OSC_B_RENDER_TARGET_IN:
+		case OSC_B_FRONT_FACING:
+			continue;
+		default:
+			*why = "no fallback: the generic shader has an argument of an unexpected kind";
+			return -1;
+		}
+	}
+	out->unlinked_ok[nun] = NULL;
+	if (out->config_buffer < 0) {
+		*why = "no fallback: the generic entry has no config_buffer argument";
+		return -1;
+	}
+	return 0;
+}
+
+#ifndef OM_FC_HOST
 #include "m8.h"
 #include "om_objc.h"
 
@@ -292,6 +867,7 @@ struct om_fn {
 	uint64_t digest;
 	const struct osc_entry *entry;
 	const char *why;
+	struct om_fc_fallback *fb;      /* the entry is a generic stand-in (malloc'd), or NULL */
 	id label;
 };
 
@@ -330,6 +906,13 @@ om_function_entry(id fn, const char **why)
 	}
 	*why = f->why;
 	return f->entry;
+}
+
+const struct om_fc_fallback *
+om_function_fallback(id fn)
+{
+	struct om_fn *f = LST(fn, L_FN);
+	return f ? f->fb : NULL;
 }
 
 /* ------------------------------------------------------------ library */
@@ -557,6 +1140,30 @@ fc_records(const struct om_mlib_fn *fn, id cv, struct osc_fc *rec, unsigned cap,
 	return 0;
 }
 
+/* a set without a cache entry: the generic stand-in unless OCEANMETAL_FC_STRICT
+ * (F->entry, F->fb), and the miss line (once per set and process) */
+static void
+fc_miss(struct om_fn *F, const struct osc_file *c, const struct om_lib *L, const struct om_mlib_fn *fn,
+        const struct osc_fc *rec, unsigned nrec, const char **why)
+{
+	struct om_fc_fallback fb;
+	const char *fwhy = "no fallback: OCEANMETAL_FC_STRICT is set";
+	char outcome[160];
+	unsigned n;
+	if (!om_fc_strict() && om_fc_fallback(c, L->fn, L->nfn, fn, rec, nrec, &fb, &fwhy) == 0 &&
+	    (F->fb = malloc(sizeof(fb))) != NULL) {
+		memcpy(F->fb, &fb, sizeof(fb));
+		F->entry = fb.entry;
+		*why = NULL;
+		n = ap_s(outcome, 0, sizeof(outcome), "fallback=generic-entry-");
+		n = ap_u(outcome, n, sizeof(outcome), (uint64_t)(fb.entry - c->entries));
+	} else {
+		n = ap_s(outcome, 0, sizeof(outcome), fwhy);
+	}
+	(void)n;
+	(void)om_fc_miss_log(fn, rec, nrec, F->digest, outcome);
+}
+
 /* +1 function or NULL (name not in the library) */
 static id
 fn_new(id libobj, id name, id cv, id *error)
@@ -601,6 +1208,9 @@ fn_new(id libobj, id name, id cv, id *error)
 				why = nrec ? "no cache entry for this function-constant set (mkcache.py --variants)"
 				           : "not in the shader cache (not compiled by mkcache.py)";
 			}
+			if (F->entry == NULL && nrec) {
+				fc_miss(F, c, L, fn, rec, nrec, &why);
+			}
 		}
 	}
 	F->why = why;
@@ -618,7 +1228,7 @@ fn_new(id libobj, id name, id cv, id *error)
 	put_s(&l, " constants, digest ");
 	put_x(&l, F->digest);
 	if (F->entry) {
-		put_s(&l, ": cache entry ");
+		put_s(&l, F->fb ? ": NO cache entry, generic fallback: cache entry " : ": cache entry ");
 		put_u(&l, (uint64_t)(F->entry - om_shader_cache()->entries));
 		put_s(&l, " (");
 		put_u(&l, F->entry->instrs_count);
@@ -717,6 +1327,7 @@ fn_dealloc(id self, SEL _cmd)
 		m_set(&F->name, NULL);
 		m_set(&F->label, NULL);
 		m_set(&F->lib, NULL);
+		free(F->fb);
 		free(F);
 	}
 	struct objc_super sup = { self, objc_getClass("NSObject") };

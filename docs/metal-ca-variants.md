@@ -17,7 +17,8 @@ Tools (ours, MIT):
 | `tools/metalsh/cavariants.py` | decodes `pipelines.desc`, builds the sets below, checks every name against the function's CNST table, writes a variants file (`--dump` prints the 451 function and 1079 pipeline descriptors) |
 | `tools/metalsh/metallib.py` | now also returns each function's CNST table (`f["constants"]`: name, MTLDataType, index, flags) |
 | `tools/metalsh/mkcache.py` | compiles the CA sets by default (`--ca-set all`), takes name-based `--variants` lines, writes `<cache>.ca-variants` |
-| `tools/oceanmetal/fc-host.c` | host check, run by `check.sh`: library.c's digest of each CA set finds the entry mkcache wrote |
+| `tools/oceanmetal/fc-host.c` | host check, run by `check.sh`: library.c's digest of each CA set finds the entry mkcache wrote; `--miss`: the miss log and the generic fallback (§8) |
+| `tools/metalsh/fc-misses.py` | the driver's logged misses → a variants file for the next mkcache run (§8.1) |
 
 ## 1. Top findings
 
@@ -281,10 +282,11 @@ Before the vector-constant fix, 377 were identical.
   - A spec outside the set gives a function without a cache entry.
   - OceanMetal's `newRenderPipelineStateWithDescriptor:` then fails, and CA treats that as fatal
     ("Metal failed to build render pipeline" → `abort_with_payload`) [obs, metal-ca-usage.md].
-  - Next steps: log the misses on the phone (library.c already prints "NO cache entry" with the digest),
-    or fall back to the generic entry in the driver.
-  - Until then, `CA_FORCE_GENERIC_SHADERS=1` is the safest bring-up setting [inf]. Only the generic
-    sets (1 FS + 1 VS) and the no-constant functions are needed.
+  - Since §8, a miss is logged as a ready variants line (console and
+    `/private/var/tmp/oceanmetal-fc-misses.txt`). A specialised A1 fragment set falls back to the generic
+    entry when that is correct. Other misses still fail.
+  - `CA_FORCE_GENERIC_SHADERS=1` stays the safest bring-up setting [inf]. Only the generic sets (1 FS + 1 VS)
+    and the no-constant functions are needed.
 - The full specialised space is far larger than 377: 2^58 in principle, and the label grammar alone
   allows thousands. The XR formats (`fc_extended_range`) are excluded only because OceanMetal reports
   no XR10 support.
@@ -294,3 +296,138 @@ Before the vector-constant fix, 377 were identical.
 - library.c still refuses a named constant the function does not declare. CA never sets one, but
   Metal's own behaviour for that case was not checked.
 - Nothing here has run on the GPU.
+
+## 8. Cache misses: the log and the generic fallback
+
+A set CA asks for that the cache does not hold is a **miss**. Before this, the function had no entry,
+`newRenderPipelineStateWithDescriptor:` failed and CA aborted. Now library.c (`fn_new` → `fc_miss`) does two
+things for every miss that has constants (code: `om_fc_miss_log`, `om_fc_fallback`; host check:
+`fc-host --miss` in `check.sh`).
+
+### 8.1 The miss line
+
+One line per distinct (function, constant set) and process. It is a `mkcache.py --variants` line plus a
+comment:
+
+```
+fixed_frag_lph_cph fc_attachment_count:uchar=1 fc_blend_function:uchar=54 ... fc_vertex_layout:uchar=0  # fc-miss digest=3f9f12cf375d9a8b fallback=generic-entry-797 proc=backboardd
+```
+
+- All constants, sorted by name, with CA's type names (`cavariants.py` `format_line`), vectors in hex
+  (`fc_color_opcodes0:uchar3=0x20103`). The digest is the one library.c looked up.
+- The outcome is `fallback=generic-entry-N` or `no fallback: <reason>` (including
+  `OCEANMETAL_FC_STRICT is set`).
+- Where it goes:
+  - `/dev/console`, as `oceanmetal[pid name]: fc-miss: <line>` (written directly: the line is longer than the
+    640-byte log buffer). A process that cannot open the console gets a short `om_log` line instead.
+  - Appended to the **miss file**: `$OCEANMETAL_FC_MISS_LOG`, default
+    **`/private/var/tmp/oceanmetal-fc-misses.txt`** (`/tmp` on iOS). That directory is mode 1777, so root daemons
+    and mobile processes (backboardd, SpringBoard, apps' render servers) can all create and append to it. The
+    creator makes it 0666 (`fchmod`), so a file root created stays appendable by mobile. Each line is one
+    `O_APPEND` write. An empty `OCEANMETAL_FC_MISS_LOG` turns the file off. Sandboxed app processes cannot
+    write there; their misses are in the console only.
+- Deduplicated per process (up to 512 sets, then every further miss is logged). Across processes the file
+  has repeats; `fc-misses.py` removes them.
+
+**Next cache.** Copy the miss file (or a console log) to the PC, then:
+
+```
+python3 -I tools/metalsh/fc-misses.py -o build/metalsh/ca-misses.variants \
+    --exclude build/metalsh/ocean-shaders.cache.ca-variants \
+    --check build/metalre-sh/QuartzCore-default.metallib  oceanmetal-fc-misses.txt
+python3 -I tools/metalsh/mkcache.py --variants build/metalsh/ca-misses.variants
+```
+
+`fc-misses.py` reads either form (it cuts each line after `fc-miss: `), deduplicates by function and values,
+drops sets already in the `--exclude` files, and writes the rest sorted, with a `seen Nx procs=...` comment.
+`--check` resolves each set with mkcache.py's own parser (`parse_variant_line`, `resolve_variant`,
+`fc_digest`) and fails unless it gives the logged digest. Checked on the PC: two logged misses gave a
+cache with exactly those two digests.
+
+### 8.2 The fallback
+
+**Why it can work** [obs, `ogl_metal_uber` AIR of `fixed_frag_lph_c{ph,pf}`]:
+- The fragment uber shader takes its per-draw specification as a `FragmentShaderConfig` (52 bytes).
+  - With `fc_generic` 0, the static initialiser builds it from the 32 specialised-only constants plus
+    `fc_vertex_layout` and `fc_has_lut_tex`.
+  - With `fc_generic` 1, it is FS buffer 0 (`config_buffer`, `has_config` = `fc_generic`).
+  - The function body only does `config = has_config ? buffer0 : constant_config` and never reads
+    `fc_generic` again.
+- So a cached generic set runs a specialised set S exactly when:
+  - the driver binds buffer 0 = the config that S's initialiser would have built;
+  - every argument the generic set declares but S does not looks to the shader as it does in S's
+    compile.
+- The layout, from the AIR struct info:
+  - two 16-byte `Image` records at 0 and 16: `image_function` +0, `coord_function` +1, `filter` +2,
+    `color_opcodes` (uchar3) +4, `color_inputs` +8, `color_opaque` +9, `plane_count` +10,
+    `texcoord_count` +11, `memoryless_index` +12 (the constant − 1, so 0 → −1);
+  - then `layout` 32, `texture_function` 33, `blend_function` 34, `destination_function` 35,
+    `image_count` 36, `dest_index` 37, `dest_count` 38, `noise_width` 39;
+  - `has_vertex_color` 40, always 0 in a specialised config;
+  - `clamp_color` 41, `extended_range` 42, `unbounded_range` 43, `debug_xr` 44, `has_premultiply` 45,
+    `has_hdr_scale` 46, `has_edr_factor` 47, `has_lut_texture` 48.
+- An argument S does not declare is a constant in S's compile:
+  - a constant buffer is a qNaN `unused_*` array (`unused_lod_bias`, `unused_ycbcr_matrix_lph`,
+    `unused_color_params_cpf`, and `fc_has_noise_scale ? *noise_scale : NaN`);
+  - a texture is `air.get_null_texture_2d()`;
+  - a device buffer is a null pointer.
+
+**What the driver does** (`om_fc_fallback`, then render.c `fc_fallback_bind` at every draw):
+- The function gets the cached generic entry: `F->entry` is that entry and `F->fb` holds the plan. The log
+  line says `NO cache entry, generic fallback: cache entry N`.
+- At every draw with that pipeline:
+  - FS buffer 0 = the config, 256 bytes of arena memory, zero-padded;
+  - every constant-buffer argument of the generic set that S lacks (`lod_bias` 2, `ycbcr_matrix` 3, `colorP` 4,
+    `noise_scale` 5, each by its `fc_has_*`) is set to qNaN: 0x7e00 halves for half types and 0x7fc00000
+    floats otherwise. These slots are overridden even when CA left a stale buffer bound there.
+  - every texture argument S lacks (`attachment_N`, `img_tex_XY`, `noise_tex`, `color_trcN`, `color_cubeN`,
+    `lut_tex`) is unbound, so it gets the null descriptor;
+  - the device buffers `gamma_luts` and `asg_77_weights` are left as CA bound them. S has a null pointer
+    there and touches it only where the config says the table is used, as the generic code does.
+- Varyings:
+  - The generic FS reads all four texcoord varyings. CA's `fixed_vert_lph_spc` writes only those with
+    `vry_has_texcoord0A/1A/0B/1B` (count0 ≠ 0, count1 ≠ 0, count0 > 1, count1 > 1).
+  - The ones S would not read go into `oa5_shader.unlinked_ok`. The emitter links them to no register, as
+    Mesa's `ir3_link_shaders` does for unwritten varyings, so their value is undefined and unused.
+  - Any other unwritten varying still fails the pipeline.
+- The vertex shader is not changed. `fixed_vert_lph_gen` pulls vertices from a raw buffer with a
+  `VertexShaderConfig`, which is a different contract from `_spc`'s vertex attributes.
+
+**When it is used.** Every condition must hold. Otherwise the miss fails as before, and the reason is in the
+line.
+
+| condition | why |
+|---|---|
+| the function is `fixed_frag_lph_cph` or `fixed_frag_lph_cpf`, and the library has `fixed_frag_lph_cpf` | only the fragment uber shader has a runtime-config form. CA's own `get_generic` also uses `_cpf` for both |
+| every constant of the function's CNST table is set (CA always sets all 58), each by a known name | an unset constant takes the initialiser's default, which the config would not reproduce |
+| `fc_generic` 0 | a generic set that misses differs in its fixed constants: nothing to fall back to |
+| `fc_attachment_count` 1, `fc_dest_index` 0, `fc_memoryless_index0/1` 0 | the generic set writes `dest_0..count-1`. Only with one attachment is that S's output set. A memoryless input needs attachments the device does not have |
+| a cached `fixed_frag_lph_cpf` set with `fc_generic` 1, `fc_has_*` ≥ S's, and every other constant equal to S's except `fc_vertex_layout` | `fc_vertex_layout` has no effect with `fc_generic` 1: it feeds only the specialised config and `has_point_coord`, which generic forces on. The set with the fewest extra `fc_has_*` wins |
+| every argument of that entry is one of the known ones above | an unknown argument has unknown "absent" semantics |
+
+- With today's cache, the generic set is `generic-A1`:
+  - `fc_framebuffer_fetch` 1, `fc_framebuffer_sample` 0;
+  - every `fc_has_*` 1 except `fc_has_attachment_*`.
+- So the fallback covers any A1 specialised set with `fc_has_attachment_*` 0, on any vertex layout.
+- `fc-host --miss` treats all 322 cached A1 specialised sets as misses:
+  - **all 322** fall back to entry 797;
+  - all 322 link with their `fixed_vert_lph_spc`;
+  - all 322 link only with the unwritten-varying list.
+
+**Never** (fails as today):
+- vertex-shader misses (`fixed_vert_*`);
+- any other function with constants;
+- attachment count ≠ 1, `fc_dest_index` ≠ 0, memoryless inputs;
+- framebuffer fetch 0, `fc_has_attachment_N` 1;
+- generic sets;
+- incomplete sets;
+- `OCEANMETAL_FC_STRICT=1` (any value but empty or `0`).
+
+**Costs and limits:**
+- The generic FS is about 32.5k instructions, run from memory, against 32 to a few hundred for a
+  specialised one. A fallback is correct, not fast. Use the miss log to put the set into the next cache.
+- [inf] CA's own generic draws (`get_generic`, while a pipeline compiles asynchronously) presumably bind
+  buffer 0 and all resources themselves. Our fallback reproduces S's view of the absent arguments instead.
+  Nothing of this has run on the GPU.
+- The 49 non-identical equivalence cases of §5 do not matter here: the fallback runs the same uber shader
+  source, with the specification read at run time instead of folded.

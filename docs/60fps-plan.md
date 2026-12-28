@@ -392,6 +392,45 @@ estimate):
   memory exhausted` / `arena: no new buffer` absent or rare; fps on the wallpaper screens back near
   boot 120's. SweetSurface's own census (`SWEET SURF: census: N surfaces alive`) grows by the
   backing surfaces (a few, 1-10 MB each).
+- **Boot 131: the wallpaper in blocks** (`device-info/logs/live-20261228-100827.txt`,
+  `build/boot131-lock.png`). Every layer now draws, but rectangles of it are black, shifted or show
+  other parts of the picture; block edges are not on a fixed grid (half-res columns 126 / 311,
+  rows 221 / 267 / 357 / 447 / 528 ...), some blocks have smeared rows or columns. Census: no
+  ENOMEM failures, no nil resources; the large textures are IOSurfaces of our own (1271x1823,
+  1326x1326, 1326x1160, 650x683, the 1380xN strips) and CA's offscreen targets (681x718, 720x724,
+  828x828, new ones nearly every frame); 140-170 small textures in slabs.
+  - **Most likely not the driver: the poster's HEIC decode.** CollectionsPoster decodes each HEIC
+    layer through one 512x512 '420f' tile surface and one 512x512 BGRA tile surface into the full
+    BGRA / L008 surfaces (`SWEET SURF: CollectionsPoster create` lines: for every image a full-size
+    L008 + BGRA pair and then exactly one 512x512 420f + one 512x512 BGRA, reused for all 9-12
+    tiles), with no hardware HEVC decoder (no AppleAVD, section 3 of wallpaper-statusbar.md) and no
+    Metal device in that process. A tile whose decode fails leaves the previous tile's pixels in the
+    reused tile buffer (content from elsewhere / shifted at the next tile's place) or zeroes (black);
+    512 px of a 1326-wide layer shown 720 wide is ~280 device px, the block size seen. backboardd
+    only copies those surfaces into its textures (replaceRegion:), so it would draw what it is given.
+    The source surfaces are not in the log, so this is the leading hypothesis, not proven.
+  - **A driver bug found on the way, fixed** (objects.c back_surf): a new IOSurface is zeroed by
+    SweetSurface through its cached kernel mapping and nothing cleans it (OGPU_ALLOC does: od_alloc
+    "the zeroes, for the GPU"; our own imports are not in SUBMIT2's list). back_surf marked the
+    texture clean, so a texture the GPU writes first (CA's offscreen render targets, blit
+    destinations) had dirty zero lines in the CPU caches: memory still held the recycled pages' old
+    pixels, and the OGPU_SYNC_INVAL after the GPU wrote (clean + invalidate) or an eviction put
+    zeroes over what the GPU drew. Now the texture starts dirty: res_flush cleans it before the
+    GPU's first use (one clean, also covering CPU uploads), as back_slab does after its memset.
+  - **mtl-probe BIGTEX** (mtl-probe-big.c, `--no-bigtex` to skip): BGRA8 / R8 at 1271x1823 and
+    2048x2048 through the same path (`backing oo` = IOSurfaces of our own; `-oceanResourceBacking`),
+    uploaded by replaceRegion: in 256x256 tiles, GPU-copied into a new texture, a new render target
+    cleared, every pixel read back (wrong / zero counts, first wrong texel); with the M11 library the
+    upload sampled at every third texel of every third row (every 16 KB page). Then "slab churn":
+    48 64x64 slab textures replaced while their GPU copy runs.
+  Next boot: `mtl-probe: BIGTEX PASS` (each case `blit: status 4, 0 wrong`, `clear ... 0 wrong`,
+  `sample ... 0 wrong`, `slab churn ... 0 wrong`). If BIGTEX passes and the blocks stay, the GPU
+  path is clear and the source is the decode: check with `OCEANMETAL_SURF_BACKING=0` and
+  `OCEANMETAL_SUBALLOC=0` (blocks unchanged = not our memory paths), and by converting one
+  wallpaper's HEIC assets to PNG (or another non-HEIC poster, wallpaper-statusbar.md 6.6): if the
+  blocks go, it is the decode. A FAIL with `zero` counts in `blit` / `clear` would mean the cache
+  fix did not take; wrong non-zero texels in `sample` with `backing o` would point at the import's
+  page mapping.
 - **Honest stats**: gputime.c's pass timestamps are on by default (`OCEANMETAL_GPU_TIME=0` turns
   them off; GPU blits are timed too), and a `frames2:` line follows each frames line: `GPU exec`
   (timestamps), the GPU window split into exec + submit ioctl + CPU steps + post-GPU sync + other

@@ -733,7 +733,20 @@ back_surf(struct om_res *r, uint64_t sz)
 	r->cpu = IOSurfaceGetBaseAddress(s);    /* write-back (SweetSurface maps surfaces cached) */
 	r->gsize = isz;
 	r->cached = 1;                          /* OGPU_SYNC on the import, also for "write-combined" buffers */
-	r->dirty = 0;                           /* fresh, zeroed */
+	/*
+	 * Zeroed, but only in the CPU caches: SweetSurface zeroes a new surface through its cached
+	 * kernel mapping (bzero), and nothing cleans it (OGPU_ALLOC does, ocean_gpudev.c od_alloc
+	 * "the zeroes, for the GPU"; this import is not in SUBMIT2's list, r->import is 0). Until the
+	 * lines are cleaned, memory still holds whatever the recycled pages held before (other
+	 * surfaces' pixels: earlier frames' wallpaper tiles), which is what the GPU reads; and a dirty
+	 * zero line written back later (eviction, or the OGPU_SYNC_INVAL after the GPU wrote the
+	 * texture: clean + invalidate) lands over what the GPU drew. Boot 131: CA's offscreen render
+	 * targets of the lock-screen wallpaper (681x718, 720x724, 828x828: 2-2.7 MB, so IOSurface
+	 * backed, new ones every frame) came out with black blocks and blocks of other content. So
+	 * dirty: res_flush cleans the range before the GPU's first use (after CPU uploads too: one
+	 * clean for both), as back_slab does for its memset.
+	 */
+	r->dirty = 1;
 	return 1;
 }
 

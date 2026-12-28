@@ -1301,6 +1301,9 @@ TEXGET(protectionOptions, r->protection)
 /* private (mtl-probe SURF): enum om_surf_mode of an IOSurface texture: 'i' zero-copy import, 'c' copy,
  * 'r' repacked copy, 0 none yet or not an IOSurface texture */
 TEXGET(oceanIOSurfaceMode, (uint64_t)om_root(r)->surf_mode)
+/* private (mtl-probe BIGTEX): where a texture's memory lives (objects.c res_backing): 'a' an OGPU_ALLOC of its
+ * own, 's' a range of a shared slab, 'o' an IOSurface of our own; 0 not counted (IOSurface textures, shadows) */
+TEXGET(oceanResourceBacking, om_root(r)->census ? (uint64_t)"aso"[(om_root(r)->census - 1) % 3] : 0)
 TEXGET(zero, 0)
 static BOOL tex_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
 static BOOL tex_yes(id self, SEL _cmd) { NOTE(self, _cmd); return YES; }
@@ -1698,6 +1701,7 @@ om_surface_init(Class dev)
 	ok &= om_add(c, "rotation", (void *)tex_zero, "Q16@0:8");
 	ok &= om_add(c, "protectionOptions", (void *)tex_protectionOptions, "Q16@0:8");
 	ok &= om_add(c, "oceanIOSurfaceMode", (void *)tex_oceanIOSurfaceMode, "Q16@0:8");
+	ok &= om_add(c, "oceanResourceBacking", (void *)tex_oceanResourceBacking, "Q16@0:8");
 	ok &= om_add(c, "swizzle", (void *)tex_swizzle, "{?=CCCC}16@0:8");
 	ok &= om_add(c, "isDrawable", (void *)tex_no, "B16@0:8");
 	ok &= om_add(c, "isCompressed", (void *)tex_no, "B16@0:8");

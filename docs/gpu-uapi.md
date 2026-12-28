@@ -31,19 +31,60 @@ Without `oceansmmu=1`, a command buffer can reach all of RAM.
 
 ## Access and clients
 
-- `/dev/oceangpu` is `0666 root:wheel`. Open needs root (`kauth_cred_issuser`) **or** the boolean
-  entitlement `com.ocean.gpu` (`IOCurrentTaskHasEntitlement`). Nobody else is let in (EPERM).
-  The entitlement check costs one call, so it is there now. Whether this port's AMFI passes ldid-signed
-  entitlements through has not been tested; root always works.
+- `/dev/oceangpu` is `0666 root:wheel`. `od_access` in `ocean_gpudev.c` lets an open in when one of
+  these holds, checked in this order (patch 2086). Everyone else gets EPERM.
+  1. **Root**: effective uid 0 (`kauth_cred_issuser`). Always works.
+  2. **Entitlement**: the boolean entitlement `com.ocean.gpu` (`IOCurrentTaskHasEntitlement`).
+  3. **Allowlist**, only with boot-arg `oceangpuallow=1` (default 0 = off). The main binary's
+     code-signing identifier (`csproc_get_identity`, the code directory's identifier) must be in
+     `od_allow[]`. Its signature must still be valid (`CS_VALID`), and it must be a platform binary.
+     The list: `com.apple.backboardd`, and the test clients `mtl-probe`, `ogpu-test`, `ogpu-api2` and
+     `ogpu-pipe` (`ld64.lld -adhoc_codesign` uses the output file name as the identifier).
+     `oceangpuallow=3` also accepts the four test identifiers from binaries that are not platform
+     binaries, for example on the read-only dev payload. backboardd always has to be a platform
+     binary.
+- **Why the allowlist exists.** backboardd (CoreAnimation's compositor) runs as `mobile`. Its signature
+  is Apple's, so we cannot add `com.ocean.gpu` to it. On the iOS root here it is ad-hoc signed
+  (CodeDirectory flags 0x2) with identifier `com.apple.backboardd` and an XML entitlements blob that
+  has no `com.ocean.gpu`.
+- **Why the platform-binary rule.** Whoever signs a binary picks its identifier, so anyone can ad-hoc
+  sign a binary as `com.apple.backboardd`. On this port SWEET AMFI (`bsd/kern/sweet_amfi.c`,
+  `sweet_amfi_vnode_check_signature`) marks every signed binary on the root filesystem
+  (`MNT_ROOTFS`) as a platform binary, because there are no trust caches. So an allowlisted
+  identifier counts only for a binary that only root can put there. With `oceangpuallow=3`, a
+  non-root process can ad-hoc sign a binary as `ogpu-api2` and get in. That bit is for tests only.
+- **Entitlements for ad-hoc signatures (checked by reading the code, not on the phone).** SWEET AMFI
+  attaches entitlements to every signature as the signature is added (`ubc_cs_blob_add` -> MAC hook
+  `vnode_check_signature`). It parses the XML entitlements blob (special slot 5, magic `0xfade7171`)
+  after `csblob_get_entitlements` has checked the blob against its code-directory hash. Every
+  `IOCurrentTaskHasEntitlement` query is answered from that blob
+  (`queryEntitlementBooleanWithProc`). Nothing checks who signed the binary, so
+  `ldid -Sents.plist` (it writes XML and DER) or `codesign -s - --entitlements` works for an ad-hoc
+  binary of ours. A DER-only signature (slot 7 without slot 5) gets no entitlements. The process
+  must be `CS_SIGNED`, which the hook sets. Boot-arg `sweet_amfi_debug=1` logs the entitlement count
+  of each signature. The entitlement cannot help backboardd, though: we cannot re-sign it without
+  changing the system image, and the allowlist avoids that.
 - Up to 8 opens at the same time. Each open is a client that owns the buffers it allocates or imports.
   Another client's handle gets EINVAL from every ioctl. A 9th open, or a second open that races another
   open for the same free minor, fails with EBUSY. Retry it.
 - At close, including a crash or kill, every buffer the client still owns is freed as `OGPU_FREE` frees
   it. The kernel logs `OCEAN GPU: /dev/oceangpu client N (pid P) closed: B buffers freed, S submits; Z
-  freed buffers wait for the GPU`.
+  freed buffers wait for the GPU` for every client (since patch 2086, also when nothing was left).
+- **8 clients for backboardd and apps.** OceanMetal (`tools/oceanmetal/objects.c`, `gpu_try_open`)
+  opens `/dev/oceangpu` once per process (`O_CLOEXEC`), not once per device or queue. So backboardd
+  and our test clients use one client each, and 8 is plenty. Apps (user `mobile`, not on the list)
+  get EPERM. If apps are ever allowed in, each Metal app uses one more client. A refused open is
+  retried once a second (`om_gpu_open`), which is why only the first 32 refusals are logged.
+  The buffer limits are global, not per client: 256 handles (`OD_MAXBUF`) and 128 MB of
+  allocated buffers (`OD_MAXTOTAL`), shared by all clients. Every imported IOSurface uses a handle
+  until FREE. A compositor that imports every layer surface and never frees one would use up the
+  handles for everyone, so it should free imports it no longer needs. The kernel reclaims a client's
+  handles at close or process death, after the GPU retires its submits. A forked child shares the
+  open, and its buffers go when the last descriptor closes.
 - **No isolation on the GPU.** All clients share one SMMU context bank, which is an identity map of
   every live buffer. A command buffer can read and write any client's buffers, and the import ranges
-  too. Only trusted clients should get access, which today means root and the entitlement.
+  too. Only trusted clients should get access: root, the entitlement, and with `oceangpuallow=1` the
+  allowlisted platform binaries.
 - Lifetime: a freed buffer's handle and process mapping disappear at once. Its memory and SMMU mapping
   are released only after the GPU has retired every submit queued before the free, so a submit still in
   flight cannot fault or scribble on reused memory. Freed buffers are reaped at the start of every ioctl.
@@ -276,6 +317,23 @@ the start of the window.
   zero-timeout wait on the first: result 0; wait on ... (never queued): 22; words 0xa5c0 0xa5c1 0xa5c2
   0xa5c3: async submits and fence waits work` and `OCEAN GPU: API 2 self-test: framebuffer import 0
   (...), a second import 16 (EBUSY expected), free 0: framebuffer import works`.
+- Access at start: `OCEAN GPU: /dev/oceangpu allowlist off (oceangpuallow=0): root and com.ocean.gpu
+  only`, or `OCEAN GPU: /dev/oceangpu allowlist on (oceangpuallow=1): platform binaries signed as
+  com.apple.backboardd, mtl-probe, ogpu-test, ogpu-api2, ogpu-pipe` (with `=3`, `; the four test
+  clients also when not platform binaries`).
+- Every open: `OCEAN GPU: /dev/oceangpu client N opened by pid P (NAME, uid U): allowed: WHY; K of 8
+  clients open`. WHY is `root`, `entitlement com.ocean.gpu`, or `allowlist (oceangpuallow=1):
+  identifier com.apple.backboardd, platform binary` (a test client from the dev payload with `=3`:
+  `test client, NOT a platform binary (oceangpuallow&2)`). backboardd opening the GPU proves the
+  allowlist: `client 1 opened by pid P (backboardd, uid 501): allowed: allowlist (oceangpuallow=1):
+  identifier com.apple.backboardd, platform binary`.
+- Refused opens, the first 32: `OCEAN GPU: /dev/oceangpu open by pid P (NAME, uid U) refused (EPERM):
+  WHY`. WHY is one of `not root, no com.ocean.gpu entitlement, identifier X, allowlist off
+  (oceangpuallow=0)`, `... identifier X not in the allowlist`, `... not signed`, `identifier X in
+  the allowlist but not a platform binary (not on the root filesystem)`, or `... its signature is no
+  longer valid (CS_VALID clear)`. For EBUSY: `refused (EBUSY): minor M taken (all 8 clients open, or
+  a racing open: retry); access itself was allowed: WHY`. After the 32nd: `32 refused opens, not
+  logging more`.
 - Imports: `OCEAN GPU: client N imported the framebuffer 0: PA + size as handle H`.
 - Hangs: as before (`M4 submit S (IB ..., N dwords) timed out after T ms: fence F (K submits in
   flight)`, the hang decode, recovery).
@@ -288,5 +346,12 @@ Build with `tools/oceangpu/build.sh`, which writes build/oceangpu/ogpu-api2. Cop
 it as root once /dev/oceangpu exists. The expected console output ends with `ogpu-api2: PASS:
 /dev/oceangpu API 2 works`, with an `ok:` line for each step 1-7. The kernel log shows `client 2 (pid
 P) closed: 3 buffers freed, 0 submits` (from step 7, the third open), then `client 0 ... 0 buffers freed,
-2 submits` when the test exits. Client 1 has nothing left at close and logs nothing.
+2 submits` when the test exits. Client 1 has nothing left at close and logs `0 buffers freed, 0
+submits`. Every open first logs `client N opened by pid P (ogpu-api2, uid 0): allowed: root`.
+
+To test the allowlist without root, boot with `oceangpuallow=3`. Then run ogpu-api2 from the dev payload
+as `mobile`, for example as a launchd job with `UserName` `mobile`. The opens log `allowed: allowlist
+(oceangpuallow=3): identifier ogpu-api2, test client, NOT a platform binary (oceangpuallow&2)`. With
+`oceangpuallow=1`, the same run is refused: `identifier ogpu-api2 in the allowlist but not a platform
+binary`. With 0 it is refused with `allowlist off`.
 Killing a client while it holds buffers gives the same close line.

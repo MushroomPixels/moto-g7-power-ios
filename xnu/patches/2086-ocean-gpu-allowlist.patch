@@ -1,0 +1,211 @@
+ocean: GPU: /dev/oceangpu allowlist by code-signing identifier for backboardd (oceangpuallow=1)
+
+backboardd, CoreAnimation's compositor, runs as mobile and its signature
+cannot be given the com.ocean.gpu entitlement. With boot-arg
+oceangpuallow=1 an open is also allowed when the main binary's
+code-signing identifier (csproc_get_identity) is in a short kernel list
+(com.apple.backboardd and the test clients mtl-probe, ogpu-test,
+ogpu-api2, ogpu-pipe), the signature is still valid (CS_VALID) and the
+binary is a platform binary, which on this port means signed and on the
+root filesystem (SWEET AMFI): an identifier is the signer's choice, so it
+only counts for binaries only root can put there. oceangpuallow=3 also
+accepts the test identifiers from non-platform binaries (dev payload).
+Default off: root and the entitlement only, as before.
+
+Every open now logs who was let in and why ("client N opened by pid P
+(name, uid U): allowed: root | entitlement com.ocean.gpu | allowlist
+(...)"), refusals log the reason (first 32), every close logs its
+client, and close no longer reads the client's pid and submit count
+after the minor could be handed out again.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 299c59a..a3cff5f 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -16,7 +16,8 @@
+  *                its fence (ocean_gpu_submit in ocean_gpu.c)
+  * API 2 (patch 2080, docs/gpu-uapi.md): a cloning node, up to 8 opens, each
+  * owning its buffers (freed at close, also when the process dies); root or
+- * the com.ocean.gpu entitlement. More ioctls:
++ * the com.ocean.gpu entitlement; with boot-arg oceangpuallow=1 also the few
++ * code-signing identifiers in od_allow[] (backboardd, patch 2086). More ioctls:
+  *   OGPU_MAP          map a buffer into the calling process (write-combined
+  *                     or cached), at a stable address until FREE / close
+  *   OGPU_SYNC         clean / invalidate the CPU caches over a range
+@@ -52,6 +53,7 @@
+ #include <sys/ioccom.h>
+ #include <sys/proc.h>
+ #include <sys/kauth.h>
++#include <sys/codesign.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/task.h>
+@@ -795,24 +797,123 @@ od_clone(__unused dev_t dev, int action)
+ 	return m;       /* all open: minor 0, whose open fails with EBUSY (returning -1 is ENOMEM from devfs) */
+ }
+ 
++/*
++ * Who may open /dev/oceangpu (patch 2086, docs/gpu-uapi.md "Access and clients"):
++ *   1. root (effective uid 0)
++ *   2. the boolean entitlement com.ocean.gpu (SWEET AMFI, bsd/kern/sweet_amfi.c,
++ *      reads the XML entitlements of any signature, ad-hoc ones included)
++ *   3. boot-arg oceangpuallow=1: a process whose main binary's code-signing
++ *      identifier is in od_allow[], whose signature is still valid (CS_VALID) and
++ *      which is a platform binary. On this port that means signed and on the
++ *      root filesystem (sweet_amfi_vnode_check_signature): an identifier is the
++ *      signer's choice, so it only counts for binaries that only root can put
++ *      there. oceangpuallow=3 also accepts the test clients' identifiers (od_allow[]
++ *      .test) from binaries elsewhere, such as the read-only dev payload.
++ * backboardd (CoreAnimation's compositor, user mobile, Apple-signed, no way to
++ * add an entitlement to it) is the reason for rule 3.
++ */
++#define OD_ALLOW_ON     1u      /* oceangpuallow bit: the allowlist, platform binaries */
++#define OD_ALLOW_TEST   2u      /* oceangpuallow bit: test identifiers also when not a platform binary */
++static const struct {
++	const char *ident;
++	bool test;              /* a tools/oceangpu or tools/oceanmetal test client (ld64.lld -adhoc_codesign: file name) */
++} od_allow[] = {
++	{ "com.apple.backboardd", false },
++	{ "mtl-probe", true },
++	{ "ogpu-test", true },
++	{ "ogpu-api2", true },
++	{ "ogpu-pipe", true },
++};
++static uint32_t od_allow_mode;          /* boot-arg oceangpuallow, read in ocean_gpudev_init */
++static uint32_t od_denied;              /* refused opens; only the first OD_DENY_LOG are logged */
++#define OD_DENY_LOG     32
++
++/* 0 and why in *why, or EPERM and why not */
+ static int
+-od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
++od_access(proc_t p, char *why, size_t len)
+ {
+-	if (!kauth_cred_issuser(kauth_cred_get()) && !IOCurrentTaskHasEntitlement(OGPU_ENTITLEMENT)) {
++	if (kauth_cred_issuser(kauth_cred_get())) {
++		strlcpy(why, "root", len);
++		return 0;
++	}
++	if (IOCurrentTaskHasEntitlement(OGPU_ENTITLEMENT)) {
++		strlcpy(why, "entitlement " OGPU_ENTITLEMENT, len);
++		return 0;
++	}
++	const char *id = csproc_get_identity(p);        /* NULL when unsigned */
++	if (!(od_allow_mode & OD_ALLOW_ON)) {
++		snprintf(why, len, "not root, no " OGPU_ENTITLEMENT " entitlement, identifier %s, allowlist off "
++		    "(oceangpuallow=0)", id != NULL ? id : "(none)");
++		return EPERM;
++	}
++	if (id == NULL) {
++		strlcpy(why, "not root, no " OGPU_ENTITLEMENT " entitlement, not signed", len);
++		return EPERM;
++	}
++	unsigned i;
++	for (i = 0; i < sizeof(od_allow) / sizeof(od_allow[0]); i++) {
++		if (strcmp(id, od_allow[i].ident) == 0) {
++			break;
++		}
++	}
++	if (i == sizeof(od_allow) / sizeof(od_allow[0])) {
++		snprintf(why, len, "not root, no " OGPU_ENTITLEMENT " entitlement, identifier %s not in the allowlist", id);
++		return EPERM;
++	}
++	if (!cs_valid(p)) {
++		snprintf(why, len, "identifier %s in the allowlist but its signature is no longer valid (CS_VALID clear)", id);
+ 		return EPERM;
+ 	}
++	bool platform = csproc_get_platform_binary(p) != 0;
++	if (!platform && !(od_allow[i].test && (od_allow_mode & OD_ALLOW_TEST))) {
++		snprintf(why, len, "identifier %s in the allowlist but not a platform binary (not on the root filesystem)%s",
++		    id, od_allow[i].test ? "; oceangpuallow=3 accepts this test client" : "");
++		return EPERM;
++	}
++	snprintf(why, len, "allowlist (oceangpuallow=%u): identifier %s, %s", od_allow_mode, id,
++	    platform ? "platform binary" : "test client, NOT a platform binary (oceangpuallow&2)");
++	return 0;
++}
++
++static int
++od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
++{
++	char why[192];
++	int err = od_access(p, why, sizeof(why));
+ 	unsigned c = minor(dev);
+-	if (c >= OD_MAXCLIENT) {
+-		return ENXIO;
++	if (err == 0 && c >= OD_MAXCLIENT) {
++		err = ENXIO;
+ 	}
++	int nopen = 0;
+ 	lck_mtx_lock(&od_lock);
+-	int err = od_client[c].open ? EBUSY : 0;
++	if (err == 0) {
++		err = od_client[c].open ? EBUSY : 0;
++	}
+ 	if (err == 0) {
+ 		od_client[c].open = true;
+ 		od_client[c].pid = proc_pid(p);
+ 		od_client[c].allocs = od_client[c].submits = 0;
++		for (unsigned i = 0; i < OD_MAXCLIENT; i++) {
++			nopen += od_client[i].open;
++		}
+ 	}
++	uint32_t denied = err != 0 ? ++od_denied : 0;
+ 	lck_mtx_unlock(&od_lock);
++	if (err == 0) {
++		printf("OCEAN GPU: /dev/oceangpu client %u opened by pid %d (%s, uid %u): allowed: %s; %d of %u clients open\n",
++		    c, proc_pid(p), proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), why, nopen, OD_MAXCLIENT);
++	} else if (denied <= OD_DENY_LOG && err == EBUSY) {
++		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (EBUSY): minor %u taken (all %u clients "
++		    "open, or a racing open: retry); access itself was allowed: %s\n", proc_pid(p), proc_best_name(p),
++		    kauth_cred_getuid(kauth_cred_get()), c, OD_MAXCLIENT, why);
++	} else if (denied <= OD_DENY_LOG) {
++		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (%s): %s\n", proc_pid(p),
++		    proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), err == EPERM ? "EPERM" : "ENXIO",
++		    err == EPERM ? why : "no such minor");
++	}
++	if (denied == OD_DENY_LOG) {
++		printf("OCEAN GPU: /dev/oceangpu: %u refused opens, not logging more\n", denied);
++	}
+ 	return err;
+ }
+ 
+@@ -833,11 +934,13 @@ od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct
+ 		kept += od_buf[h].state == OD_ZOMBIE;
+ 	}
+ 	bool was = od_client[c].open;
+-	od_client[c].open = false;
++	int pid = od_client[c].pid;
++	uint32_t submits = od_client[c].submits;
++	od_client[c].open = false;      /* last: the minor may be handed out again at once */
+ 	lck_mtx_unlock(&od_lock);
+-	if (was && (freed != 0 || od_client[c].submits != 0)) {
++	if (was) {
+ 		printf("OCEAN GPU: /dev/oceangpu client %u (pid %d) closed: %u buffers freed, %u submits; %u freed buffers "
+-		    "wait for the GPU\n", c, od_client[c].pid, freed, od_client[c].submits, kept);
++		    "wait for the GPU\n", c, pid, freed, submits, kept);
+ 	}
+ 	return 0;
+ }
+@@ -1418,12 +1521,20 @@ ocean_gpudev_init(void)
+ 		printf("OCEAN GPU: M4: no character device major\n");
+ 		return;
+ 	}
+-	/* 0666: od_open_fn admits root and tasks with the OGPU_ENTITLEMENT entitlement only */
++	(void)PE_parse_boot_argn("oceangpuallow", &od_allow_mode, sizeof(od_allow_mode));
++	/* 0666: od_open_fn admits root, the OGPU_ENTITLEMENT entitlement and with oceangpuallow=1 od_allow[] only */
+ 	(void)devfs_make_node_clone(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, od_clone, "oceangpu");
+ 	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), API %u: up to %u clients (root or %s), mapping, async "
+ 	    "submits and fence waits, imports; GPU addresses are %s\n", od_major, OGPU_API_VERSION, OD_MAXCLIENT,
+ 	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity for buffers, IOSurface imports in the VA window "
+ 	    "0x10000000-0x3fffffff)" : "physical");
++	if (od_allow_mode & OD_ALLOW_ON) {
++		printf("OCEAN GPU: /dev/oceangpu allowlist on (oceangpuallow=%u): platform binaries signed as com.apple.backboardd, "
++		    "mtl-probe, ogpu-test, ogpu-api2, ogpu-pipe%s\n", od_allow_mode,
++		    (od_allow_mode & OD_ALLOW_TEST) ? "; the four test clients also when not platform binaries" : "");
++	} else {
++		printf("OCEAN GPU: /dev/oceangpu allowlist off (oceangpuallow=0): root and %s only\n", OGPU_ENTITLEMENT);
++	}
+ 	uint32_t stage = 0, smmu = 0, recover = 0;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("oceansmmu", &smmu, sizeof(smmu));

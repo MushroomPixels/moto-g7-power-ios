@@ -58,6 +58,7 @@
 #   makes, freedreno's bin layout, the GMEM stream's bins / restores / clears / IB2s / resolves, the
 #   sysmem form; m8-check's pass: a recorded draw is the continued draw without its fini;
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
+# - CoreAnimation's limits-word fix acts only at its call site (calimits-host.c, om_calimits.h);
 # - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
 #   once per return address instead of on every call (note-host.c);
 # - the per-process gate's name matching (gate-host.c, om_gate.c) and mtl-app's
@@ -280,6 +281,16 @@ else
 	fail=1
 fi
 rm -rf "$gtmp"
+
+echo "== CoreAnimation limits word fix (om_calimits.h, calimits-host.c): only CA's call site, only 0x1/0x4/0x8"
+cltmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/calimits-host.c" -o "$cltmp/calimits-host"; then
+	"$cltmp/calimits-host" || fail=1
+else
+	echo "  calimits-host did not build"
+	fail=1
+fi
+rm -rf "$cltmp"
 
 echo "== om_note bookkeeping (notecore.h) against the old om_note: same log decisions, dladdr once per return address (note-host.c)"
 ntmp=$(mktemp -d)

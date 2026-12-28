@@ -712,15 +712,22 @@ test_device_queries(id dev)
 	sayu(", iosurfaceReadOnlyTextureAlignmentBytes ", ios);
 	say(", supportsYCBCRPackedFormats12 ");
 	say(ycc_r ? (ycc ? "YES" : "NO") : "(not implemented)");
-	/* no Apple GPU family (oceanmetal.c om_supportsFamily): with Apple1 YES CoreAnimation asks for
-	 * '420f' surfaces as one YCBCR8_420_2P texture (format 500), which the A5xx cannot sample */
-	int apple = 0;
-	for (int64_t f = 1001; f <= 1009; f++) {
-		apple += msg_b_q(dev, "supportsFamily:", f) ? 1 : 0;
+	/* The family answers CoreAnimation's shader set was built for: Apple1 YES (half-precision
+	 * fixed_frag_lph_cph: with Apple1 NO CA asks for fixed_frag_lpf_cpf, which the shader cache does
+	 * not have, and backboardd aborts: boots 140/141), Apple2..Apple9 NO. CA's native-YCbCr bit that
+	 * Apple1 brings is cleared in CA's limits word instead (om_calimits.h). Plus supportsTileShaders
+	 * called directly (not from CA): must answer NO and touch nothing. */
+	int apple1 = msg_b_q(dev, "supportsFamily:", 1001) ? 1 : 0, apple_hi = 0;
+	for (int64_t f = 1002; f <= 1009; f++) {
+		apple_hi += msg_b_q(dev, "supportsFamily:", f) ? 1 : 0;
 	}
-	sayu(", supportsFamily: Apple1..Apple9 YES ", (uint64_t)apple);
-	say(apple ? " (expect 0)" : "");
-	int pass = dss && rid && lin == 0 && ios == 64 && ycc_r && !ycc && apple == 0;
+	BOOL tile = msg_b(dev, "supportsTileShaders");
+	say(", supportsFamily: Apple1 ");
+	say(apple1 ? "YES" : "NO (expect YES)");
+	sayu(", Apple2..Apple9 YES ", (uint64_t)apple_hi);
+	say(", supportsTileShaders ");
+	say(tile ? "YES (expect NO)" : "NO");
+	int pass = dss && rid && lin == 0 && ios == 64 && ycc_r && !ycc && apple1 && apple_hi == 0 && !tile;
 	say(pass ? ": PASS\n" : ": FAIL\n");
 	if (dss) {
 		msg_v(dss, "release");

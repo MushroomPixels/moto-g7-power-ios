@@ -915,41 +915,6 @@ om_hasUnifiedMemory(id self, SEL _cmd)
 	return YES;
 }
 
-/*
- * supportsFamily: NO for every Apple GPU family (MTLGPUFamilyApple1..Apple9, 1001..1009), the
- * answer docs/metal-ca-compositing.md 6.2 decided on; the rest (Common, Mac) as _MTLDevice says.
- * _MTLDevice answers from -featureProfile (0), and that says YES for Apple1 (mtl-probe:
- * "supportsFamily: Apple1 yes"). CoreAnimation's new_metal_context turns Apple1 into limits bits
- * 0x1 (PVRTC compressed images), 0x4 ('420f' / '420v' / 'yuvs' as Metal's native YCbCr
- * formats) and 0x8 ('2vuy'), so a bi-planar '420f' IOSurface became one texture of pixel
- * format 500 (YCBCR8_420_2P), which the A5xx cannot sample (no YUV texture formats: the
- * sampler does not convert) and newTextureWithDescriptor:iosurface:plane: refuses: nil, and
- * CA draws nothing for that layer. Boots 120-137: SpringBoard's app-switcher snapshots
- * (503x1064 '420f', made when an app goes to the background) came out as empty or black cards,
- * and CollectionsPoster's 1105x1160 '420f' wallpaper layers never drew (2081 refusals in boot
- * 137). With Apple1 NO, CA takes its generic path: one texture per plane (R8 Y, RG8 CbCr) and
- * the conversion in the shader (TimgA2Xhfc_Iybr and friends, mtl-probe YCBCR), and PVRTC
- * images decode in software. OCEANMETAL_APPLE_FAMILY=1: the old answers (comparison only).
- */
-static int g_apple_family = -1;         /* OCEANMETAL_APPLE_FAMILY: 1 _MTLDevice's answers, 0 NO */
-
-static BOOL
-om_supportsFamily(id self, SEL _cmd, int64_t family)
-{
-	om_note(ORIG_IMPL, self, _cmd, NULL, NULL);
-	int a = __atomic_load_n(&g_apple_family, __ATOMIC_RELAXED);
-	if (a < 0) {
-		const char *e = getenv("OCEANMETAL_APPLE_FAMILY");
-		a = e && e[0] == '1' && e[1] == 0;
-		__atomic_store_n(&g_apple_family, a, __ATOMIC_RELAXED);
-	}
-	if (family >= 1001 && family <= 1009 && !a) {
-		return NO;
-	}
-	struct objc_super sup = { self, g_super };
-	return ((BOOL (*)(struct objc_super *, SEL, int64_t))objc_msgSendSuper)(&sup, _cmd, family);
-}
-
 struct mtl_size {
 	uint64_t width, height, depth;
 };
@@ -1096,7 +1061,6 @@ oceanmetal_init(void)
 	ok &= add(c, "recommendedMaxWorkingSetSize", (void *)om_recommendedMaxWorkingSetSize, "Q16@0:8");
 	ok &= add(c, "currentAllocatedSize", (void *)om_currentAllocatedSize, "Q16@0:8");
 	ok &= add(c, "maxThreadsPerThreadgroup", (void *)om_maxThreadsPerThreadgroup, "{?=QQQ}16@0:8");
-	ok &= add(c, "supportsFamily:", (void *)om_supportsFamily, "B24@0:8q16");
 	ok &= add(c, "forwardingTargetForSelector:", (void *)om_forwardingTargetForSelector, "@24@0:8:16");
 	ok &= add(c, "doesNotRecognizeSelector:", (void *)om_doesNotRecognizeSelector, "v24@0:8:16");
 	Class meta = object_getClass((id)c);

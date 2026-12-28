@@ -58,6 +58,7 @@
 #include "om_obj.h"
 #include "om_surfplan.h"
 #include "omlife.h"
+#include "om_calimits.h"
 #include "ocean_a5xx_emit.h"
 
 /* ------------------------------------------------------------ formats, layout */
@@ -1591,6 +1592,43 @@ dss_dealloc(id self, SEL _cmd)
 /* ------------------------------------------------------------ device queries */
 
 static BOOL dev_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
+
+/*
+ * -supportsTileShaders: NO, and CoreAnimation's limits word corrected (om_calimits.h): called
+ * from new_metal_context, the caller's x21 is its MetalContext. The trampoline hands x21 and the
+ * return address (x30) to the C function before anything can clobber them (objc_msgSend leaves
+ * both alone). OCEANMETAL_CA_LIMITS=0: leave the word as CA made it (comparison only).
+ */
+BOOL om_supportsTileShaders_c(id self, SEL _cmd, uintptr_t x21, uintptr_t lr);
+BOOL om_supportsTileShaders_tramp(id self, SEL _cmd);
+__asm__(".text\n"
+	".p2align 2\n"
+	".private_extern _om_supportsTileShaders_tramp\n"
+	"_om_supportsTileShaders_tramp:\n"
+	"\tmov x2, x21\n"
+	"\tmov x3, x30\n"
+	"\tb _om_supportsTileShaders_c\n");
+
+__attribute__((visibility("hidden"))) BOOL
+om_supportsTileShaders_c(id self, SEL _cmd, uintptr_t x21, uintptr_t lr)
+{
+	NOTE(self, _cmd);
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("OCEANMETAL_CA_LIMITS");
+		on = !(e && e[0] == '0' && e[1] == 0);
+	}
+	uint32_t old = 0, clr = 0;
+	if (on) {
+		clr = om_ca_limits_fix((const uint32_t *)lr, (uint8_t *)x21, self, &old);
+	}
+	if (old) {
+		logf2("CoreAnimation limits word (om_calimits.h): cleared PVRTC / native YCbCr bits", " ", clr,
+		    ", was ", old);
+	}
+	return NO;
+}
+
 /* private (mtl-probe SURF scanout): -oceanSetScanoutSurfaceID: IOSurface ID is the display's scanout
  * surface for textures made from now on (0: none) */
 static void dev_oceanSetScanoutSurfaceID(id self, SEL _cmd, uint32_t sid) { NOTE(self, _cmd); om_scanout_set(sid); }
@@ -1810,7 +1848,7 @@ om_surface_init(Class dev)
 	ok &= om_add(dev, "supportsYCBCRPackedFormatsPQ", (void *)dev_no, "B16@0:8");
 	ok &= om_add(dev, "supportsYCBCRPackedFormatsXR", (void *)dev_no, "B16@0:8");
 	ok &= om_add(dev, "supportsExtendedXR10Formats", (void *)dev_no, "B16@0:8");
-	ok &= om_add(dev, "supportsTileShaders", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsTileShaders", (void *)om_supportsTileShaders_tramp, "B16@0:8");
 	ok &= om_add(dev, "supportsMemorylessRenderTargets", (void *)dev_no, "B16@0:8");
 	/* 0 keeps CoreAnimation's zero-copy linear texture path (copy_image_to_texture) off */
 	ok &= om_add(dev, "deviceLinearReadOnlyTextureAlignmentBytes", (void *)dev_zero, "Q16@0:8");

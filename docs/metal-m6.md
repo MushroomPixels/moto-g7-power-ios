@@ -96,7 +96,7 @@ oceanmetal[.. mtl-probe]: commit: 2 draws, 1150 dwords, SUBMIT ok ...: Completed
 mtl-probe: M6 triangle: status 4, 32768/32768 triangle pixels 0xffff8000 (+-1), 32768/32768 background 0xff000000, wrong 0, apex row 0 pixel[128] 0x...: PASS
 mtl-probe: M6 PASS
 mtl-probe: M9 command buffer: enqueue status 1, commitAndWaitUntilSubmitted YES, status 4, error nil, handlers scheduled,completed,completed in order, late handler ran, kernel/GPU times ordered, GPU priority 1: PASS
-mtl-probe: M9 device: newDepthStencilStateWithDescriptor: = 0x... (OceanMTLDepthStencilState), registryID 0x..., deviceLinearReadOnlyTextureAlignmentBytes 0, iosurfaceReadOnlyTextureAlignmentBytes 64, supportsYCBCRPackedFormats12 NO, supportsFamily: Apple1..Apple9 YES 0: PASS
+mtl-probe: M9 device: newDepthStencilStateWithDescriptor: = 0x... (OceanMTLDepthStencilState), registryID 0x..., deviceLinearReadOnlyTextureAlignmentBytes 0, iosurfaceReadOnlyTextureAlignmentBytes 64, supportsYCBCRPackedFormats12 NO, supportsFamily: Apple1 YES, Apple2..Apple9 YES 0, supportsTileShaders NO: PASS
 mtl-probe: M9 IOSurface: id N bytesPerRow 3072 allocSize 4669440
 oceanmetal[.. mtl-probe]: newTextureWithDescriptor:iosurface:plane: type 2 format 80 720x1520 mips 1 usage 0x5 surface N 'BGRA' plane 0 720x1520 bytesPerRow 3072
 oceanmetal[.. mtl-probe]: OGPU_IMPORT of IOSurface failed (not contiguous, or imported twice): copying it at each commit; surface id 0x...

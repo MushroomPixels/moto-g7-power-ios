@@ -475,7 +475,7 @@ bi-planar YCbCr, `L008` masks, `BGRA` 1326 wide at 6144 bytes per row).
   (RG8Unorm), `RGhA` 115, `L565` 40, `RGfA` 125 for any bits. The YCbCr fourccs give a native Metal
   YCbCr format only with their bit: `420f`/`420v` 500 and `yuvs` 501 with 0x4, `2vuy` 562 with 0x8,
   `422v` 502, `444v` 503, `x420`/`xf20` 505, `x422` 506 with 0x10; else 0.
-- `update_surface` loops over the planes. With bit 0x4 clear (our device since `om_supportsFamily`, see 6.2)
+- `update_surface` loops over the planes. With bit 0x4 clear (our device: cleared by om_calimits.h, see 6.2)
   a bi-planar `420f`/`420v` surface becomes **two textures through
   `newTextureWithDescriptor:iosurface:plane:`**: plane 0 as R8Unorm (10) at the surface's width and
   height, plane 1 as RG8Unorm (30) at `IOSurfaceGetWidthOfPlane(1)` x `IOSurfaceGetHeightOfPlane(1)`
@@ -505,7 +505,7 @@ texture with Metal's 2-plane format 500 and expect the sampler to convert, which
 The YCbCr queries do not even reach that path (it is `supportsFamily: 1001`, which also gates raster
 order groups and other Apple-GPU features). Revisit only for an a6xx-class GPU.
 
-**Correction (2026-12-28, boots 120-137): `supportsFamily: 1001` was YES until now.** The driver never
+**Correction (2026-12-28, boots 120-137): `supportsFamily: 1001` is YES.** The driver never
 answered `supportsFamily:` itself; `_MTLDevice` answers from `featureProfile` 0, which includes Apple1
 (mtl-probe printed "supportsFamily: Apple1 yes" on every boot). So CA's limits had 0x1, 0x4 and 0x8, and
 every bi-planar `420f` surface was asked for as **one texture of format 500**, which
@@ -521,16 +521,25 @@ every bi-planar `420f` surface was asked for as **one texture of format 500**, w
   still black: check it again with this change.
 - CollectionsPoster's 1105x1160 `420f` wallpaper layers (2081 refusals in boot 137).
 
-`oceanmetal.c` `om_supportsFamily` now answers NO for Apple1..Apple9 (1001-1009) and leaves the other
-families to `_MTLDevice` (`OCEANMETAL_APPLE_FAMILY=1`: the old answers, for comparison). What else the
-Apple1 bit changes in `new_metal_context` (QuartzCore 20H392, read offline): limits 0x1 (PVRTC
-compressed images go to software decoding instead of a refused texture), 0x8 (`2vuy` / CA images in
-YCbCr formats: generic path), 0x1000 (raster order groups; `supportsRasterOrderGroups` is no longer
-asked), 0x200000 (context property 28, read by `Shape::render_path`) and 0x400000
-(`subimage_max_rowbytes`: the upload row limit comes from the IOSurface maximum). None of them feeds
-`Pipeline::Spec::get_generic` (bit 7 only); new function-constant sets, if any, show up as `fc-miss`
-lines. mtl-probe's M9 device test now requires Apple1..Apple9 NO; the YCBCR test has a fourth case
-at the switcher's geometry (503x1064, chroma 252x532).
+**First fix, reverted (f1930cf, boots 140/141):** answering `supportsFamily:` NO for Apple1..Apple9.
+Apple1 also feeds limits bit 0x100000 (`supportsNativeHardwareFP16 || Apple1`: half-precision shaders)
+and 0x600000, so CA asked for `fixed_frag_lpf_cpf`, which is not in the shader cache: "newFunctionWithName:
+fixed_frag_lpf_cpf: not in the library: nil", backboardd aborted twice ("Metal failed to specialize
+fragment function") and the crash guard fell back to software rendering.
+
+**Fix (om_calimits.h, surface.c):** Apple1 stays YES (every function CA asks for stays the boot-137
+set), and only the three format bits Apple1 brings are cleared in CA's limits word: 0x1 (PVRTC images,
+formats 160-166, refused by the driver: software decoding instead), 0x4 (`420f`/`420v`/`yuvs` native:
+two plane textures instead) and 0x8 (`2vuy` native). The driver does it in place at
+`new_metal_context`'s `supportsTileShaders` call, the first device call after the last store of
+those bits and before anything reads them: a trampoline passes the caller's x21 (the MetalContext)
+and return address to C, which checks the three instructions at the return address (`ldr w8, [x21,
+#0xa3c]; cmp w0, #0; mov w9, #0x800000`, QuartzCore 20H392 at 0x188488a5c) and the context's device
+(+0xb20) before clearing `0xd` at +0xa3c. Logged once per context: "CoreAnimation limits word
+(om_calimits.h): cleared PVRTC / native YCbCr bits 13, was N". `OCEANMETAL_CA_LIMITS=0` leaves the
+word alone (comparison). Host test: calimits-host.c (check.sh). mtl-probe's M9 device test requires
+Apple1 YES, Apple2..Apple9 NO and supportsTileShaders NO; the YCBCR test has a fourth case at the
+switcher's geometry (503x1064, chroma 252x532).
 
 Compressed snapshots on disk (`SplashBoard/Snapshots/.../*.ktx`, an `AAPL` container with LZFSE
 ASTC 4x4 blocks) do not reach the driver: SpringBoard has no Metal device, so ImageIO's

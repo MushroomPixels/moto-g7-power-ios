@@ -568,8 +568,8 @@ surfaces (ids 2, 3) and reuse them.
   bit and `IOSurfaceGetProtectionOptions` (vs the update's protection, update + 0x100) all match;
   otherwise `Display::allocate_surface` (a 5-frame free list with the same keys) or a new
   `IOSurfaceCreate`. Requested format: the software renderer (`sw_renderer_p`) forces 'BGRA';
-  Metal asks `AppleDisplay::compressed_pixel_format(framebuffer_pixel_format())` ('BGRA' with
-  CA_DISABLE_FRAMEBUFFER_COMPRESSION, as the kernel logs).
+  Metal asks `AppleDisplay::compressed_pixel_format(framebuffer_pixel_format())` (not 'BGRA' but
+  'b3a8': see section 14; the kernel logs the format after its own conversion).
 - `finish_update_` -> `collect_buffers(protection)`: frees free buffers whose surface's protection
   differs; `Display::purge_surfaces` destroys free-list surfaces after 5 frames.
 - Not used for swap surfaces [obs: every IOSurfaceIsInUse call site]: `IOSurfaceIsInUse`, use
@@ -581,7 +581,8 @@ surfaces (ids 2, 3) and reuse them.
   protection is non-zero; SweetSurface does not parse it and its lock result leaves +0x60
   (IOSurfaceClient + 0xc8, what `IOSurfaceGetProtectionOptions` returns) zero.
 
-**Most likely cause of the per-frame surface** [inf]: a protection mismatch. It is the one key
+**Most likely cause of the per-frame surface** [inf, wrong: boots 114-115 log protection 0 on every
+surface and still churn; the cause is the pixel format, section 14]: a protection mismatch. It is the one key
 compared at all four places (allocate_buffer, current_page_surface, the free list,
 collect_buffers), which matches what the log shows (no surface ever reused), and MetalContext is
 the only context with `enforces_protection` = 1 (Context and SWContext return 0). Not proven:
@@ -627,3 +628,73 @@ writes from the CPU are not raced by our asynchronous submit).
 **Next boot should show**: the `swap surfaces:` lines every 64 frames; with a kernel fix for
 requirement 1, a flat `wired` in TOP lines and no freeze even while surfaces still churn; with
 requirement 2 as well, two swap surface ids reused (no `SWEET SURF: backboardd create` per frame).
+
+## 14. Boots 114-115: the leak is gone, the churn is the pixel format (CIF10)
+
+Logs: `device-info/logs/live-20261228-063838.txt`, `-072639.txt`. Patch 2093 works: `SWEET SURF:
+census: 12 surfaces alive (134 made, 122 freed), 47 MB` stays flat. But backboardd still makes one
+720x1520 surface per frame (made/freed climb by 32 per census; the driver's `swap surfaces:` lines:
+every imported render-target surface is released within 16 frames, `leaked` stays 2).
+
+**What the logs show** [obs]: every backboardd swap surface is `protection 0`. The two from the
+software-rendered backboardd (ids 2, 3) are `bpr 3072 size 4669440 keys 11`; every Metal one
+(ids 7, 8, ...) is `bpr 2880 size 5554176 keys 10`, a different create dictionary. So protection
+is not the failing key (0 == 0 everywhere), and Metal does not ask for what the software path asks
+for. The warmup asks for formats 550/554 (`b3a8`/`w30r`) and the pipelines use `_cpf` (float
+colour) fragment shaders: both only happen when `CADeviceUseCIF10` is on.
+
+**The failing check** [obs, QuartzCore 16.7]:
+- `IOMFBDisplay::current_page_surface` (0x18853c4cc) keeps the page buffer's surface only if
+  `Surface+0x18/+0x1c` (width, height), `Surface+0x20` (format) == the requested format, bit 24 of
+  `+0x38` (passthrough) and `protection_options()` (vtable +0xc8, `IOSurfaceGetProtectionOptions`)
+  match. `Display::allocate_surface` (0x18837622c, the free list at display + 0xd8) compares the same
+  plus `ycbcr_matrix()` (vtable +0x18, 0 here) and the create flags (bits 24/29/34). `Surface+0x20`
+  is `IOSurfaceGetPixelFormat` at wrap time (`IOSurface::wrap_buffer` 0x1883552a0).
+- The requested format is `compressed_pixel_format(framebuffer_pixel_format())`.
+  `IOMFBDisplay::framebuffer_pixel_format` (0x1882c5320) returns `'b3a8'` when display + 0x220 bit 3
+  is set and framebuffer compression is off (CA_DISABLE_FRAMEBUFFER_COMPRESSION), else
+  `compressed_pixel_format('BGRA')` = 'BGRA'. Bit 3 is set in `AppleDisplay::AppleDisplay`
+  (0x1883ad034) from `CADeviceUseCIF10()`.
+- `CADeviceUseCIF10` (block 0x188381f38) = `MGGetBoolAnswer("Aixt/MEN2O2B7f+8m4TxUA")`, which a
+  CFPreferences `CAEnableDeepFramebuffer` can only turn off. In libMobileGestalt that question
+  (table entry 0x1d730cae0, precacheable, cache index 327, handler 0x19c566a88) is
+  `IODeviceTree:/product artwork-display-gamut == "P3"`. Our ADT copies D22AP's /product, which says
+  `P3`.
+- SweetSurface makes `'b3a8'` as one-plane `'BGRA'` (sweet_surface_layout: 10-bit formats become
+  BGRA) and `IOSurfaceGetPixelFormat` answers `'BGRA'`. `'BGRA' != 'b3a8'`: current_page_surface
+  drops the surface, the free list never matches, every frame is `IOSurfaceCreate` + import + SMMU
+  map, and `purge_surfaces` frees the 5-frame-old ones (the 12 alive). The software renderer forces
+  'BGRA' (current_page_surface's third argument), which is why it reuses ids 2 and 3.
+
+**Fix (ADT, `tools/mkadt_ocean.py`, committed)**: `/product artwork-display-gamut = "sRGB"` (the
+panel is 8-bit sRGB; `OCEAN_ARTWORK_GAMUT=P3` builds the old value). Then CIF10 is off, the
+framebuffer format is 'BGRA', CAIOSurfaceCreate makes the same surfaces as ids 2/3 and
+`IOSurfaceGetPixelFormat` matches. No kernel or driver change. Side effects [inf]: UIKit's display
+gamut and MobileGestalt's artwork gamut become sRGB; CA stops asking for the XR10 warmup formats and
+uses `_cph` fragment shaders (the cache has the recorded `cph` sets, metal-ca-variants.md 9.5; a set
+not in it costs one generic fallback, as any miss).
+
+**The MobileGestalt cache must be rebuilt once**: the CIF10 answer is precached (index 327) and a
+device tree change does not invalidate the cache (display-scaling.md 1.3). Without this step the
+new ADT changes nothing. It is the same one-time root change as boot 99 and needs the user's OK:
+the payload line `wait bin/ocean-putfile --move-mg-cache` (bin/ocean-putfile is in the payload with
+`--uikit-prefs`) before the backboardd kickstart, for one boot, or
+`tools/ocean-root-tweaks.py MNT --ogpu-only --mg-cache-reset` on a root copy (display-scaling.md
+section 4, step 4). The cache is moved aside, never deleted; libMobileGestalt rebuilds it from the
+new ADT.
+
+**Next boot should show** (new boot image for the ADT, plus the cache move):
+- no `newTextureWithDescriptor: type 2 format 550 ...` / `format 554` warmup lines in backboardd
+  (CIF10 off: the quickest check that the MG answer changed);
+- backboardd's swap surfaces created like ids 2/3, `720x1520 fmt 0x42475241 bpe 4 bpr 3072 planes 0
+  size 4669440 keys 11 protection 0`, two (three at most with an assembly buffer) after the
+  kickstart, then no more `SWEET SURF: backboardd create ... 720x1520` lines;
+- the census logs only every 64 makes + frees, so after the UI is up its lines become rare, and
+  `made`/`freed` stop growing with frames (e.g. `census: 12 surfaces alive (70 made, 58 freed)` and
+  the next one only when apps create surfaces), `alive` and MB flat;
+- no more `swap surfaces: render-target IOSurface textures imported / released` lines (they print
+  every 64 releases), and newTextureWithDescriptor:iosurface: only for the two swap surface ids;
+- then dirty regions are worth trying (`M9_DIRTY_REGIONS=1`, section 13).
+If CA still churns with 'BGRA' requested, the remaining keys are width/height (CA's
+`[x26, 8]`/`[x26, 0xc]` of the update bounds vs `IOSurfaceGetWidth/Height`) and the passthrough bit
+(`needs_passthrough`, vtable +0x5c8).

@@ -54,6 +54,18 @@ GOLD_HZ = 1800000000
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
 
+# /product values that differ from D22AP (docs/m9-bringup.md section 14).
+# artwork-display-gamut: D22AP says "P3". MobileGestalt's CIF10 answer
+# (obfuscated key Aixt/MEN2O2B7f+8m4TxUA) is "this value == P3", and
+# CoreAnimation's CADeviceUseCIF10 then makes backboardd ask for 'b3a8'
+# (10-bit XR, separate alpha plane) swap surfaces. SweetSurface makes those as
+# one-plane 'BGRA', CA's pool sees a different pixel format and makes a new
+# surface every frame. The panel is 8-bit sRGB. OCEAN_ARTWORK_GAMUT=P3 restores
+# the iPhone X value.
+PRODUCT_OVERRIDES = {
+    'artwork-display-gamut': os.environ.get('OCEAN_ARTWORK_GAMUT', 'sRGB').encode() + b'\0',
+}
+
 # /chosen display-scale (docs/display-scaling.md). OCEAN_DISPLAY_SCALE=3 restores the
 # iPhone X value (240x506 points on the 720x1520 panel).
 DISPLAY_SCALE = int(os.environ.get('OCEAN_DISPLAY_SCALE', '2'))
@@ -209,12 +221,13 @@ def build(seed=None):
     # /product of the real D22AP device tree (MobileGestalt: device class,
     # artwork, ...), when it has been extracted from the user's IPSW into
     # build/ (Apple firmware, never committed). Optional.
+    # PRODUCT_OVERRIDES replaces D22AP values that are wrong for this panel.
     product = []
     if os.path.exists(D22AP_ADT):
         r, _ = adt.parse(open(D22AP_ADT, 'rb').read())
         for c in r.children:
             if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
-                product = [node('product', [ph()] + [(k, v) for k, f, v in c.props
+                product = [node('product', [ph()] + [(k, PRODUCT_OVERRIDES.get(k, v)) for k, f, v in c.props
                                                     if not f and k not in ('name', 'AAPL,phandle')])]
     else:
         print(f'note: {D22AP_ADT} missing, no /product node', file=sys.stderr)

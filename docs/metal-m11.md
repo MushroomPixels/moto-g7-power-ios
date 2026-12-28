@@ -100,6 +100,9 @@ texture 30 − rt through the fb-fetch table; `ocs_check_kernel` refuses them (c
 Running them as an ordinary dispatch after the pass would need: the render target bound as texture 30 with a CCU
 flush before, `thread_position_in_threadgroup` covering the whole target (one "tile" = the target), and
 CoreAnimation calling it that way, which it does not.
+Decision and QuartzCore facts (CA's non-tile path is complete; no bandwidth win on sysmem): docs/metal-tile-shaders.md.
+`tile.c` answers the rest of the tile API consistently (nil + NSError tile pipelines, `tileWidth`/`tileHeight` 0,
+`dispatchThreadsPerTile:` fails the command buffer); `mtl-probe-tile.c` checks it after M11.
 
 ## Offline check (`check.sh` → `m11-check.py`)
 ```
@@ -146,6 +149,7 @@ mtl-probe: M11 pipeline sum_apl_and_compute_dimming_factor: ok, maxTotalThreadsP
 mtl-probe: M11 CoreAnimation kernels: 3/3 pipelines: PASS
 mtl-probe: M11 tile shaders: tile_downsample_1 pipeline refused (error: ...tile shader...), supportsTileShaders NO (CoreAnimation keeps its non-tile path): PASS
 mtl-probe: M11 PASS
+mtl-probe: M11 tile queries: supportsTileShaders NO, Apple4-7 NO, tile pipeline nil + error (...), completionHandler: calls 1 (nil, error), tileWidth 0 tileHeight 0, pass status 4, with dispatchThreadsPerTile: status 5: PASS
 ```
 The non-uniform line may instead say "threads past the grid ran (N of 24 sentinels overwritten)": that is still a
 PASS (the grid itself is right) and means the hardware does not mask, i.e. `dispatchThreads:` with partial groups

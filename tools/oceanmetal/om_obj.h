@@ -327,6 +327,8 @@ extern struct om_enc_hot om_enc_hot;
 int om_cmdbuf_init(Class dev);
 int om_blit_init(Class dev);
 int om_compute_init(Class dev);       /* compute.c (M11) */
+int om_tile_init(Class dev);          /* tile.c: tile shaders unsupported (docs/metal-tile-shaders.md) */
+struct om_cb *om_enc_cb(id enc);      /* objects.c: a render encoder's command buffer state, NULL if none */
 int om_surface_init(Class dev);
 
 #endif

@@ -42,7 +42,7 @@ inc=(-isystem "$here/sysinc" -I "$here/../oceangpu" -I "$here/../metalsh")
 
 clang "${cflags[@]}" -c "$here/oceanmetal.c" -o "$tmp/oceanmetal.o"
 objs=("$tmp/oceanmetal.o")
-for f in objects cmdbuf blit surface library render m8core m10core compute compute_emit; do
+for f in objects cmdbuf blit surface library render m8core m10core compute compute_emit tile; do
 	clang "${cflags[@]}" "${inc[@]}" -c "$here/$f.c" -o "$tmp/$f.o"
 	objs+=("$tmp/$f.o")
 done
@@ -74,7 +74,8 @@ fi
 clang "${cflags[@]}" -fblocks -c "$here/mtl-probe.c" -o "$tmp/mtl-probe.o"
 clang "${cflags[@]}" ${pflags[@]+"${pflags[@]}"} -c "$here/mtl-probe-m8.c" -o "$tmp/mtl-probe-m8.o"
 clang "${cflags[@]}" -fblocks ${mflags[@]+"${mflags[@]}"} -c "$here/mtl-probe-m11.c" -o "$tmp/mtl-probe-m11.o"
-ld64.lld "${ldflags[@]}" -o "$out/mtl-probe" "$tmp/mtl-probe.o" "$tmp/mtl-probe-m8.o" "$tmp/mtl-probe-m11.o" \
+clang "${cflags[@]}" -fblocks -c "$here/mtl-probe-tile.c" -o "$tmp/mtl-probe-tile.o"
+ld64.lld "${ldflags[@]}" -o "$out/mtl-probe" "$tmp/mtl-probe.o" "$tmp/mtl-probe-m8.o" "$tmp/mtl-probe-m11.o" "$tmp/mtl-probe-tile.o" \
 	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
 clang "${cflags[@]}" -c "$here/ca-swap.c" -o "$tmp/ca-swap.o"
 ld64.lld "${ldflags[@]}" -o "$out/ca-swap" "$tmp/ca-swap.o" \

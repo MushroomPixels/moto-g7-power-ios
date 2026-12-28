@@ -1000,6 +1000,7 @@ m6(id dev, unsigned gpu_wait)
 
 int mtl_probe_m8(id dev, void (*say)(const char *));
 int mtl_probe_m11(id dev, void (*say)(const char *));
+int mtl_probe_tile(id dev, void (*say)(const char *));
 int main(int argc, char **argv);
 
 int
@@ -1079,6 +1080,7 @@ main(int argc, char **argv)
 			ok = 0;
 		} else {
 			ok &= mtl_probe_m11(dev, say);
+			ok &= mtl_probe_tile(dev, say);     /* mtl-probe-tile.c */
 		}
 	}
 	objc_autoreleasePoolPop(pool);

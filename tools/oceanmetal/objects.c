@@ -857,6 +857,13 @@ om_enc_pass(id enc, id *cb, struct om_res_view *rt)
 	return om_res_view(e->tex, rt) && rt->ga;
 }
 
+struct om_cb *
+om_enc_cb(id enc)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	return e ? ST(e->cb, K_CB) : NULL;
+}
+
 int
 om_cb_append(id cb, const uint32_t *dw, uint32_t n)
 {
@@ -1156,6 +1163,7 @@ om_objects_init(Class dev)
 	ok &= om_cmdbuf_init(dev);
 	ok &= om_blit_init(dev);
 	ok &= om_compute_init(dev);     /* M11: compute pipelines and encoder (compute.c) */
+	ok &= om_tile_init(dev);        /* tile shaders: explicit "not supported" answers (tile.c) */
 	ok &= om_surface_init(dev);
 	return ok;
 }

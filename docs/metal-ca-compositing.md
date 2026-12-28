@@ -527,7 +527,7 @@ order groups and other Apple-GPU features). Revisit only for an a6xx-class GPU.
   a pitch that is not a multiple of 64 (the draw emitter also a base that is not 32-byte aligned).
 
 ### 6.4 Tests
-- Offline (`check.sh`, `surf-host.c`): 21 plane cases (the poster's BGRA 6144, tight 5304, the swap
+- Offline (`check.sh`, `surf-host.c`): 24 plane cases (the poster's BGRA 6144, tight 5304, the swap
   surfaces, `L008` 1326x1326 / 650x684 / tight 650, `A008`, `LA08`, `L016`, `RGhA`, `420f`/`420v` 512x512
   and 1105x1160 both planes at SweetSurface's offsets, a plane at a client offset +16, a plane with a
   112-byte stride, `x420` planes): CA's plane format, import / copy / repack, the GPU pitch, and the
@@ -543,4 +543,75 @@ order groups and other Apple-GPU features). Revisit only for an a6xx-class GPU.
   mtl-probe: SURF 420f plane 1 at offset 8208 (copy): ... mode c: PASS
   mtl-probe: SURF PASS
   ```
-  Not yet run on the phone.
+- Boot 103 ran it: every one-plane case PASS; the four planar cases failed only because the kernel
+  put each plane's bytesPerRow at the wrong offset of the framework's plane record (read as 0, so
+  `newTextureWithDescriptor:iosurface:plane:` refused the plane). Fixed in the kernel (xnu 2091).
+- `surf-host.c` also has xnu 2091's default planes of a 720x1520 `420f`/`420v` (plane 0 Y 720x1520
+  bpr 768 at 0, plane 1 CbCr 360x760 bpr 768 at 1179648): both zero copy, pitch 768.
+
+### 6.5 How CoreAnimation draws a `420f` layer [obs]
+
+Collected 2026-12-28 from QuartzCore of 20H392 (`MetalContext::update_surface`, `MetalContext::draw`,
+`Render::iosurface_ycbcr_matrix`, `Render::iosurface_chroma_location`, `Surface::chroma_location`)
+and the AIR of default.metallib's `fixed_vert_lph_spc` / `fixed_frag_lph_cpf` and of the pipelinelib's
+pre-specialised `frag.TimgA2Xhfc_Iybr` (pipelinelib function 141).
+
+- **The driver side is the plane path of 6.3** (no change needed): two textures of the same surface,
+  plane 0 R8Unorm and plane 1 RG8Unorm, each an `OGPU_IMPORT` of the whole surface (API 3 imports the
+  same surface twice) with the texture base at `gpu_addr + plane offset`. xnu 2091's offsets are 16 KB
+  pages and its rows 64-byte multiples, so both planes of every default `420f`/`420v` are zero copy.
+- **Image function.** `update_surface` makes a bi-planar YCbCr surface one image with image function 20
+  (`ybr`; 35 `y3p` for tri-planar), plane count 2, and stores in the `MetalImage` the matrix code
+  (+0x39 bits 0-3), the depth code (+0x39 bits 4-5: 1 for 8 bits, 2 for 10) and the chroma location
+  (+0x3a bits 0-2). The fragment set is `fixed_frag_lph_cpf` (float colour): `fc_image_function0` 20,
+  `fc_plane_count0` 2, `fc_texcoord_count0` 2, `fc_has_image_0A/0B` 1, `fc_has_lod_bias` 1,
+  `fc_has_ycbcr_matrix` 1, texture function 1, blend 54. The pipelinelib's `PBGRAXm_TimgA2Xhfc_Iybr`
+  pairs it with `VfxU200Xh` (`fixed_vert_lph_spc`, texcoord counts 2 / 0) and **no blending** (no
+  `Bsov`).
+- **Bindings** (the specialised AIR's argument table): FS texture 3 `img_tex_0A` = Y, texture 5
+  `img_tex_0B` = CbCr, sampler 0 `img_samp_0` (both planes), buffer 2 `lod_bias` (float), buffer 3
+  `ycbcr_matrix` (half4 pointer), buffer 1 the uniforms (unused). VS buffer 2 the MVP, buffer 3
+  `texture_matrix` (float4 per image: texcoord0A = scale.xy * texcoord0 + offset.zw), buffer 4
+  `chroma_matrix` (float4 per image: texcoord0B = scale.xy * texcoord0A + offset.zw; it carries the
+  chroma siting; MetalContext::draw copies it from the gstate, the code that fills it was not traced
+  [inf]).
+- **The conversion** (`frag.TimgA2Xhfc_Iybr`): Y = sample(img_tex_0A, texcoord0A).r, (Cb, Cr) =
+  sample(img_tex_0B, texcoord0B).rg, both with `lod_bias`; with m the three half4 of `ycbcr_matrix`,
+  rgb = clamp(m[0].xyz * Y + (m[0].w, m[1].x, m[1].y) * Cb + (m[1].z, m[1].w, m[2].x) * Cr +
+  (m[2].y, m[2].z, m[2].w), 0, 1), alpha 1.
+- **The matrix.** `MetalContext::draw` (when `needs_ycbcr_matrices`) allocates FS buffer 3 for both
+  images (12 halves each with `_lph`, 12 floats otherwise) and fills image i from its matrix code m
+  and depth code d: d and m non-zero, a 16-entry table indexed `(m - 1) * 2 + (d - 1)`; else a
+  9-entry table indexed m (entry 0 the identity). `iosurface_ycbcr_matrix`: m = 1 (BT.601) when
+  `IOSurfaceGetYCbCrMatrix` fails or answers 7, 3 (BT.709) for 1, 5 (BT.2020) for 9, plus 1 for the
+  full-range fourccs (`420f`, `422f`, `444f`, `xf20`, ...). So an untagged `420f` is **BT.601 full
+  range** (m 2), an untagged `420v` **BT.601 video range** (m 1). The 8-bit entries are the ITU-R
+  equations with offsets 16/255 (Y, video) and 128/255 (chroma), scales 255/219 and 255/224 (video);
+  CA's coefficients differ from Kr/Kb-derived ones by under 0.4 % (e.g. 601 full B from Cb 1.7653
+  instead of 1.772).
+- **Chroma location** (no chroma-location attachment on the surface): code 2 for even matrix codes
+  (full range), 1 for odd ones (video range) [inf: 1 = Left, 2 = Center, the first two of the six
+  `kIOSurfaceChromaLocation` strings `iosurface_chroma_location` compares]; with any code but 2,
+  `update_surface` rounds the luma width down to even.
+- **Variants.** The plain layer, `TimgA2Xhfc_Iybr/A1`, was already in cavariants.py's adreno set (and
+  its vertex set in the enumerated space). `tools/metalsh/ca-ycbcr.variants` (passed by
+  `mkcache-m11.sh`) adds the YCbCr forms of the other A1 image-layer sets CA uses for BGRA layers:
+  `Tcim`, `Topa`, `Tmua` with `Icir`/`Isqr`/`Isup` [inf: derived by the rule that turns
+  `TimgA2Xhf_Isrc/A1` into the recorded `TimgA2Xhfc_Iybr/A1` bit for bit]. All five compile with
+  air2ir3 (70 to 160 dwords). Anything else still draws through the generic fallback.
+- **Test** (`mtl-probe`, YCBCR section after the CA frame test, `--no-ycbcr` skips it;
+  `mtl-probe-ycbcr.c`): `IOSurfaceCreate` with only width 720, height 1520 and the fourcc; checks the
+  default planes, makes the R8 / RG8 plane textures (both must be `'i'`), fills a Y ramp and
+  2x2-constant chroma, draws one full-target quad through `VfxU200Xh` + `TimgA2Xhfc_Iybr/A1` from
+  QuartzCore's default.metallib with CA's bindings, a nearest sampler, identity texture / chroma
+  matrices and the matrix in CA's layout (from the ITU-R coefficients), into a 720x1520 BGRA8
+  IOSurface, and compares every pixel with a CPU reference (±3/255, alpha 255). Cases: `420f` BT.601
+  full, `420v` BT.601 video, `420v` BT.709 video. Expected:
+  ```
+  mtl-probe: YCBCR: '420f' / '420v' IOSurfaces drawn through CoreAnimation's YCbCr image-layer pipeline (TimgA2Xhfc_Iybr/A1 + VfxU200Xh) into BGRA8, against a CPU BT.601 / 709 reference
+  mtl-probe: YCBCR 420f 720x1520 BT.601 full range: Y 720x1520 bpr 768 offset 0 mode i, CbCr 360x760 bpr 768 offset 1179648 mode i; status 4, 1094400/1094400 pixels right (max error E): PASS
+  mtl-probe: YCBCR 420v 720x1520 BT.601 video range: ... PASS
+  mtl-probe: YCBCR 420v 720x1520 BT.709 video range: ... PASS
+  mtl-probe: YCBCR PASS
+  ```
+  Not yet run on the phone (needs a boot with xnu 2091).

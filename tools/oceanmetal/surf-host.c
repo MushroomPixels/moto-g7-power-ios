@@ -88,6 +88,14 @@ static const struct tcase cases[] = {
 	  30, 'i', 1152, T88, 1, { X, Y, Z0, O1 } },
 	{ "420v 1105x1160 plane 1 (CbCr)", FCC('4', '2', '0', 'v'), 1, 553, 580, 2, 0, -1, 1152 * 1160,
 	  30, 'i', 1152, T88, 1, { X, Y, Z0, O1 } },
+	/* xnu 2091's default planes (IOSurfaceCreate with width, height and '420f'/'420v' only):
+	 * Y 720x1520 bpr 768 at 0, CbCr 360x760 bpr 768 at 1179648 (the 16 KB page after 1167360) */
+	{ "420f 720x1520 plane 0 (Y, default)", FCC('4', '2', '0', 'f'), 0, 720, 1520, 1, 0, -1, 0,
+	  10, 'i', 768, T8, 0, { X, Z0, Z0, O1 } },
+	{ "420f 720x1520 plane 1 (CbCr, default)", FCC('4', '2', '0', 'f'), 1, 360, 760, 2, 0, -1, 768 * 1520,
+	  30, 'i', 768, T88, 1, { X, Y, Z0, O1 } },
+	{ "420v 720x1520 plane 1 (CbCr, default)", FCC('4', '2', '0', 'v'), 1, 360, 760, 2, 0, -1, 768 * 1520,
+	  30, 'i', 768, T88, 1, { X, Y, Z0, O1 } },
 	{ "420f plane 1 at a client offset +16", FCC('4', '2', '0', 'f'), 1, 56, 32, 2, 128, 112 * 64 + 16, 0,
 	  30, 'c', 128, T88, 1, { X, Y, Z0, O1 } },
 	{ "420f plane 1, client bpr 112", FCC('4', '2', '0', 'f'), 1, 56, 32, 2, 112, 128 * 64, 0,

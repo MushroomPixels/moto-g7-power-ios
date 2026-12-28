@@ -2,7 +2,7 @@
  * mtl-probe: test client for OceanMetal.bundle (milestones M6, M8, M9, M10, M11).
  *
  *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--no-m11]
- *             [--no-drawable] [--no-ca] [--no-surf] [--no-ca-timing] [--gpu-wait=SECONDS] [--robust]
+ *             [--no-drawable] [--no-ca] [--no-surf] [--no-ycbcr] [--no-ca-timing] [--gpu-wait=SECONDS] [--robust]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -81,7 +81,14 @@
  *     A8, 'LA08', 'L016', BGRA at 6144 bytes per row; strides that are not a
  *     multiple of 64 and a misaligned plane offset) filled on the CPU and
  *     sampled by m11_sample. "mtl-probe: SURF PASS" or "SURF FAIL".
- * The exit status follows M6, M8, M9, M10, M11, the drawable, CA frame and SURF tests (and robust).
+ * 13. YCBCR (after the CA frame test, unless --no-ycbcr; mtl-probe-ycbcr.c,
+ *     docs/metal-ca-compositing.md 6.5): 720x1520 '420f' / '420v' IOSurfaces with
+ *     the kernel's default planes, R8 + RG8 plane textures (zero-copy import),
+ *     drawn through CoreAnimation's YCbCr image-layer pipeline from QuartzCore's
+ *     default.metallib (TimgA2Xhfc_Iybr/A1) with BT.601 full / video and BT.709
+ *     matrices into BGRA8, every pixel against a CPU reference.
+ *     "mtl-probe: YCBCR PASS" or "YCBCR FAIL".
+ * The exit status follows M6, M8, M9, M10, M11, the drawable, CA frame, SURF and YCBCR tests (and robust).
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -1204,6 +1211,7 @@ int mtl_probe_tile(id dev, void (*say)(const char *));
 int mtl_probe_drawable(id dev, int gpu, void (*say)(const char *));
 int mtl_probe_ca(id dev, void (*say)(const char *));
 int mtl_probe_surf(id dev, void (*say)(const char *));
+int mtl_probe_ycbcr(id dev, void (*say)(const char *));
 extern int g_ca_timing;         /* mtl-probe-ca.c */
 int main(int argc, char **argv);
 
@@ -1222,7 +1230,7 @@ test_pool_pop(void *pool, const char *name)
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, ca_run = 1, surf_run = 1,
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, ca_run = 1, surf_run = 1, ycbcr_run = 1,
 	    robust_run = 0;
 	unsigned delay = 0, gpu_wait = 600;
 	for (int i = 1; i < argc; i++) {
@@ -1244,6 +1252,8 @@ main(int argc, char **argv)
 			ca_run = 0;
 		} else if (streq(argv[i], "--no-surf")) {
 			surf_run = 0;
+		} else if (streq(argv[i], "--no-ycbcr")) {
+			ycbcr_run = 0;
 		} else if (streq(argv[i], "--no-ca-timing")) {
 			g_ca_timing = 0;
 		} else if (streq(argv[i], "--robust")) {
@@ -1330,6 +1340,9 @@ main(int argc, char **argv)
 			ok = 0;
 		} else {
 			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_ca(dev, say);   /* mtl-probe-ca.c: boot 94's first frame */ test_pool_pop(tp, "CA frame"); }
+			if (ycbcr_run) {
+				{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_ycbcr(dev, say); /* mtl-probe-ycbcr.c */ test_pool_pop(tp, "YCBCR"); }
+			}
 		}
 	}
 	if (robust_run) {

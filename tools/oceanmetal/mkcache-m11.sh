@@ -3,7 +3,9 @@
 # tools/metalsh/mkcache.py over its default inputs (QuartzCore's default.metallib
 # and the 451 pipelinelib metallibs, Apple's: never committed) plus our own
 # build/oceanmetal/m11/m11.metallib (tools/oceanmetal/mk-m11.py), with
-# --tile-fallback so that the 4 tile_downsample kernels are in it too.
+# --tile-fallback so that the 4 tile_downsample kernels are in it too, and
+# tools/metalsh/ca-ycbcr.variants (CoreAnimation's YCbCr image-layer sets beyond
+# cavariants.py's, docs/metal-ca-compositing.md 6.5).
 #   tools/oceanmetal/mkcache-m11.sh [CACHE [MKCACHE OPTION]...]
 #       CACHE default build/metalsh/ocean-shaders.cache; the options go to mkcache.py
 #       (e.g. --ubo-speculate used, --air2ir3 PATH, --work DIR)
@@ -36,5 +38,6 @@ for desc in ${OM_CA_DESC:-} "$apple/pl/iOSRoot/$qc" "$apple/../metalre-ca/root/i
 		break
 	fi
 done
-python3 -I "$root/tools/metalsh/mkcache.py" -o "$cache" --tile-fallback ${dflags[@]+"${dflags[@]}"} "$@" \
+python3 -I "$root/tools/metalsh/mkcache.py" -o "$cache" --tile-fallback ${dflags[@]+"${dflags[@]}"} \
+	--variants "$root/tools/metalsh/ca-ycbcr.variants" "$@" \
 	${libs[@]+"${libs[@]}"} "$m11/m11.metallib"

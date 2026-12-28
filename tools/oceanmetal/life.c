@@ -5,7 +5,7 @@
  *     used by surface.c's om_surf_gpu / surf_destroy;
  *   - this process' GPU handles and bytes (om_usage, from gpu_alloc /
  *     gpu_free and the imports) and a periodic usage line
- *     (OCEANMETAL_USAGE_S seconds, default 60, 0 off; also after the first
+ *     (OCEANMETAL_USAGE_S seconds, default 20, 0 off; also after the first
  *     pressure events and memory warnings);
  *   - memory warnings (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, warn or critical):
  *     every idle import, the command stream pool (cmdbuf.c) and the
@@ -72,6 +72,12 @@ static void op_release(void *ctx, void *s) { (void)ctx; CFRelease(s); }
 static int op_orphan(void *ctx, void *s) { (void)ctx; return CFGetRetainCount(s) <= 1; }
 
 static const struct om_impc_ops g_impc_ops = { op_import, op_free, op_retain, op_release, op_orphan };
+
+int
+om_life_import_private(void *surf, uint32_t *handle, uint64_t *gpu_addr, uint64_t *size)
+{
+	return surf ? op_import(NULL, IOSurfaceGetID(surf), handle, gpu_addr, size) : OM_EINVAL;
+}
 
 static uint64_t
 env_u(const char *name, uint64_t def, const char **rest)
@@ -164,7 +170,8 @@ om_life_handles(uint32_t *peak)
  * pooled command streams, pooled set*Bytes arenas); ROUND 1 also lets in-flight command buffers
  * retire (they release what they used, cmdbuf.c om_wait_retire). Returns how many went (0: a
  * retry is pointless). Logged (the first 8 times, then every 64th). */
-static uint32_t g_nrelief;
+static uint32_t g_nrelief, g_nrelief_skipped;
+static uint64_t g_relief_wait_ms;       /* the last round-1 wait */
 
 uint32_t
 om_life_relief(int round)
@@ -176,7 +183,22 @@ om_life_relief(int round)
 		os_unfair_lock_unlock(&g_life_lock);
 		ns = om_cmdbuf_trim();
 		na = om_render_trim();
+		na += om_res_trim();    /* empty small-resource slabs */
 	} else {
+		/* boot 125: 513 reliefs, each round 1 up to 100 ms of a frame. One wait per second at most:
+		 * a pressure that a wait did not end a moment ago is not ended by the next one either, and
+		 * the caller falls back (IOSurface backing, objects.c) or gives up at once instead */
+		uint64_t now = om_now_ms(), last = __atomic_load_n(&g_relief_wait_ms, __ATOMIC_RELAXED);
+		if (last && now - last < 1000) {
+			uint32_t k = __atomic_fetch_add(&g_nrelief_skipped, 1, __ATOMIC_RELAXED);
+			if (k < 4 || (k & 255) == 0) {
+				logf2("GPU handles / memory exhausted: no second wait for in-flight work within a second",
+				    "; skipped so far ", (uint64_t)k + 1, NULL, 0);
+				om_res_census(" (relief wait skipped)");
+			}
+			return 0;
+		}
+		__atomic_store_n(&g_relief_wait_ms, now, __ATOMIC_RELAXED);
 		nr = om_wait_retire(100);
 	}
 	uint32_t n = __atomic_fetch_add(&g_nrelief, 1, __ATOMIC_RELAXED);
@@ -200,6 +222,9 @@ om_life_relief(int round)
 		put_u(&l, n + 1);
 		put_s(&l, ")");
 		line_emit(&l);
+		if (n < 4 || (n & 255) == 0) {
+			om_res_census(" (handles / memory exhausted)");
+		}
 	}
 	return ni + ns + na + nr;
 }
@@ -241,7 +266,9 @@ log_usage(const char *why)
 	put_u(&l, na + ni);
 	put_s(&l, " (peak ");
 	put_u(&l, peak);
-	put_s(&l, ", kernel limit 256 for all): allocs ");
+	put_s(&l, ", kernel limit ");
+	put_u(&l, g_kernel_handles);
+	put_s(&l, g_kernel_handles_own ? " for this client): allocs " : " for all): allocs ");
 	put_u(&l, na);
 	put_s(&l, " ");
 	put_mb(&l, ba);
@@ -275,6 +302,7 @@ log_usage(const char *why)
 	put_s(&l, "; memory warnings ");
 	put_u(&l, g_nwarn);
 	line_emit(&l);
+	om_res_census(why);
 }
 
 /* ------------------------------------------------------------ imports (surface.c, gpu lock held) */
@@ -371,7 +399,7 @@ om_life_memory_warning(unsigned long level)
 	uint64_t nw = g_nwarn;
 	os_unfair_lock_unlock(&g_life_lock);
 	uint32_t ns = om_cmdbuf_trim();
-	uint32_t na = om_render_trim();
+	uint32_t na = om_render_trim() + om_res_trim();
 	if (nw <= 16 || (nw & 63) == 0) {
 		struct line l;
 		line_begin(&l);
@@ -453,7 +481,7 @@ om_life_commit(struct om_cb *c, uint32_t queued)
 	}
 	om_impc_tick(&g_impc, now);
 	if (g_usage_s == ~0ull) {
-		g_usage_s = env_u("OCEANMETAL_USAGE_S", 60, NULL);
+		g_usage_s = env_u("OCEANMETAL_USAGE_S", 20, NULL);
 		g_log_ms = now;
 	}
 	int dolog = g_usage_s && now - g_log_ms >= g_usage_s * 1000u;

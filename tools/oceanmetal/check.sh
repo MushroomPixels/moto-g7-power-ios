@@ -52,6 +52,8 @@
 #   the refusals, OCEANMETAL_FC_STRICT, the deduplicated miss log, and
 #   tools/metalsh/fc-misses.py turning that log into a variants file whose
 #   digests mkcache.py's own parser reproduces;
+# - om_slab.h (small buffers / textures in shared 1 MB slabs, slab-host.c): no overlap, slab handles freed
+#   once and only when empty, re-opens, boot 125's 251 small resources in a handful of handles;
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
 # - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
 #   once per return address instead of on every call (note-host.c);
@@ -216,6 +218,16 @@ else
 	fail=1
 fi
 rm -rf "$evtmp"
+
+echo "== small-resource slabs (om_slab.h, slab-host.c): ranges never overlap, slab handles freed once and only empty"
+sltmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/slab-host.c" -o "$sltmp/slab-host"; then
+	"$sltmp/slab-host" || fail=1
+else
+	echo "  slab-host did not build"
+	fail=1
+fi
+rm -rf "$sltmp"
 
 echo "== command buffer handler lists (om_hlist.h, hlist-host.c): any number of scheduled / completed handlers, in order"
 hltmp=$(mktemp -d)

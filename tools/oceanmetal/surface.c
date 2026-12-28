@@ -667,10 +667,12 @@ scan_obj(const char *cls, const char *init, uint32_t v, const char *str)
 		   : ((id (*)(id, SEL, uint32_t))objc_msgSend)(o, S(init), v);
 }
 
-/* an IOSurface of our own for R's private copy: W x HT, the plane's bytesPerRow and pixel format;
- * NULL if Foundation is not there or IOSurface does not give that layout */
-static IOSurfaceRef
-scan_shadow_create(struct om_res *r)
+/* an IOSurface of our own: W x HT pixels of BPE bytes, rows PITCH bytes apart, pixel format FMT; NULL
+ * if Foundation is not there or IOSurface does not give that layout or at least MINLEN bytes. Its
+ * pages are ordinary (scattered) ones: OGPU_IMPORT maps them through the SMMU, so it needs no
+ * contiguous memory and does not count against the kernel's OGPU_ALLOC pool. */
+IOSurfaceRef
+om_priv_surface(uint32_t w, uint32_t ht, uint32_t pitch, uint32_t bpe, uint32_t fmt, uint64_t minlen)
 {
 	Class dc = objc_getClass("NSMutableDictionary");
 	id d = dc ? ((id (*)(id, SEL))objc_msgSend)((id)dc, S("alloc")) : NULL;
@@ -680,7 +682,7 @@ scan_shadow_create(struct om_res *r)
 	}
 	static const char *const keys[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow",
 		"IOSurfaceBytesPerElement", "IOSurfacePixelFormat" };
-	uint32_t vals[] = { r->w, r->ht, r->pitch, om_bpp(r), IOSurfaceGetPixelFormat(r->surf) };
+	uint32_t vals[] = { w, ht, pitch, bpe, fmt };
 	int ok = 1;
 	for (uint32_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
 		id k = scan_obj("NSString", "initWithUTF8String:", 0, keys[i]);
@@ -699,12 +701,19 @@ scan_shadow_create(struct om_res *r)
 	}
 	IOSurfaceRef s = ok ? IOSurfaceCreate((CFTypeRef)d) : NULL;
 	objc_release(d);
-	if (s && (IOSurfaceGetBytesPerRow(s) != r->pitch || IOSurfaceGetBaseAddress(s) == NULL ||
-	          IOSurfaceGetAllocSize(s) < r->len)) {
+	if (s && (IOSurfaceGetBytesPerRow(s) != pitch || IOSurfaceGetBaseAddress(s) == NULL ||
+	          IOSurfaceGetAllocSize(s) < minlen)) {
 		CFRelease(s);
 		s = NULL;
 	}
 	return s;
+}
+
+/* an IOSurface of our own for R's private copy: W x HT, the plane's bytesPerRow and pixel format */
+static IOSurfaceRef
+scan_shadow_create(struct om_res *r)
+{
+	return om_priv_surface(r->w, r->ht, r->pitch, om_bpp(r), IOSurfaceGetPixelFormat(r->surf), r->len);
 }
 
 static uint32_t g_scan_alloc_logged;

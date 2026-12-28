@@ -342,8 +342,56 @@ estimate):
   buffers to retire, and retries, before nil. The arena pool is 32, and an arena that cannot be
   made is recycled from the pool once in-flight work retires (boot 119's 21 "no memory for the
   texture table" frames were ENOSPC on the 64 KB arena). The frames line ends in
-  `GPU handles N (peak P, kernel limit 256 for all)`. Still open: sub-allocating CA's small
-  textures / buffers (162-246 allocations of 12-64 KB) to cut the handle count itself.
+  `GPU handles N (peak P, kernel limit 256 for all)`. Sub-allocation of the small ones: see
+  "GPU memory" below.
+- **GPU memory (boot 125, the first with the lock-screen wallpaper)**. Boot 125
+  (`device-info/logs/live-20261228-091542.txt`, UI run `device-info/ui-runs/20261228-092003`) fell
+  to 2-7 fps on most screens (boot 120, no wallpaper: 20-50). Census from the log:
+  - Handles 18 -> 112 (lock screen) -> 166 -> 256 (all of them) after the UI run's screens; the
+    usage line at 256 said `allocs 251 26.2 MB, imports 5 21.7 MB`: ~100 KB per allocation, almost
+    all CA's small buffers / textures and our 64 KB set*Bytes arenas; only ~50 MB in use. At 256
+    the arena path waited 2 s per frame ("arena: no new buffer ... none came free within 2 s").
+  - The 17 ENOMEMs (4718592, 6365184, 7225344, 9338880 bytes: wallpaper-sized textures, 1536-pixel
+    rows) were not the 128 MB pool: they came with 37 MB in use, right after kernel lines
+    `vm_page_find_contiguous(num=570): found 0 pages ... scanned 91693 pages ... zone_gc called`,
+    twice per ioctl. OGPU_ALLOC is `kmem_alloc_contig`, and after boot memory is too fragmented for
+    a 9 MB run. Each failure cost two full scans in the ioctl, then om_life_relief's 100 ms wait,
+    and the retries failed the same way: 513 reliefs, frames of 50-115 ms.
+  - No leak found: every handle path frees (res_destroy at -dealloc after the command buffers that
+    used the resource retired; imports through the cache with orphan / age / cap eviction; streams
+    and arenas pooled with caps). The count grew with the number of distinct small resources CA
+    keeps (its texture / buffer caches per screen), one handle each.
+  - CoreAnimation asked the device only for `maxBufferLength` (from MTLAddDevice) in boot 125: it
+    does not size its caches from `recommendedMaxWorkingSetSize` / `currentAllocatedSize`. They are
+    implemented now anyway (128 MB; this process' live buffer / texture bytes), and
+    `maxBufferLength` is 16 MB (what new_buffer accepts) instead of the 256 MB placeholder.
+  Changes (objects.c res_backing, om_slab.h, life.c):
+  - **Slabs**: buffers and textures of 64 KB or less take 4 KB units of shared 1 MB OGPU_ALLOCs
+    (om_slab.h: first fit, fullest slab first, one spare empty slab per cache mode, the rest freed;
+    reuse at -dealloc is safe because command buffers retain what they use until retired). Boot
+    125's 251 allocations become a handful of handles (slab-host.c: 7). `OCEANMETAL_SUBALLOC=0`: off.
+  - **IOSurface backing**: textures of 1 MB or more (`OCEANMETAL_SURF_BACKING=BYTES`, 0 off) live
+    in an IOSurface of our own, imported outside the import cache (its pages through the SMMU: no
+    contiguous memory, not in the pool), as 6728425 did for the scanout copy. Any other
+    OGPU_ALLOC that fails with ENOMEM falls back to one too.
+  - **No repeated stalls**: after a kernel ENOMEM, allocations at least that large fail at once for
+    500 ms (no ioctl, no contiguous scan) and go to the IOSurface path; ENOMEM no longer frees idle
+    imports (they are not in the pool); om_life_relief waits for in-flight work at most once a
+    second, and empty slabs go in its round 0.
+  - **Census**: a `census:` line follows every usage line (now every 20 s, `OCEANMETAL_USAGE_S`) and
+    the first reliefs: buffers / textures / render-target textures with count, bytes and where they
+    live (OGPU_ALLOC / slab / IOSurface), OGPU_ALLOC-backed ones by size, slabs (used of total),
+    kernel ENOMEMs (and fast fails), IOSurface fallbacks, and handles split into resources and
+    others (IOSurface textures' imports, streams, rings, timestamps). Each resource of 1 MB or more
+    is logged once with its descriptor and backing (the first 48).
+  - **Kernel 2105**: 1024 handles (768 per client, in OGPU_INFO's pad; the lines then say `kernel
+    limit 768 for this client`), 256 MB pool, 1024 VA ranges. Headroom, not the fix.
+  Next boot: the census lines; `GPU handles` should stay well under 100 for the same UI run; no
+  `vm_page_find_contiguous ... found 0` lines from backboardd's allocations (an IOSurface instead:
+  `resource of 1 MB or more ...: IOSurface of our own`); `OGPU_ALLOC failed` / `GPU handles /
+  memory exhausted` / `arena: no new buffer` absent or rare; fps on the wallpaper screens back near
+  boot 120's. SweetSurface's own census (`SWEET SURF: census: N surfaces alive`) grows by the
+  backing surfaces (a few, 1-10 MB each).
 - **Honest stats**: gputime.c's pass timestamps are on by default (`OCEANMETAL_GPU_TIME=0` turns
   them off; GPU blits are timed too), and a `frames2:` line follows each frames line: `GPU exec`
   (timestamps), the GPU window split into exec + submit ioctl + CPU steps + post-GPU sync + other

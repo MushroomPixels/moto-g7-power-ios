@@ -162,5 +162,10 @@ void om_life_log_usage(const char *why);
 int om_cb_encode_hang(struct om_cb *c);        /* cmdbuf.c: the CP_WAIT_REG_MEM of -oceanEncodeGPUHang: */
 uint32_t om_cmdbuf_trim(void);                 /* cmdbuf.c: pooled command streams freed */
 uint32_t om_render_trim(void);                 /* render.c: pooled set*Bytes arenas released */
+/* gpu lock held: an OGPU_IMPORT of SURF outside the import cache (a driver-owned IOSurface backing a
+ * resource, objects.c): 0 or the errno; freed with gpu_free like an OGPU_ALLOC */
+int om_life_import_private(void *surf, uint32_t *handle, uint64_t *gpu_addr, uint64_t *size);
+uint32_t om_res_trim(void);                    /* objects.c: empty small-resource slabs freed */
+void om_res_census(const char *why);           /* objects.c: the "census:" line */
 
 #endif

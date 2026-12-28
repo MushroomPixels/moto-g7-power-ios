@@ -1082,7 +1082,7 @@ dump_targets(struct om_cb *c, int ok)
  * IOSurfaces is inside it). Wait: commitAndWaitUntilSubmitted calls that
  * blocked until completion (no early return). Fallback: M8 draws through a
  * generic function-constant fallback pipeline (slower shaders). At the end:
- *   GPU handles H (peak P, kernel limit 256 for all)
+ *   GPU handles H (peak P, kernel limit 256 for all; with patch 2105: 768 for this client)
  * this process' OGPU handles now (allocations and imports, life.c).
  *
  * And right after it, the frames2 line (the same frames):
@@ -1224,7 +1224,9 @@ fl_emit(uint64_t now)
 		put_u(&l, h);
 		put_s(&l, " (peak ");
 		put_u(&l, hpeak);
-		put_s(&l, ", kernel limit 256 for all)");
+		put_s(&l, ", kernel limit ");
+		put_u(&l, g_kernel_handles);
+		put_s(&l, g_kernel_handles_own ? " for this client)" : " for all)");
 		line_emit(&l);
 
 		uint64_t p[FLP_N];

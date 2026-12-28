@@ -40,6 +40,7 @@
 #include "m8.h"
 #include "ocean_a5xx_emit.h"
 #include "omlife.h"
+#include "om_slab.h"
 
 void
 logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2)
@@ -129,13 +130,41 @@ static struct ogpu_alloc g_fsbuf;
 static uint8_t *g_fs_cpu;
 
 uint64_t g_gpu_ioctls;          /* OGPU_SYNC / WRITE / READ issued (perf counters; not atomic) */
+uint32_t g_kernel_handles = 256;
+int g_kernel_handles_own;
+
+/*
+ * ENOMEM from OGPU_ALLOC is mostly "no contiguous memory", not the 128 MB pool: boot 125 failed
+ * 4.5-9.3 MB allocations with 37-52 MB in use, and each failure was two vm_page_find_contiguous
+ * scans of all 91693 pages with a zone_gc between them (tens of ms in the ioctl). For 500 ms after
+ * such a failure an allocation at least that large fails at once (ENOMEM, no ioctl); res_backing
+ * then backs it with an IOSurface instead.
+ */
+static uint64_t g_nomem_size, g_nomem_ms;
+static uint64_t g_nomem_kernel, g_nomem_fast;   /* census: ENOMEMs from the kernel, fast-failed ones */
 
 int
 gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga)
 {
 	struct ogpu_alloc a = { size, 0, 0, 0 };
+	if (g_nomem_size && size >= g_nomem_size && g_fd >= 0) {
+		if (om_now_ms() - g_nomem_ms < 500) {
+			g_nomem_fast++;
+			g_gpu_errno = OM_ENOMEM;
+			return 0;
+		}
+		g_nomem_size = 0;
+	}
 	if (g_fd < 0 || ioctl(g_fd, OGPU_ALLOC, &a) != 0) {
 		g_gpu_errno = g_fd < 0 ? OM_ENXIO : *__error();
+		if (g_gpu_errno == OM_ENOMEM) {
+			g_nomem_kernel++;
+			if (g_nomem_size == 0 || size < g_nomem_size) {
+				g_nomem_size = size;
+			}
+			g_nomem_ms = om_now_ms();
+			return 0;       /* idle imports do not make memory contiguous: no reclaim round */
+		}
 		/* out of handles or memory: idle IOSurface imports (life.c) go first, then once more */
 		if (g_fd < 0 || !om_impc_pressure_errno(g_gpu_errno) || om_life_reclaim() == 0) {
 			return 0;
@@ -236,6 +265,10 @@ gpu_try_open(void)
 	}
 	g_open_retry_ms = 0;
 	g_fd = fd;
+	/* patch 2105: OGPU_INFO's pad is the handles one client may hold (0 before: 256 for all) */
+	g_kernel_handles = info.pad >= 64 && info.pad <= 65536 ? info.pad : 256;
+	g_kernel_handles_own = info.pad >= 64 && info.pad <= 65536;
+	g_nomem_size = 0;
 	uint32_t ver = 0;
 	g_api = ioctl(fd, OGPU_VERSION, &ver) == 0 && ver >= 2 ? ver : 1;      /* ENOTTY before API 2 */
 	if (!gpu_alloc(CTL_SIZE, &g_ctl.handle, &g_ctl.gpu_addr) ||
@@ -421,8 +454,8 @@ om_log_exhausted(const char *what, uint64_t bytes)
 	line_begin(&l);
 	put_s(&l, what);
 	put_s(&l, ": ");
-	put_s(&l, e == OM_ENOSPC ? "ENOSPC: all 256 /dev/oceangpu handles in use (every client together)"
-		 : e == OM_ENOMEM ? "ENOMEM: the kernel's 128 MB of GPU buffers are used up, or no contiguous memory"
+	put_s(&l, e == OM_ENOSPC ? "ENOSPC: out of /dev/oceangpu handles (256 for every client together; 768 per client with patch 2105)"
+		 : e == OM_ENOMEM ? "ENOMEM: no physically contiguous memory that large (or the kernel's OGPU_ALLOC pool used up)"
 		 : e == OM_EFBIG ? "EFBIG: larger than the kernel allows for one buffer / import"
 				 : "EMFILE / ENFILE: no descriptor");
 	put_s(&l, ", bytes ");
@@ -433,20 +466,354 @@ om_log_exhausted(const char *what, uint64_t bytes)
 	line_emit(&l);
 }
 
+/* ------------------------------------------------------------ where resources live (GPU memory)
+ *
+ * Boot 125 (first boot with the lock-screen wallpaper, docs/60fps-plan.md section 7 "GPU memory"):
+ * GPU handles 18 -> 166 -> 256 (the kernel's limit), "allocs 251 26.2 MB, imports 5 21.7 MB": the
+ * handles ran out with only ~50 MB in use, almost all of them small buffers and textures (8-64 KB
+ * each), while 4.5-9.3 MB textures failed with ENOMEM because the kernel found no physically
+ * contiguous run (vm_page_find_contiguous, 570 pages), not because its 128 MB were used. So a
+ * mapped resource (API 2) gets its memory from, in this order:
+ *   - a texture of OCEANMETAL_SURF_BACKING bytes or more (default 1 MB; 0: never): an IOSurface
+ *     of our own, imported (its pages through the SMMU: no contiguous memory, outside the pool);
+ *   - OM_SLAB_MAXALLOC (64 KB) or less: a range of a shared 1 MB slab (om_slab.h; one handle for
+ *     many; OCEANMETAL_SUBALLOC=0: off);
+ *   - else, or when those fail: an OGPU_ALLOC of its own, and on ENOMEM an IOSurface after all.
+ * Out of handles (ENOSPC): om_life_relief frees the pools and waits for in-flight work (at most
+ * once a second), then nil.
+ * A census line (om_res_census) says what lives where; the usage line (life.c) is followed by it.
+ */
+#define BK_ALLOC 0
+#define BK_SLAB  1
+#define BK_SURF  2
+#define RK_BUF   0
+#define RK_TEX   1
+#define RK_RT    2
+static struct om_slabpool g_slabs[2];   /* [cached]; gpu lock */
+static uint32_t g_slabs_gen;
+static int g_suballoc = -1;
+static uint64_t g_surf_min;
+static uint64_t g_cn_n[3][3], g_cn_bytes[3][3];         /* census: [kind][backing] live */
+static uint64_t g_cn_hist[4];                           /* OGPU_ALLOC-backed by size: <=64K <=1M <=4M >4M */
+static uint64_t g_cn_surf_fallback, g_cn_surf_fail, g_cn_slab_fail;
+static uint32_t g_big_logged;
+
+static uint64_t
+env_bytes(const char *name, uint64_t def)
+{
+	const char *e = getenv(name);
+	if (e == NULL || *e < '0' || *e > '9') {
+		return def;
+	}
+	uint64_t v = 0;
+	for (; *e >= '0' && *e <= '9' && v < (1ull << 40); e++) {
+		v = v * 10 + (uint64_t)(*e - '0');
+	}
+	return v;
+}
+
+static void
+res_cfg(void)
+{
+	if (__atomic_load_n(&g_suballoc, __ATOMIC_ACQUIRE) >= 0) {
+		return;
+	}
+	g_surf_min = env_bytes("OCEANMETAL_SURF_BACKING", 1u << 20);
+	__atomic_store_n(&g_suballoc, env_bytes("OCEANMETAL_SUBALLOC", 1) != 0, __ATOMIC_RELEASE);
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "resource memory: textures of ");
+	if (g_surf_min) {
+		put_u(&l, g_surf_min >> 10);
+		put_s(&l, " KB and more in IOSurfaces of our own (no contiguous memory; OCEANMETAL_SURF_BACKING=BYTES, 0 off), ");
+	} else {
+		put_s(&l, "any size in OGPU_ALLOCs (OCEANMETAL_SURF_BACKING=0), ");
+	}
+	put_s(&l, g_suballoc ? "resources of 64 KB or less in shared 1 MB slabs (OCEANMETAL_SUBALLOC=0 off), "
+			     : "no slabs (OCEANMETAL_SUBALLOC=0), ");
+	put_s(&l, "the rest OGPU_ALLOC (an IOSurface when that finds no contiguous memory)");
+	line_emit(&l);
+}
+
+static uint32_t
+res_kind(const struct om_res *r)
+{
+	return !r->is_tex ? RK_BUF : (r->usage & 4) ? RK_RT : RK_TEX;
+}
+
+static void
+census_add(struct om_res *r, uint32_t bk)
+{
+	uint32_t k = res_kind(r);
+	r->census = 1 + k * 3 + bk;
+	__atomic_fetch_add(&g_cn_n[k][bk], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_cn_bytes[k][bk], r->gsize, __ATOMIC_RELAXED);
+	if (bk == BK_ALLOC) {
+		uint64_t s = r->gsize;
+		__atomic_fetch_add(&g_cn_hist[s <= (64u << 10) ? 0 : s <= (1u << 20) ? 1 : s <= (4u << 20) ? 2 : 3], 1,
+		    __ATOMIC_RELAXED);
+	}
+}
+
+static void
+census_sub(struct om_res *r)
+{
+	if (r->census == 0) {
+		return;
+	}
+	uint32_t c = r->census - 1, k = c / 3, bk = c % 3;
+	r->census = 0;
+	__atomic_fetch_sub(&g_cn_n[k][bk], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_sub(&g_cn_bytes[k][bk], r->gsize, __ATOMIC_RELAXED);
+	if (bk == BK_ALLOC) {
+		uint64_t s = r->gsize;
+		__atomic_fetch_sub(&g_cn_hist[s <= (64u << 10) ? 0 : s <= (1u << 20) ? 1 : s <= (4u << 20) ? 2 : 3], 1,
+		    __ATOMIC_RELAXED);
+	}
+}
+
+uint64_t
+om_res_bytes(void)
+{
+	uint64_t b = 0;
+	for (int k = 0; k < 3; k++) {
+		for (int bk = 0; bk < 3; bk++) {
+			b += __atomic_load_n(&g_cn_bytes[k][bk], __ATOMIC_RELAXED);
+		}
+	}
+	return b;
+}
+
+static void
+put_kb(struct line *l, uint64_t bytes)
+{
+	if (bytes >= (10u << 20)) {
+		put_u(l, (bytes + (1u << 19)) >> 20);
+		put_s(l, " MB");
+	} else {
+		put_u(l, (bytes + 512) >> 10);
+		put_s(l, " KB");
+	}
+}
+
+/* No lock taken (life.c calls it with or without the gpu lock): the counters are read racily. */
+void
+om_res_census(const char *why)
+{
+	static const char *const kn[3] = { "buffers ", "textures ", "render-target textures " };
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "census");
+	put_s(&l, why);
+	put_s(&l, ": ");
+	for (int k = 0; k < 3; k++) {
+		uint64_t n = 0, b = 0;
+		for (int bk = 0; bk < 3; bk++) {
+			n += __atomic_load_n(&g_cn_n[k][bk], __ATOMIC_RELAXED);
+			b += __atomic_load_n(&g_cn_bytes[k][bk], __ATOMIC_RELAXED);
+		}
+		put_s(&l, kn[k]);
+		put_u(&l, n);
+		put_s(&l, " ");
+		put_kb(&l, b);
+		put_s(&l, " (OGPU_ALLOC ");
+		put_u(&l, g_cn_n[k][BK_ALLOC]);
+		put_s(&l, ", slab ");
+		put_u(&l, g_cn_n[k][BK_SLAB]);
+		put_s(&l, ", IOSurface ");
+		put_u(&l, g_cn_n[k][BK_SURF]);
+		put_s(&l, "); ");
+	}
+	put_s(&l, "OGPU_ALLOC resources by size <=64K/<=1M/<=4M/>4M ");
+	for (int i = 0; i < 4; i++) {
+		put_u(&l, g_cn_hist[i]);
+		put_s(&l, i < 3 ? "/" : "");
+	}
+	put_s(&l, "; slabs ");
+	put_u(&l, g_slabs[0].nslabs + g_slabs[1].nslabs);
+	put_s(&l, " (");
+	put_kb(&l, om_slab_used_bytes(&g_slabs[0]) + om_slab_used_bytes(&g_slabs[1]));
+	put_s(&l, " used of ");
+	put_u(&l, g_slabs[0].nslabs + g_slabs[1].nslabs);
+	put_s(&l, " MB, made ");
+	put_u(&l, g_slabs[0].nslab_made + g_slabs[1].nslab_made);
+	put_s(&l, ", freed ");
+	put_u(&l, g_slabs[0].nslab_freed + g_slabs[1].nslab_freed);
+	put_s(&l, "); kernel ENOMEM ");
+	put_u(&l, g_nomem_kernel);
+	put_s(&l, " (failed fast after one: ");
+	put_u(&l, g_nomem_fast);
+	put_s(&l, "), IOSurface fallbacks ");
+	put_u(&l, g_cn_surf_fallback);
+	put_s(&l, ", IOSurface backing failed ");
+	put_u(&l, g_cn_surf_fail);
+	put_s(&l, ", slab failed ");
+	put_u(&l, g_cn_slab_fail);
+	uint32_t peak = 0, h = om_life_handles(&peak);
+	uint64_t res_h = g_cn_n[0][0] + g_cn_n[1][0] + g_cn_n[2][0] + g_cn_n[0][2] + g_cn_n[1][2] + g_cn_n[2][2] +
+	    g_slabs[0].nslabs + g_slabs[1].nslabs;
+	put_s(&l, "; handles ");
+	put_u(&l, h);
+	put_s(&l, " = resources ");
+	put_u(&l, res_h);
+	put_s(&l, " + others (IOSurface textures' imports, command streams, rings, timestamps) ");
+	put_u(&l, h > res_h ? h - res_h : 0);
+	line_emit(&l);
+}
+
+/* gpu lock held: a slab range for R (SZ bytes); 1 or 0 */
+static int
+back_slab(struct om_res *r, uint64_t sz, int cached)
+{
+	struct om_slabpool *p = &g_slabs[cached ? 1 : 0];
+	if (g_slabs_gen != g_gpu_gen) {
+		om_slab_new_gen(&g_slabs[0], g_gpu_gen);
+		om_slab_new_gen(&g_slabs[1], g_gpu_gen);
+		g_slabs_gen = g_gpu_gen;
+	}
+	uint32_t idx = 0;
+	uint64_t off = 0;
+	if (!om_slab_take(p, sz, g_gpu_gen, &idx, &off)) {
+		uint32_t h = 0;
+		uint64_t ga = 0;
+		if (!gpu_alloc(OM_SLAB_SIZE, &h, &ga)) {
+			return 0;
+		}
+		uint8_t *cpu = gpu_map(h, cached);
+		if (cpu == NULL || om_slab_add(p, h, ga, cpu, g_gpu_gen) < 0) {
+			gpu_free(h);
+			return 0;
+		}
+		if (!om_slab_take(p, sz, g_gpu_gen, &idx, &off)) {
+			return 0;       /* cannot happen: a fresh slab holds any OM_SLAB_MAXALLOC */
+		}
+	}
+	struct om_slab *s = &p->s[idx];
+	r->h = s->h;
+	r->ga = s->ga + off;
+	r->cpu = s->cpu + off;
+	r->slab = idx + 1;
+	r->soff = off;
+	r->gsize = sz;
+	r->cached = cached;
+	om_memset(r->cpu, 0, sz);       /* a range used before: zeroes, as a fresh OGPU_ALLOC */
+	r->dirty = cached;              /* cached: those lines are cleaned before the GPU's first use */
+	return 1;
+}
+
+/* gpu lock NOT held: an IOSurface of our own for R (SZ bytes), imported; 1 or 0 (g_gpu_errno) */
+static int
+back_surf(struct om_res *r, uint64_t sz)
+{
+	uint32_t rows = (uint32_t)((sz + 16383) / 16384);
+	IOSurfaceRef s = om_priv_surface(4096, rows, 16384, 4, 0x42475241u /* 'BGRA' */, sz);
+	if (s == NULL) {
+		g_cn_surf_fail++;
+		return 0;
+	}
+	uint32_t h = 0;
+	uint64_t ga = 0, isz = 0;
+	os_unfair_lock_lock(&g_gpu_lock);
+	int e = g_fd >= 0 && g_api >= 2 ? om_life_import_private(s, &h, &ga, &isz) : OM_ENXIO;
+	int ok = e == 0 && isz >= sz && (ga & 4095) == 0;
+	if (e == 0 && !ok) {
+		gpu_free(h);
+	} else if (e != 0) {
+		g_gpu_errno = e;
+	}
+	os_unfair_lock_unlock(&g_gpu_lock);
+	if (!ok) {
+		CFRelease(s);
+		g_cn_surf_fail++;
+		return 0;
+	}
+	r->own_surf = s;
+	r->h = h;
+	r->ga = ga;
+	r->cpu = IOSurfaceGetBaseAddress(s);    /* write-back (SweetSurface maps surfaces cached) */
+	r->gsize = isz;
+	r->cached = 1;                          /* OGPU_SYNC on the import, also for "write-combined" buffers */
+	r->dirty = 0;                           /* fresh, zeroed */
+	return 1;
+}
+
+static void
+log_big(const struct om_res *r, uint64_t sz, const char *how)
+{
+	if (sz < (1u << 20) || __atomic_fetch_add(&g_big_logged, 1, __ATOMIC_RELAXED) >= 48) {
+		return;
+	}
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "resource of 1 MB or more (the first 48 logged): ");
+	if (r->is_tex) {
+		put_s(&l, "texture ");
+		put_u(&l, r->w);
+		put_s(&l, "x");
+		put_u(&l, r->ht);
+		put_s(&l, " format ");
+		put_u(&l, r->fmt);
+		put_s(&l, " levels ");
+		put_u(&l, r->levels);
+		put_s(&l, " slices ");
+		put_u(&l, r->layers * r->depth);
+		put_s(&l, " usage ");
+		put_x(&l, r->usage);
+	} else {
+		put_s(&l, "buffer options ");
+		put_x(&l, r->options);
+	}
+	put_s(&l, ", bytes ");
+	put_u(&l, sz);
+	put_s(&l, ": ");
+	put_s(&l, how);
+	line_emit(&l);
+}
+
+/* empty slabs go back to the kernel (memory warning, handle pressure; no lock held) */
+uint32_t
+om_res_trim(void)
+{
+	uint32_t hs[2 * OM_SLAB_MAX], n = 0;
+	os_unfair_lock_lock(&g_gpu_lock);
+	n += om_slab_trim(&g_slabs[0], g_gpu_gen, hs);
+	n += om_slab_trim(&g_slabs[1], g_gpu_gen, hs + n);
+	for (uint32_t i = 0; i < n; i++) {
+		gpu_free(hs[i]);
+	}
+	os_unfair_lock_unlock(&g_gpu_lock);
+	return n;
+}
+
 int
 res_backing(struct om_res *r, const void *init, int cached)
 {
 	uint64_t sz = (r->len + 4095) & ~4095ull;
 	if (om_gpu_open(0) && om_map_ok()) {
+		res_cfg();
 		uint32_t h = 0;
 		uint64_t ga = 0;
 		void *p = NULL;
 		int exhausted = 0;
-		/* out of handles / memory: free the pools, then let in-flight work retire, and retry
-		 * (boot 115: 14 ENOSPC failed frames), before nil */
+		/* a large texture: an IOSurface first */
+		if (r->is_tex && g_surf_min && sz >= g_surf_min && back_surf(r, sz)) {
+			log_big(r, sz, "IOSurface of our own");
+			census_add(r, BK_SURF);
+			goto done;
+		}
+		/* out of handles: free the pools, then let in-flight work retire, and retry (boot 115:
+		 * 14 ENOSPC failed frames), before nil; out of contiguous memory: an IOSurface */
 		for (int round = 0;; round++) {
 			exhausted = 0;
 			os_unfair_lock_lock(&g_gpu_lock);
+			if (g_suballoc && sz <= OM_SLAB_MAXALLOC) {
+				if (back_slab(r, sz, cached)) {
+					os_unfair_lock_unlock(&g_gpu_lock);
+					census_add(r, BK_SLAB);
+					goto done;
+				}
+				g_cn_slab_fail++;
+			}
 			if (gpu_alloc(sz, &h, &ga)) {
 				p = gpu_map(h, cached);
 				if (p == NULL) {
@@ -455,7 +822,14 @@ res_backing(struct om_res *r, const void *init, int cached)
 			} else if (om_alloc_exhausted(g_gpu_errno)) {
 				exhausted = 1;  /* a shadow would only fail later, at the first commit that uses it */
 			}
+			int nomem = exhausted && g_gpu_errno == OM_ENOMEM;
 			os_unfair_lock_unlock(&g_gpu_lock);
+			if (nomem && back_surf(r, sz)) {
+				g_cn_surf_fallback++;
+				log_big(r, sz, "no contiguous memory for an OGPU_ALLOC: IOSurface of our own");
+				census_add(r, BK_SURF);
+				goto done;
+			}
 			if (!exhausted || round >= 2 || om_life_relief(round) == 0) {
 				break;
 			}
@@ -464,22 +838,27 @@ res_backing(struct om_res *r, const void *init, int cached)
 			os_unfair_lock_lock(&g_gpu_lock);
 			om_log_exhausted("OGPU_ALLOC failed for a buffer / texture", sz);
 			os_unfair_lock_unlock(&g_gpu_lock);
+			log_big(r, sz, "failed (nil)");
 		}
 		if (exhausted) {
 			return 0;
 		}
 		if (p) {
-			r->gen = g_gpu_gen;
 			r->h = h;
 			r->ga = ga;
 			r->gsize = sz;
 			r->cpu = p;
-			r->mapped = 1;
 			r->cached = cached;
+			r->dirty = 0;           /* fresh kernel memory is zeroed and clean */
+			log_big(r, sz, "OGPU_ALLOC");
+			census_add(r, BK_ALLOC);
+done:
+			r->gen = g_gpu_gen;
+			r->mapped = 1;
 			if (init) {
-				om_memcpy(p, init, r->len);
+				om_memcpy(r->cpu, init, r->len);
+				r->dirty |= r->cached;
 			}
-			r->dirty = cached && init;      /* fresh kernel memory is zeroed and clean */
 			return 1;
 		}
 		if (!g_map_fail_logged) {
@@ -563,11 +942,26 @@ res_destroy(struct om_res *r)
 		free(r);
 		return;
 	}
-	if (r->h && r->gen == g_gpu_gen) {      /* also removes the mapping; the kernel keeps the memory until
-						 * the GPU is done (a stale handle may be the new client's) */
+	census_sub(r);
+	if (r->slab) {
+		/* a slab range: back to the pool at once (every command buffer that used R retained it
+		 * until it retired: no GPU work can still touch the range); an emptied slab may go */
+		int stale = 0;
+		os_unfair_lock_lock(&g_gpu_lock);
+		uint32_t h = om_slab_put(&g_slabs[r->cached ? 1 : 0], r->slab - 1, r->soff, r->gsize, g_gpu_gen, &stale);
+		if (h && !stale) {
+			gpu_free(h);
+		}
+		os_unfair_lock_unlock(&g_gpu_lock);
+	} else if (r->h && r->gen == g_gpu_gen) {       /* also removes the mapping; the kernel keeps the memory
+							 * until the GPU is done (a stale handle may be the new client's) */
 		os_unfair_lock_lock(&g_gpu_lock);
 		gpu_free(r->h);
 		os_unfair_lock_unlock(&g_gpu_lock);
+	}
+	if (r->own_surf) {
+		CFRelease(r->own_surf);         /* after the import's free: the kernel holds it until the GPU retired */
+		r->own_surf = NULL;
 	}
 	set_obj(&r->label, NULL);
 	if (!r->mapped) {
@@ -600,7 +994,7 @@ res_flush(struct om_res *r)
 			return 1;
 		}
 		r->dirty = 0;
-		return gpu_sync(r->h, 0, r->len, OGPU_SYNC_CLEAN);
+		return gpu_sync(r->h, r->soff, r->len, OGPU_SYNC_CLEAN);
 	}
 	r->dirty = 0;
 	return gpu_xfer(OGPU_WRITE, r->h, 0, r->cpu, r->len);
@@ -617,7 +1011,7 @@ res_invalidate(struct om_res *r)
 		return 1;
 	}
 	if (r->mapped) {
-		return !r->cached || gpu_sync(r->h, 0, r->len, OGPU_SYNC_INVAL);
+		return !r->cached || gpu_sync(r->h, r->soff, r->len, OGPU_SYNC_INVAL);
 	}
 	return gpu_xfer(OGPU_READ, r->h, 0, r->cpu, r->len);
 }

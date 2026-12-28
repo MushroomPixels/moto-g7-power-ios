@@ -884,7 +884,28 @@ static uint64_t
 om_maxBufferLength(id self, SEL _cmd)
 {
 	om_note(ORIG_IMPL, self, _cmd, NULL, NULL);
-	return 256ull << 20;    /* placeholder until buffers exist */
+	return 16ull << 20;     /* objects.c new_buffer refuses more (OD_MAXSIZE_GUESS) */
+}
+
+/*
+ * Memory figures (boot 125, docs/60fps-plan.md section 7 "GPU memory"): honest and small, so a
+ * client that sizes caches from them (Metal's MTLDevice contract; CoreAnimation did not ask in
+ * boot 125) keeps its working set well inside what the kernel gives: 128 MB of OGPU_ALLOC pool
+ * shared with every client, large textures in IOSurfaces of our own (wired system memory of a
+ * 4 GB phone). currentAllocatedSize: this process' live buffers and textures.
+ */
+static uint64_t
+om_recommendedMaxWorkingSetSize(id self, SEL _cmd)
+{
+	om_note(ORIG_IMPL, self, _cmd, NULL, NULL);
+	return 128ull << 20;
+}
+
+static uint64_t
+om_currentAllocatedSize(id self, SEL _cmd)
+{
+	om_note(ORIG_IMPL, self, _cmd, NULL, NULL);
+	return om_res_bytes();
 }
 
 static BOOL
@@ -1037,6 +1058,8 @@ oceanmetal_init(void)
 	ok &= add(c, "acceleratorPort", (void *)om_acceleratorPort, "I16@0:8");
 	ok &= add(c, "maxBufferLength", (void *)om_maxBufferLength, "Q16@0:8");
 	ok &= add(c, "hasUnifiedMemory", (void *)om_hasUnifiedMemory, "B16@0:8");
+	ok &= add(c, "recommendedMaxWorkingSetSize", (void *)om_recommendedMaxWorkingSetSize, "Q16@0:8");
+	ok &= add(c, "currentAllocatedSize", (void *)om_currentAllocatedSize, "Q16@0:8");
 	ok &= add(c, "maxThreadsPerThreadgroup", (void *)om_maxThreadsPerThreadgroup, "{?=QQQ}16@0:8");
 	ok &= add(c, "forwardingTargetForSelector:", (void *)om_forwardingTargetForSelector, "@24@0:8:16");
 	ok &= add(c, "doesNotRecognizeSelector:", (void *)om_doesNotRecognizeSelector, "v24@0:8:16");

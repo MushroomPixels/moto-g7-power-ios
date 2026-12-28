@@ -163,6 +163,12 @@ extern uint32_t g_gpu_gen;
 /* errno of the last failed OGPU_ALLOC / OGPU_IMPORT (gpu lock); om_alloc_exhausted() says nil */
 extern int g_gpu_errno;
 void om_log_exhausted(const char *what, uint64_t bytes);   /* gpu lock held, after such a failure */
+/* the kernel's handle limit: OGPU_INFO's pad (patch 2105: per client, G_KERNEL_HANDLES_OWN set),
+ * else 256 for every client together */
+extern uint32_t g_kernel_handles;
+extern int g_kernel_handles_own;
+/* this process' live resource memory (objects.c census): -currentAllocatedSize */
+uint64_t om_res_bytes(void);
 uint64_t om_now_ms(void);               /* cmdbuf.c: monotonic milliseconds */
 uint32_t om_gpu_timeout_ms(void);       /* cmdbuf.c: OCEANMETAL_GPU_TIMEOUT_MS or SUBMIT_TIMEOUT_MS */
 /* new resources get GPU memory mapped into the process (API 2, not legacy) */
@@ -226,6 +232,15 @@ struct om_res {
 	uint32_t scan_h, scan_gen;
 	uint64_t scan_ga;
 	uint64_t view_off;      /* views: byte offset into the parent's memory */
+	/* where res_backing put the memory (objects.c, docs/60fps-plan.md section 7 "GPU memory"):
+	 * SLAB (index + 1) and SOFF: a range of a shared 1 MB slab (om_slab.h; h is the slab's
+	 * handle, OGPU_SYNC at SOFF); OWN_SURF: a retained IOSurface of our own whose OGPU_IMPORT
+	 * is h (pages through the SMMU: no contiguous memory, outside the kernel's OGPU_ALLOC
+	 * pool); neither: an OGPU_ALLOC of its own */
+	uint32_t slab;
+	uint64_t soff;
+	void *own_surf;
+	uint32_t census;        /* objects.c census bucket + 1 while counted */
 	void (*on_destroy)(struct om_res *r);   /* surface.c: IOSurface release, NoCopy deallocator */
 	void *nocopy_block;     /* newTextureWithBytesNoCopy: deallocator (copied block) */
 	void *nocopy_ptr;
@@ -254,6 +269,8 @@ int om_perf_hooks(Class dev);
 void om_perf_window(uint64_t n, uint64_t enc);
 /* IOSurface textures (surface.c) */
 int om_surf_gpu(struct om_res *r);      /* import, or allocate the copy */
+/* an IOSurface of our own (W x HT, BPE bytes per pixel, PITCH, pixel format FMT, at least MINLEN bytes) */
+IOSurfaceRef om_priv_surface(uint32_t w, uint32_t ht, uint32_t pitch, uint32_t bpe, uint32_t fmt, uint64_t minlen);
 int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
 /* a command buffer that wrote R is done (retired, or the synchronous commit ran): the display's
  * scanout surface gets the private copy's pixels (OM_SURF_SCANOUT; nothing for any other R) */

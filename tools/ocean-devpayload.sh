@@ -74,11 +74,14 @@
 #                       wallpaper/files.txt (PNGs first, each main.caml last), build/oceandev/ocean-putfile
 #                       ($OCEANDEV_DIR) -> bin/, and the m9.conf line "wait bin/ocean-putfile
 #                       --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt": writes them into
-#                       the bundle's .ca directories (owner/mode of the main.caml there; originals of
-#                       main.caml saved once to /private/var/ocean/orig/; unchanged files skipped).
+#                       the bundle's .ca directories and into every copy of the bundle in PosterBoard's
+#                       data store, which is what CollectionsPoster draws (section 8.6) (owner/mode of
+#                       the main.caml there; originals of main.caml saved once to
+#                       /private/var/ocean/orig/; unchanged files skipped; HFS journal committed).
 #                       Give it before --wkfix and --m9 (ahead of waitgpu, before the poster starts).
 #   --wallpaper-restore the m9.conf line "wait bin/ocean-putfile --wallpaper-restore": the saved
-#                       main.caml files back (undoes --wallpaper-png; the PNG files stay, unused)
+#                       main.caml files back, in the bundle and in the data-store copies (undoes
+#                       --wallpaper-png; the PNG files stay, unused)
 #   --leanallow NAMES   NAME[,NAME]: the line "leanallow NAMES" right after mgcache, at the top of
 #                       m9.conf (repeatable, names merged): the payload's loader adds them to the
 #                       kernel's kern.ocean_lean_allow (ocean 2104), so daemons of the kernel's lean

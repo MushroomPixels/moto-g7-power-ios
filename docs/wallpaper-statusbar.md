@@ -22,6 +22,7 @@ There are two separate problems. Neither is a GPU problem.
 | black wallpaper | since `oceanlean=1` (boot 43+), the poster renderer process is never started: PosterBoard stops before its keybag call and before it asks for a render (§2.2). Before that, the renderer started, drew its images, and was killed with "extension check-in timeout" (§2.3) | bisect `oceanlean` (`duetexpertd` is the first suspect), then keep the renderer from blocking on the HEVC decode in mediaserverd (§3) |
 | black wallpaper, boot 122 and later (`oceanlean=0`: the renderer runs, draws only 1x1 surfaces) | since the @2x display scale (boot 97+) WallpaperKit's screen class is `...@2x~iphone`, and every bundle of the iOS 16 collection is `@3x` only, so the default wallpaper 7400 is never loaded (§7) | dev payload `--wkfix` (`lib/ocean-wkfix.dylib` injected into CollectionsPoster), no root change (§7.4) |
 | WWDC 2022 wallpaper drawn with tile-shaped blocks missing or garbled (boots 131 and 134) | its layers are 512x512-tiled HEIC images, decoded in software on the phone (no HEVC hardware) | lossless PNG copies of the five layers and `main.caml` pointed at them, written by the dev payload (`--wallpaper-png`, §8) |
+| the same blocks in boots 136 and 137 although the `/Library` files were patched | CollectionsPoster does not draw the patched `/Library` bundle but (most likely) its copies in PosterBoard's data store (descriptor and configuration contents), and boot 136's writes were lost in the HFS journal replay (§8.6) | `ocean-putfile --wallpaper-list` also patches every data-store copy and commits the journal (`F_FULLFSYNC`, `sync`) (§8.2, §8.5) |
 | black wallpaper with lean on, boots 126-128 (`--wkfix`, run-time allow lists) | PosterBoard stops after the provider `exec`s (no sel 17). 15 lean daemons that clients keep asking for were never allowed (nanoregistryd first), and six RunAtLoad-only ones are refused before the payload sets `kern.ocean_lean_allow` and are never retried (§7.8) | boot 129: the 493-character allow list plus `oceanleanallow=biomed,duetexpertd,peopled,nanoprefsyncd`, then bisect (§7.8) |
 
 PosterBoard and the poster extensions do not crash in the current boots (boots 94 and 95). They
@@ -743,6 +744,11 @@ Idea from the ios-sailfish port (a Pixel, same problem): give every `*.ca/assets
 PNG twin and point the layer's `main.caml` at it, keeping the HEIC files. Only that fact was taken.
 ios-sailfish has no license, so its code and text were not used. Our tools are new.
 
+**Boots 136 and 137 (§8.6):** patching `/Library` alone did not change the picture. CollectionsPoster
+draws (most likely) a copy of the bundle in PosterBoard's data store, and boot 136's writes were lost in the HFS
+journal replay. `ocean-putfile --wallpaper-list` now patches every data-store copy as well, and
+commits the journal when it is done.
+
 ### 8.1 The files [obs]
 Bundle (both `build/iosroot-next.img` and `build/iosroot-phone.img`, 16.7.16 / 20H392, the same bytes in
 all 15 files of the bundle):
@@ -781,63 +787,173 @@ Each layer is named once in its `main.caml` (`<contents type="CGImage" src="asse
    backboardd restart, so before CollectionsPoster starts. Size: +6.5 MB of payload (10.1 MB → 16.6 MB
    for boot 134's options, boot image ≈ 34.3 MB).
 3. On the phone, `ocean-putfile --wallpaper-list` (tools/oceandev/ocean-putfile.c) checks every line
-   against a fixed rule and writes nothing else:
+   against a fixed rule and writes nothing else. It applies the list first to the bundle in
+   `/Library` (BUNDLE below), then to every copy of the bundle in PosterBoard's data store (§8.6):
    - the destination is `BUNDLE/NAME.ca/main.caml` or `BUNDLE/NAME.ca/assets/X.png`, NAME.ca one of the
      three above, X without `/`, control characters or a leading dot, and `assets/X.HEIC` must exist;
    - the `.ca` directory and its `main.caml` must exist (no directory is made); owner and mode are
-     copied from that `main.caml`;
+     copied from that `main.caml`. The `.ca` and `assets/` directories must be real directories,
+     and an existing destination must be a plain file (no symlinks);
    - each file goes to `DST.ocean-new`, fsync, rename (atomic); a file that already holds the same
      bytes is left alone (`wallpaper: unchanged ...`), so the same payload can stay in every boot;
    - before a `main.caml` is replaced the first time, the original is copied to
-     `/private/var/ocean/orig/NAME.ca.main.caml`. An existing copy is never overwritten, so it stays
-     Apple's file even after later versions.
+     `/private/var/ocean/orig/NAME.ca.main.caml` (for a data-store copy:
+     `/private/var/ocean/orig/poster.N.KIND.UUID.V.NAME.ca.main.caml`). An existing copy is never
+     overwritten, so it stays Apple's file even after later versions;
+   - a data-store copy is a directory
+     `/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/N/Extensions/com.apple.WallpaperKit.CollectionsPoster/KIND/UUID/versions/V/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper`,
+     with N and V decimal numbers, KIND `configurations` or `descriptors` and UUID of the form
+     8-4-4-4-12 hex. Every component must be a real directory (lstat, no symlink). Nothing else in
+     the store is opened for writing. At most 24 copies;
+   - when anything was written: `F_FULLFSYNC` on the last file and `sync()`, so HFS's journal is on
+     disk (`wallpaper: committed to disk (F_FULLFSYNC, sync)`, §8.6). The other modes (preferences,
+     `--wallpaper`, `--wallpaper-restore`, `--move-mg-cache`) do the same.
    Host tests (`tools/oceandev/host-test.sh`, "wallpaper" lines): install, order, owner/mode, second run,
    21 destinations refused (other variants, other `.ca` names, `..`, `//`, subdirectories, HEIC names,
    files without a HEIC twin, the Preferences directory, relative paths), a list with a bad line, a
-   missing bundle, restore.
+   missing bundle, restore. "poster" lines: the two data-store copies (a configuration and a
+   descriptor) written with their own originals and modes; decoys left alone (another provider, a
+   store `x59`, a version `x1`, a bad UUID, a symlinked `versions`, the 393w variant in a copy); no
+   commit when nothing changed; restore of the copies. Also run on a scratch root made of the real
+   bundle and the real data store from `build/iosroot-phone.img` (exit 0, one copy found:
+   `descriptors/BB37A971-.../versions/11`, all five `src` values point at PNGs, second run all
+   `unchanged`). The new imports (`lstat`, `fcntl`, `sync`, `opendir`, `readdir`, `closedir`) are in
+   the 20H392 cache (`tools/oceanmetal/check-cache.py build/oceandev/ocean-putfile`).
 
 ### 8.3 What is written to the phone
-- New: the five PNGs next to their HEIC files in the bundle's three `assets/` directories (5.08 MB).
-- Replaced: the three `main.caml` files (only the five `src` values differ).
-- New: `/private/var/ocean/orig/` + the three `NAME.ca.main.caml` originals.
-- Not touched: the HEIC files, `Wallpaper.plist`, every other wallpaper and variant, the poster data
-  store (§6.6).
+- New: the five PNGs next to their HEIC files in the three `assets/` directories, in the bundle and in
+  each data-store copy (5.08 MB each).
+- Replaced: the three `main.caml` files, in the bundle and in each copy (only the five `src` values
+  differ).
+- New: `/private/var/ocean/orig/` + the three `NAME.ca.main.caml` originals, and three
+  `poster.N.KIND.UUID.V.NAME.ca.main.caml` per copy.
+- Not touched: the HEIC files, `Wallpaper.plist`, every other wallpaper and variant, the data store's
+  plists, userInfo files and snapshots (`RuntimeSnapshot-lock.atx`, `SNAPSHOT_GALLERY-*.atx`).
+  Nothing is deleted or moved.
 
 ### 8.4 Undo
 - Payload option `--wallpaper-restore` (m9.conf line `wait bin/ocean-putfile --wallpaper-restore`)
-  copies the three saved `main.caml` files back (atomic, owner/mode of the current file). The
-  wallpaper then uses the HEIC files again; the PNG files stay but nothing reads them. Leave out
-  `--wallpaper-png` in that payload, or it puts the PNG version back.
+  copies the saved `main.caml` files back, in the bundle and in every data-store copy that has saved
+  originals (atomic, owner/mode of the current file). The wallpaper then uses the HEIC files again;
+  the PNG files stay but nothing reads them. Leave out `--wallpaper-png` in that payload, or it puts
+  the PNG version back.
 - By hand (root shell): copy `/private/var/ocean/orig/NAME.ca.main.caml` back to
-  `BUNDLE/NAME.ca/main.caml`, and delete `BUNDLE/NAME.ca/assets/*.png` if wanted.
-- The original files are also in `build/iosroot-next.img` (same bytes, §8.1).
+  `BUNDLE/NAME.ca/main.caml` (and each `poster.N.KIND.UUID.V.NAME.ca.main.caml` back to
+  `.../N/Extensions/com.apple.WallpaperKit.CollectionsPoster/KIND/UUID/versions/V/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/NAME.ca/main.caml`),
+  and delete the `assets/*.png` files if wanted.
+- The original files are also in `build/iosroot-next.img` (same bytes, §8.1); the descriptor copy's
+  are byte-identical to them (§8.6).
 
 ### 8.5 Next boot (main session)
-Boot 134's options with `--wallpaper-png` in front:
+Boot 134's options with `--wallpaper-png` in front, as for boot 136, with the new `ocean-putfile`:
 ```bash
 tools/oceandev/build.sh
 M9_SHADERS=specialised tools/ocean-devpayload.sh --wallpaper-png build/wallpaper-7400/png --wkfix --m9 \
     --caenv "backboardd OCEANMETAL_DUMP=0" --caenv "backboardd OCEANMETAL_FRAMELOG_S=2" \
-    --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" --oceanmetal build/devpayload-135.img
+    --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" --oceanmetal build/devpayload-138.img
 ```
 Expected lines, in this order, right after `ocean-devload: running /private/var/ocean/dev/m9.conf` and
-`mgcache` (`/Library/...` is the full bundle path of §8.1):
+`mgcache` (`/Library/...` is the full bundle path of §8.1, `STORE` is
+`/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore`):
 ```
 ocean-devload: wait bin/ocean-putfile --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt
 ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Head Mask.png
-ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Head.png
-ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Leg.png
+  (Head.png, Leg.png, Arm.png, Body.png; then for each .ca:)
 ocean-putfile: wallpaper: saved the original to /private/var/ocean/orig/7400.WWDC_2022_Background-375w-812h@3x~iphone.ca.main.caml
 ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/main.caml
-  (the same for Floating: Arm.png, and Foreground: Body.png)
+  (if the configuration has a copy:)
+ocean-putfile: wallpaper: poster data store copy: STORE/59/Extensions/com.apple.WallpaperKit.CollectionsPoster/configurations/9156B490-7A02-4791-8DAF-44C121D448D4/versions/V/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper
+  (the same eight files there, originals saved as poster.59.configurations.9156B490-...V.NAME.ca.main.caml)
+ocean-putfile: wallpaper: poster data store copy: STORE/59/Extensions/com.apple.WallpaperKit.CollectionsPoster/descriptors/BB37A971-930C-4142-BE5D-52BFE01A768D/versions/W/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper
+  (W was 11 on 12-27; the same eight files there)
+ocean-putfile: wallpaper: committed to disk (F_FULLFSYNC, sync)
 ocean-putfile: wallpaper: done: /private/var/ocean/dev/wallpaper/files.txt
 ocean-devload: bin/ocean-putfile exited 0
 ```
-On later boots with the same payload: `wallpaper: unchanged ...` for all eight files and no `saved the
-original`. Any `refused` or `failed` line means nothing was written for that file (exit status 1 or 2).
-Then:
-- CollectionsPoster's surfaces: the `0x34323066` (420f) surfaces of the HEIC decode and the
-  `mediaserverd trap` lines should be gone for these layers (PNG decodes in-process in ImageIO) [inf].
-- Screenshot: the wallpaper without blocks. PosterBoard may show its saved snapshot of the old render
-  (`RuntimeSnapshot-lock.atx` in the data store, §6.6) until the poster renders again, so the change
-  may only show on the boot after the files were written, or after the lock screen is redrawn [inf].
+- The `/Library` lines are `wrote` and `saved the original` again (boot 137's writes were most likely
+  lost the same way as boot 136's, §8.6). The store's version numbers V and W are not known offline
+  (in the 12-27 dump the configuration had only `versions/0` and no copy, §8.6). Which copies appear
+  tells where CollectionsPoster can read; `no copy of 7400... in the poster data store` means the
+  store has none, and then only `/Library` is used.
+- On the boot after that, with the same payload: `unchanged` for every file, no `saved the original`
+  and no `committed` line. If instead the lines are `wrote` again, the journal commit did not help
+  (look for `jnl: ... replay_journal` near the top of that boot's log).
+- Then: CollectionsPoster's `0x34323066` (420f) and `0x34343466` (444f) surfaces should be gone and
+  the layer surfaces should be plain `BGRA`/`L008` only (PNG decodes in ImageIO, no CMPhoto/HEVC)
+  [inf]. Screenshot: the wallpaper without tile blocks. PosterBoard may first show its saved
+  snapshot (`RuntimeSnapshot-lock.atx`) until the poster renders again [inf].
+- If 420f surfaces are still there in that boot and no `configurations/...` copy line appeared: the
+  copy was made by CollectionsPoster after ocean-putfile scanned (the first CollectionsPoster starts
+  while ocean-putfile is still writing, §8.6). The `/Library` bundle is then already patched and on
+  disk, so the copy made in the next boot is the PNG version; boot once more.
+- Any `refused` or `failed` line means nothing was written for that file (exit status 1 or 2).
+
+### 8.6 Where CollectionsPoster reads the layers (boots 136 and 137) [obs unless marked]
+Sources: `live-20261228-105804.txt` (boot 136), `live-20261228-110526.txt` (boot 137), the data store in
+`build/iosroot-phone.img` (12-27 19:35), CollectionsPoster's binary from that image and WallpaperKit in
+the dyld cache (`llvm-objdump`, `rizin`, symbols from `a2s.cache`), read in scratch only.
+
+**What the logs show.** Boot 136 wrote all eight files into `/Library` (lines 1096-3451). The renderer
+started after the backboardd restart (`exec CollectionsPoster` 3830 and 3919, after `done` at 3451)
+still made the HEIC surfaces: 1326x1326 `L008` + `BGRA` (Arm), then 512x512 `420f` tiles, 1271x1823
+(Body), 650x684 `420f` and `444f` (Head Mask), 1105x1160 `420f` (Head), 1326x1160 (Leg) (4315-4503).
+Those are the sizes of the 375w-812h@3x layers (§8.1), so the variant is the right one: the renderer
+reads the HEIC files of a bundle that was not patched.
+
+**The copies.** WallpaperKit's poster render (`WKWallpaperPosterViewModel.loadState(userInfo:
+assetDirectory:...)`, called by CollectionsPoster's render delegate with the poster's `contents`
+directory and its userInfo) reads `wallpaperRepresentingFileName` from the userInfo and loads the
+bundle of that name inside the contents directory (`initWithURL:`). Only without a file name does
+it fall back to `wallpaperRepresentingIdentifier`, which looks the wallpaper up in the collections
+under `/Library/Wallpaper` [obs: the strings and calls in that order in WallpaperKit `0x1b24150b4`;
+inf: the branch logic]. CollectionsPoster's update path resolves the identifier, finds the wallpaper in the
+collection and copies it (`WKWallpaperRepresenting.copy(to:)`) into the new poster version's contents,
+then writes both keys into the userInfo ("Updated configuration for wallpaper identifier %s"). If the
+wallpaper cannot be loaded it logs "No updated wallpaper asset found ..." and keeps the configuration
+[obs: CollectionsPoster `0x10000c37c`-`0x10000d5a8`].
+In the 12-27 dump:
+- descriptor `.../CollectionsPoster/descriptors/BB37A971-930C-4142-BE5D-52BFE01A768D/versions/11/contents/`
+  holds a full copy, `7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/`, byte-identical to the
+  `/Library` bundle (15 files, `diff -r`), with userInfo `{wallpaperRepresentingFileName =
+  "7400.WWDC_2022-375w-812h@3x~iphone.wallpaper", wallpaperRepresentingIdentifier = 7400}`;
+- configuration `9156B490-...` (the lock screen) had only `versions/0` with userInfo `{identifier
+  7400}`, no copy. The dump is from the @3x boots (before boot 97), when 7400 loaded without
+  `ocean-wkfix`, so a configuration does not get a copy every time it renders [inf];
+- `/private/var/tmp/com.apple.posterkit.provider.path.descriptor-*`: 94 leftover staging directories,
+  23 of them with a 7400 copy. These are the extension's new descriptors before PosterBoard imports
+  them into the store (CollectionsPoster: "Creating new descriptor for default wallpaper"), each one
+  copied from `/Library` at that moment [inf]. They are not read after the import [inf] and are left
+  alone;
+- CollectionsPoster's own data container (`Containers/Data/PluginKitPlugin/D9467C2C-...`) is empty: no
+  image cache there.
+Both renderers of boot 136 (pids 333 and 322) decoded all five layers from HEIC, so neither read the
+patched `/Library` bundle. What they drew is therefore a data-store copy: the descriptor copy (gallery
+snapshots of the descriptors that PosterBoard re-imported in that boot, made from the unpatched files
+while ocean-putfile was still writing) or a configuration version with its own copy made since the
+dump [inf; which one is not known offline]. ocean-putfile now patches every copy it finds, and the
+next boot's `poster data store copy:` lines show which exist. A lock screen drawn from the
+identifier alone uses `/Library`, which is patched as before.
+- Not the cause: another variant (the sizes are 375w-812h's, and `ocean-wkfix` admits only it), a
+  compiled CA archive (WallpaperKit opens the `.ca` with `+[CAPackage packageWithContentsOfURL:type:
+  options:error:]`, i.e. `index.xml` → `main.caml`), a disk image cache (WallpaperKit's
+  `_wallpaperCache` is an `NSCache`, in memory; no cache path among its strings), or WallpaperKit
+  decoding the HEIC files itself (the layered wallpapers go through `CAPackage`, and the layers'
+  images are the `main.caml` `src` values [inf; short Swift strings are immediates, so a string
+  search cannot rule this out completely]).
+- Timing: `wait` only holds ocean-devload. In boot 136 PosterBoard (`exec` at 1612) and the first
+  CollectionsPoster (3279) started while ocean-putfile was still writing; a copy made by that
+  CollectionsPoster may still come from the old `/Library` files.
+
+**Boot 136's writes were lost.** Boot 137 wrote all eight `/Library` files again and saved the
+originals again (lines 1077-3362), so neither the bundle files nor `/private/var/ocean/orig/` were
+on disk. Its log starts with `jnl: b(2, 0): replay_journal` (160) and `hfs: Removed 16 orphaned /
+unlinked files and 100 directories` (253): boot 136 ended in a reset, and the root is one journaled
+HFS+ volume (no data volume). Each file was fsync'ed before its rename, but the renames stayed in the
+journal's in-memory transaction [inf]. ocean-putfile now ends every writing run with `F_FULLFSYNC`
+(which flushes the whole journal and the eMMC cache) and `sync()`.
+
+**Do the HEIC files have to be replaced?** No. The PNG is used when the `main.caml` of the copy that
+is drawn names it. CoreAnimation loads `<contents src=...>` with `CGImageSourceCreateWithURL` and
+imports no `kCGImageSourceTypeIdentifierHint` [obs: QuartzCore imports], so ImageIO picks the decoder
+from the file's bytes, not its name [inf]. PNG data under the `.HEIC` name would therefore probably
+decode too, but it changes Apple's files and is not needed; it was not done.

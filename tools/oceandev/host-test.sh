@@ -205,6 +205,13 @@ w393=Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/
 bg=7400.WWDC_2022_Background-375w-812h@3x~iphone.ca
 fl=7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca
 pf=$t/bin/ocean-putfile-host
+ds="private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"
+cfg=configurations/9156B490-7A02-4791-8DAF-44C121D448D4
+dsc=descriptors/BB37A971-930C-4142-BE5D-52BFE01A768D
+lnk=configurations/11111111-2222-3333-4444-555555555555
+pc="/$ds/59/Extensions/com.apple.WallpaperKit.CollectionsPoster"
+cfgw="$pc/$cfg/versions/1/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper"
+dscw="$pc/$dsc/versions/11/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper"
 mkdir -p "$t/hostdev" && cp "$pf" "$t/hostdev/ocean-putfile"        # the payload's putfile, host build
 wproot() {        # fake root: the bundle with fake HEIC layers and main.caml files (mode 640), the payload
 	fake none
@@ -218,6 +225,21 @@ wproot() {        # fake root: the bundle with fake HEIC layers and main.caml fi
 	mkdir -p "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/assets"
 	printf 'x' > "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml"
 	cp -R "$t/wsrc" "$t/root/wsrc"        # sources for direct calls ($OD_ROOT prefixes their paths too)
+	# PosterBoard's data store: two copies of the bundle (mode 644) and decoys that must stay as they are
+	local cp=$t/root/$ds/59/Extensions/com.apple.WallpaperKit.CollectionsPoster
+	for c in "$cp/$cfg/versions/1/contents" "$cp/$dsc/versions/11/contents" "$cp/$cfg/versions/x1/contents" \
+		"$cp/not-a-uuid/versions/1/contents" "$t/root/$ds/59/Extensions/com.apple.EmojiPoster.EmojiPosterExtension/$cfg/versions/1/contents" \
+		"$t/root/$ds/x59/Extensions/com.apple.WallpaperKit.CollectionsPoster/$cfg/versions/1/contents" "$t/elsewhere/versions/2/contents"; do
+		for ca in $bg $fl; do mkdir -p "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$ca/assets"; done
+		cp "$t/root/$wb/$bg/main.caml" "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/main.caml"
+		cp "$t/root/$wb/$fl/main.caml" "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml"
+		printf 'heic' > "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/assets/Head Mask.HEIC"
+		printf 'heic' > "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/assets/Arm.HEIC"
+		chmod 644 "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/main.caml" "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml"
+	done
+	mkdir -p "$cp/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl"
+	printf 'x' > "$cp/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl/main.caml"
+	mkdir -p "$cp/$lnk"; ln -s "$t/elsewhere/versions" "$cp/$lnk/versions"        # a symlinked component: skipped
 }
 mkdir -p "$t/wsrc/$bg/assets" "$t/wsrc/$fl/assets"
 printf '\x89PNG\r\n\x1a\nhead mask' > "$t/wsrc/$bg/assets/Head Mask.png"
@@ -255,8 +277,26 @@ cmp -s "$t/wsrc/$bg/assets/Head Mask.png" "$t/root/$wb/$bg/assets/Head Mask.png"
 [ "$(stat -c %a "$t/root/$wb/$fl/assets/Arm.png")" = 640 ] && [ "$(stat -c %a "$t/root/$wb/$bg/main.caml")" = 640 ] \
 	&& echo "ok   wallpaper mode taken from main.caml" || { echo "FAIL wallpaper mode $(stat -c %a "$t/root/$wb/$fl/assets/Arm.png")"; fail=1; }
 find "$t/root" -name '*.ocean-new' | grep -q . && { echo "FAIL temporary file left"; fail=1; } || echo "ok   no temporary files left"
+# the data-store copies (section 8.6): same files, own originals, the decoys untouched
+check "wallpaper poster copies" "$out" "wallpaper: poster data store copy: $cfgw" "wallpaper: poster data store copy: $dscw" \
+	"wallpaper: wrote $cfgw/$bg/assets/Head Mask.png" "wallpaper: wrote $dscw/$fl/main.caml" \
+	"wallpaper: saved the original to /private/var/ocean/orig/poster.59.$(tr / . <<<"$cfg").1.$bg.main.caml" \
+	"wallpaper: saved the original to /private/var/ocean/orig/poster.59.$(tr / . <<<"$dsc").11.$fl.main.caml" \
+	"wallpaper: committed to disk (F_FULLFSYNC, sync)"
+[ "$(grep -c 'poster data store copy' <<<"$out")" = 2 ] && echo "ok   exactly two poster copies" || { echo "FAIL poster copies: $(grep 'poster data store copy' <<<"$out")"; fail=1; }
+grep -n "wallpaper: wrote\|poster data store copy" <<<"$out" | head -1 | grep -q "/$wb/" && echo "ok   /Library bundle first" || { echo "FAIL order"; fail=1; }
+cmp -s "$t/wsrc/$fl/main.caml" "$t/root$cfgw/$fl/main.caml" && cmp -s "$t/wsrc/$bg/assets/Head Mask.png" "$t/root$dscw/$bg/assets/Head Mask.png" \
+	&& [ "$(stat -c %a "$t/root$dscw/$fl/assets/Arm.png")" = 644 ] && [ "$(cat "$t/root$cfgw/$fl/assets/Arm.HEIC")" = heic ] \
+	&& grep -q HEIC "$t/root/private/var/ocean/orig/poster.59.$(tr / . <<<"$dsc").11.$fl.main.caml" \
+	&& echo "ok   poster copies written, mode from their main.caml, HEIC kept" || { echo "FAIL poster copy files"; fail=1; }
+nd=$(find "$t/root/$ds" "$t/elsewhere" -name '*.png' | grep -v -F -e "$t/root$cfgw/" -e "$t/root$dscw/" | wc -l || true)
+[ "$nd" = 0 ] && grep -q HEIC "$t/elsewhere/versions/2/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml" \
+	&& [ "$(cat "$t/root$pc/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl/main.caml")" = x ] \
+	&& echo "ok   decoys untouched (other provider, bad names, symlink, other variant)" || { echo "FAIL a decoy was written ($nd PNGs)"; fail=1; }
 out=$(run)
-check "wallpaper install again" "$out" "wallpaper: unchanged /$wb/$fl/main.caml" "wallpaper: unchanged /$wb/$bg/assets/Head Mask.png"
+check "wallpaper install again" "$out" "wallpaper: unchanged /$wb/$fl/main.caml" "wallpaper: unchanged /$wb/$bg/assets/Head Mask.png" \
+	"wallpaper: unchanged $cfgw/$fl/main.caml" "wallpaper: unchanged $dscw/$bg/assets/Head Mask.png"
+grep -q "committed to disk" <<<"$out" && { echo "FAIL commit with nothing written"; fail=1; } || echo "ok   no commit when nothing changed"
 grep -q "saved the original" <<<"$out" && { echo "FAIL original saved twice"; fail=1; } || echo "ok   original saved once"
 # a newer main.caml: the saved original stays the first one
 printf '<caml><contents src="assets/Arm.png"/><!-- v2 --></caml>\n' > "$t/root/wsrc/$fl/main.caml"
@@ -292,6 +332,9 @@ check "wallpaper restore" "$(OD_ROOT=$t/root "$pf" --wallpaper-restore 2>&1)" "w
 	"no main.caml to restore at /$wb/$bg/main.caml"
 [ "$(cat "$t/root/$wb/$fl/main.caml")" = '<caml><contents src="assets/Arm.HEIC"/></caml>' ] && [ "$(stat -c %a "$t/root/$wb/$fl/main.caml")" = 640 ] \
 	&& echo "ok   original main.caml back" || { echo "FAIL restore"; fail=1; }
+[ "$(cat "$t/root$cfgw/$bg/main.caml")" = "$(cat "$t/root/private/var/ocean/orig/$bg.main.caml")" ] && grep -q HEIC "$t/root$dscw/$fl/main.caml" \
+	&& [ "$(stat -c %a "$t/root$dscw/$fl/main.caml")" = 644 ] && echo "ok   poster copies' main.caml back" || { echo "FAIL poster copies restore"; fail=1; }
+check "wallpaper restore again" "$(OD_ROOT=$t/root "$pf" --wallpaper-restore 2>&1)" "restore: already the original: $cfgw/$fl/main.caml"
 OCEANDEV_DIR=$t/hostdev OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --wallpaper-restore "$t/wr.img" > "$t/wrbuild.log" 2>&1
 check "wallpaper restore payload" "$(cat "$t/wrbuild.log")" "fsck.hfsplus: OK" "wait bin/ocean-putfile --wallpaper-restore"
 # the preferences mode still refuses everything outside Preferences/

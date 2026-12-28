@@ -38,12 +38,25 @@
  * lines of ocean-devload can't quote). --wallpaper-restore copies those saved
  * main.caml files back (the PNG files stay, unused).
  *
+ * CollectionsPoster also draws from copies of that bundle: WallpaperKit copies it
+ * into PosterBoard's data store, and a poster whose userInfo names a file loads
+ * that copy (docs/wallpaper-statusbar.md section 8.6). So --wallpaper-list and
+ * --wallpaper-restore also handle every copy at
+ *   POSTER_STORE/N/Extensions/com.apple.WallpaperKit.CollectionsPoster/
+ *     {configurations,descriptors}/UUID/versions/V/contents/<bundle name>
+ * (N and V digits, UUID 8-4-4-4-12 hex; every component a real directory, no
+ * symlinks), with the same rules; its originals are saved as
+ * /private/var/ocean/orig/poster.N.KIND.UUID.V.NAME.ca.main.caml.
+ * After writing, F_FULLFSYNC and sync() commit HFS's journal: boot 137 found
+ * boot 136's files gone after the journal replay (section 8.6).
+ *
  * Freestanding like ocean-devload. With -DOD_HOST (tools/oceandev/build.sh) it
  * builds for Linux, and $OD_ROOT prefixes every absolute path
  * (tools/oceandev/host-test.sh); messages then go to stderr.
  * SPDX-License-Identifier: MIT
  */
 #ifdef OD_HOST
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +64,13 @@
 #include <unistd.h>
 #define O_CLOEXEC_ 0
 #define O_NOCTTY_ 0
+#define d_name_(e) ((e)->d_name)
+/* Linux has no F_FULLFSYNC: fsync stands in for it */
+static int
+full_fsync(int fd)
+{
+	return fsync(fd);
+}
 #else
 typedef unsigned long size_t;
 typedef long ssize_t;
@@ -88,6 +108,28 @@ _Static_assert(sizeof(struct stat) == 144 && __builtin_offsetof(struct stat, st_
 		       __builtin_offsetof(struct stat, st_size) == 96,
 	       "arm64 Darwin struct stat");
 int stat(const char *path, struct stat *st);
+int lstat(const char *path, struct stat *st);
+int fcntl(int fd, int cmd, ...);
+void sync(void);
+/* struct dirent of arm64 Darwin (64-bit inodes) */
+struct dirent {
+	unsigned long long d_ino, d_seekoff;
+	unsigned short d_reclen, d_namlen;
+	unsigned char d_type;
+	char d_name[1024];
+};
+_Static_assert(__builtin_offsetof(struct dirent, d_name) == 21, "arm64 Darwin struct dirent");
+typedef struct DIR_ DIR;
+DIR *opendir(const char *path);
+struct dirent *readdir(DIR *d);
+int closedir(DIR *d);
+#define d_name_(e) ((e)->d_name)
+#define F_FULLFSYNC 51
+static int
+full_fsync(int fd)
+{
+	return fcntl(fd, F_FULLFSYNC);
+}
 
 #define O_RDONLY 0x0000
 #define O_WRONLY 0x0001
@@ -224,6 +266,45 @@ stat_is(const char *dev, unsigned type, struct stat *st)
 	return p && stat(p, st) == 0 && (st->st_mode & S_IFMT_) == type;
 }
 
+/* the same without following a symlink in the last component */
+static int
+lstat_is(const char *dev, unsigned type, struct stat *st)
+{
+	char b[600];
+	const char *p = rp(b, sizeof(b), dev);
+	return p && lstat(p, st) == 0 && (st->st_mode & S_IFMT_) == type;
+}
+
+/* the last file put() wrote (device path) and how many: commit() flushes them */
+static char last_written[600];
+static int n_written;
+
+/*
+ * Commit what put() wrote. Each file was fsync'ed before its rename, but the
+ * renames (catalog records) stay in HFS's in-memory journal transaction until
+ * the journal is flushed; boot 136 ended in a reset and boot 137's journal
+ * replay had none of its files. F_FULLFSYNC on any file of the volume flushes
+ * the whole journal and the eMMC cache; sync() as well, for good measure.
+ */
+static int
+commit(const char *who)
+{
+	if (!n_written) {
+		return 0;
+	}
+	char b[600];
+	const char *p = rp(b, sizeof(b), last_written);
+	int fd = p ? open(p, O_RDONLY | O_CLOEXEC_) : -1;
+	int ok = fd >= 0 && full_fsync(fd) == 0;
+	if (fd >= 0) {
+		(void)close(fd);
+	}
+	sync();
+	say3(who, ok ? ": committed to disk (F_FULLFSYNC, sync)" : ": F_FULLFSYNC FAILED (sync only): ",
+	     ok ? 0 : last_written);
+	return ok ? 0 : 1;
+}
+
 static const char MG_CACHE[] =
     "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
     "com.apple.MobileGestalt.plist";
@@ -255,7 +336,9 @@ move_mg_cache(void)
 			return 1;
 		}
 		say("moved the MobileGestalt cache aside to ", to);
-		return 0;
+		(void)cat3(last_written, sizeof(last_written), to, 0, 0);
+		n_written++;
+		return commit("MobileGestalt cache");
 	}
 	say("too many saved MobileGestalt caches in ", "/private/var/ocean/orig");
 	return 1;
@@ -311,6 +394,8 @@ put(const char *src, const char *dst, unsigned uid, unsigned gid, unsigned mode)
 		say("write/chown/rename failed for ", dst);
 		return 1;
 	}
+	(void)cat3(last_written, sizeof(last_written), dst, 0, 0);
+	n_written++;
 	return 0;
 }
 
@@ -352,9 +437,8 @@ same(const char *a, const char *b)
 
 /* --- wallpaper 7400 ------------------------------------------------------- */
 
-#define WALLPAPER_BUNDLE                                                                     \
-	"/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/"     \
-	"7400.WWDC_2022-375w-812h@3x~iphone.wallpaper"
+#define WALLPAPER_NAME "7400.WWDC_2022-375w-812h@3x~iphone.wallpaper"
+#define WALLPAPER_BUNDLE "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/" WALLPAPER_NAME
 static const char *const WALLPAPER_CA[] = {
 	"7400.WWDC_2022_Background-375w-812h@3x~iphone.ca",
 	"7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca",
@@ -362,6 +446,19 @@ static const char *const WALLPAPER_CA[] = {
 };
 #define N_CA 3
 #define ORIG "/private/var/ocean/orig"
+/* PosterBoard's data store (one volume with the root: no data volume on this port) */
+#define POSTER_STORE "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"
+#define POSTER_PROVIDER "com.apple.WallpaperKit.CollectionsPoster"
+
+/*
+ * Where a copy of the wallpaper is written: ROOT is the bundle directory
+ * (device path), PFX the prefix of its saved originals' names in ORIG ("" for
+ * the bundle in /Library, "poster.N.KIND.UUID.V." for a data-store copy).
+ */
+struct wp_root {
+	char root[400];
+	char pfx[100];
+};
 
 /*
  * Check REL ("NAME.ca/main.caml" or "NAME.ca/assets/X.png", relative to the bundle).
@@ -409,36 +506,37 @@ wallpaper_rel(const char *rel, int *is_caml, const char **why)
 	return ca;
 }
 
-/* install SRC (opened path) at the bundle-relative REL, or say why not */
+/* install SRC (opened path) at REL inside the bundle copy R, or say why not */
 static int
-wallpaper_put(const char *src, const char *rel)
+wallpaper_put(const struct wp_root *r, const char *src, const char *rel)
 {
 	int is_caml = 0;
 	const char *why = 0;
 	int ca = wallpaper_rel(rel, &is_caml, &why);
-	char dst[600], ref[600], heic[600], msg[300];
+	char dst[600], ref[600], heic[600], cadir[600], msg[300];
 	if (ca < 0) {
 		say3("wallpaper: refused (", cat3(msg, sizeof(msg), why, "): ", 0), rel);
 		return 2;
 	}
-	if (!cat3(dst, sizeof(dst), WALLPAPER_BUNDLE "/", rel, 0) ||
-	    !cat3(ref, sizeof(ref), WALLPAPER_BUNDLE "/", WALLPAPER_CA[ca], "/main.caml")) {
+	if (!cat3(dst, sizeof(dst), r->root, "/", rel) || !cat3(cadir, sizeof(cadir), r->root, "/", WALLPAPER_CA[ca]) ||
+	    !cat3(ref, sizeof(ref), cadir, "/main.caml", 0)) {
 		say("wallpaper: path too long: ", rel);
 		return 2;
 	}
 	struct stat rs, st;
-	if (!stat_is(ref, S_IFREG_, &rs)) {
+	if (!lstat_is(cadir, S_IFDIR_, &st) || !lstat_is(ref, S_IFREG_, &rs)) {
 		say("wallpaper: refused, no such wallpaper on this root: ", ref);
 		return 2;
 	}
 	if (!is_caml) {
-		/* only a PNG twin of an existing HEIC layer */
+		/* only a PNG twin of an existing HEIC layer, in a real assets/ directory */
 		size_t n = slen(dst);
-		if (!cat3(heic, sizeof(heic), dst, 0, 0) || n < 4) {
+		char adir[600];
+		if (!cat3(heic, sizeof(heic), dst, 0, 0) || n < 4 || !cat3(adir, sizeof(adir), cadir, "/assets", 0)) {
 			return 2;
 		}
 		cat3(heic + n - 4, sizeof(heic) - (n - 4), ".HEIC", 0, 0);
-		if (!stat_is(heic, S_IFREG_, &st)) {
+		if (!lstat_is(adir, S_IFDIR_, &st) || !lstat_is(heic, S_IFREG_, &st)) {
 			say("wallpaper: refused, no HEIC layer of that name: ", heic);
 			return 2;
 		}
@@ -449,8 +547,8 @@ wallpaper_put(const char *src, const char *rel)
 		say("wallpaper: path too long: ", dst);
 		return 2;
 	}
-	int exists = stat_is(dst, S_IFREG_, &st);
-	if (!exists && access(dp, 0) == 0) {
+	int exists = lstat_is(dst, S_IFREG_, &st);
+	if (!exists && lstat(dp, &st) == 0) {
 		say("wallpaper: refused, not a plain file: ", dst);
 		return 2;
 	}
@@ -459,8 +557,11 @@ wallpaper_put(const char *src, const char *rel)
 		return 0;
 	}
 	if (is_caml && exists) {
-		char bak[300], b[600];
-		cat3(bak, sizeof(bak), ORIG "/", WALLPAPER_CA[ca], ".main.caml");
+		char bak[600], b[600];
+		if (!cat3(bak, sizeof(bak), ORIG "/", r->pfx, WALLPAPER_CA[ca]) || !cat3(bak + slen(bak), sizeof(bak) - slen(bak), ".main.caml", 0, 0)) {
+			say("wallpaper: path too long: ", dst);
+			return 2;
+		}
 		if (stat_is(bak, S_IFREG_, &st)) {
 			say("wallpaper: original kept from an earlier run: ", bak);
 		} else {
@@ -480,7 +581,156 @@ wallpaper_put(const char *src, const char *rel)
 	return 0;
 }
 
-/* --wallpaper SRC DST: DST a full device path */
+static const struct wp_root BUNDLE_ROOT = { WALLPAPER_BUNDLE, "" };
+
+/* a real directory (lstat: no symlink), device path */
+static int
+isdir(const char *dev)
+{
+	struct stat st;
+	return lstat_is(dev, S_IFDIR_, &st);
+}
+
+/* NAME: 1 to 9 decimal digits */
+static int
+digits(const char *s)
+{
+	size_t n = slen(s);
+	if (n < 1 || n > 9) {
+		return 0;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (s[i] < '0' || s[i] > '9') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* NAME: a UUID, 8-4-4-4-12 hex digits */
+static int
+uuid(const char *s)
+{
+	if (slen(s) != 36) {
+		return 0;
+	}
+	for (int i = 0; i < 36; i++) {
+		char c = s[i];
+		int dash = i == 8 || i == 13 || i == 18 || i == 23;
+		int hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+		if (dash ? c != '-' : !hex) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* the names in directory DEV (device path) that pass OK, at most MAX (sorted, so the order is stable) */
+#define MAX_NAMES 64
+static int
+names_in(const char *dev, int (*ok)(const char *), char out[][40], int max)
+{
+	char b[600];
+	const char *p = rp(b, sizeof(b), dev);
+	DIR *dir = p ? opendir(p) : 0;
+	if (!dir) {
+		return 0;
+	}
+	int n = 0;
+	struct dirent *e;
+	while ((e = readdir(dir)) != 0) {
+		const char *nm = d_name_(e);
+		if (!ok(nm) || slen(nm) >= 40) {
+			continue;
+		}
+		if (n == max) {
+			say("wallpaper: too many entries, the rest skipped, in ", dev);
+			break;
+		}
+		int i = n++;
+		/* insertion sort */
+		while (i > 0) {
+			const char *a = out[i - 1], *c = nm;
+			while (*a && *a == *c) {
+				a++;
+				c++;
+			}
+			if ((unsigned char)*a <= (unsigned char)*c) {
+				break;
+			}
+			cat3(out[i], 40, out[i - 1], 0, 0);
+			i--;
+		}
+		cat3(out[i], 40, nm, 0, 0);
+	}
+	(void)closedir(dir);
+	return n;
+}
+
+/*
+ * The copies of the bundle in PosterBoard's data store (section 8.6), each
+ * component checked to be a real directory with the expected kind of name.
+ * Returns how many were put in OUT.
+ */
+#define MAX_COPIES 24
+static int
+poster_copies(struct wp_root *out, int max)
+{
+	static const char *const KIND[] = { "configurations", "descriptors" };
+	static char stores[MAX_NAMES][40], ids[MAX_NAMES][40], vers[MAX_NAMES][40];
+	char p1[600], p2[600], p3[600], p4[600];
+	int n = 0;
+	if (!isdir(POSTER_STORE)) {
+		return 0;
+	}
+	int ns = names_in(POSTER_STORE, digits, stores, MAX_NAMES);
+	for (int s = 0; s < ns; s++) {
+		if (!cat3(p1, sizeof(p1), POSTER_STORE "/", stores[s], 0) || !isdir(p1) ||
+		    !cat3(p2, sizeof(p2), p1, "/Extensions", 0) || !isdir(p2) ||
+		    !cat3(p2 + slen(p2), sizeof(p2) - slen(p2), "/" POSTER_PROVIDER, 0, 0) || !isdir(p2)) {
+			continue;
+		}
+		for (int k = 0; k < 2; k++) {
+			if (!cat3(p3, sizeof(p3), p2, "/", KIND[k]) || !isdir(p3)) {
+				continue;
+			}
+			int ni = names_in(p3, uuid, ids, MAX_NAMES);
+			for (int u = 0; u < ni; u++) {
+				if (!cat3(p4, sizeof(p4), p3, "/", ids[u]) || !isdir(p4) ||
+				    !cat3(p4 + slen(p4), sizeof(p4) - slen(p4), "/versions", 0, 0) || !isdir(p4)) {
+					continue;
+				}
+				int nv = names_in(p4, digits, vers, MAX_NAMES);
+				for (int v = 0; v < nv; v++) {
+					char c[600], w[600];
+					if (!cat3(c, sizeof(c), p4, "/", vers[v]) || !isdir(c) ||
+					    !cat3(c + slen(c), sizeof(c) - slen(c), "/contents", 0, 0) || !isdir(c) ||
+					    !cat3(w, sizeof(w), c, "/" WALLPAPER_NAME, 0) || !isdir(w)) {
+						continue;
+					}
+					if (n == max) {
+						say("wallpaper: too many copies in the poster data store, the rest skipped: ", w);
+						return n;
+					}
+					struct wp_root *r = &out[n];
+					char pf[100];
+					if (!cat3(r->root, sizeof(r->root), w, 0, 0) ||
+					    !cat3(pf, sizeof(pf), "poster.", stores[s], ".") ||
+					    !cat3(pf + slen(pf), sizeof(pf) - slen(pf), KIND[k], ".", ids[u]) ||
+					    !cat3(r->pfx, sizeof(r->pfx), pf, ".", vers[v]) ||
+					    !cat3(r->pfx + slen(r->pfx), sizeof(r->pfx) - slen(r->pfx), ".", 0, 0)) {
+						say("wallpaper: path too long, skipped: ", w);
+						continue;
+					}
+					n++;
+				}
+			}
+		}
+	}
+	return n;
+}
+
+/* --wallpaper SRC DST: DST a full device path in the /Library bundle */
 static int
 wallpaper_one(const char *src, const char *dst)
 {
@@ -494,14 +744,18 @@ wallpaper_one(const char *src, const char *dst)
 	if (!sp) {
 		return 2;
 	}
-	return wallpaper_put(sp, dst + sizeof(b) - 1);
+	return wallpaper_put(&BUNDLE_ROOT, sp, dst + sizeof(b) - 1);
 }
 
-/* --wallpaper-list LIST: every line a bundle-relative path; SRC = LIST's directory + line */
+/*
+ * --wallpaper-list LIST: every line a bundle-relative path; SRC = LIST's directory
+ * + line. Written into the /Library bundle, then into every data-store copy.
+ */
 static int
 wallpaper_list(const char *list)
 {
 	static char text[8192];
+	static struct wp_root copies[MAX_COPIES];
 	char l[600], src[1200];
 	const char *lp = rp(l, sizeof(l), list);
 	int fd = lp ? open(lp, O_RDONLY | O_CLOEXEC_) : -1;
@@ -525,7 +779,9 @@ wallpaper_list(const char *list)
 		say("wallpaper: bad list path ", list);
 		return 1;
 	}
-	int rc = 0, files = 0;
+	/* the lines */
+	char *lines[64];
+	int nl = 0;
 	for (char *line = text; *line;) {
 		char *end = line;
 		while (*end && *end != '\n') {
@@ -534,48 +790,75 @@ wallpaper_list(const char *list)
 		int last = *end == 0;
 		*end = 0;
 		if (*line && *line != '#') {
-			for (size_t i = 0; i < dl; i++) {
-				src[i] = lp[i];
+			if (nl == 64) {
+				say("wallpaper: more than 64 lines in ", list);
+				return 1;
 			}
-			if (!cat3(src + dl, sizeof(src) - dl, line, 0, 0)) {
-				say("wallpaper: path too long: ", line);
-				rc = 2;
-			} else {
-				int r = wallpaper_put(src, line);
-				rc = r > rc ? r : rc;
-				files++;
-			}
+			lines[nl++] = line;
 		}
 		if (last) {
 			break;
 		}
 		line = end + 1;
 	}
+	if (!nl) {
+		say("wallpaper: no files in ", list);
+		return 1;
+	}
+	int ncopies = poster_copies(copies, MAX_COPIES);
+	if (!ncopies) {
+		say("wallpaper: no copy of " WALLPAPER_NAME " in the poster data store ", POSTER_STORE);
+	}
+	int rc = 0;
+	for (int c = -1; c < ncopies; c++) {
+		const struct wp_root *r = c < 0 ? &BUNDLE_ROOT : &copies[c];
+		if (c >= 0) {
+			say("wallpaper: poster data store copy: ", r->root);
+		}
+		for (int i = 0; i < nl; i++) {
+			for (size_t k = 0; k < dl; k++) {
+				src[k] = lp[k];
+			}
+			if (!cat3(src + dl, sizeof(src) - dl, lines[i], 0, 0)) {
+				say("wallpaper: path too long: ", lines[i]);
+				rc = 2;
+				continue;
+			}
+			int e = wallpaper_put(r, src, lines[i]);
+			rc = e > rc ? e : rc;
+		}
+	}
+	if (commit("wallpaper") != 0 && rc == 0) {
+		rc = 1;
+	}
 	say(rc ? "wallpaper: done, with errors: " : "wallpaper: done: ", list);
-	return files ? rc : 1;
+	return rc;
 }
 
-/* --wallpaper-restore: the saved main.caml files back */
+/* the saved main.caml files of R back */
 static int
-wallpaper_restore(void)
+restore_root(const struct wp_root *r, int *found)
 {
-	int rc = 0, found = 0;
+	int rc = 0;
 	for (int i = 0; i < N_CA; i++) {
-		char bak[300], dst[300], b[600];
+		char bak[600], dst[600], b[600], d[600];
 		struct stat rs, st;
-		cat3(bak, sizeof(bak), ORIG "/", WALLPAPER_CA[i], ".main.caml");
-		cat3(dst, sizeof(dst), WALLPAPER_BUNDLE "/", WALLPAPER_CA[i], "/main.caml");
+		if (!cat3(bak, sizeof(bak), ORIG "/", r->pfx, WALLPAPER_CA[i]) ||
+		    !cat3(bak + slen(bak), sizeof(bak) - slen(bak), ".main.caml", 0, 0) ||
+		    !cat3(dst, sizeof(dst), r->root, "/", WALLPAPER_CA[i]) ||
+		    !cat3(dst + slen(dst), sizeof(dst) - slen(dst), "/main.caml", 0, 0)) {
+			continue;
+		}
 		if (!stat_is(bak, S_IFREG_, &st)) {
 			continue;
 		}
-		found++;
-		if (!stat_is(dst, S_IFREG_, &rs)) {
+		(*found)++;
+		if (!lstat_is(dst, S_IFREG_, &rs)) {
 			say("wallpaper: restore: no main.caml to restore at ", dst);
 			rc = 1;
 			continue;
 		}
 		const char *bp = rp(b, sizeof(b), bak);
-		char d[600];
 		if (same(bp, rp(d, sizeof(d), dst))) {
 			say("wallpaper: restore: already the original: ", dst);
 			continue;
@@ -586,8 +869,26 @@ wallpaper_restore(void)
 		}
 		say("wallpaper: restored the original ", dst);
 	}
+	return rc;
+}
+
+/* --wallpaper-restore: the saved main.caml files back, in /Library and in the data-store copies */
+static int
+wallpaper_restore(void)
+{
+	static struct wp_root copies[MAX_COPIES];
+	int found = 0;
+	int rc = restore_root(&BUNDLE_ROOT, &found);
+	int ncopies = poster_copies(copies, MAX_COPIES);
+	for (int c = 0; c < ncopies; c++) {
+		int e = restore_root(&copies[c], &found);
+		rc = e > rc ? e : rc;
+	}
 	if (!found) {
 		say("wallpaper: restore: no saved main.caml in ", ORIG);
+	}
+	if (commit("wallpaper: restore") != 0 && rc == 0) {
+		rc = 1;
 	}
 	return rc;
 }
@@ -605,7 +906,9 @@ main(int argc, char **argv)
 		return move_mg_cache();
 	}
 	if (argc == 4 && streq(argv[1], "--wallpaper")) {
-		return wallpaper_one(argv[2], argv[3]);
+		int rc = wallpaper_one(argv[2], argv[3]);
+		int c = commit("wallpaper");
+		return rc ? rc : c;
 	}
 	if (argc == 3 && streq(argv[1], "--wallpaper-list")) {
 		return wallpaper_list(argv[2]);
@@ -658,5 +961,5 @@ main(int argc, char **argv)
 		return 1;
 	}
 	say("wrote ", dst);
-	return 0;
+	return commit("preferences");
 }

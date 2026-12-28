@@ -34,6 +34,9 @@
  *     from QuartzCore (CA's own table differs by under 0.4 %).
  * Every pixel is compared with the CPU reference (the same BT.601 / 709
  * equations in double, clamped): within 3 / 255 per channel, alpha 255.
+ * A fourth case has the app switcher's snapshot surface (SpringBoard, boots 120-137): 503x1064
+ * '420f', chroma 252x532, drawn 1:1 into the top-left 503x1064 of the target with the chroma
+ * matrix scaled by 503 / 504 (CA's luma -> chroma coordinates for an odd width).
  *   mtl-probe: YCBCR 420f 720x1520 BT.601 full range: Y 720x1520 bpr 768 offset 0 mode i,
  *     CbCr 360x760 bpr 768 offset 1179648 mode i; status 4, 1094400/1094400 pixels right
  *     (max error E): PASS
@@ -230,12 +233,16 @@ struct ycase {
 	uint32_t fourcc;
 	double kr, kb;          /* ITU-R luma coefficients: BT.601 0.299 / 0.114, BT.709 0.2126 / 0.0722 */
 	int full;               /* full range ('420f') or video range ('420v') */
+	uint32_t w, h;          /* the surface (luma) size; chroma (w + 1) / 2 x (h + 1) / 2 */
 };
 
 static const struct ycase cases[] = {
-	{ "420f 720x1520 BT.601 full range", FCC('4', '2', '0', 'f'), 0.299, 0.114, 1 },
-	{ "420v 720x1520 BT.601 video range", FCC('4', '2', '0', 'v'), 0.299, 0.114, 0 },
-	{ "420v 720x1520 BT.709 video range", FCC('4', '2', '0', 'v'), 0.2126, 0.0722, 0 },
+	{ "420f 720x1520 BT.601 full range", FCC('4', '2', '0', 'f'), 0.299, 0.114, 1, YW, YH },
+	{ "420v 720x1520 BT.601 video range", FCC('4', '2', '0', 'v'), 0.299, 0.114, 0, YW, YH },
+	{ "420v 720x1520 BT.709 video range", FCC('4', '2', '0', 'v'), 0.2126, 0.0722, 0, YW, YH },
+	/* SpringBoard's app-switcher snapshot (boots 120-137: 503x1064 '420f', an odd width: chroma 252
+	 * wide, so the chroma matrix scales x by 503 / 504 as CA's does for such a surface) */
+	{ "420f 503x1064 BT.601 full range (app-switcher snapshot)", FCC('4', '2', '0', 'f'), 0.299, 0.114, 1, 503, 1064 },
 };
 
 /* the range of the 8-bit code values: Y' = (Y - oy) * sy, C' = (C - 128/255) * sc */
@@ -324,9 +331,10 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	say("mtl-probe: YCBCR ");
 	say(c->name);
 	say(": ");
+	const uint32_t W = c->w, H = c->h, CW = (W + 1) / 2, CH = (H + 1) / 2;
 	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
-	dset(props, "IOSurfaceWidth", YW);
-	dset(props, "IOSurfaceHeight", YH);
+	dset(props, "IOSurfaceWidth", W);
+	dset(props, "IOSurfaceHeight", H);
 	dset(props, "IOSurfacePixelFormat", c->fourcc);
 	IOSurfaceRef s = IOSurfaceCreate((CFTypeRef)props);
 	if (s == NULL) {
@@ -338,12 +346,12 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	uint8_t *p1 = IOSurfaceGetBaseAddressOfPlane(s, 1);
 	size_t bpr0 = IOSurfaceGetBytesPerRowOfPlane(s, 0), bpr1 = IOSurfaceGetBytesPerRowOfPlane(s, 1);
 	uint64_t off1 = p1 && base ? (uint64_t)(p1 - base) : 0;
-	int geo = IOSurfaceGetPlaneCount(s) == 2 && base && p0 == base && p1 && IOSurfaceGetWidthOfPlane(s, 0) == YW &&
-	    IOSurfaceGetHeightOfPlane(s, 0) == YH && IOSurfaceGetWidthOfPlane(s, 1) == YW / 2 &&
-	    IOSurfaceGetHeightOfPlane(s, 1) == YH / 2 && bpr0 >= YW && bpr0 % 64 == 0 && bpr1 >= YW && bpr1 % 64 == 0 &&
-	    off1 % 16384 == 0 && off1 >= (uint64_t)bpr0 * YH;
-	id ty = geo ? plane_tex(dev, s, 0, PF_R8, YW, YH, USAGE_READ) : NULL;
-	id tc = geo ? plane_tex(dev, s, 1, PF_RG8, YW / 2, YH / 2, USAGE_READ) : NULL;
+	int geo = IOSurfaceGetPlaneCount(s) == 2 && base && p0 == base && p1 && IOSurfaceGetWidthOfPlane(s, 0) == W &&
+	    IOSurfaceGetHeightOfPlane(s, 0) == H && IOSurfaceGetWidthOfPlane(s, 1) == CW &&
+	    IOSurfaceGetHeightOfPlane(s, 1) == CH && bpr0 >= W && bpr0 % 64 == 0 && bpr1 >= 2 * CW && bpr1 % 64 == 0 &&
+	    off1 % 16384 == 0 && off1 >= (uint64_t)bpr0 * H;
+	id ty = geo ? plane_tex(dev, s, 0, PF_R8, W, H, USAGE_READ) : NULL;
+	id tc = geo ? plane_tex(dev, s, 1, PF_RG8, CW, CH, USAGE_READ) : NULL;
 	say_plane("Y ", s, 0, ty);
 	say_plane(", CbCr ", s, 1, tc);
 	if (!geo || !ty || !tc) {
@@ -361,22 +369,22 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	int zero_copy = surf_mode(ty) == 'i' && surf_mode(tc) == 'i';
 	/* fill: Y and CbCr, row padding 0xa5 (never sampled) */
 	(void)IOSurfaceLock(s, 0, NULL);
-	for (uint32_t y = 0; y < YH; y++) {
+	for (uint32_t y = 0; y < H; y++) {
 		uint8_t *r = p0 + (size_t)y * bpr0;
-		for (uint32_t x = 0; x < YW; x++) {
+		for (uint32_t x = 0; x < W; x++) {
 			r[x] = (uint8_t)pat_y(x, y);
 		}
-		for (size_t x = YW; x < bpr0; x++) {
+		for (size_t x = W; x < bpr0; x++) {
 			r[x] = 0xa5;
 		}
 	}
-	for (uint32_t y = 0; y < YH / 2; y++) {
+	for (uint32_t y = 0; y < CH; y++) {
 		uint8_t *r = p1 + (size_t)y * bpr1;
-		for (uint32_t x = 0; x < YW / 2; x++) {
+		for (uint32_t x = 0; x < CW; x++) {
 			r[2 * x] = (uint8_t)pat_cb(x, y);
 			r[2 * x + 1] = (uint8_t)pat_cr(x, y);
 		}
-		for (size_t x = YW; x < bpr1; x++) {
+		for (size_t x = 2 * CW; x < bpr1; x++) {
 			r[x] = 0xa5;
 		}
 	}
@@ -393,7 +401,8 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	};
 	static const float mvp[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static const float texmat[8] = { 1, 1, 0, 0, 1, 1, 0, 0 };     /* per image: scale.xy, offset.zw */
-	static const float chroma[8] = { 1, 1, 0, 0, 1, 1, 0, 0 };     /* luma -> chroma coordinates */
+	/* luma -> chroma coordinates: chroma texel x / 2 at luma texel x also for an odd size */
+	const float chroma[8] = { (float)W / (float)(2 * CW), (float)H / (float)(2 * CH), 0, 0, 1, 1, 0, 0 };
 	static const uint8_t uniforms[176];
 	float lod = 0.0f, mf[12];
 	__fp16 mh[24];                  /* two images' three half4 (CA allocates both) */
@@ -410,7 +419,7 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	struct cc4 magenta = { 1, 0, 1, 1 };
 	((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), magenta);
 	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
-	struct vp6 vp = { 0, 0, YW, YH, 0, 1 };
+	struct vp6 vp = { 0, 0, W, H, 0, 1 };
 	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
 	msg_v_id(enc, "setRenderPipelineState:", ps);
 	msg_v_ptr_u64_u64(enc, "setVertexBytes:length:atIndex:", quad, sizeof(quad), 0);
@@ -431,7 +440,7 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	uint64_t st = msg_u64(cb, "status");
 
 	/* compare every pixel with the CPU reference */
-	uint64_t good = 0, n = (uint64_t)YW * YH, first = ~0ull, zeros = 0;
+	uint64_t good = 0, n = (uint64_t)W * H, first = ~0ull, zeros = 0;
 	int z[3];
 	reference(c, 0, 0, 0, z);       /* what every pixel is if both planes sample as 0 (boot 111) */
 	int maxerr = 0;
@@ -439,9 +448,9 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	uint8_t *d = IOSurfaceGetBaseAddress(dst);
 	size_t dbpr = IOSurfaceGetBytesPerRow(dst);
 	(void)IOSurfaceLock(dst, kIOSurfaceLockReadOnly, NULL);
-	for (uint32_t y = 0; st == CB_COMPLETED && y < YH; y++) {
+	for (uint32_t y = 0; st == CB_COMPLETED && y < H; y++) {
 		const uint8_t *r = d + (size_t)y * dbpr;
-		for (uint32_t x = 0; x < YW; x++) {
+		for (uint32_t x = 0; x < W; x++) {
 			int e[3], ok = r[4 * x + 3] == 255;
 			reference(c, pat_y(x, y), pat_cb(x / 2, y / 2), pat_cr(x / 2, y / 2), e);
 			for (int ch = 0; ch < 3; ch++) {
@@ -458,7 +467,7 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 			}
 			zeros += (uint64_t)!zd;
 			if (!ok && first == ~0ull) {
-				first = (uint64_t)y * YW + x;
+				first = (uint64_t)y * W + x;
 				got_first = (uint32_t)r[4 * x] | (uint32_t)r[4 * x + 1] << 8 | (uint32_t)r[4 * x + 2] << 16 |
 				    (uint32_t)r[4 * x + 3] << 24;
 				want_first = (uint32_t)e[2] | (uint32_t)e[1] << 8 | (uint32_t)e[0] << 16 | 0xff000000u;
@@ -472,8 +481,8 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 	sayu(" pixels right (max error ", (uint64_t)maxerr);
 	say(")");
 	if (first != ~0ull) {
-		sayu(", first wrong x ", first % YW);
-		sayu(" y ", first / YW);
+		sayu(", first wrong x ", first % W);
+		sayu(" y ", first / W);
 		sayx(" pixel ", got_first);
 		sayx(" want ", want_first);
 	}
@@ -483,7 +492,7 @@ run_case(id dev, id q, id ps, id samp, IOSurfaceRef dst, id dtex, const struct y
 		say(zeros == n ? ": both plane textures sample as 0 (texture state / descriptors, not the conversion)]"
 			       : "]");
 		if (first != ~0ull) {
-			uint32_t fx = (uint32_t)(first % YW), fy = (uint32_t)(first / YW);
+			uint32_t fx = (uint32_t)(first % W), fy = (uint32_t)(first / W);
 			sayu(" [first wrong pixel's input Y ", pat_y(fx, fy));
 			sayu(" Cb ", pat_cb(fx / 2, fy / 2));
 			sayu(" Cr ", pat_cr(fx / 2, fy / 2));

@@ -475,7 +475,7 @@ bi-planar YCbCr, `L008` masks, `BGRA` 1326 wide at 6144 bytes per row).
   (RG8Unorm), `RGhA` 115, `L565` 40, `RGfA` 125 for any bits. The YCbCr fourccs give a native Metal
   YCbCr format only with their bit: `420f`/`420v` 500 and `yuvs` 501 with 0x4, `2vuy` 562 with 0x8,
   `422v` 502, `444v` 503, `x420`/`xf20` 505, `x422` 506 with 0x10; else 0.
-- `update_surface` loops over the planes. With bit 0x4 clear (our device: every `supportsFamily:` NO)
+- `update_surface` loops over the planes. With bit 0x4 clear (our device since `om_supportsFamily`, see 6.2)
   a bi-planar `420f`/`420v` surface becomes **two textures through
   `newTextureWithDescriptor:iosurface:plane:`**: plane 0 as R8Unorm (10) at the surface's width and
   height, plane 1 as RG8Unorm (30) at `IOSurfaceGetWidthOfPlane(1)` x `IOSurfaceGetHeightOfPlane(1)`
@@ -504,6 +504,39 @@ textures + shader conversion) is exactly what the hardware and Mesa do; a YES wo
 texture with Metal's 2-plane format 500 and expect the sampler to convert, which TEX_CONST cannot express.
 The YCbCr queries do not even reach that path (it is `supportsFamily: 1001`, which also gates raster
 order groups and other Apple-GPU features). Revisit only for an a6xx-class GPU.
+
+**Correction (2026-12-28, boots 120-137): `supportsFamily: 1001` was YES until now.** The driver never
+answered `supportsFamily:` itself; `_MTLDevice` answers from `featureProfile` 0, which includes Apple1
+(mtl-probe printed "supportsFamily: Apple1 yes" on every boot). So CA's limits had 0x1, 0x4 and 0x8, and
+every bi-planar `420f` surface was asked for as **one texture of format 500**, which
+`newTextureWithDescriptor:iosurface:plane:` refuses (nil: CA draws nothing for that layer):
+- SpringBoard's app-switcher snapshots: when an app goes to the background SpringBoard makes a
+  503x1064 `BGRA` and then a 503x1064 `420f` (plane 0 bytesPerRow 512) of its snapshot; the switcher
+  card draws the `420f` one. UI runs 08:18 and 10:28 (logs `081553`, `102534`): that surface refused
+  at step 06, no card drawn; boot 137 (log
+  `live-20261228-110526.txt`): 336 refusals of four such surfaces after Settings went home. The
+  first SpringBoard `420f` surfaces in the logs are boot 119's, after its step 10; its step-06 card
+  (a snapshot from boot 118) still drew [inf: the `420f` cache started with the sRGB artwork gamut,
+  `a305b97`]. [open] Boot 137's step-06 card was a 504x1064 BGRA image texture (no refusal) and
+  still black: check it again with this change.
+- CollectionsPoster's 1105x1160 `420f` wallpaper layers (2081 refusals in boot 137).
+
+`oceanmetal.c` `om_supportsFamily` now answers NO for Apple1..Apple9 (1001-1009) and leaves the other
+families to `_MTLDevice` (`OCEANMETAL_APPLE_FAMILY=1`: the old answers, for comparison). What else the
+Apple1 bit changes in `new_metal_context` (QuartzCore 20H392, read offline): limits 0x1 (PVRTC
+compressed images go to software decoding instead of a refused texture), 0x8 (`2vuy` / CA images in
+YCbCr formats: generic path), 0x1000 (raster order groups; `supportsRasterOrderGroups` is no longer
+asked), 0x200000 (context property 28, read by `Shape::render_path`) and 0x400000
+(`subimage_max_rowbytes`: the upload row limit comes from the IOSurface maximum). None of them feeds
+`Pipeline::Spec::get_generic` (bit 7 only); new function-constant sets, if any, show up as `fc-miss`
+lines. mtl-probe's M9 device test now requires Apple1..Apple9 NO; the YCBCR test has a fourth case
+at the switcher's geometry (503x1064, chroma 252x532).
+
+Compressed snapshots on disk (`SplashBoard/Snapshots/.../*.ktx`, an `AAPL` container with LZFSE
+ASTC 4x4 blocks) do not reach the driver: SpringBoard has no Metal device, so ImageIO's
+`ASTCTwiddler` has no texture layout, `CGImageTextureDataGetOffsetWithBlock` returns no levels and
+`CA::Render::copy_image` decodes the image on the CPU. CA would only upload ASTC with limits bit 0x2
+(`supportsFamily: 1002`), still NO.
 
 ### 6.3 Driver (surface.c, om_surfplan.h)
 - One texture per plane: the plane's CPU base (`IOSurfaceGetBaseAddressOfPlane`), width, height and

@@ -1122,6 +1122,47 @@ om_surf_sync(struct om_res *r, int to_gpu)
 	return ok;
 }
 
+/*
+ * Which refusals of newTextureWithDescriptor:iosurface:plane: to log: the first 4 of each
+ * (surface, format, plane), then every 1024th, with the count. CoreAnimation asks again every
+ * frame it draws the layer: boot 137 logged one refused '420f' wallpaper surface 2081 times, and
+ * those lines used up the 64 lines meant for the first IOSurface textures, so the app switcher's
+ * snapshot surfaces (made later) never showed in the log. Successes keep their own 64.
+ */
+#define SURF_FAIL_KEYS 32
+static struct {
+	uint32_t sid, plane;
+	uint64_t fmt, n;
+} g_sfail[SURF_FAIL_KEYS];
+static uint32_t g_sfail_next;
+static os_unfair_lock g_sfail_lock;
+
+static int
+surf_fail_logged(uint32_t sid, uint64_t fmt, uint64_t plane)
+{
+	os_unfair_lock_lock(&g_sfail_lock);
+	uint32_t i;
+	for (i = 0; i < SURF_FAIL_KEYS; i++) {
+		if (g_sfail[i].n && g_sfail[i].sid == sid && g_sfail[i].fmt == fmt && g_sfail[i].plane == plane) {
+			break;
+		}
+	}
+	if (i == SURF_FAIL_KEYS) {      /* a new one: the oldest slot */
+		i = g_sfail_next++ % SURF_FAIL_KEYS;
+		g_sfail[i].sid = sid;
+		g_sfail[i].fmt = fmt;
+		g_sfail[i].plane = (uint32_t)plane;
+		g_sfail[i].n = 0;
+	}
+	uint64_t n = ++g_sfail[i].n;
+	os_unfair_lock_unlock(&g_sfail_lock);
+	if (n == 5) {
+		logf2("newTextureWithDescriptor:iosurface:plane: refused again (logged: the first 4 and every 1024th)",
+		    ": surface ", sid, ", format ", fmt);
+	}
+	return n <= 4 || n % 1024 == 0;
+}
+
 static id
 dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t plane)
 {
@@ -1172,8 +1213,7 @@ dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t
 		om_surf_plan(r->w, bpp, (uint32_t)bpr, (uint64_t)(base - sbase), &plan);
 		r->gpitch = plan.repack ? plan.gpu_pitch : 0;   /* repacked rows: never a colour attachment (set_rt) */
 	}
-	if (g_nsurflog < 64 || r == NULL) {
-		g_nsurflog++;
+	if (r ? g_nsurflog < 64 && ++g_nsurflog : surf_fail_logged(IOSurfaceGetID(s), d.fmt, plane)) {
 		struct line l;
 		line_begin(&l);
 		put_desc(&l, "newTextureWithDescriptor:iosurface:plane:", &d);

@@ -712,7 +712,15 @@ test_device_queries(id dev)
 	sayu(", iosurfaceReadOnlyTextureAlignmentBytes ", ios);
 	say(", supportsYCBCRPackedFormats12 ");
 	say(ycc_r ? (ycc ? "YES" : "NO") : "(not implemented)");
-	int pass = dss && rid && lin == 0 && ios == 64 && ycc_r && !ycc;
+	/* no Apple GPU family (oceanmetal.c om_supportsFamily): with Apple1 YES CoreAnimation asks for
+	 * '420f' surfaces as one YCBCR8_420_2P texture (format 500), which the A5xx cannot sample */
+	int apple = 0;
+	for (int64_t f = 1001; f <= 1009; f++) {
+		apple += msg_b_q(dev, "supportsFamily:", f) ? 1 : 0;
+	}
+	sayu(", supportsFamily: Apple1..Apple9 YES ", (uint64_t)apple);
+	say(apple ? " (expect 0)" : "");
+	int pass = dss && rid && lin == 0 && ios == 64 && ycc_r && !ycc && apple == 0;
 	say(pass ? ": PASS\n" : ": FAIL\n");
 	if (dss) {
 		msg_v(dss, "release");

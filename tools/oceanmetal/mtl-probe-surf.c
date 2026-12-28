@@ -352,9 +352,6 @@ run_case(id dev, id q, id ps, id samp, const struct scase *c, uint32_t k)
 		say(")");
 	}
 	say(pass ? ": PASS\n" : ": FAIL\n");
-	if (cb) {
-		msg_v(cb, "release");
-	}
 	if (out) {
 		msg_v(out, "release");
 	}

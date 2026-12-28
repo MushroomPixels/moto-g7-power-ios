@@ -54,6 +54,8 @@
 #   once per return address instead of on every call (note-host.c);
 # - the per-process gate's name matching (gate-host.c, om_gate.c) and mtl-app's
 #   re-signed code signature with its entitlements (sign-ents.py --verify);
+# - Cocoa ownership: no source releases a variable that only ever held +0
+#   (autoreleased / borrowed) objects, e.g. a commandBuffer (own-check.py; boot 110's M11 crash);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -102,6 +104,10 @@ if [ -f "$re_root/build/metalre/ann.py" ]; then
 else
 	echo "(build/metalre not present: skipped the dyld cache export check)"
 fi
+
+echo "== Cocoa ownership: no release of a +0 (autoreleased / borrowed) object (own-check.py)"
+python3 -I "$here/own-check.py" --self-test || fail=1
+python3 -I "$here/own-check.py" "$here"/*.c || fail=1
 
 echo "== PM4 emitter (om_pm4.h) against tools/oceangpu/gen-tri.py"
 python3 -I "$here/pm4-check.py" ${OM_RE_ROOT:+"$re_root/build/mesa"} || fail=1

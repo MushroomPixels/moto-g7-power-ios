@@ -536,3 +536,19 @@ Kernel 2087, boot-args as boot 87 plus `oceangpufreq=1` (read-only), sweep run w
   texture-sampling shaders (linear 164/176, deriv 69/76, fbfetch 102/162 fail; flat, vertex_id, vs_ssbo
   all pass). M7's textured pipeline still passes, so the sweep's texture setup or reference is suspect:
   being debugged.
+
+## Boots 89-92 (2026-12-27/28): GPU at 400 MHz, shader sweep 401/459
+- **Boot 89 (2087, `oceangpufreq=2 oceanrpm=1`):** DVFS sweep 19.2 -> 133.3 -> 200 -> 320 -> 400 MHz and back:
+  every level measured within 0.02 % of the table (ALWAYS_COUNT vs always-on), every CX/BIMC vote ACKed,
+  M4 self-test + 50 triangles at each level, TSENS 15 about 36 C throughout.
+- **Boot 90 (`oceangpufreq=304`):** 400 MHz held, 35-37 C. mtl-probe/ca-swap ran (1217 and 300 submits) but
+  lost every output line after the first: a /dev/console descriptor opened early can lose later writes;
+  fixed in a322d1b (reopen per line, like the bundle's om_log).
+- **Boot 91:** launchd never started com.ocean.devpayload (no payload jobs); not reproduced in boot 92.
+- **Boot 92 (400 MHz, driver/cache/sweep from 30f89f7):**
+  - shader sweep 401 PASS / 58 FAIL / 0 HANG (boot 88: 108 PASS) after the texture pitch, helper pixel and
+    two-fb-read fixes (0ec9a15) and constexpr samplers (5d50ebd);
+  - mtl-probe M6, M8, M9, M10 timing, drawable PASS; M11 apl_fast FAIL (pixel-coordinate constexpr sampler
+    returns 0, same family as the failing asg_* sweep shaders);
+  - ca-swap: full-screen Metal frame 4.3 ms GPU (19.1 ms at 19.2 MHz), 5.6 ms render; 9.47 fps only because
+    the display holds the shown surface ~98 ms (default sweetfb_hz).

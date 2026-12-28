@@ -1,0 +1,402 @@
+ocean: display: present on the frame's GPU completion, SwapEnd does not wait, vsync on a fixed grid
+
+Boot 115 (backboardd on OceanMetal, sweetfb_hz=60): SWEET FPS 12-49,
+typically 25-35, nearly every frame "late"; OCEAN FB "present latency avg
+14.9-20.8 ms, max 35-41 ms (SwapEnd to copied at the vsync tick), copy
+3.0-3.4 ms (max 11), SwapEnd avg 1.7-8.6 ms (GPU wait + cache invalidate)".
+A CPU-path frame went: SwapEnd blocked backboardd's render thread until
+the GPU finished (up to 100 ms) and invalidated 5.5 MB; the frame then
+waited for the next tick; the tick copied it on the workloop thread; and
+SwapWait (CoreAnimation's can_update_ before its next frame) waited for
+that copy. The tick re-armed itself with setTimeoutUS after the copy, so a
+tick that copied was 16.7 ms + 3-11 ms long: about 50 Hz and uneven, while
+the published mode and CA's frame clock say 60 Hz.
+
+On ocean the panel scans the boot framebuffer by itself (LK's video-mode
+pipe) and the tick is not its vsync (no MDP access), so the tick avoided
+no tearing. oceanfb_now=1 (default on ocean with sweetfb_hz=60; 0 = the
+old path): SwapEnd records the frame and returns, a thread call
+(fPresentCall, one at a time, frames in order) waits for the frame's
+GPU fence (500 ms at most), invalidates, copies (copyPending, the tick's
+old copy path moved out unchanged: fCopyLock, the GPU-copy stale check,
+the in-use holds), and SwapWait returns as soon as that copy is done.
+CoreAnimation encodes its next frame while the GPU draws this one. The
+display-off rules are kept: nothing is copied while off, the newest
+frame on wake (the tick kicks the thread when a frame is still pending).
+
+Every tick (all paths without sweetfb_lock): armed with wakeAtTime on a
+fixed 16.667 ms grid from the nominal time of the one before, and that
+nominal time is the refresh time sent in the vsync notification, so CA's
+display link sees an even 60 Hz. A tick more than 4 periods late (wake,
+the 10 Hz sleep timer) starts a new grid.
+
+SWEET FPS gains "; N shown; SwapWait N, avg U max U us" (frames put on
+the panel by CPU or GPU copy; CA's SwapWait calls and their time). The
+OCEAN FB CPU line says which present path its latency is.
+
+oceanfb_now=0 or sweetfb_hz below 60: the tick copies as before (SwapEnd
+waits for the GPU), on the fixed grid. The GPU copy (2092, oceanfbgpu=1)
+is unchanged and stays off by default.
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 45dc3db..e441530 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -186,6 +186,10 @@ static struct sweet_pstat sweet_pstat_cpu, sweet_pstat_gpu;
+ static uint64_t sweet_swapend_ns[2];    /* [gpu]: SwapEnd CPU time this window */
+ static uint32_t sweet_swapend_n[2];
+ static uint32_t sweet_gpu_cpu[4];       /* GPU path not taken: not GPU-drawn, geometry / not imported, no slot, queue error */
++static bool sweet_present_now;          /* patch 2102: CPU copies at the frame's GPU completion, not at the tick */
++/* patch 2102, for the SWEET FPS line: frames put on the panel, SwapWait calls and their time this second */
++static uint32_t sweet_fps_shown, sweet_fps_sw_n;
++static uint64_t sweet_fps_sw_ns, sweet_fps_sw_max;
+ 
+ static uint32_t
+ sweet_pstat_every(void)
+@@ -234,9 +238,12 @@ sweet_pstat_add(bool gpu, uint64_t lat, uint64_t copy)
+ 		    sweet_gpu_cpu[0], sweet_gpu_cpu[1], sweet_gpu_cpu[2], sweet_gpu_cpu[3]);
+ 		bzero(sweet_gpu_cpu, sizeof(sweet_gpu_cpu));
+ 	} else {
+-		IOLog("OCEAN FB: %u frames by CPU copy: present latency avg %llu max %llu us (SwapEnd to copied at the vsync "
+-		    "tick), copy avg %llu max %llu us on the CPU, SwapEnd avg %llu us (GPU wait + cache invalidate)\n",
+-		    p->n, p->lat / p->n / 1000, p->lat_max / 1000, p->copy / p->n / 1000, p->copy_max / 1000, savg);
++		IOLog("OCEAN FB: %u frames by CPU copy: present latency avg %llu max %llu us (SwapEnd to copied %s), "
++		    "copy avg %llu max %llu us on the CPU, SwapEnd avg %llu us (%s)\n",
++		    p->n, p->lat / p->n / 1000, p->lat_max / 1000,
++		    sweet_present_now ? "once the GPU finished: fence wait + cache invalidate + copy" : "at the vsync tick",
++		    p->copy / p->n / 1000, p->copy_max / 1000, savg,
++		    sweet_present_now ? "no GPU wait: the present thread waits" : "GPU wait + cache invalidate");
+ 	}
+ 	bzero(p, sizeof(*p));
+ }
+@@ -300,6 +307,19 @@ public:
+ 	bool          directEligible(const uint8_t *rec, SweetSurface **held);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
++	/*
++	 * ocean (patch 2102, boot-arg oceanfb_now, default 1 with sweetfb_hz=60): a CPU-path frame is
++	 * copied as soon as its GPU work is done: SwapEnd no longer waits for the GPU, fPresentCall
++	 * waits for the frame's fence, invalidates and copies (copyPending), then SwapWait returns.
++	 * The tick only sends vsync. The tick runs on a fixed 16.667 ms grid (tickNext, fTickAt: the
++	 * nominal time of the next tick) whatever a copy took, and reports that nominal time.
++	 */
++	bool          fPresentNow;
++	thread_call_t fPresentCall;
++	uint64_t      fTickAt, fTickPeriod;
++	static void   presentWork(thread_call_param_t p0, thread_call_param_t p1);
++	bool          copyPending(uint32_t gpuWaitMs);
++	void          tickNext(IOTimerEventSource *sender);
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	/*
+ 	 * ocean (patch 2098, boot-arg oceansleep, default 1): display off = backlight off (KTD3136 over
+@@ -672,6 +692,22 @@ AppleCLCD::start(IOService *provider)
+ 		fStatLock = IOLockAlloc();
+ 		fStatCall = thread_call_allocate_with_options(&AppleCLCD::gpuWatch, this, THREAD_CALL_PRIORITY_KERNEL,
+ 		    THREAD_CALL_OPTIONS_ONCE);
++		/*
++		 * ocean 2102: the panel scans the boot framebuffer by itself (LK's video-mode pipe) and our
++		 * tick is not the panel's vsync (no MDP access), so copying at the tick avoids no tearing:
++		 * it only adds up to a tick of latency, and SwapWait (CoreAnimation's next frame) with it.
++		 */
++		uint32_t presentNow = 1;
++		(void)PE_parse_boot_argn("oceanfb_now", &presentNow, sizeof(presentNow));
++		if (presentNow != 0 && fFlushTicks == 1 && fCopyLock != NULL) {
++			fPresentCall = thread_call_allocate_with_options(&AppleCLCD::presentWork, this,
++			    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++			fPresentNow = fPresentCall != NULL;
++		}
++		sweet_present_now = fPresentNow;
++		IOLog("SWEET FB: ocean frames copied %s; vsync on a fixed 16667 us grid\n", fPresentNow ?
++		    "when their GPU work is done (oceanfb_now=1: SwapEnd does not wait, a thread waits for the fence and copies)" :
++		    "at the vsync tick (oceanfb_now=0, or sweetfb_hz below 60)");
+ 	}
+ 
+ 	publishModes();
+@@ -690,15 +726,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
+-	sweet_fps_tick = now;
++	/*
++	 * ocean 2102: the refresh time is this tick's place on the fixed grid (tickNext), not when the
++	 * workloop got to it, so CoreAnimation's frame clock sees an even 16.667 ms.
++	 */
++	uint64_t stamp = now;
++	if (fb->fTickAt != 0 && now >= fb->fTickAt && now - fb->fTickAt < fb->fTickPeriod) {
++		stamp = fb->fTickAt;
++	}
++	sweet_fps_tick = stamp;
+ 	/*
+ 	 * What QuartzCore reads (darwin-redwood MiniIOMobileFramebuffer): three 64-bit numbers as six
+ 	 * halves -- the time of this refresh, the time it was presented, a counter. The counter came
+ 	 * first here: with CA_FORCE_TIMER its frame clock took the count for a time.
+ 	 */
+ 	uint64_t values[6] = {
+-		(uint32_t)now, (uint32_t)(now >> 32),
+-		(uint32_t)now, (uint32_t)(now >> 32),
++		(uint32_t)stamp, (uint32_t)(stamp >> 32),
++		(uint32_t)stamp, (uint32_t)(stamp >> 32),
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 	};
+ 
+@@ -806,72 +850,148 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+-	uint8_t *rec = NULL;
+-	SweetSurface *taken[4] = {};
+-	uint64_t pendAt = 0;
+-	uint32_t gpuGen = 0, recID = 0;
+-	if (flush) {
+-		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+-		if (rec != NULL) {
+-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+-			pendAt = fb->fPendAt;
+-			gpuGen = fb->fGpuGen;
+-			memcpy(&recID, rec + 0x50, sizeof(recID));     /* the swap id (SwapBegin) */
+-			fb->fDirty = false;
+-			memcpy(taken, fb->fPendHold, sizeof(taken));
+-			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+-		}
+-	}
+ 	/* frames replaced at the previous vsync have been latched by now */
+ 	SweetSurface *retire[4];
+ 	memcpy(retire, fb->fRetireHold, sizeof(retire));
+ 	bzero(fb->fRetireHold, sizeof(fb->fRetireHold));
++	bool cons = fb->fConsShown;
+ 	IOLockUnlock(fb->fLock);
+ 	sweet_hold_set(retire, false);
++	if (cons && fb->fCopyLock != NULL) {
++		IOLockLock(fb->fCopyLock);      /* ocean 2102: not across a frame the present thread copies */
++	}
+ 	if (fb->fConsShown && fb->fFlip[0] == NULL) {
+ 		(void)sweet_console_copy_dirty((void *)fb->fPixels);      /* ocean */
+ 	} else if (fb->fConsShown && sweet_console_copy_dirty(fb->backBuffer())) {
+ 		fb->flipBack();
+ 	}
+-	if (rec != NULL) {
+-		/*
+-		 * ocean 2092: a GPU copy queued since this frame was taken is newer: this one is dropped
+-		 * (fCopyLock: the GPU path queues and takes the pending frame away under it).
+-		 */
+-		bool stale = false;
+-		if (fb->fCopyLock != NULL) {
+-			IOLockLock(fb->fCopyLock);
+-			stale = fb->fGpuGen != gpuGen;
+-		}
+-		fb->fCopyNs = 0;
+-		if (!stale) {
+-			fb->present(rec);
+-		}
+-		if (fb->fCopyLock != NULL) {
+-			IOLockUnlock(fb->fCopyLock);
+-		}
+-		if (pendAt != 0 && fb->fCopyNs != 0) {
+-			uint64_t lat = 0;
+-			absolutetime_to_nanoseconds(mach_absolute_time() - pendAt, &lat);
+-			sweet_pstat_add(false, lat, fb->fCopyNs);
+-		}
+-		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		SweetSurface *gone[4];
+-		IOLockLock(fb->fLock);
+-		if (stale) {
+-			memcpy(gone, taken, sizeof(gone));
++	if (cons && fb->fCopyLock != NULL) {
++		IOLockUnlock(fb->fCopyLock);
++	}
++	if (flush) {
++		if (fb->fPresentNow) {
++			thread_call_enter(fb->fPresentCall);    /* ocean 2102: (normally already copied or on its way) */
+ 		} else {
+-			memcpy(gone, fb->fRetireHold, sizeof(gone));      /* (empty unless a GPU frame came meanwhile) */
+-			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+-			memcpy(fb->fShowHold, taken, sizeof(taken));
++			(void)fb->copyPending(0);               /* SwapEnd waited for the GPU */
+ 		}
+-		IOLockUnlock(fb->fLock);
+-		if (!stale) {
+-			fb->swapDone(recID);
++	}
++	fb->tickNext(sender);
++}
++
++/*
++ * The newest pending frame (showPending) into the panel memory: taken under fLock, then copied
++ * under fCopyLock (ocean), the frame it replaces let go, SwapWait told. gpuWaitMs (patch 2102):
++ * first wait that long at most for the GPU work on its surfaces (and invalidate the CPU caches
++ * over them), which SwapEnd no longer does. false: nothing pending, or the display is off (the
++ * frame stays pending: shown on wake).
++ */
++bool
++AppleCLCD::copyPending(uint32_t gpuWaitMs)
++{
++	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++	SweetSurface *taken[4] = {};
++	uint64_t pendAt = 0;
++	uint32_t gpuGen = 0, recID = 0;
++	if (rec == NULL) {
++		return false;
++	}
++	IOLockLock(fLock);
++	if (!fDirty || fPowerOff) {
++		IOLockUnlock(fLock);
++		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		return false;
++	}
++	memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++	pendAt = fPendAt;
++	gpuGen = fGpuGen;
++	memcpy(&recID, rec + 0x50, sizeof(recID));     /* the swap id (SwapBegin) */
++	fDirty = false;
++	memcpy(taken, fPendHold, sizeof(taken));
++	bzero(fPendHold, sizeof(fPendHold));
++	IOLockUnlock(fLock);
++	if (gpuWaitMs != 0) {
++		for (uint32_t i = 0; i < 4; i++) {
++			if (taken[i] != NULL) {
++				(void)ocean_gpu_surface_wait(taken[i], gpuWaitMs);
++			}
+ 		}
+-		sweet_hold_set(gone, false);
+ 	}
+-	sender->setTimeoutUS(fb->fVLock ? fb->vsyncNext() : SWEET_FB_VSYNC_US);
++	/*
++	 * ocean 2092: a GPU copy queued since this frame was taken is newer: this one is dropped
++	 * (fCopyLock: the GPU path queues and takes the pending frame away under it).
++	 */
++	bool stale = false;
++	if (fCopyLock != NULL) {
++		IOLockLock(fCopyLock);
++		stale = fGpuGen != gpuGen;
++	}
++	fCopyNs = 0;
++	if (!stale) {
++		present(rec);
++	}
++	uint64_t copyNs = fCopyNs;
++	if (fCopyLock != NULL) {
++		IOLockUnlock(fCopyLock);
++	}
++	if (pendAt != 0 && copyNs != 0) {
++		uint64_t lat = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - pendAt, &lat);
++		sweet_pstat_add(false, lat, copyNs);
++	}
++	if (!stale) {
++		__atomic_fetch_add(&sweet_fps_shown, 1u, __ATOMIC_RELAXED);
++	}
++	IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++	SweetSurface *gone[4];
++	IOLockLock(fLock);
++	if (stale) {
++		memcpy(gone, taken, sizeof(gone));
++	} else {
++		memcpy(gone, fRetireHold, sizeof(gone));      /* (empty unless a GPU frame or a copy came meanwhile) */
++		memcpy(fRetireHold, fShowHold, sizeof(taken));
++		memcpy(fShowHold, taken, sizeof(taken));
++	}
++	IOLockUnlock(fLock);
++	if (!stale) {
++		swapDone(recID);
++	}
++	sweet_hold_set(gone, false);
++	return true;
++}
++
++/* patch 2102: the present thread (oceanfb_now=1), entered by SwapEnd: every frame pending, in order */
++void
++AppleCLCD::presentWork(thread_call_param_t p0, thread_call_param_t p1 __unused)
++{
++	AppleCLCD *fb = (AppleCLCD *)p0;
++	for (int i = 0; i < 64 && fb->copyPending(500); i++) {
++	}
++}
++
++/*
++ * patch 2102: arm the next tick on a fixed grid, fTickPeriod after the nominal time of the one
++ * that fired. setTimeoutUS after the copy made every tick that copied 16.7 ms + the copy (3-11
++ * ms) long: about 50 Hz, uneven. A tick more than 4 periods late (wake, the 10 Hz sleep timer)
++ * starts a new grid.
++ */
++void
++AppleCLCD::tickNext(IOTimerEventSource *sender)
++{
++	if (fVLock) {
++		sender->setTimeoutUS(vsyncNext());
++		return;
++	}
++	if (fTickPeriod == 0) {
++		nanoseconds_to_absolutetime(1000000000ull / 60, &fTickPeriod);     /* 16666666 ns */
++	}
++	uint64_t t = mach_absolute_time();
++	uint64_t next = (fTickAt != 0 && t >= fTickAt && t - fTickAt < 4 * fTickPeriod) ? fTickAt + fTickPeriod :
++	    t + fTickPeriod;
++	while (next <= t) {
++		next += fTickPeriod;            /* (a tick skipped: the frame clock goes on from the next) */
++	}
++	fTickAt = next;
++	sender->wakeAtTime(next);
+ }
+ 
+ /*
+@@ -1087,9 +1207,15 @@ sweet_fps_count(void)
+ 	gap_max = gap > gap_max ? gap : gap_max;
+ 	absolutetime_to_nanoseconds(now - window, &ns);
+ 	if (ns >= 1000000000ull) {
++		/* patch 2102: how many reached the panel (copied or GPU-copy queued), and SwapWait's time */
++		uint32_t shown = __atomic_exchange_n(&sweet_fps_shown, 0u, __ATOMIC_RELAXED);
++		uint32_t swn = __atomic_exchange_n(&sweet_fps_sw_n, 0u, __ATOMIC_RELAXED);
++		uint64_t swns = __atomic_exchange_n(&sweet_fps_sw_ns, 0ull, __ATOMIC_RELAXED);
++		uint64_t swmax = __atomic_exchange_n(&sweet_fps_sw_max, 0ull, __ATOMIC_RELAXED);
+ 		IOLog("SWEET FPS: %u frames in %llu ms, longest gap %llu ms, %u late; a frame: %llu us in present + latch, "
+-		    "came %llu us after the tick\n", frames, ns / 1000000, gap_max / 1000000, late,
+-		    frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0);
++		    "came %llu us after the tick; %u shown; SwapWait %u, avg %llu max %llu us\n", frames, ns / 1000000,
++		    gap_max / 1000000, late, frames ? sweet_fps_wait_ns / 1000 / frames : 0,
++		    frames ? sweet_fps_after_ns / 1000 / frames : 0, shown, swn, swn ? swns / swn / 1000 : 0, swmax / 1000);
+ 		sweet_fps_wait_ns = sweet_fps_after_ns = 0;
+ 		window = now;
+ 		frames = late = 0;
+@@ -1124,8 +1250,10 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 * ocean K3 (patch 2084): a surface the GPU still renders into
+ 	 * (/dev/oceangpu SUBMIT2) is not shown before that submit finished:
+ 	 * SwapEnd waits for it here, 100 ms at most (logged when it runs out).
++	 * Patch 2102 (oceanfb_now=1): the present thread waits instead (copyPending, 500 ms at most),
++	 * and SwapEnd returns: CoreAnimation encodes its next frame while the GPU draws this one.
+ 	 */
+-	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
++	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS && !fPresentNow; i++) {
+ 		if (held[i] != NULL) {
+ 			(void)ocean_gpu_surface_wait(held[i], 100);
+ 		}
+@@ -1166,6 +1294,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		return;
+ 	}
+ 	showPending(rec, held);
++	if (fPresentNow) {
++		thread_call_enter(fPresentCall);        /* patch 2102: copied once its GPU work is done */
++	}
+ }
+ 
+ /* Patch 2093: the CPU copy of swap id is done: it and every older swap are no longer read. */
+@@ -1232,6 +1363,11 @@ AppleCLCD::swapWait(uint32_t id)
+ 	if (!done) {
+ 		late++;
+ 	}
++	__atomic_fetch_add(&sweet_fps_sw_n, 1u, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&sweet_fps_sw_ns, ns, __ATOMIC_RELAXED);
++	if (ns > __atomic_load_n(&sweet_fps_sw_max, __ATOMIC_RELAXED)) {
++		__atomic_store_n(&sweet_fps_sw_max, ns, __ATOMIC_RELAXED);    /* (statistics: a race loses one sample) */
++	}
+ 	if (waits_logged < 8 || (!done && (late <= 16 || (late % 100) == 0))) {
+ 		waits_logged++;
+ 		IOLog("SWEET FB: SwapWait %u (copied %u, last %u%s): %s after %llu us%s\n", id, fCopiedID, fSwapID,
+@@ -1320,6 +1456,7 @@ AppleCLCD::gpuPresent(const uint8_t *rec, SweetSurface **held)
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps (GPU copy)\n", sweet_fb_swap_count);
+ 	}
++	__atomic_fetch_add(&sweet_fps_shown, 1u, __ATOMIC_RELAXED);
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - fSwapAt, &ns);
+ 	sweet_swapend_add(true, ns);

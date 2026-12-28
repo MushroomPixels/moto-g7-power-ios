@@ -1,0 +1,39 @@
+ocean: log: the IOMemoryDescriptor managed-page report (DEVELOPMENT) only 8 times, then every 1000th
+
+Boot 115: "IOMemoryDescriptor physical with managed page 0x...:0x..."
+plus its Backtrace line 4672 times, 9344 of the log's 21501 lines, in
+bursts while backboardd's render thread maps new GPU buffers (every
+OGPU_ALLOC mapping: ocean_gpu_task_map describes kernel pages as a
+physical range, which this DEVELOPMENT check reports). On SWEET kernels
+the first 8 are printed, then every 1000th with the running count; other
+configurations are unchanged.
+
+
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index 4d96763..3f25c11 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -5194,8 +5194,23 @@ IOMemoryDescriptor::populateDevicePager(
+ #if DEBUG || DEVELOPMENT
+ 		if ((kIOMemoryTypeUPL != type)
+ 		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			/*
++			 * ocean: /dev/oceangpu maps its GPU buffers (kernel pages) into the client as
++			 * physical descriptors by design (ocean_gpu_task_map): boot 115 printed this and its
++			 * backtrace 4672 times (9344 of the log's 21501 lines, up to several hundred a second
++			 * from backboardd's render thread). The first 8, then every 1000th with the count.
++			 */
++			static uint32_t sweet_managed_reports;
++			uint32_t n = __atomic_add_fetch(&sweet_managed_reports, 1u, __ATOMIC_RELAXED);
++			if (n <= 8 || (n % 1000) == 0) {
++				OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx (%u so far%s)",
++				    physAddr, (uint64_t)segLen, n, n == 8 ? "; now every 1000th" : "");
++			}
++#else
+ 			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
+ 			    physAddr, (uint64_t)segLen);
++#endif
+ 		}
+ #endif /* DEBUG || DEVELOPMENT */
+ 

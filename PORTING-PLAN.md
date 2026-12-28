@@ -518,3 +518,21 @@ the M10 driver (13baa25). GPU still at 19.2 MHz (no DVFS yet, see docs/gpu-dvfs.
 - **M10 timing (200 commits, 19.2 MHz):** clear 582/s legacy, 587/s sync, 1024/s async (0.98 ms per
   frame); grad 802/s legacy, 631/s sync, 1009/s async.
 - 2086 allowlist present and off by default (`allowlist off (oceangpuallow=0)`).
+
+## Boot 87 (2026-12-27): Metal compute (M11) and Metal frames on the panel
+Kernel 2086, boot-args `oceangpu=6 oceansmmu=1 oceanrecover=1 oceanmetal=1 oceancaswap=1`, dev payload with
+the M11/SUBMIT2/fc-fallback driver and ca-swap.
+- **M11 compute:** dispatchThreadgroups 1024/1024, non-uniform dispatchThreads 1000/1000 (partial group
+  masked by the hardware), threadgroup memory + barrier, texture read/write, sampling: PASS. M6, M8, M9 PASS.
+- **ca-swap:** 300 Metal frames rendered into two 720x1520 IOSurfaces and presented through
+  IOMobileFramebuffer next to backboardd: PASS, 9.21 fps; GPU 19.1 ms per frame (GPU at 19.2 MHz),
+  swap 1.9 ms.
+- The shader sweep printed nothing (it writes to stdout without --console).
+
+## Boot 88 (2026-12-27): DVFS probe, first shader sweep on the GPU
+Kernel 2087, boot-args as boot 87 plus `oceangpufreq=1` (read-only), sweep run with --console.
+- **Probe:** gfx3d RCG on XO (19.2 MHz), GPLL3 off, GPLL6 locked, GX/CX GDSC on, TSENS 15 = 36.6 C valid.
+- **Sweep:** 459 run, 108 PASS, 351 FAIL, 0 HANG. Coverage right in every test; values wrong mostly in
+  texture-sampling shaders (linear 164/176, deriv 69/76, fbfetch 102/162 fail; flat, vertex_id, vs_ssbo
+  all pass). M7's textured pipeline still passes, so the sweep's texture setup or reference is suspect:
+  being debugged.

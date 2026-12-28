@@ -552,3 +552,18 @@ Kernel 2087, boot-args as boot 87 plus `oceangpufreq=1` (read-only), sweep run w
     returns 0, same family as the failing asg_* sweep shaders);
   - ca-swap: full-screen Metal frame 4.3 ms GPU (19.1 ms at 19.2 MHz), 5.6 ms render; 9.47 fps only because
     the display holds the shown surface ~98 ms (default sweetfb_hz).
+
+## Boots 93-94 (2026-12-28): backboardd's CoreAnimation runs on our Metal driver (first frame aborts)
+Kernel 2087, M9 payload (docs/m9-bringup.md), boot-args `oceangpu=6 oceansmmu=1 oceanrecover=1 oceanmetal=1
+oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
+- **Boot 93:** the gold CPU PLL was refused (S5 readback returned 0 with a clean status), the boot ran ~22 s
+  slower and launchd never started the payload loader (same in boot 91). Patch 2090 makes the SPMI reads
+  checked and retried (CI 52244040581; not yet booted).
+- **Boot 94 (gold PLL fine):** loader injected the CA options and restarted backboardd (pid 114) WITH the
+  library; crash guard armed; Metal registered OceanMTLDevice in backboardd; QuartzCore created its command
+  queue, compiled its pipelines from our cache (downsample/blur/clear/home affordance ...), loaded
+  HDRProcessing's library, wrapped its 720x1520 swap IOSurface and began its first frame (command buffer,
+  enqueue, render encoder, setViewport:), then aborted (SIGABRT) - twice. On the third start the guard
+  disabled the device and CA rendered in software, as designed. Also seen: an RGBA16F mipmapped render
+  target refused by the PM4 path, texture format 550 unsupported, first GPU open before /dev/oceangpu existed.
+  Being debugged (symbolicated backtrace, missing formats).

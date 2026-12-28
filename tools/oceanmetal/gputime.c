@@ -81,7 +81,7 @@ gt_put(struct om_cb *c, uint64_t ga)
 	/* fd5_query.c: OUT_PKT7(CP_EVENT_WRITE, 4), event | TIMESTAMP, address, 0 */
 	uint32_t dw[5] = { ogpu_pkt7(GT_CP_EVENT_WRITE, 4), GT_EVENT_RB_DONE_TS | GT_TIMESTAMP, (uint32_t)ga,
 		(uint32_t)(ga >> 32), 0 };
-	if (!cb_stream(c) || c->s.cap - c->s.n < 5) {
+	if (!cb_stream_room(c, 5)) {    /* a new stream chunk when this one is full */
 		return 0;
 	}
 	om_memcpy(c->dw + c->s.n, dw, sizeof(dw));

@@ -26,7 +26,11 @@ clang "${cflags[@]}" -c "$here/ocean-caenv.c" -o "$tmp/ocean-caenv.o"
 ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-caenv.dylib \
 	-o "$out/ocean-caenv.dylib" "$tmp/ocean-caenv.o" "$here/libSystem.tbd"
 cc -DOD_HOST -O2 -Wall -Wextra -Werror -shared -fPIC -o "$out/ocean-caenv-host.so" "$here/ocean-caenv.c"
+# ocean-putfile: copies one payload file into /private/var/mobile/Library/Preferences/
+clang "${cflags[@]}" -c "$here/ocean-putfile.c" -o "$tmp/ocean-putfile.o"
+ld64.lld "${ldflags[@]}" -o "$out/ocean-putfile" "$tmp/ocean-putfile.o" "$here/libSystem.tbd"
 echo "$out/ocean-devload"
 echo "$out/ocean-devload-host"
 echo "$out/ocean-caenv.dylib"
 echo "$out/ocean-caenv-host.so"
+echo "$out/ocean-putfile"

@@ -71,7 +71,10 @@
 #   --leanallow NAMES   NAME[,NAME]: the line "leanallow NAMES" right after mgcache, at the top of
 #                       m9.conf (repeatable, names merged): the payload's loader adds them to the
 #                       kernel's kern.ocean_lean_allow (ocean 2104), so daemons of the kernel's lean
-#                       list run without boot-arg oceanleanallow= (launchd retries each ~10 s)
+#                       list run without boot-arg oceanleanallow= (launchd retries each ~10 s).
+#                       Repeats dropped; at most 510 characters, names at most 32 (p_name). Notes
+#                       names not in the kernel's lean list and RunAtLoad-only ones that the
+#                       sysctl cannot bring back (docs/dev-payload.md "Lean allow list")
 #   --no-mgcache        leave out the "mgcache" line every payload otherwise starts m9.conf
 #                       with: the payload's loader moves MobileGestalt's answer cache aside
 #                       (to /private/var/ocean/orig/, never deleted) when the ADT hash in
@@ -131,6 +134,36 @@ for a in "$@"; do
 	fi
 	prev=$a
 done
+if [ -n "$leanallow" ]; then
+	# the loader keeps at most 510 characters (kern.ocean_lean_allow is 512 bytes with the NUL) and
+	# drops repeats; the kernel compares p_name, the file name cut to 32 characters
+	declare -A seen=()
+	uniq=
+	IFS=, read -ra names <<< "$leanallow"
+	for n in "${names[@]}"; do
+		[ -z "${seen[$n]:-}" ] || continue
+		seen[$n]=1
+		uniq=${uniq:+$uniq,}$n
+		[ ${#n} -le 32 ] || { echo "ocean-devpayload: --leanallow name '$n' is longer than 32 characters: the kernel compares the first 32 only (p_name)" >&2; exit 1; }
+	done
+	[ ${#uniq} -le 510 ] || { echo "ocean-devpayload: --leanallow list is ${#uniq} characters, kern.ocean_lean_allow holds 510" >&2; exit 1; }
+	leanallow=$uniq
+	# names the kernel does not refuse anyway (no effect), when the kernel source is here
+	ksrc=$root/refs/xnu-8796/bsd/kern/kern_exec.c
+	if [ -f "$ksrc" ]; then
+		klean=$(sed -n '/exec_ocean_lean\[\] = {/,/^};/p' "$ksrc" | grep -o '"[^"]*"' | tr -d '"' | tr '\n' ' ')
+		for n in "${names[@]}"; do
+			[[ " $klean " == *" $n "* ]] || echo "ocean-devpayload: note: --leanallow $n: not in the kernel's lean list, no effect" >&2
+		done
+	fi
+	# RunAtLoad jobs that launchd starts before the loader writes the sysctl: refused then, and
+	# not asked for again, so launchd never retries them (boots 126-128, docs/wallpaper-statusbar.md 7.8)
+	for n in "${names[@]}"; do
+		case $n in peopled | nanoprefsyncd | softwareupdated | OTACrashCopier | accessoryupdaterd | familynotificationd)
+			echo "ocean-devpayload: note: --leanallow $n: started at load before the loader runs and not retried; only boot-arg oceanleanallow= lets it run" >&2 ;;
+		esac
+	done
+fi
 [ $mgcache = 0 ] || m9line "mgcache"
 # leanallow (ocean 2104): early, before any waitgpu/kickstart, so launchd's next retry starts them
 [ -z "$leanallow" ] || m9line "leanallow $leanallow"

@@ -21,6 +21,7 @@ There are two separate problems. Neither is a GPU problem.
 | red "rdar:45025538" bar instead of the status bar | UIKit finds no status bar layout for a 720-pixel-wide notched screen. It then uses `_UIStatusBarVisualProvider_Fallback`, which is a red bar | set `UIStatusBarVisualProviderClassName` in the `com.apple.UIKit` defaults of `mobile` (§1.4) |
 | black wallpaper | since `oceanlean=1` (boot 43+), the poster renderer process is never started: PosterBoard stops before its keybag call and before it asks for a render (§2.2). Before that, the renderer started, drew its images, and was killed with "extension check-in timeout" (§2.3) | bisect `oceanlean` (`duetexpertd` is the first suspect), then keep the renderer from blocking on the HEVC decode in mediaserverd (§3) |
 | black wallpaper, boot 122 and later (`oceanlean=0`: the renderer runs, draws only 1x1 surfaces) | since the @2x display scale (boot 97+) WallpaperKit's screen class is `...@2x~iphone`, and every bundle of the iOS 16 collection is `@3x` only, so the default wallpaper 7400 is never loaded (§7) | dev payload `--wkfix` (`lib/ocean-wkfix.dylib` injected into CollectionsPoster), no root change (§7.4) |
+| black wallpaper with lean on, boots 126-128 (`--wkfix`, run-time allow lists) | PosterBoard stops after the provider `exec`s (no sel 17). 15 lean daemons that clients keep asking for were never allowed (nanoregistryd first), and six RunAtLoad-only ones are refused before the payload sets `kern.ocean_lean_allow` and are never retried (§7.8) | boot 129: the 493-character allow list plus `oceanleanallow=biomed,duetexpertd,peopled,nanoprefsyncd`, then bisect (§7.8) |
 
 PosterBoard and the poster extensions do not crash in the current boots (boots 94 and 95). They
 also need no Metal device for the default poster (§4).
@@ -606,3 +607,126 @@ own layers above it.
   `sweetsample` for backtraces.
 - If 4 still shows only 1x1 surfaces: the injection did not take (check line 1 and whether the
   constructor's line shows up), or another filter applies. Then try `--wkfix=CollectionsPoster,PosterBoard`.
+
+### 7.8 Boots 124 to 128: what lean still blocks (2026-12-28, fourth pass)
+Sources: boot 124 (`live-20261228-085553.txt`, `oceanlean=0`, `--wkfix`: **renders**), boots 126,
+127, 128 (`live-20261228-093513.txt`, `-094202.txt`, `-094923.txt`: lean on, run-time allow lists
+from the task, black), boot 122 for comparison, the lean code in `refs/xnu-8796/bsd/kern/kern_exec.c`
+(xnu 2104), the launchd plists of `build/iosroot-next.img` and the dyld cache dependency tree of
+PosterBoard (read in scratch). Nothing booted or written.
+
+**What the kernel's lean mode checks [code].** One place only: `exec_mach_imgact`, iOS-platform
+branch, `exec_sweet_noexec_match(p->p_name)`. `p_name` is the exec'd file's name, cut to 32
+characters (hence `com.apple.SiriTTSService.TrialPr`). A name in `exec_ocean_lean[]` (81 names) is
+refused unless it is in boot-arg `oceanleanallow=` or in `kern.ocean_lean_allow`. Nothing else:
+no check on XPC services, app extensions, xpcproxy, the launchd label, the parent, or the bundle id.
+`xpcproxy` itself is never refused (it execs the daemon, and that exec is the one checked).
+Extensions and XPC services are refused only when their file name is in the list: the Siri
+helpers, `IMDPersistenceAgent`, `IMDMessageServicesAgent` and the `UARPUpdaterService*` names.
+`oceanlean` has no other use in the kernel. The allow list works as designed: every allowed name
+that someone asked for after the sysctl ran (`exec NAME` with no `refused`).
+
+**Per-boot facts [obs].**
+- The sysctl is set at line 904 (126), 937 (127) and 983 (128). launchd's RunAtLoad starts come
+  before it (lines ~810 to 905).
+- Six lean daemons are refused once, before the sysctl, and never asked for again in all three
+  boots: `peopled`, `nanoprefsyncd`, `softwareupdated`, `OTACrashCopier`, `accessoryupdaterd`,
+  `familynotificationd`. All six are RunAtLoad without KeepAlive (plists). launchd does not retry
+  them, so allowing them in the sysctl does nothing: `peopled` was in 127's list and never ran.
+  In 124 all six run (lines 827 to 874). The other early refusals come back. `sleepd` and
+  `ManagedSettingsAgent` run after the sysctl, and KeepAlive jobs and jobs with clients are retried.
+  No "throttled" or "too many failures" lines from launchd. The "Too many corpses" lines are
+  ReportCrash being refused (sweetnoexec).
+- Lean names that ran: 78 of 81 in 122 and 124, 11 in 126, 30 in 127 and 16 in 128. In 128,
+  `intelligenceplatformd` and most of the second half of the list were never asked for
+  (`mediaanalysisd`, `financed`, `maild`, `itunesstored` and others: no `exec` line at all).
+- **Asked for in every lean boot and never allowed** (about 20 to 27 refusals per boot, so a
+  client is waiting): `nanoregistryd`, `carkitd`, `wcd`, `navd`, `mapspushd`, `findmydeviced`,
+  `fmfd`, `fmflocatord`, `gamed`, `itunescloudd`, `appstored`, `watchlistd`, `safetyalertsd`,
+  `backupd`, `coreidvd`. Also `parsec-fbf` (127, 128), and, only in 127 where Siri was allowed,
+  `com.apple.siri.embeddedspeech`, `siriinferenced`, `announced` and `IMDPersistenceAgent`. Every
+  lean boot also refuses `SiriTTSSynthesizerAU`, `KonaSynthesizer` and `MacinTalkAUSP`.
+- In PosterBoard's dependency tree (level 3), Sleep, CoreDuet, FocusSettingsUI and IntlPreferences
+  link **NanoRegistry** (`com.apple.nano.nanoregistry.paireddeviceregistry` → nanoregistryd) and
+  NanoPreferencesSync (nanoprefsyncd). Focus and FocusSettingsUI link CarKit (carkitd), SPOwner
+  links FindMyDevice (findmydeviced), and GeoServices has navd's and mapspushd's services.
+  duetexpertd's own tree (level 2) has GeoServices and PeopleSuggester.
+- **PosterBoard, side by side [obs].** In 124 the second PosterBoard (3652) goes sel 0/7 (3668),
+  the seven provider `exec`s, PhotosPosterProvider, an assetsd crash, then sel 17 (3688), all
+  within 20 lines. In 128 (3796) the same sequence happens up to the assetsd crash (3838). Then
+  there is no sel 17: instead `mapspushd`, `rapportd`, `corespeechd`, `sharingd`, `itunescloudd`,
+  `backupd`, `parsec-fbf`, `gamed`, `awdd` are refused. 126 and 127 look the same.
+  - The step after the providers (gallery update and the push to Proactive, §6.3) waits on
+    something that never answers [inf]. The first PosterBoard in 124 also starts `mediaanalysisd`
+    and `financed` right before its sel 17. Nobody asks for either in the lean boots, so they come
+    after the blocked step, not before it.
+  - duetexpertd's keybag pattern is the same in all boots (sel 0/7, sel 17 bursts near lines
+    1700, 1900, 2150 and 3050). In lean boots its last burst comes after PosterBoard's sel 0, in
+    124 before it. Boot 122 has it after too and still renders, so the order is not the cause.
+  - CRASH lines near PosterBoard: the same in 122/124 and in lean boots (assetsd sig 6, syncdefaultsd
+    sig 6 when it runs, widget check-in timeouts). No new crash in the lean boots.
+
+**Conclusion.** The blocker is one (or more) of the 15 daemons above, which 126-128 never
+allowed, or one of the six RunAtLoad-only ones, which the sysctl cannot bring back. The ten
+allowed in 126 and the extra ones in 127 and 128 are not enough on their own. The lean boots
+can't tell which one. **nanoregistryd is the first suspect** [inf]: PosterBoard's frameworks link
+NanoRegistry, it is asked for right after the provider `exec`s in 127 and 128, and its paired-device
+registry is a synchronous client API. Then carkitd (Focus), navd and mapspushd (GeoServices) and
+findmydeviced. All of `exec_ocean_lean[]` is 1109 characters, so the sysctl (510) cannot just allow
+everything.
+
+**Payload change (done, tools/).** `tools/ocean-devpayload.sh --leanallow` now drops repeats,
+refuses a list over 510 characters or a name over 32, and notes names the kernel does not refuse
+anyway (from `refs/xnu-8796`, when present) and the six RunAtLoad-only names. Before this, a list
+over 510 was cut short on the phone (`would be too long: not all names added`). Host tests: three
+new cases (`tools/oceandev/host-test.sh`).
+
+**Next boot (129): allow everything that is asked for.** Keep `--wkfix` and the rest of boot 128's
+options. Two settings:
+- Boot-args: `oceanleanallow=biomed,duetexpertd,peopled,nanoprefsyncd` (adds 22 bytes: 599 of 607).
+  The two RunAtLoad-only names that are in PosterBoard's tree (PeopleSuggester, NanoPreferencesSync)
+  are only possible here.
+- Payload (493 characters, every name a lean-list name):
+  ```bash
+  tools/ocean-devpayload.sh --leanallow nanoregistryd,carkitd,wcd,navd,mapspushd,findmydeviced,fmfd,fmflocatord,gamed,itunescloudd,appstored,watchlistd,safetyalertsd,backupd,coreidvd,parsec-fbf \
+      --leanallow ospredictiond,intelligenceplatformd,contextstored,triald,sleepd,siriactionsd,ScreenTimeAgent,ManagedSettingsAgent,UsageTrackingAgent,homed \
+      --leanallow searchd,cloudd,imagent,identityservicesd,amsengagementd,amsaccountsd,rapportd,sharingd,sociallayerd,awdd,analyticsd,rtcreportingd,aggregated,syncdefaultsd,parsecd,assistantd,siriknowledged,corespeechd \
+      --wkfix --m9 ... build/devpayload-129.img
+  ```
+  Left out: the Siri voice helpers, `com.apple.siri.embeddedspeech`, `siriinferenced`,
+  `announced`, `IMDPersistenceAgent` (only asked for once Siri runs), and the names nobody asked
+  for in 126-128 (`mediaanalysisd`, `photoanalysisd`, `financed`, `maild`, `itunesstored`,
+  `nearbyd`, `searchpartyd`, `promotedcontentd`, `voiced`, `fitcored`, `ckdiscretionaryd`, ...).
+  The names in the task lists that are not lean names (`biomesyncd`, `suggestd`, `countryd`,
+  `diagnosticextensionsd`, `pipelined`) never did anything.
+- Look for: `ocean-devload: leanallow: kern.ocean_lean_allow = nanoregistryd,...` (no "too
+  long"), `exec nanoregistryd` with no `refused`, `exec peopled` with no `refused` near line 830,
+  then `SWEET AKS: PosterBoard sel 17` after the provider `exec`s, the renderer's big surfaces
+  (§7.7 step 4) and the wallpaper.
+
+**Then bisect (payload only, boot-args as in 129):**
+1. If 129 renders: boot 130a = 126's ten + `nanoregistryd,carkitd,wcd,navd,mapspushd,findmydeviced,fmfd,fmflocatord`.
+   If 130a renders, halve those eight. If not, boot 130b = 126's ten +
+   `gamed,itunescloudd,appstored,watchlistd,safetyalertsd,backupd,coreidvd,parsec-fbf`. If neither
+   renders, the block needs a name from 127's extra set too: add it back half by half.
+   For the six RunAtLoad-only names, one boot with `oceanleanallow=biomed,duetexpertd` (without
+   `peopled,nanoprefsyncd`) decides.
+2. If 129 does not render, what is still different from 124: the four Siri/IDS helpers left out
+   above, the names nobody asked for, the other four RunAtLoad-only names, and the timing (the
+   allowed daemons start about 10 s later than in 124). That needs the kernel change below to test
+   in one boot.
+3. Whatever turns out to be needed goes out of `exec_ocean_lean[]` for good, as was done for
+   biomed, healthd, suggestd and familycircled.
+
+**Kernel change (proposal for the kernel agent; 2105 is GPU memory, so this would be 2106; not
+written here):** in `bsd/kern/kern_exec.c`:
+- `exec_ocean_lean_allow_rt` 512 → 2048 bytes (`sysctl_ocean_lean_allow`'s `buf` follows it).
+- `exec_ocean_lean_allowed()` treats a list entry `*` as "every name", and an entry `-NAME` as
+  "not NAME even under `*`", checked first. Then `leanallow *,-nanoregistryd` bisects from the
+  other side (everything but one name). The loader's 512-byte buffers in `do_leanallow` go to
+  2048, and its name check takes `*` and a leading `-`.
+- `*` also in the boot-arg (`oceanleanallow=*`, 17 bytes). With the sysctl's `-NAME` entries, a
+  test boot then refuses nothing before the loader runs (as in 124) and only the named daemons
+  after it, so the early window drops out of the comparison.
+- Simpler, if the six RunAtLoad-only names turn out to matter: take them out of
+  `exec_ocean_lean[]` (all small, and none of them has work to do on ocean).

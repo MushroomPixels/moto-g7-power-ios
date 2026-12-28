@@ -170,7 +170,7 @@ check "mgcache: 10 copies kept" "$(run 'oceanmg=12121212')" "already holds 10 sa
 # a kernel without the sysctl (no file) is reported, not written
 OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --waitgpu 1 --leanallow ospredictiond,sleepd \
 	--leanallow sleepd,homed "$t/la.img" "$t/src/hello" > "$t/labuild.log"
-check "leanallow payload build" "$(cat "$t/labuild.log")" "fsck.hfsplus: OK" "  leanallow ospredictiond,sleepd,sleepd,homed"
+check "leanallow payload build" "$(cat "$t/labuild.log")" "fsck.hfsplus: OK" "  leanallow ospredictiond,sleepd,homed"
 grep -A1 '^  mgcache$' "$t/labuild.log" | grep -q '^  leanallow ' && echo "ok   leanallow right after mgcache" \
 	|| { echo "FAIL leanallow is not the line after mgcache"; fail=1; }
 if "$root/tools/ocean-devpayload.sh" --leanallow 'bad name' "$t/bad.img" "$t/src/hello" >/dev/null 2>&1; then
@@ -178,6 +178,15 @@ if "$root/tools/ocean-devpayload.sh" --leanallow 'bad name' "$t/bad.img" "$t/src
 else
 	echo "ok   --leanallow refuses a bad list"
 fi
+if "$root/tools/ocean-devpayload.sh" --leanallow "$(printf 'name%03d,' $(seq 1 80))x" "$t/bad.img" "$t/src/hello" >/dev/null 2>&1; then
+	echo "FAIL --leanallow took a list longer than kern.ocean_lean_allow"; fail=1
+else
+	echo "ok   --leanallow refuses a list over 510 characters"
+fi
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --leanallow notlean,peopled "$t/la2.img" "$t/src/hello" > "$t/la2build.log" 2>&1
+check "leanallow notes" "$(cat "$t/la2build.log")" "peopled: started at load before the loader runs" "fsck.hfsplus: OK"
+# (the lean-list note needs the patched kernel source, refs/ is not in git)
+[ ! -f "$root/refs/xnu-8796/bsd/kern/kern_exec.c" ] || check "leanallow note: not in the lean list" "$(cat "$t/la2build.log")" "notlean: not in the kernel's lean list"
 fake none
 cp "$t/la.img" "$t/root/dev/md0"; ln -s md0 "$t/root/dev/rmd0"
 check "leanallow without the sysctl" "$(run)" "leanallow: no sysctl kern.ocean_lean_allow (kernel before ocean 2104): not set" "done"

@@ -105,6 +105,19 @@ the boot-args stay the same from boot to boot. By hand (root shell): `sysctl
 kern.ocean_lean_allow=a,b` replaces the list, `sysctl kern.ocean_lean_allow=""` empties it
 (daemons already running keep running).
 
+Limits (boots 126 to 128, docs/wallpaper-statusbar.md §7.8):
+- The kernel matches only the exec'd file name (`p_name`, cut to 32 characters). It applies to
+  XPC services and helpers too, but only to the names in the list. There is no other lean check.
+- launchd retries a refused job only while someone asks for it (a pending Mach message), or when
+  it is KeepAlive. A RunAtLoad-only job refused before the loader writes the sysctl is not
+  started again: `peopled`, `nanoprefsyncd`, `softwareupdated`, `OTACrashCopier`,
+  `accessoryupdaterd`, `familynotificationd` never run with lean on, even when allowed. Only the
+  boot-arg `oceanleanallow=` helps there.
+- `--leanallow` drops repeated names. It refuses a list over 510 characters (the loader's and the
+  sysctl's limit) or a name over 32. It notes names the kernel does not refuse anyway (when
+  `refs/xnu-8796` is there) and the six names above. The whole lean list is 1109 characters, so
+  `kern.ocean_lean_allow` cannot allow everything.
+
 ## Once: install the loader into the root
 
 At the next root-image install (the same mount steps as `tools/ocean-ogpu-install.sh`), with sudo:

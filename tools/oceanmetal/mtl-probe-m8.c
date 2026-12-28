@@ -48,6 +48,7 @@ typedef id dispatch_data_t;
 dispatch_data_t dispatch_data_create(const void *buffer, size_t size, id queue, void *destructor);
 
 int mtl_probe_m8(id dev, void (*say)(const char *));
+int g_m10 = 1;          /* mtl-probe.c: --no-m10 clears it */
 
 static void (*say)(const char *);
 
@@ -381,10 +382,10 @@ compare(const char *name, const uint32_t *expect)
 	return bad + missing + spill == 0;
 }
 
-static int
-run_pipe(id dev, id q, const char *name, id vf, id ff, int tex, const uint32_t *expect)
+/* the M7 pipeline (grad: TEX 0, tex: 1) with its vertex descriptor; +1 or nil */
+static id
+new_pipe(id dev, const char *name, id vf, id ff, int tex)
 {
-	/* pipeline */
 	id pd = msg_id(msg_id((id)objc_getClass("MTLRenderPipelineDescriptor"), "alloc"), "init");
 	msg_v_id(pd, "setVertexFunction:", vf);
 	msg_v_id(pd, "setFragmentFunction:", ff);
@@ -417,6 +418,39 @@ run_pipe(id dev, id q, const char *name, id vf, id ff, int tex, const uint32_t *
 	say(ps ? "ok" : "nil");
 	say_err(err);
 	say("\n");
+	return ps;
+}
+
+/* the grad pass of the M8 test on RT: setViewport, cull/winding, vertex buffer, MVP bytes, one
+ * triangle; returns the (autoreleased) command buffer, not committed */
+static id
+encode_grad(id q, id ps, id rt, id vbuf)
+{
+	id rpd = msg_id((id)objc_getClass("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", rt);
+	msg_v_u64(ca, "setLoadAction:", 1);     /* Load */
+	msg_v_u64(ca, "setStoreAction:", 1);
+	id cb = msg_id(q, "commandBuffer");
+	id enc = msg_id_id(cb, "renderCommandEncoderWithDescriptor:", rpd);
+	msg_v_id(enc, "setRenderPipelineState:", ps);
+	struct mtl_viewport vp = { 0, 0, M8_W, M8_H, M8_VP_ZNEAR, M8_VP_ZFAR };
+	((void (*)(id, SEL, struct mtl_viewport))objc_msgSend)(enc, S("setViewport:"), vp);
+	msg_v_u64(enc, "setCullMode:", 0);
+	msg_v_u64(enc, "setFrontFacingWinding:", 1);
+	msg_v_u64(enc, "setTriangleFillMode:", 0);
+	msg_v_id_u64_u64(enc, "setVertexBuffer:offset:atIndex:", vbuf, 0, 0);
+	msg_v_ptr_u64_u64(enc, "setVertexBytes:length:atIndex:", m8_mvp, sizeof(m8_mvp), 2);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))objc_msgSend)(enc, S("drawPrimitives:vertexStart:vertexCount:"),
+	    3 /* Triangle */, 0, 3);
+	msg_v(enc, "endEncoding");
+	return cb;
+}
+
+static int
+run_pipe(id dev, id q, const char *name, id vf, id ff, int tex, const uint32_t *expect)
+{
+	id ps = new_pipe(dev, name, vf, ff, tex);
 	if (ps == NULL) {
 		return 0;
 	}
@@ -508,6 +542,122 @@ run_pipe(id dev, id q, const char *name, id vf, id ff, int tex, const uint32_t *
 	return ok;
 }
 
+/* ------------------------------------------------------------ M10 timing */
+
+void mtl_probe_m10_report(const char *what, const char *mode, uint32_t n, uint64_t ticks, int ok);
+
+/* pixels of GOT that differ from REF by more than 1/255 or in coverage */
+static unsigned
+mismatches(const uint32_t *ref)
+{
+	unsigned bad = 0;
+	for (int i = 0; i < M8_W * M8_H; i++) {
+		uint32_t e = ref[i], g = got[i];
+		if ((e == M8_SENTINEL) != (g == M8_SENTINEL)) {
+			bad++;
+			continue;
+		}
+		for (int c = 0; c < 32; c += 8) {
+			if (absdiff((int)((e >> c) & 0xffu), (int)((g >> c) & 0xffu)) > 1) {
+				bad++;
+				break;
+			}
+		}
+	}
+	return bad;
+}
+
+#define M10_FRAMES 200
+
+/* M10_FRAMES command buffers of the grad draw (one each, loadAction Load onto the same target),
+ * in three modes: legacy (copy-and-block), M10 waiting after every commit, M10 pipelined
+ * (commit all, wait for the last). The image must match the M7 reference (or, without it, the
+ * same in every mode). */
+static int
+m8_timing(id dev, id q, id vf, id ff, const uint32_t *expect)
+{
+	static uint32_t ref[M8_W * M8_H];
+	static const char *const mode[3] = { "legacy sync", "M10 sync", "M10 async" };
+	int have_ref = expect != NULL, ok = 1;
+	if (expect) {
+		for (int i = 0; i < M8_W * M8_H; i++) {
+			ref[i] = expect[i];
+		}
+	}
+	BOOL can_async = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanAsyncCommits")) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(dev, S("oceanAsyncCommits"));
+	id ps = new_pipe(dev, "grad (timing)", vf, ff, 0);
+	if (ps == NULL) {
+		return 0;
+	}
+	for (int m = 0; m < 3; m++) {
+		if (m > 0 && !can_async) {
+			say("mtl-probe: M10 grad ");
+			say(mode[m]);
+			say(": skipped (no asynchronous commits: kernel API 1, no IB ring or no thread)\n");
+			continue;
+		}
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetLegacyCommits:"), m == 0);
+		/* resources made in this mode (legacy: shadow copies) */
+		id rt = new_tex(dev, M8_W, M8_H);
+		id vbuf = ((id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend)(dev,
+		    S("newBufferWithBytes:length:options:"), m8_grad_vtx, sizeof(m8_grad_vtx), 0);
+		if (rt == NULL || vbuf == NULL) {
+			say("mtl-probe: M10 grad: texture/buffer creation failed: FAIL\n");
+			ok = 0;
+			break;
+		}
+		for (int i = 0; i < M8_W * M8_H; i++) {
+			got[i] = M8_SENTINEL;
+		}
+		tex_put(rt, got, M8_W, M8_H);
+		void *pool = objc_autoreleasePoolPush();
+		id warm = encode_grad(q, ps, rt, vbuf);         /* warm-up: shader code, arena, slots */
+		msg_v(warm, "commit");
+		msg_v(warm, "waitUntilCompleted");
+		objc_autoreleasePoolPop(pool);
+		id last = NULL;
+		uint64_t t0 = mach_absolute_time();
+		for (int f = 0; f < M10_FRAMES; f++) {
+			pool = objc_autoreleasePoolPush();
+			id cb = encode_grad(q, ps, rt, vbuf);
+			msg_v(cb, "commit");
+			if (m < 2) {
+				msg_v(cb, "waitUntilCompleted");
+			}
+			if (f == M10_FRAMES - 1) {
+				last = objc_retain(cb);
+			}
+			objc_autoreleasePoolPop(pool);
+		}
+		msg_v(last, "waitUntilCompleted");
+		uint64_t t1 = mach_absolute_time();
+		uint64_t st = msg_u64(last, "status");
+		objc_release(last);
+		tex_get(rt, got, M8_W, M8_H);
+		if (!have_ref) {
+			for (int i = 0; i < M8_W * M8_H; i++) {
+				ref[i] = got[i];
+			}
+			have_ref = 1;
+		}
+		unsigned bad = mismatches(ref);
+		int pass = st == 4 && bad == 0;
+		ok &= pass;
+		mtl_probe_m10_report("grad", mode[m], M10_FRAMES, t1 - t0, pass);
+		if (!pass) {
+			sayu("mtl-probe: M10 grad: last status ", st);
+			sayu(", mismatching pixels ", bad);
+			say(expect ? " (against the M7 reference)\n" : " (against the first mode's image)\n");
+		}
+		msg_v(rt, "release");
+		msg_v(vbuf, "release");
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetLegacyCommits:"), NO);
+	msg_v(ps, "release");
+	return ok;
+}
+
 int
 mtl_probe_m8(id dev, void (*say_fn)(const char *))
 {
@@ -540,6 +690,14 @@ mtl_probe_m8(id dev, void (*say_fn)(const char *))
 		} else {
 			ok = 0;
 		}
+	}
+	say(ok ? "mtl-probe: M8 PASS\n" : "mtl-probe: M8 FAIL\n");
+	int m10 = 1;
+	if (g_m10 && vs[0] && fs[0] && q) {
+		m10 = m8_timing(dev, q, vs[0], fs[0], ex[0]);
+		say(m10 ? "mtl-probe: M10 grad timing PASS\n" : "mtl-probe: M10 grad timing FAIL\n");
+	}
+	for (int i = 0; i < 2; i++) {
 		if (vs[i]) {
 			objc_release(vs[i]);
 		}
@@ -550,6 +708,5 @@ mtl_probe_m8(id dev, void (*say_fn)(const char *))
 	if (q) {
 		objc_release(q);
 	}
-	say(ok ? "mtl-probe: M8 PASS\n" : "mtl-probe: M8 FAIL\n");
-	return ok;
+	return ok && m10;
 }

@@ -28,6 +28,9 @@
  * "Design for CoreAnimation presentation"; K1 in metal-ca-compositing.md);
  * nothing outside om_surf_gpu/om_surf_sync changes then.
  *
+ * Other textures (M10): the texture's CPU view is its GPU memory, mapped
+ * write-back (res_backing in objects.c); a shadow copy on API 1 kernels.
+ *
  * Layout of a texture's CPU copy (and GPU copy): level 0 first, then level
  * 1, ...; inside a level its images (array layers, cube faces, 3D slices) one
  * after another, each level_pitch[level] * level_rows[level] bytes. Each
@@ -232,12 +235,12 @@ dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
 	if (r == NULL) {
 		return NULL;
 	}
-	r->cpu = calloc(1, r->len);
-	if (r->cpu == NULL) {
+	/* M10: GPU memory mapped write-back (getBytes:, CPU blits and mipmaps read it), synced
+	 * by cmdbuf.c around the GPU work; a shadow copy without API 2 */
+	if (!res_backing(r, NULL, 1)) {
 		free(r);
 		return NULL;
 	}
-	(void)res_gpu(r);
 	return om_create(K_TEX, r);
 }
 

@@ -1,8 +1,9 @@
 /*
  * Internal interface between the OceanMetal object files (all hidden):
  *   objects.c  classes, GPU access, buffers, textures, render encoder, pipeline
- *   cmdbuf.c   command queue and command buffer (commit, handlers, timing)
- *   blit.c     blit command encoder (CPU copies run in order at commit)
+ *   cmdbuf.c   command queue and command buffer (commit, handlers, timing,
+ *              the asynchronous submit path and its completion thread)
+ *   blit.c     blit command encoder (CPU copies run in order, see cmdbuf.c)
  *   surface.c  IOSurface textures, texture views, image upload paths,
  *              depth-stencil state, device queries CoreAnimation needs
  * SPDX-License-Identifier: MIT
@@ -13,6 +14,7 @@
 #include "om.h"
 #include "oceangpu.h"
 #include "om_pm4.h"
+#include "m10core.h"
 
 /* Metal enums (MTLPixelFormat, MTLTextureType, ...) */
 #define MTL_PF_A8UNORM          1
@@ -38,10 +40,13 @@ enum { CB_NOT_ENQUEUED, CB_ENQUEUED, CB_COMMITTED, CB_SCHEDULED, CB_COMPLETED, C
 #define CTL_VS          0x1000u         /* M5 vertex shader */
 #define CTL_FS          0x2000u         /* M5 fragment shader (orange) */
 #define CTL_SIZE        0x3000u
-#define RING_FS_SLOTS   16u             /* clear-color fragment shaders, one page each */
-#define RING_IB         0x10000u
+#define RING_IB         0x10000u        /* g_ring: the synchronous path's IB (one submit at a time) */
 #define RING_SIZE       0x40000u
 #define IB_MAX_DW       ((RING_SIZE - RING_IB) / 4u)
+#define CB_MAXCLEARS    16u             /* clear colours (fragment shader slots) per command buffer */
+#define FS_SLOTS        256u            /* g_fsbuf: clear-colour fragment shaders, FS_SLOT_SIZE apart */
+#define FS_SLOT_SIZE    256u
+#define IBRING_SIZE     (1ull << 20)    /* g_ib: IBs of asynchronous submits (om_ibring) */
 #define SUBMIT_TIMEOUT_MS 2000u
 #define OD_MAXSIZE_GUESS (16ull << 20)  /* the kernel's per-buffer limit (OD_MAXSIZE; 32 MB in API 2) */
 
@@ -125,12 +130,24 @@ void om_adopt(Class c, const char *proto);
 
 extern os_unfair_lock g_gpu_lock;
 extern int g_fd;
-extern uint32_t g_api;          /* OGPU_VERSION: 1 (no MAP/IMPORT) or 2 */
-extern struct ogpu_alloc g_ctl, g_ring;
+extern uint32_t g_api;          /* OGPU_VERSION: 1 (no MAP/IMPORT/SUBMIT_ASYNC) or 2 */
+extern int g_legacy;            /* -oceanSetLegacyCommits:YES: the M6-M9 copy-and-block path */
+extern struct ogpu_alloc g_ctl, g_ring, g_ib;
+extern uint8_t *g_ib_cpu;       /* g_ib's write-combined mapping (NULL: OGPU_WRITE it) */
 int gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga);
 int gpu_xfer(unsigned long req, uint32_t h, uint64_t off, const void *p, uint64_t len);
 void gpu_free(uint32_t h);
+/* OGPU_MAP: the process address of the whole buffer, NULL if it cannot be mapped */
+void *gpu_map(uint32_t h, int cached);
+int gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op);
 int om_gpu_open(unsigned timeout_s);
+/* new resources get GPU memory mapped into the process (API 2, not legacy) */
+static inline int om_map_ok(void) { return g_api >= 2 && !g_legacy; }
+/* commits go through SUBMIT_ASYNC and the completion thread */
+static inline int om_async_ok(void) { return g_fd >= 0 && g_api >= 2 && !g_legacy && g_ib.handle; }
+/* GPU address of a clear-colour fragment shader (pinned until om_clear_fs_unpin), 0 if none is free */
+uint64_t om_clear_fs(const uint32_t fs[32], uint32_t *slot);
+void om_clear_fs_unpin(uint32_t slot);
 
 /* ------------------------------------------------------------ resources */
 
@@ -140,13 +157,15 @@ struct om_res {
 	int is_tex;
 	uint32_t h;             /* OGPU handle, 0 until the GPU allocation exists */
 	uint64_t ga, gsize;
-	uint8_t *cpu;           /* the shadow (or the IOSurface plane, see surf) */
+	uint8_t *cpu;           /* the GPU memory (mapped), the shadow, or the IOSurface plane (surf) */
 	uint64_t len;
 	uint64_t options;
 	uint32_t w, ht, pitch, swap;    /* level 0 */
 	uint64_t fmt, usage;
-	int dirty;              /* the shadow is newer than the GPU copy */
-	int mapped;             /* r->cpu is the GPU memory itself (future kernel mmap); 0 today */
+	int dirty;              /* the CPU changed it: shadow newer than the GPU copy, or (cached) lines to clean */
+	int mapped;             /* r->cpu is the GPU memory itself (OGPU_MAP): no copies */
+	int cached;             /* mapped write-back: OGPU_SYNC clean before GPU reads, invalidate after GPU writes */
+	int busy;               /* unfinished command buffers whose GPU work writes this copied resource */
 	id label;
 	/* textures (surface.c fills these through om_tex_layout) */
 	uint32_t bpp;           /* bytes per pixel; 0 means 4 (old code paths) */
@@ -175,12 +194,14 @@ struct om_res {
 /* views resolve to the resource that owns the memory */
 static inline struct om_res *om_root(struct om_res *r) { return r && r->base ? r->base : r; }
 
-#define OM_MAXLIVE 256
-extern struct om_res *g_live[OM_MAXLIVE];        /* buffers, uploaded at every commit */
-extern os_unfair_lock g_live_lock;
+/* new memory for R (len set): mapped GPU memory when om_map_ok(), else a shadow plus a lazy GPU
+ * copy; INIT (len bytes) or zeroes; CACHED picks the mapping's cache mode; 0 on failure */
+int res_backing(struct om_res *r, const void *init, int cached);
 int res_gpu(struct om_res *r);          /* make sure the resource has GPU memory */
-int res_flush(struct om_res *r);        /* CPU copy -> GPU (gpu lock held) */
-int res_invalidate(struct om_res *r);   /* GPU -> CPU copy (gpu lock held) */
+/* the resource is copied (shadow or IOSurface copy), not shared with the GPU */
+static inline int res_copied(const struct om_res *r) { return r->h && !r->mapped && !r->import; }
+int res_flush(struct om_res *r);        /* CPU -> GPU: copy, or clean the cache */
+int res_invalidate(struct om_res *r);   /* GPU -> CPU: copy back, or invalidate the cache */
 void res_destroy(struct om_res *r);
 void res_dealloc(id self, SEL _cmd);   /* -dealloc of buffers and textures */
 /* IOSurface textures (surface.c) */
@@ -208,18 +229,18 @@ struct om_queue {
 	uint32_t ncb;
 	uint64_t gpu_priority, bg_priority;
 	dispatch_queue_t completion;    /* retained, NULL: the driver's own serial queue */
-	dispatch_queue_t submission;    /* retained, unused (commit is synchronous) */
+	dispatch_queue_t submission;    /* retained, unused (cmdbuf.c's own order is the submission order) */
 };
 
-#define CB_MAXTARGETS 32
+#define CB_MAXTARGETS 64
 #define CB_MAXBLOCKS 16
 
-/* A command buffer is a list of steps run in order at commit: GPU work (a
- * range of the IB) and CPU work (blit ops). */
+/* A command buffer is a list of steps run in order: GPU work (a range of the
+ * IB) and CPU work (blit ops); cmdbuf.c turns them into om_sched segments. */
 struct om_step {
 	struct om_step *next;
 	uint32_t dw_end;        /* the GPU range before this step ends here (c->s.n at record time) */
-	void (*run)(struct om_step *st);        /* gpu lock held */
+	void (*run)(struct om_step *st);        /* earlier GPU work finished and read back */
 	void (*drop)(struct om_step *st);       /* releases what the step holds */
 	id obj[2];              /* retained */
 	uint64_t a[16];
@@ -232,16 +253,16 @@ struct om_cb {
 	struct om_pm4 s;
 	int bad;
 	uint32_t ndraws;
-	uint32_t fs[RING_FS_SLOTS][32];
+	uint32_t fs_slot[CB_MAXCLEARS];         /* pinned clear shaders (om_clear_fs) */
 	uint32_t nfs;
-	struct om_res *targets[CB_MAXTARGETS];
+	struct om_res *targets[CB_MAXTARGETS];  /* every resource the GPU work uses that needs sync */
 	id target_objs[CB_MAXTARGETS];  /* retained */
 	uint8_t target_written[CB_MAXTARGETS];  /* GPU writes it: read back after GPU work */
 	uint32_t ntargets;
 	void *done[CB_MAXBLOCKS], *sched[CB_MAXBLOCKS];
 	uint32_t ndone, nsched;
 	id label;
-	uint32_t seq, rbbm;
+	uint32_t seq, rbbm, nsubmit;
 	/* cmdbuf.c */
 	struct om_step *steps, **steps_tail;
 	uint32_t nsteps;
@@ -249,15 +270,23 @@ struct om_cb {
 	uint64_t protection;
 	uint64_t t_kernel_start, t_kernel_end, t_gpu_start, t_gpu_end;  /* mach_absolute_time */
 	dispatch_group_t group; /* entered at commit, left at completion */
+	dispatch_group_t sgroup;        /* entered at commit, left when scheduled */
 	os_unfair_lock hlock;   /* done/sched lists, fired */
-	int fired;              /* completion reached: handlers are dispatched as they come */
+	int fired_sched, fired; /* scheduled / completion reached: those handlers are dispatched as they come */
 	uint8_t target_counted[CB_MAXTARGETS];  /* IOSurfaceIncrementUseCount done */
+	uint8_t target_busy[CB_MAXTARGETS];     /* counted in the resource's busy */
+	struct om_job job;      /* the asynchronous path's scheduler entry */
+	id self;                /* the command buffer object (not retained here) */
+	int prepared;           /* first GPU range of this commit: IOSurfaces re-read */
+	const char *why;        /* the failure reason (job.failed) */
 };
 
 /* objects.c's encoder and other users */
 void cb_fail(struct om_cb *c, const char *why);
 int cb_add_target(struct om_cb *c, id tex, struct om_res *r);  /* a render target: GPU writes it */
 int cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes);  /* any resource the CB uses */
+/* a resource the GPU work reads: listed (retained, synced before the GPU) unless it needs no sync */
+int cb_use_read(struct om_cb *c, id obj, struct om_res *r);
 int cb_emit(struct om_cb *c, const struct om_draw *d);
 /* append a CPU step (blit.c); takes ownership of ST (malloc'd), 0 if the CB is not open */
 int cb_add_step(struct om_cb *c, struct om_step *st);

@@ -1,7 +1,7 @@
 /*
  * mtl-probe: test client for OceanMetal.bundle (milestones M6 and M8).
  *
- *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--gpu-wait=SECONDS]
+ *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--gpu-wait=SECONDS]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -41,7 +41,16 @@
  *    (newTextureWithDescriptor:iosurface:plane:, sRGB view) cleared by the GPU
  *    and read back through the IOSurface, then blitted into a texture; blit
  *    buffer copy/fill and generateMipmapsForTexture:. "mtl-probe: M9 PASS" or
- *    "M9 FAIL"; the exit status follows M6, M8 and M9.
+ *    "M9 FAIL".
+ * 7. M10 timing (unless --no-m10; docs/metal-m10.md): 200 command buffers of the
+ *    M6 clear on a 256x256 BGRA8 target (with M6) and 200 of the M8 grad draw
+ *    (with M8), each in three modes: "legacy sync" (-oceanSetLegacyCommits:YES:
+ *    shadow copies, OGPU_SUBMIT inside commit), "M10 sync" (mapped memory,
+ *    asynchronous submits, waitUntilCompleted after every commit) and "M10
+ *    async" (commit all 200, wait for the last). One line per mode with
+ *    commits/s and ms per frame; the final image must be right in every mode.
+ *    "mtl-probe: M10 clear timing PASS" / "M10 grad timing PASS" or FAIL.
+ *    The exit status follows M6, M8, M9 and M10.
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -808,6 +817,140 @@ test_blit_misc(id dev, id q)
 	return pass;
 }
 
+/* ------------------------------------------------------------ M10 timing */
+
+extern int g_m10;               /* mtl-probe-m8.c */
+void mtl_probe_m10_report(const char *what, const char *mode, uint32_t n, uint64_t ticks, int ok);
+
+static uint64_t
+ticks_ns(uint64_t t)
+{
+	static struct mach_timebase_info tb;
+	if (tb.denom == 0) {
+		(void)mach_timebase_info(&tb);
+		if (tb.denom == 0) {
+			tb.numer = tb.denom = 1;
+		}
+	}
+	return t / tb.denom * tb.numer + t % tb.denom * tb.numer / tb.denom;
+}
+
+/* NS as milliseconds with 3 decimals */
+static void
+say_ms(uint64_t ns)
+{
+	uint64_t us = ns / 1000;
+	char b[5] = { '.', (char)('0' + us % 1000 / 100), (char)('0' + us % 100 / 10), (char)('0' + us % 10), 0 };
+	sayu("", us / 1000);
+	say(b);
+}
+
+void
+mtl_probe_m10_report(const char *what, const char *mode, uint32_t n, uint64_t ticks, int ok)
+{
+	uint64_t ns = ticks_ns(ticks);
+	say("mtl-probe: M10 ");
+	say(what);
+	say(" ");
+	say(mode);
+	sayu(": ", n);
+	say(" commits in ");
+	say_ms(ns);
+	sayu(" ms: ", ns ? (uint64_t)n * 1000000000ull / ns : 0);
+	say(" commits/s, ");
+	say_ms(n ? ns / n : 0);
+	say(ok ? " ms per frame: ok\n" : " ms per frame: WRONG\n");
+}
+
+/* a render pass on TEX that only clears to CC (autoreleased, not committed) */
+static id
+clear_cb(id q, id tex, struct mtl_clear_color cc)
+{
+	id rpd = msg_id((id)objc_getClass("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", tex);
+	msg_v_u64(ca, "setLoadAction:", MTL_LOAD_CLEAR);
+	msg_v_u64(ca, "setStoreAction:", MTL_STORE_STORE);
+	((void (*)(id, SEL, struct mtl_clear_color))objc_msgSend)(ca, S("setClearColor:"), cc);
+	id cb = msg_id(q, "commandBuffer");
+	id enc = msg_id_id(cb, "renderCommandEncoderWithDescriptor:", rpd);
+	msg_v(enc, "endEncoding");
+	return cb;
+}
+
+#define M10_FRAMES 200
+
+/* M10_FRAMES clears of a 256x256 BGRA8 texture, alternating two colours, per mode */
+static int
+test_m10_clear(id dev, id q)
+{
+	static const char *const mode[3] = { "legacy sync", "M10 sync", "M10 async" };
+	BOOL can_async = msg_b_sel(dev, "respondsToSelector:", S("oceanAsyncCommits")) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(dev, S("oceanAsyncCommits"));
+	struct mtl_clear_color cc[2] = { { 0.2, 0.4, 0.8, 1.0 }, { 0.8, 0.4, 0.2, 1.0 } };
+	uint32_t want = 0xffcc6633u;    /* the last frame (odd): B 0x33 G 0x66 R 0xcc A 0xff */
+	int ok = 1;
+	for (int m = 0; m < 3; m++) {
+		if (m > 0 && !can_async) {
+			say("mtl-probe: M10 clear ");
+			say(mode[m]);
+			say(": skipped (no asynchronous commits: kernel API 1, no IB ring or no thread)\n");
+			continue;
+		}
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetLegacyCommits:"), m == 0);
+		id tex = new_target(dev);       /* made in this mode (legacy: a shadow copy) */
+		if (tex == NULL) {
+			say("mtl-probe: M10 clear: no texture: FAIL\n");
+			ok = 0;
+			break;
+		}
+		tex_fill(tex, 0x55555555u);
+		void *pool = objc_autoreleasePoolPush();
+		id warm = clear_cb(q, tex, cc[0]);
+		msg_v(warm, "commit");
+		msg_v(warm, "waitUntilCompleted");
+		objc_autoreleasePoolPop(pool);
+		id last = NULL;
+		uint64_t t0 = mach_absolute_time();
+		for (int f = 0; f < M10_FRAMES; f++) {
+			pool = objc_autoreleasePoolPush();
+			id cb = clear_cb(q, tex, cc[f & 1]);
+			msg_v(cb, "commit");
+			if (m < 2) {
+				msg_v(cb, "waitUntilCompleted");
+			}
+			if (f == M10_FRAMES - 1) {
+				last = objc_retain(cb);
+			}
+			objc_autoreleasePoolPop(pool);
+		}
+		msg_v(last, "waitUntilCompleted");
+		uint64_t t1 = mach_absolute_time();
+		uint64_t st = msg_u64(last, "status");
+		objc_release(last);
+		tex_read(tex);
+		uint32_t good = 0;
+		for (int i = 0; i < T_W * T_H; i++) {
+			good += near(pix[i], want);
+		}
+		int pass = st == MTL_CB_COMPLETED && good == T_W * T_H;
+		ok &= pass;
+		mtl_probe_m10_report("clear", mode[m], M10_FRAMES, t1 - t0, pass);
+		if (!pass) {
+			sayu("mtl-probe: M10 clear: last status ", st);
+			sayu(", ", good);
+			sayu("/", T_W * T_H);
+			sayx(" pixels ", want);
+			sayx(", pixel[0] ", pix[0]);
+			say("\n");
+		}
+		msg_v(tex, "release");
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetLegacyCommits:"), NO);
+	say(ok ? "mtl-probe: M10 clear timing PASS\n" : "mtl-probe: M10 clear timing FAIL\n");
+	return ok;
+}
+
 static int
 m9(id dev, id q)
 {
@@ -842,6 +985,9 @@ m6(id dev, unsigned gpu_wait)
 	say(ok ? "mtl-probe: M6 PASS\n" : "mtl-probe: M6 FAIL\n");
 	if (q) {
 		ok &= m9(dev, q);
+		if (g_m10) {
+			ok &= test_m10_clear(dev, q);
+		}
 		msg_v(q, "release");
 	}
 	return ok;
@@ -864,6 +1010,8 @@ main(int argc, char **argv)
 			m6_run = 0;
 		} else if (streq(argv[i], "--no-m8")) {
 			m8_run = 0;
+		} else if (streq(argv[i], "--no-m10")) {
+			g_m10 = 0;
 		} else if (prefix(argv[i], "--gpu-wait=")) {
 			gpu_wait = 0;
 			for (const char *p = argv[i] + 11; *p >= '0' && *p <= '9'; p++) {

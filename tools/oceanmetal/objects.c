@@ -13,18 +13,20 @@
  * MTLTextureImplementation when validation is on). A selector they do not
  * implement is logged once and forwarded to the null sink (returns 0/nil).
  *
- * Memory: /dev/oceangpu has no mmap (d_mmap = eno_mmap), so every buffer
- * and texture has a CPU shadow (calloc) plus a GPU allocation (OGPU_ALLOC,
- * made lazily, physically contiguous); -contents is the shadow. A commit
- * copies the shadows in with OGPU_WRITE (all live buffers; the render
- * targets when the CPU changed them), submits, and copies the render
- * targets back with OGPU_READ. A kernel mmap of the buffers would remove
- * both copies.
+ * Memory (M10, docs/metal-m10.md): with /dev/oceangpu API 2 every buffer and
+ * non-IOSurface texture is an OGPU_ALLOC mapped into the process with
+ * OGPU_MAP, and -contents / the texture's CPU view is that GPU memory: no
+ * copies. Buffers created with MTLCPUCacheModeWriteCombined are mapped
+ * write-combined (CPU writes reach memory without maintenance; the submit
+ * ioctl orders them), the others and all textures write-back (cached), with
+ * OGPU_SYNC clean before GPU work that reads what the CPU changed and
+ * invalidate after GPU work that wrote it. Without API 2 (or with
+ * -oceanSetLegacyCommits:YES, or when the GPU was not open yet) a resource
+ * has a CPU shadow (calloc) plus a lazily made GPU allocation, and the GPU
+ * work copies what the command buffer references with OGPU_WRITE / OGPU_READ.
  *
- * Execution: OGPU_SUBMIT waits for the GPU, so -commit runs the whole
- * command buffer on the calling thread and sets the status (Completed or
- * Error) before it returns; the handlers run on the completion queue
- * (cmdbuf.c).
+ * Execution: cmdbuf.c (asynchronous submits and a completion thread on API
+ * 2, the old synchronous path otherwise).
  *
  * Rendering: each draw is the full M5 sequence (om_pm4.h). loadAction
  * Clear is a draw of the M5 triangle scaled to cover the target with the
@@ -112,8 +114,12 @@ set_obj(id *slot, id v)
 os_unfair_lock g_gpu_lock;
 int g_fd = -1;
 uint32_t g_api = 1;
-static int g_open_logged;
-struct ogpu_alloc g_ctl, g_ring;
+int g_legacy;
+static int g_open_logged, g_map_fail_logged;
+struct ogpu_alloc g_ctl, g_ring, g_ib;
+uint8_t *g_ib_cpu;
+static struct ogpu_alloc g_fsbuf;
+static uint8_t *g_fs_cpu;
 
 int
 gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga)
@@ -140,6 +146,38 @@ gpu_free(uint32_t h)
 	if (g_fd >= 0 && h) {
 		(void)ioctl(g_fd, OGPU_FREE, &h);
 	}
+}
+
+void *
+gpu_map(uint32_t h, int cached)
+{
+	struct ogpu_map m = { h, cached ? OGPU_MAP_CACHED : 0u, 0, 0 };
+	if (g_fd < 0 || g_api < 2 || ioctl(g_fd, OGPU_MAP, &m) != 0 || m.addr == 0) {
+		return NULL;
+	}
+	return (void *)(uintptr_t)m.addr;
+}
+
+int
+gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op)
+{
+	struct ogpu_sync sy = { h, op, off, len };
+	return g_fd >= 0 && (len == 0 || ioctl(g_fd, OGPU_SYNC, &sy) == 0);
+}
+
+/* the asynchronous path's IB ring (API 2): mapped write-combined if possible */
+static void
+gpu_open_ibring(void)
+{
+	for (uint64_t sz = IBRING_SIZE; sz >= (256u << 10); sz >>= 1) {
+		if (gpu_alloc(sz, &g_ib.handle, &g_ib.gpu_addr)) {
+			g_ib.size = sz;
+			g_ib_cpu = gpu_map(g_ib.handle, 0);
+			return;
+		}
+	}
+	g_ib.handle = 0;
+	om_log("/dev/oceangpu: no memory for the IB ring: synchronous submits", NULL);
 }
 
 /* Lock held. */
@@ -169,13 +207,19 @@ gpu_try_open(void)
 	g_api = ioctl(fd, OGPU_VERSION, &ver) == 0 && ver >= 2 ? ver : 1;      /* ENOTTY before API 2 */
 	if (!gpu_alloc(CTL_SIZE, &g_ctl.handle, &g_ctl.gpu_addr) ||
 	    !gpu_alloc(RING_SIZE, &g_ring.handle, &g_ring.gpu_addr) ||
+	    !gpu_alloc(FS_SLOTS * FS_SLOT_SIZE, &g_fsbuf.handle, &g_fsbuf.gpu_addr) ||
 	    !gpu_xfer(OGPU_WRITE, g_ctl.handle, CTL_VS, om_tri_vs, sizeof(om_tri_vs)) ||
 	    !gpu_xfer(OGPU_WRITE, g_ctl.handle, CTL_FS, om_tri_fs, sizeof(om_tri_fs))) {
 		om_log("/dev/oceangpu: allocating the control buffers failed", NULL);
 		(void)close(fd);        /* the kernel frees what was allocated */
 		g_fd = -1;
-		g_ctl.handle = g_ring.handle = 0;
+		g_api = 1;
+		g_ctl.handle = g_ring.handle = g_fsbuf.handle = 0;
 		return 0;
+	}
+	if (g_api >= 2) {
+		g_fs_cpu = gpu_map(g_fsbuf.handle, 0);
+		gpu_open_ibring();
 	}
 	struct line l;
 	line_begin(&l);
@@ -189,6 +233,16 @@ gpu_try_open(void)
 	put_x(&l, g_ring.gpu_addr);
 	put_s(&l, ", API ");
 	put_u(&l, g_api);
+	if (g_api >= 2) {
+		put_s(&l, g_ib.handle ? ": asynchronous submits, IB ring " : ": synchronous submits (no IB ring)");
+		if (g_ib.handle) {
+			put_u(&l, g_ib.size >> 10);
+			put_s(&l, g_ib_cpu ? " KB mapped" : " KB (not mapped: OGPU_WRITE)");
+		}
+		put_s(&l, ", resources mapped into the process");
+	} else {
+		put_s(&l, ": synchronous submits, resources copied (shadow + OGPU_WRITE/READ)");
+	}
 	line_emit(&l);
 	return 1;
 }
@@ -209,8 +263,137 @@ om_gpu_open(unsigned timeout_s)
 
 /* ------------------------------------------------------------ resources */
 
-struct om_res *g_live[OM_MAXLIVE];        /* buffers, uploaded at every commit */
-os_unfair_lock g_live_lock;
+/* ---- clear-colour fragment shaders
+ *
+ * loadAction Clear draws the M5 triangle with om_tri_fs whose immediates are
+ * the clear colour. The command stream embeds the shader's GPU address at
+ * encode time, so each colour gets a slot of g_fsbuf that never changes while
+ * a command buffer that uses it is alive: slots are keyed by the colour,
+ * pinned by every live command buffer that uses them (cmdbuf.c unpins at
+ * dealloc, which comes after the GPU finished: in-flight command buffers are
+ * retained), and only an unpinned slot is rewritten for another colour.
+ */
+static os_unfair_lock g_fs_lock;
+static struct {
+	uint32_t key[4];
+	uint32_t pins, lru;
+	int valid;
+} g_fs[FS_SLOTS];
+static uint32_t g_fs_clock;
+
+uint64_t
+om_clear_fs(const uint32_t fs[32], uint32_t *slot)
+{
+	uint32_t key[4] = { fs[0], fs[2], fs[4], fs[6] };
+	uint64_t ga = 0;
+	if (g_fd < 0 || !g_fsbuf.handle) {
+		return 0;
+	}
+	os_unfair_lock_lock(&g_fs_lock);
+	int pick = -1;
+	for (uint32_t i = 0; i < FS_SLOTS && pick < 0; i++) {
+		if (g_fs[i].valid && g_fs[i].key[0] == key[0] && g_fs[i].key[1] == key[1] && g_fs[i].key[2] == key[2] &&
+		    g_fs[i].key[3] == key[3]) {
+			pick = (int)i;
+		}
+	}
+	if (pick < 0) {
+		for (uint32_t i = 0; i < FS_SLOTS; i++) {
+			if (!g_fs[i].valid) {
+				pick = (int)i;
+				break;
+			}
+			if (g_fs[i].pins == 0 && (pick < 0 || (int32_t)(g_fs[i].lru - g_fs[pick].lru) < 0)) {
+				pick = (int)i;
+			}
+		}
+		int ok = pick >= 0;
+		if (ok) {
+			uint64_t off = (uint64_t)pick * FS_SLOT_SIZE;
+			if (g_fs_cpu) {
+				om_memcpy(g_fs_cpu + off, fs, 32 * 4);
+			} else {
+				ok = gpu_xfer(OGPU_WRITE, g_fsbuf.handle, off, fs, 32 * 4);
+			}
+		}
+		if (ok) {
+			g_fs[pick].valid = 1;
+			g_fs[pick].pins = 0;
+			for (int k = 0; k < 4; k++) {
+				g_fs[pick].key[k] = key[k];
+			}
+		} else {
+			if (pick >= 0) {
+				g_fs[pick].valid = 0;
+			}
+			pick = -1;
+		}
+	}
+	if (pick >= 0) {
+		g_fs[pick].pins++;
+		g_fs[pick].lru = ++g_fs_clock;
+		*slot = (uint32_t)pick;
+		ga = g_fsbuf.gpu_addr + (uint64_t)pick * FS_SLOT_SIZE;
+	}
+	os_unfair_lock_unlock(&g_fs_lock);
+	return ga;
+}
+
+void
+om_clear_fs_unpin(uint32_t slot)
+{
+	os_unfair_lock_lock(&g_fs_lock);
+	if (slot < FS_SLOTS && g_fs[slot].pins) {
+		g_fs[slot].pins--;
+	}
+	os_unfair_lock_unlock(&g_fs_lock);
+}
+
+int
+res_backing(struct om_res *r, const void *init, int cached)
+{
+	uint64_t sz = (r->len + 4095) & ~4095ull;
+	if (om_gpu_open(0) && om_map_ok()) {
+		uint32_t h = 0;
+		uint64_t ga = 0;
+		void *p = NULL;
+		os_unfair_lock_lock(&g_gpu_lock);
+		if (gpu_alloc(sz, &h, &ga)) {
+			p = gpu_map(h, cached);
+			if (p == NULL) {
+				gpu_free(h);
+			}
+		}
+		os_unfair_lock_unlock(&g_gpu_lock);
+		if (p) {
+			r->h = h;
+			r->ga = ga;
+			r->gsize = sz;
+			r->cpu = p;
+			r->mapped = 1;
+			r->cached = cached;
+			if (init) {
+				om_memcpy(p, init, r->len);
+			}
+			r->dirty = cached && init;      /* fresh kernel memory is zeroed and clean */
+			return 1;
+		}
+		if (!g_map_fail_logged) {
+			g_map_fail_logged = 1;
+			logf2("OGPU_ALLOC/OGPU_MAP failed: this resource (and others like it) uses a shadow copy",
+			    ", bytes ", sz, NULL, 0);
+		}
+	}
+	r->cpu = calloc(1, (r->len + 15) & ~15ull);
+	if (r->cpu == NULL) {
+		return 0;
+	}
+	if (init) {
+		om_memcpy(r->cpu, init, r->len);
+	}
+	(void)res_gpu(r);       /* lazily again at gpuAddress / encode time if the GPU is not open yet */
+	return 1;
+}
 
 /* Make sure the resource has GPU memory. */
 int
@@ -262,33 +445,25 @@ res_destroy(struct om_res *r)
 		free(r);
 		return;
 	}
-	if (!r->is_tex) {
-		os_unfair_lock_lock(&g_live_lock);
-		for (int i = 0; i < OM_MAXLIVE; i++) {
-			if (g_live[i] == r) {
-				g_live[i] = NULL;
-			}
-		}
-		os_unfair_lock_unlock(&g_live_lock);
-	}
-	if (r->h) {
+	if (r->h) {     /* also removes the mapping; the kernel keeps the memory until the GPU is done */
 		os_unfair_lock_lock(&g_gpu_lock);
 		gpu_free(r->h);
 		os_unfair_lock_unlock(&g_gpu_lock);
 	}
 	set_obj(&r->label, NULL);
-	free(r->cpu);
+	if (!r->mapped) {
+		free(r->cpu);
+	}
 	free(r);
 }
 
 /*
- * The only two places that move resource data between the CPU and the GPU
- * (gpu lock held). Today r->cpu is a private shadow and these copy it with
- * OGPU_WRITE / OGPU_READ. With a kernel mmap of OGPU buffers, res_gpu()
- * would map the allocation, point r->cpu at the mapping (copying the shadow
- * in once), set r->mapped, and both functions become cache maintenance or
- * nothing; -contents, replaceRegion: and getBytes: already go through
- * r->cpu only.
+ * The only two places that move resource data between the CPU and the GPU.
+ * Mapped: nothing (write-combined) or cache maintenance (cached: clean the
+ * lines the CPU wrote before the GPU reads, invalidate after the GPU wrote).
+ * Shadow: OGPU_WRITE / OGPU_READ of the whole copy. IOSurfaces: surface.c.
+ * -contents, replaceRegion: and getBytes: only ever touch r->cpu. cmdbuf.c
+ * calls these only for resources a command buffer references (cb_use).
  */
 int
 res_flush(struct om_res *r)
@@ -297,8 +472,16 @@ res_flush(struct om_res *r)
 	if (r->surf) {
 		return om_surf_sync(r, 1);
 	}
-	if (r->mapped || !r->h) {
+	if (!r->h) {
 		return 1;
+	}
+	if (r->mapped) {
+		/* textures: only after CPU writes (dirty); cached buffers: -contents writes are not tracked */
+		if (!r->cached || (r->is_tex && !r->dirty)) {
+			return 1;
+		}
+		r->dirty = 0;
+		return gpu_sync(r->h, 0, r->len, OGPU_SYNC_CLEAN);
 	}
 	r->dirty = 0;
 	return gpu_xfer(OGPU_WRITE, r->h, 0, r->cpu, r->len);
@@ -311,8 +494,11 @@ res_invalidate(struct om_res *r)
 	if (r->surf) {
 		return om_surf_sync(r, 0);
 	}
-	if (r->mapped || !r->h) {
+	if (!r->h) {
 		return 1;
+	}
+	if (r->mapped) {
+		return !r->cached || gpu_sync(r->h, 0, r->len, OGPU_SYNC_INVAL);
 	}
 	return gpu_xfer(OGPU_READ, r->h, 0, r->cpu, r->len);
 }
@@ -329,32 +515,13 @@ new_buffer(uint64_t len, uint64_t options, const void *bytes)
 	if (r == NULL) {
 		return NULL;
 	}
-	r->cpu = calloc(1, (len + 15) & ~15ull);
-	if (r->cpu == NULL) {
-		free(r);
-		return NULL;
-	}
 	r->len = len;
 	r->options = options;
-	if (bytes) {
-		om_memcpy(r->cpu, bytes, len);
-	}
-	os_unfair_lock_lock(&g_live_lock);
-	int slot = -1;
-	for (int i = 0; i < OM_MAXLIVE && slot < 0; i++) {
-		if (g_live[i] == NULL) {
-			slot = i;
-			g_live[i] = r;
-		}
-	}
-	os_unfair_lock_unlock(&g_live_lock);
-	if (slot < 0) {
-		om_log("newBuffer: more than 256 live buffers", NULL);
-		free(r->cpu);
+	/* MTLCPUCacheModeWriteCombined (1): the CPU only writes it: write-combined mapping */
+	if (!res_backing(r, bytes, (options & 0xf) != 1)) {
 		free(r);
 		return NULL;
 	}
-	(void)res_gpu(r);       /* lazily again at gpuAddress / commit if the GPU is not open yet */
 	return om_create(K_BUF, r);
 }
 
@@ -371,7 +538,7 @@ static uint64_t buf_options(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res
 static uint64_t buf_storageMode(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_BUF); return r ? (r->options >> 4) & 0xf : 0; }
 static uint64_t buf_cpuCacheMode(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_BUF); return r ? r->options & 0xf : 0; }
 static uint64_t buf_allocatedSize(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_BUF); return r ? (r->len + 4095) & ~4095ull : 0; }
-static void buf_didModifyRange(id self, SEL _cmd, struct ns_range rg) { (void)rg; NOTE(self, _cmd); /* uploaded at every commit */ }
+static void buf_didModifyRange(id self, SEL _cmd, struct ns_range rg) { (void)rg; NOTE(self, _cmd); /* synced whenever a command buffer uses it */ }
 static uint64_t
 buf_setPurgeableState(id self, SEL _cmd, uint64_t st)
 {
@@ -574,11 +741,7 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			return 0;
 		}
 		if (e->load == MTL_LOAD_CLEAR) {
-			if (c->nfs >= RING_FS_SLOTS) {
-				cb_fail(c, "more than 16 clears in one command buffer");
-				return 0;
-			}
-			uint32_t *fs = c->fs[c->nfs];
+			uint32_t fs[32];
 			for (int i = 0; i < 32; i++) {
 				fs[i] = om_tri_fs[i];
 			}
@@ -586,8 +749,23 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			fs[2] = f32_unorm_clamped(e->cc.g);
 			fs[4] = f32_unorm_clamped(e->cc.b);
 			fs[6] = f32_unorm_clamped(e->cc.a);
-			struct om_draw d = enc_draw_params(e->rt, OM_VP_COVER, g_ring.gpu_addr + c->nfs * 0x1000u);
-			c->nfs++;
+			uint32_t slot = 0;
+			uint64_t fga = c->nfs < CB_MAXCLEARS ? om_clear_fs(fs, &slot) : 0;
+			if (fga == 0) {
+				cb_fail(c, c->nfs < CB_MAXCLEARS ? "all 256 clear colour slots are in use"
+							       : "more than 16 clear colours in one command buffer");
+				return 0;
+			}
+			int seen = 0;
+			for (uint32_t i = 0; i < c->nfs; i++) {
+				seen |= c->fs_slot[i] == slot;
+			}
+			if (seen) {
+				om_clear_fs_unpin(slot);        /* one pin per command buffer */
+			} else {
+				c->fs_slot[c->nfs++] = slot;
+			}
+			struct om_draw d = enc_draw_params(e->rt, OM_VP_COVER, fga);
 			if (!cb_emit(c, &d)) {
 				cb_fail(c, "command stream full");
 				return 0;
@@ -721,10 +899,27 @@ om_cb_use_texture(id cb, id tex)
 	if (c == NULL || r == NULL) {
 		return 0;
 	}
-	/* in the command buffer's resource list: uploaded before the GPU work
+	/* in the command buffer's resource list: synced before the GPU work
 	 * if the CPU changed it (IOSurfaces: always), not read back */
-	if (!res_gpu(r) || !cb_use(c, tex, r, 0)) {
-		cb_fail(c, "more than 32 textures/render targets in one command buffer (or no GPU memory)");
+	if (!res_gpu(r) || !cb_use_read(c, tex, r)) {
+		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
+		return 0;
+	}
+	return 1;
+}
+
+int
+om_cb_use_buffer(id cb, id buf)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	struct om_res *r = ST(buf, K_BUF);
+	if (c == NULL || r == NULL) {
+		return 0;
+	}
+	/* write-combined mapped buffers need nothing (the IB references them, render.c retains them);
+	 * cached ones are cleaned and shadows copied before each GPU range */
+	if (!res_gpu(r) || !cb_use_read(c, buf, r)) {
+		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
 		return 0;
 	}
 	return 1;
@@ -848,6 +1043,14 @@ dev_newBufferWithBytes(id self, SEL _cmd, const void *p, uint64_t len, uint64_t 
  * after boot, and is single-open). Private, for mtl-probe. */
 static BOOL dev_oceanOpenGPU(id self, SEL _cmd, uint32_t seconds) { NOTE(self, _cmd); return om_gpu_open(seconds) ? YES : NO; }
 
+/* -[OceanMTLDevice oceanSetLegacyCommits:(BOOL)] (private, for mtl-probe's
+ * timing test): YES sends later command buffers down the M6-M9 path
+ * (OGPU_SUBMIT inside -commit, once the asynchronous ones drained) and gives
+ * later resources shadow copies; NO (default) the M10 path.
+ * -oceanAsyncCommits says whether command buffers go asynchronously now. */
+static void dev_oceanSetLegacyCommits(id self, SEL _cmd, BOOL on) { NOTE(self, _cmd); g_legacy = on ? 1 : 0; }
+static BOOL dev_oceanAsyncCommits(id self, SEL _cmd) { NOTE(self, _cmd); return om_gpu_open(0) && om_async_ok() ? YES : NO; }
+
 /* ------------------------------------------------------------ registration */
 
 int
@@ -938,6 +1141,8 @@ om_objects_init(Class dev)
 	ok &= om_add(dev, "newRenderPipelineStateWithDescriptor:error:", (void *)dev_newRenderPipelineStateWithDescriptor,
 	    "@32@0:8@16^@24");
 	ok &= om_add(dev, "oceanOpenGPUWithTimeout:", (void *)dev_oceanOpenGPU, "B20@0:8I16");
+	ok &= om_add(dev, "oceanSetLegacyCommits:", (void *)dev_oceanSetLegacyCommits, "v20@0:8B16");
+	ok &= om_add(dev, "oceanAsyncCommits", (void *)dev_oceanAsyncCommits, "B16@0:8");
 	/* M8: libraries/functions, pipelines from the shader cache, samplers,
 	 * render encoder state and draws (library.c, render.c) */
 	ok &= om_m8_init(dev, g_cls[K_RENC]);

@@ -52,7 +52,8 @@ method table of Metal's `_MTL*` base classes from `build/metalre/metal_classes.t
 7. **Completion handlers must really fire, asynchronously, on time.** CA's buffer pool, image
    deletion (`addScheduledHandler:` in `delete_image`), its render-server fences and frame timing all
    hang off them. M6 runs them synchronously inside `commit`. That is correct but stalls backboardd
-   for each frame's whole GPU time.
+   for each frame's whole GPU time. M10 (docs/metal-m10.md) retires command buffers on a completion
+   thread from the kernel's fences (API 2).
 8. **Cache coherency is new work for the kernel.** App backing stores are drawn by the CPU into cached
    memory, and the GPU then reads them. The GPU writes swap surfaces that the kernel's swap copy
    (write-combined kernel mapping) and cached user mappings read back. The surface use count trap is
@@ -368,7 +369,9 @@ clients would also land on our device [inf].
    3D textures for colour cubes/LUTs when filters need them, `setPurgeableState:` returning the old
    state. `deviceLinearReadOnlyTextureAlignmentBytes` = 0.
 8. **Asynchronous completion**: handlers from the kernel's completion notification instead of inside
-   `commit` (needs K4). Until then the synchronous path is correct but slow.
+   `commit` (needs K4). Until then the synchronous path is correct but slow. Done in M10 with API 2's
+   `OGPU_SUBMIT_ASYNC` + `OGPU_WAIT` (docs/metal-m10.md); `commitAndWaitUntilSubmitted` still waits for
+   completion until K3.
 9. **Robustness**: survive HDRProcessing.framework's `initWithDevice:config:` (find what it asks
    for, or keep it away with the HDR knobs). Log every unknown selector once.
 10. Later / NO: tile pipelines, compute (APL), heaps (protected only), MPS, `CAMetalLayer` drawables and
@@ -385,7 +388,8 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
   imports (K1) remove the copy without driver changes outside `om_surf_gpu`/`om_surf_sync`.
   Surfaces a command buffer uses get `IOSurfaceIncrementUseCount` until it completes.
 - **2 + 3 command buffer contract**: everything listed in item 2. `commit` and
-  `commitAndWaitUntilSubmitted` (YES) return after the GPU finished. Handlers run in order
+  `commitAndWaitUntilSubmitted` (YES) return after the GPU finished (M10: `commit` returns after
+  queueing on API 2 kernels, docs/metal-m10.md). Handlers run in order
   (scheduled, then completed) in one work item on the queue's completion queue, or on the driver's own
   serial queue. `error` is an NSError (MTLCommandBufferErrorDomain 1 Internal / 2 Timeout). Times are
   host seconds. A command buffer is a list of GPU ranges and CPU steps run in encoding order.

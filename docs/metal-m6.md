@@ -41,7 +41,9 @@ logged once and forwarded to the null sink, which returns 0 or nil.
 | OceanMTLRenderPipelineState | (holds the built-in pipeline) |
 | all of them | label, setLabel:, device, dealloc |
 
-- **Memory.** `/dev/oceangpu` has no mmap (`d_mmap = eno_mmap`). Each buffer and texture
+- **Memory.** (M6 as written; M10 replaced this with `OGPU_MAP`ped memory and asynchronous submits on
+  API 2 kernels and keeps it as the fallback: docs/metal-m10.md.)
+  `/dev/oceangpu` has no mmap (`d_mmap = eno_mmap`). Each buffer and texture
   therefore has a CPU shadow (`calloc`) plus an `OGPU_ALLOC` allocation, which is created lazily
   once the GPU is open. `contents` returns the shadow. `res_flush()` / `res_invalidate()` are the
   only two places that copy data (`OGPU_WRITE` / `OGPU_READ`). A commit flushes every live buffer
@@ -118,8 +120,8 @@ from `$OCEANMETAL_BUNDLE` when that is set (the payload sets it), else from
 - The clear is a draw, not a blit or GMEM clear. Store actions are ignored (sysmem always
   stores). Only color attachment 0 is used; depth and stencil are ignored.
 - Data goes through copies instead of mmap: every live buffer is uploaded at every commit, and
-  targets are read back after it.
-- Command buffers are synchronous (handlers asynchronous) and have no fences or events;
+  targets are read back after it. (Fixed by M10 on API 2 kernels.)
+- Command buffers are synchronous (handlers asynchronous; asynchronous since M10) and have no fences or events;
   `presentDrawable:` and drawables are not implemented. Blits run on the CPU.
 - Not exercised: concurrency (one lock), more than 256 live buffers, and the logging path in
   sandboxed clients. The cover-viewport clear and the on-GPU result have not been checked on the

@@ -106,5 +106,7 @@ Objective-C glue (bindings, uploads) rather than the GPU state.
 - Pushed constants are captured at encode time, not at execution.
 - Limits inherited from M6: 64 live buffers (each encoder using `set*Bytes:` adds a 64 KB arena, the code
   heap one per 512 KB), 16 render targets + sampled textures per command buffer, about 60 M8 draws per
-  command buffer (48 K-dword IB), every live buffer uploaded at every commit.
+  command buffer (48 K-dword IB), every live buffer uploaded at every commit. M10 (docs/metal-m10.md)
+  removed the upload (mapped memory, only referenced resources synced), raised the list to 64 entries,
+  registers every buffer a draw reads and pools the arenas.
 - Reflection (`reflection:` out parameter) is always nil.

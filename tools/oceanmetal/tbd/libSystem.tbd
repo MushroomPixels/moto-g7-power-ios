@@ -11,5 +11,7 @@ exports:
                          _dispatch_data_create, _dispatch_data_create_map, _dispatch_release,
                          _usleep, _dispatch_queue_create, _dispatch_async_f, _dispatch_retain,
                          _dispatch_group_create, _dispatch_group_enter, _dispatch_group_leave, _dispatch_group_wait,
-                         _dispatch_time, _mach_absolute_time, _mach_timebase_info ]
+                         _dispatch_time, _mach_absolute_time, _mach_timebase_info,
+                         _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
+                         _pthread_create, _pthread_detach, ___error ]
 ...

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the OceanMetal Metal driver (M6 + M8) and its test client:
+# Build the OceanMetal Metal driver (M6 + M8 + M10) and its test client:
 #   build/oceanmetal/OceanMetal.bundle/{OceanMetal,Info.plist}   (MH_BUNDLE)
 #   build/oceanmetal/OceanMetal.bundle/ocean-shaders.cache        (if built: the AOT shader cache)
 #   build/oceanmetal/mtl-probe                                    (MH_EXECUTE)
@@ -38,7 +38,7 @@ inc=(-isystem "$here/sysinc" -I "$here/../oceangpu" -I "$here/../metalsh")
 
 clang "${cflags[@]}" -c "$here/oceanmetal.c" -o "$tmp/oceanmetal.o"
 objs=("$tmp/oceanmetal.o")
-for f in objects cmdbuf blit surface library render m8core; do
+for f in objects cmdbuf blit surface library render m8core m10core; do
 	clang "${cflags[@]}" "${inc[@]}" -c "$here/$f.c" -o "$tmp/$f.o"
 	objs+=("$tmp/$f.o")
 done

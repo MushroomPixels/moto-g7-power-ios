@@ -110,8 +110,10 @@ heap_code(id dev, const struct osc_file *f, const struct osc_entry *e, uint32_t 
 		if (g_nheap >= HEAP_MAXCHUNKS) {
 			goto out;
 		}
+		/* MTLResourceCPUCacheModeWriteCombined: the CPU only writes the code (M10: a
+		 * write-combined mapping the GPU reads directly) */
 		id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"),
-		    HEAP_CHUNK, 0);
+		    HEAP_CHUNK, 1);
 		if (b == NULL) {
 			goto out;
 		}
@@ -422,6 +424,57 @@ struct m8_enc {
 	int fill_logged;
 };
 
+/*
+ * Arena buffers (set*Bytes data, border colours, texture tables) are reused:
+ * an encoder's arena goes back to this pool when the encoder state is freed,
+ * and is handed out again once the pool holds its only reference (every
+ * command buffer that used it has been released, which is after its GPU work
+ * finished: cmdbuf.c retains command buffers while they are in flight).
+ */
+#define ARENA_POOL 8
+static os_unfair_lock g_arena_lock;
+static id g_arena_pool[ARENA_POOL];
+static uint32_t g_narena;
+
+static id
+arena_get(id dev)
+{
+	os_unfair_lock_lock(&g_arena_lock);
+	for (uint32_t i = 0; i < g_narena; i++) {
+		id b = g_arena_pool[i];
+		if (((uint64_t (*)(id, SEL))objc_msgSend)(b, S_("retainCount")) == 1) {
+			g_arena_pool[i] = g_arena_pool[--g_narena];
+			os_unfair_lock_unlock(&g_arena_lock);
+			return b;
+		}
+	}
+	os_unfair_lock_unlock(&g_arena_lock);
+	/* write-combined: the CPU only writes it (and the emitter reads a few constants back) */
+	id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"), ARENA_SIZE, 1);
+	if (b) {
+		(void)m_id_id(b, "setLabel:", OCEAN_CFSTR("com.ocean.metal.bytes-arena"));
+	}
+	return b;
+}
+
+/* takes the caller's reference */
+static void
+arena_put(id b)
+{
+	if (b == NULL) {
+		return;
+	}
+	os_unfair_lock_lock(&g_arena_lock);
+	if (g_narena < ARENA_POOL) {
+		g_arena_pool[g_narena++] = b;
+		b = NULL;
+	}
+	os_unfair_lock_unlock(&g_arena_lock);
+	if (b) {
+		objc_release(b);
+	}
+}
+
 static struct m8_enc *
 enc_state(id enc)
 {
@@ -451,7 +504,8 @@ om_m8_enc_free(void *p)
 			m_set(&st->samp[s][i], NULL);
 		}
 	}
-	m_set(&st->arena, NULL);
+	arena_put(st->arena);
+	st->arena = NULL;
 	free(st->dw);
 	free(st->rel);
 	free(st);
@@ -465,19 +519,17 @@ arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uin
 		return 0;
 	}
 	if (st->arena == NULL || st->arena_used + len > ARENA_SIZE) {
-		id dev = m_id(enc, "device");
-		id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"),
-		    ARENA_SIZE, 0);
+		id b = arena_get(m_id(enc, "device"));
 		if (b == NULL) {
 			return 0;
 		}
-		(void)m_id_id(b, "setLabel:", OCEAN_CFSTR("com.ocean.metal.bytes-arena"));
-		m_set(&st->arena, b);
-		objc_release(b);        /* the new +1; st->arena holds it */
+		arena_put(st->arena);   /* the full one: reused once its command buffers are gone */
+		st->arena = b;          /* the +1 from arena_get */
 		st->arena_cpu = ((uint8_t *(*)(id, SEL))objc_msgSend)(b, S_("contents"));
 		st->arena_used = 0;
 		if (st->arena_cpu == NULL) {
-			m_set(&st->arena, NULL);
+			arena_put(st->arena);
+			st->arena = NULL;
 			return 0;
 		}
 	}
@@ -692,7 +744,7 @@ buffer_view(id cb, const struct m8_bind *b, struct oa5_buffer *out)
 	uint64_t n = b->len ? b->len : v.len - b->off;
 	out->size = (uint32_t)(n > 0xffffffffu ? 0xffffffffu : n);
 	m_keep(cb, b->obj);
-	return 1;
+	return om_cb_use_buffer(cb, b->obj);
 }
 
 static int
@@ -764,6 +816,9 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	p.fs.code = ga_addr(hf.ga + P->fs_off);
 	m_keep(cb, g_heap[P->vs_chunk]);
 	m_keep(cb, g_heap[P->fs_chunk]);
+	if (!fail && (!om_cb_use_buffer(cb, g_heap[P->vs_chunk]) || !om_cb_use_buffer(cb, g_heap[P->fs_chunk]))) {
+		fail = "too many resources in the command buffer (shader code)";
+	}
 
 	static struct oa5_draw_state ds;        /* large: one draw at a time (lock) */
 	static struct oa5_texture texs[2][31];
@@ -827,6 +882,9 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			memset(acpu, 0, 16 * 0x80);
 			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), 16 * 0x80 };
 			m_keep(cb, aobj);
+			if (!om_cb_use_buffer(cb, aobj)) {
+				fail = "too many resources in the command buffer (border colours)";
+			}
 		} else {
 			fail = "no memory for the border colours";
 		}
@@ -837,6 +895,9 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			if (arena_alloc(enc, st, n, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
 				(s ? &ds.fs : &ds.vs)->tex_table = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), n };
 				m_keep(cb, aobj);
+				if (!om_cb_use_buffer(cb, aobj)) {
+					fail = "too many resources in the command buffer (texture table)";
+				}
 			} else {
 				fail = "no memory for the texture table";
 			}

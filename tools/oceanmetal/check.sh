@@ -12,6 +12,8 @@
 # - the M8 path's stream for mtl-probe's M8 test equals gen-pipe.py's M7
 #   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
 #   and build/oceangpu/m7/sh);
+# - the M10 scheduler / IB ring (m10core.c) keep their ordering rules against
+#   a mock kernel (m10-host.c, built with the host cc);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -63,6 +65,16 @@ python3 -I "$here/pm4-check.py" || fail=1
 
 echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
 python3 -I "$here/m8-check.py" || fail=1
+
+echo "== M10 command buffer scheduler and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / WAIT"
+m10tmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/m10-host.c" "$here/m10core.c" -o "$m10tmp/m10-host"; then
+	"$m10tmp/m10-host" || fail=1
+else
+	echo "  m10-host did not build"
+	fail=1
+fi
+rm -rf "$m10tmp"
 
 if [ -f "$out/OceanMetal.bundle/ocean-shaders.cache" ]; then
 	echo "== bundle shader cache: $(stat -c %s "$out/OceanMetal.bundle/ocean-shaders.cache") bytes"

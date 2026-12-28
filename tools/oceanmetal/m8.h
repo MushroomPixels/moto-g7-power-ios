@@ -18,7 +18,7 @@ struct osc_entry;
  * the GPU allocation is made if it is missing (ga 0 if that fails) */
 struct om_res_view {
 	uint64_t ga;
-	uint8_t *cpu;           /* the CPU copy (-contents); uploaded at commit */
+	uint8_t *cpu;           /* the CPU view (-contents): mapped GPU memory, or a shadow synced around GPU work */
 	uint64_t len;
 	uint32_t w, h, pitch;   /* textures */
 	uint64_t fmt;           /* MTLPixelFormat (textures) */
@@ -33,6 +33,10 @@ int om_cb_append(id cb, const uint32_t *dw, uint32_t n);
 void om_cb_fail(id cb, const char *why);
 /* a texture the GPU reads in this command buffer (uploaded if the CPU changed it) */
 int om_cb_use_texture(id cb, id tex);
+/* a buffer the GPU reads in this command buffer (M10: synced or copied before
+ * its GPU work when it needs it; write-combined mapped buffers need nothing);
+ * 0 (and the command buffer fails) when its resource list is full */
+int om_cb_use_buffer(id cb, id buf);
 /* render.c's per-encoder state slot (freed with om_m8_enc_free) */
 void **om_enc_m8(id enc);
 /* the M8 pipeline bound to the encoder, NULL if none or the built-in one */

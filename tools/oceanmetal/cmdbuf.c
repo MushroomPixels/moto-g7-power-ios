@@ -1,38 +1,63 @@
 /*
  * OceanMetal command queue and command buffer: the contract CoreAnimation's
- * MetalContext relies on (docs/metal-ca-compositing.md sections 1.3, 1.6, 3).
- *
- * Bring-up semantics: -commit runs the whole command buffer on the calling
- * thread and returns after the GPU finished (OGPU_SUBMIT waits), so
- * -commitAndWaitUntilSubmitted (YES) also means "the GPU wrote the IOSurface",
- * which the display path needs until the kernel fences swaps (K3).
+ * MetalContext relies on (docs/metal-ca-compositing.md sections 1.3, 1.6, 3),
+ * and how command buffers reach the GPU (docs/metal-m10.md).
  *
  * A command buffer is a list of steps: GPU work (a range of the indirect
  * buffer the render encoder fills) and CPU work (blit.c's copies), run in
- * the order they were encoded. Before each GPU range every live buffer and
- * every resource the command buffer uses that the CPU changed is copied to
- * the GPU (res_flush; IOSurface textures are re-read at every commit), after
- * it the resources the GPU wrote are copied back (res_invalidate).
+ * the order they were encoded. Around each GPU range the resources the
+ * command buffer references (cb_use: render targets, sampled textures, and
+ * the buffers M8 draws read) are synced: before it, those the CPU changed are
+ * cleaned / copied to the GPU (res_flush; IOSurface textures are re-read on
+ * the first range of every commit, shadow buffers on every range because
+ * -contents writes are not tracked); after it, those the GPU wrote are
+ * invalidated / copied back (res_invalidate). Nothing else is touched.
  *
- * Handlers: the scheduled handlers and then the completed handlers run once
- * each, in the order they were added, in one work item dispatched to the
- * queue's completion queue (-setCompletionQueue:) or to the driver's own
- * serial queue, never on the thread that called -commit (CoreAnimation's
- * render thread holds locks its handlers take). A handler added after
- * completion is dispatched the same way. -waitUntilCompleted waits for the
+ * Asynchronous path (M10; /dev/oceangpu API 2 with OGPU_SUBMIT_ASYNC +
+ * OGPU_WAIT, the IB ring allocated, not -oceanSetLegacyCommits:YES):
+ *   - -commit turns the steps into m10core.c segments and appends the command
+ *     buffer to the device-wide om_sched queue, which submits every GPU range
+ *     that may start (copying it into the IB ring g_ib) and returns; the
+ *     command buffer is retained until it retired.
+ *   - CPU steps: a step runs only once its command buffer is the oldest
+ *     unfinished one and its own earlier GPU work has finished and been
+ *     invalidated / copied back; until then the queue stops there, so later
+ *     GPU ranges, and every later command buffer, start after it. Command
+ *     buffers whose GPU work writes a copied resource (a shadow, or an
+ *     IOSurface the kernel could not import) also keep later command buffers
+ *     that reference that resource from starting until they retired, so that
+ *     a copy-in never races the GPU writing the copy.
+ *   - One completion thread per process (pthread, started at the first such
+ *     commit) loops: OGPU_WAIT (1 s steps) on the oldest unfinished command
+ *     buffer's fence, then retires every finished command buffer in commit
+ *     order (copy-back / invalidate, status, IOSurface use counts, completed
+ *     handlers) and starts what became startable (CPU steps, later ranges).
+ *     With nothing queued it sleeps on a semaphore that -commit signals.
+ *   - -waitUntilCompleted waits on the command buffer's fence (OGPU_WAIT) and
+ *     then for its retirement; -commitAndWaitUntilSubmitted (YES) still waits
+ *     for completion (the display path needs "the GPU wrote the IOSurface"
+ *     until the kernel fences swaps, K3).
+ * Synchronous path (API 1 kernels, legacy mode, no IB ring or no thread):
+ * -commit runs everything on the calling thread with OGPU_SUBMIT through
+ * g_ring and returns after the GPU finished, as in M6-M9 (after draining the
+ * asynchronous queue, so order holds when the mode changes).
+ *
+ * Handlers: the scheduled handlers when every segment has started (or at the
+ * end of a synchronous commit), the completed handlers at retirement; each
+ * runs once, in the order added, in a work item on the queue's completion
+ * queue (-setCompletionQueue:) or the driver's own serial queue, never on the
+ * thread that called -commit (CoreAnimation's render thread holds locks its
+ * handlers take). On a serial queue the scheduled ones come first. A handler
+ * added later is dispatched at once. -waitUntilCompleted waits for the
  * status, not for the handlers (as in Metal).
  *
  * Status: NotEnqueued 0 -> Enqueued 1 (enqueue) -> Committed 2 -> Scheduled 3
- * (GPU work starts) -> Completed 4 or Error 5 (-error is then an NSError in
- * MTLCommandBufferErrorDomain: 1 Internal, 2 Timeout). kernelStartTime /
- * kernelEndTime are commit and the start of GPU work, GPUStartTime /
- * GPUEndTime the GPU work itself, in seconds of the host time base
- * (mach_absolute_time), as CACurrentMediaTime counts.
- *
- * With the kernel's asynchronous submits (API 2: SUBMIT_ASYNC + WAIT) commit
- * can return after queueing and a completion thread can retire command
- * buffers instead (docs/gpu-uapi.md "Metal mapping"); nothing outside this
- * file changes then.
+ * (every segment started) -> Completed 4 or Error 5 (-error is then an NSError
+ * in MTLCommandBufferErrorDomain: 1 Internal, 2 Timeout: a submit timed out or
+ * the kernel aborted it after a hang). kernelStartTime is commit,
+ * kernelEndTime = GPUStartTime the first submit, GPUEndTime retirement, in
+ * seconds of the host time base (mach_absolute_time), as CACurrentMediaTime
+ * counts.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -141,6 +166,7 @@ queue_commandBuffer(id self, SEL _cmd)
 
 static id queue_commandBufferWithDescriptor(id self, SEL _cmd, id d) { (void)d; return queue_commandBuffer(self, _cmd); }
 
+
 /* ------------------------------------------------------------ command buffer: recording */
 
 static int cb_status_get(struct om_cb *c) { return __atomic_load_n(&c->status, __ATOMIC_ACQUIRE); }
@@ -177,6 +203,16 @@ cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes)
 		c->target_counted[i] = 1;
 	}
 	return 1;
+}
+
+int
+cb_use_read(struct om_cb *c, id obj, struct om_res *r)
+{
+	struct om_res *root = om_root(r);
+	if (root->mapped && !root->cached && !root->surf) {
+		return 1;       /* write-combined GPU memory: nothing to sync (the caller keeps it alive) */
+	}
+	return cb_use(c, obj, r, 0);
 }
 
 int cb_add_target(struct om_cb *c, id tex, struct om_res *r) { return cb_use(c, tex, r, 1); }
@@ -259,47 +295,60 @@ completion_queue(struct om_cb *c)
 	return g_default_cq;
 }
 
-/* One work item: every scheduled handler, then every completed handler. */
+/* One work item: the scheduled (DONE 0) or completed (1) handlers added so far. */
 static void
-run_handlers(void *ctx)
+run_handlers(id self, int done)
 {
-	id self = ctx;
 	struct om_cb *c = ST(self, K_CB);
-	void *sched[CB_MAXBLOCKS], *done[CB_MAXBLOCKS];
-	uint32_t ns = 0, nd = 0;
+	void *list[CB_MAXBLOCKS];
+	uint32_t n = 0;
 	if (c) {
 		os_unfair_lock_lock(&c->hlock);
-		for (; ns < c->nsched; ns++) {
-			sched[ns] = c->sched[ns];
+		uint32_t *cnt = done ? &c->ndone : &c->nsched;
+		for (; n < *cnt; n++) {
+			list[n] = (done ? c->done : c->sched)[n];
 		}
-		for (; nd < c->ndone; nd++) {
-			done[nd] = c->done[nd];
-		}
-		c->nsched = c->ndone = 0;
+		*cnt = 0;
 		os_unfair_lock_unlock(&c->hlock);
 	}
 	void *pool = objc_autoreleasePoolPush();
-	for (uint32_t i = 0; i < ns; i++) {
-		call_block(sched[i], self);
-		_Block_release(sched[i]);
-	}
-	for (uint32_t i = 0; i < nd; i++) {
-		call_block(done[i], self);
-		_Block_release(done[i]);
+	for (uint32_t i = 0; i < n; i++) {
+		call_block(list[i], self);
+		_Block_release(list[i]);
 	}
 	objc_autoreleasePoolPop(pool);
 	objc_release(self);
 }
 
+static void run_sched_handlers(void *ctx) { run_handlers(ctx, 0); }
+static void run_done_handlers(void *ctx) { run_handlers(ctx, 1); }
+
 static void
-dispatch_handlers(id self, struct om_cb *c)
+dispatch_handlers(id self, struct om_cb *c, int done)
 {
 	dispatch_queue_t dq = completion_queue(c);
 	objc_retain(self);
 	if (dq) {
-		dispatch_async_f(dq, self, run_handlers);
+		dispatch_async_f(dq, self, done ? run_done_handlers : run_sched_handlers);
 	} else {
-		run_handlers(self);     /* no libdispatch queue: call them here */
+		run_handlers(self, done);       /* no libdispatch queue: call them here */
+	}
+}
+
+/* the command buffer reached Scheduled (DONE 0) / Completed or Error (1) */
+static void
+fire_handlers(struct om_cb *c, int done)
+{
+	os_unfair_lock_lock(&c->hlock);
+	if (done) {
+		c->fired = 1;
+	} else {
+		c->fired_sched = 1;
+	}
+	int any = done ? c->ndone != 0 : c->nsched != 0;
+	os_unfair_lock_unlock(&c->hlock);
+	if (any) {
+		dispatch_handlers(c->self, c, done);
 	}
 }
 
@@ -313,7 +362,7 @@ cb_add_handler(id self, SEL _cmd, void *block, int done)
 	}
 	os_unfair_lock_lock(&c->hlock);
 	uint32_t *n = done ? &c->ndone : &c->nsched;
-	int full = *n >= CB_MAXBLOCKS, fired = c->fired;
+	int full = *n >= CB_MAXBLOCKS, fired = done ? c->fired : c->fired_sched;
 	if (!full) {
 		(done ? c->done : c->sched)[(*n)++] = _Block_copy(block);
 	}
@@ -322,15 +371,15 @@ cb_add_handler(id self, SEL _cmd, void *block, int done)
 		om_log("addCompletedHandler/addScheduledHandler: more than 16: dropped", NULL);
 		return;
 	}
-	if (fired) {            /* already finished: dispatch it now */
-		dispatch_handlers(self, c);
+	if (fired) {            /* that point was already reached: dispatch it now */
+		dispatch_handlers(self, c, done);
 	}
 }
 
 static void cb_addCompleted(id self, SEL _cmd, void *b) { cb_add_handler(self, _cmd, b, 1); }
 static void cb_addScheduled(id self, SEL _cmd, void *b) { cb_add_handler(self, _cmd, b, 0); }
 
-/* ------------------------------------------------------------ command buffer: commit */
+/* ------------------------------------------------------------ command buffer: common commit parts */
 
 static int
 make_error(struct om_cb *c, long code, const char *why)
@@ -339,6 +388,7 @@ make_error(struct om_cb *c, long code, const char *why)
 	if (ke == NULL || c->error) {
 		return 0;
 	}
+	void *pool = objc_autoreleasePoolPush();
 	id info = NULL;
 	if (kd && ks) {
 		id str = ((id (*)(id, SEL, const char *))objc_msgSend)((id)ks, S("stringWithUTF8String:"), why);
@@ -347,42 +397,42 @@ make_error(struct om_cb *c, long code, const char *why)
 	}
 	c->error = ((id (*)(id, SEL, id, long, id))objc_msgSend)(msg_id((id)ke, "alloc"), S("initWithDomain:code:userInfo:"),
 	    OCEAN_CFSTR("MTLCommandBufferErrorDomain"), code, info);
+	objc_autoreleasePoolPop(pool);
 	return 1;
 }
 
-/* GPU range [from, to) of the IB (gpu lock held). */
+static int *errno_ptr(void) { return __error(); }
+
+/* Before a GPU range: what the CPU changed, to the GPU (IOSurfaces re-read on
+ * the first range of the commit: anyone may have drawn into them). */
 static int
-run_gpu(struct om_cb *c, uint32_t from, uint32_t to, long *err, uint32_t *nsubmit)
+flush_targets(struct om_cb *c)
 {
 	int ok = 1;
+	if (!c->prepared) {
+		c->prepared = 1;
+		for (uint32_t i = 0; i < c->ntargets; i++) {
+			struct om_res *r = om_root(c->targets[i]);
+			if (r->surf) {
+				r->dirty = 1;
+			}
+		}
+	}
 	for (uint32_t i = 0; ok && i < c->ntargets; i++) {
 		struct om_res *r = om_root(c->targets[i]);
-		if (r->dirty) {
+		if (r->dirty || !r->is_tex) {   /* buffers: -contents writes are not tracked */
 			ok = res_flush(r);
 		}
 	}
-	os_unfair_lock_lock(&g_live_lock);
-	for (int i = 0; ok && i < OM_MAXLIVE; i++) {
-		struct om_res *r = g_live[i];
-		if (r && r->h) {
-			ok = res_flush(r);
-		}
-	}
-	os_unfair_lock_unlock(&g_live_lock);
-	if (!ok) {
-		return 0;
-	}
-	ok = gpu_xfer(OGPU_WRITE, g_ring.handle, RING_IB, c->dw + from, (uint64_t)(to - from) * 4u);
-	if (!ok) {
-		return 0;
-	}
-	struct ogpu_submit sb = { g_ring.handle, to - from, RING_IB, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
-	*err = ioctl(g_fd, OGPU_SUBMIT, &sb);
-	(*nsubmit)++;
-	c->seq = sb.seq;
-	c->rbbm = sb.rbbm_status;
-	ok = *err == 0;
-	/* what the GPU wrote, back to the CPU copies (also after a failed submit: shows what the GPU did) */
+	return ok;
+}
+
+/* After GPU work (finished): what the GPU wrote, back to the CPU's view
+ * (also after a failure: shows what the GPU did). */
+static int
+post_targets(struct om_cb *c)
+{
+	int ok = 1;
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->target_written[i] && !res_invalidate(c->targets[i])) {
 			ok = 0;
@@ -392,6 +442,444 @@ run_gpu(struct om_cb *c, uint32_t from, uint32_t to, long *err, uint32_t *nsubmi
 }
 
 static uint32_t g_commits;
+
+static void
+log_commit(struct om_cb *c, int ok, int async)
+{
+	if (g_commits++ >= 16 && ok) {
+		return;
+	}
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "commit: ");
+	put_u(&l, c->ndraws);
+	put_s(&l, " draws, ");
+	put_u(&l, c->s.n);
+	put_s(&l, " dwords");
+	if (c->nsteps) {
+		put_s(&l, ", ");
+		put_u(&l, c->nsteps);
+		put_s(&l, " CPU steps");
+	}
+	if (c->nsubmit) {
+		put_s(&l, async ? ", SUBMIT_ASYNC x" : ", SUBMIT x");
+		put_u(&l, c->nsubmit);
+		put_s(&l, " seq ");
+		put_u(&l, c->seq);
+		if (!async) {
+			put_s(&l, " rbbm ");
+			put_x(&l, c->rbbm);
+		}
+	}
+	put_s(&l, ok ? ": Completed" : ": Error: ");
+	if (!ok) {
+		put_s(&l, c->why ? c->why : "unknown");
+	}
+	line_emit(&l);
+}
+
+/* Completed or Error: IOSurface use counts, log, waiters, completed handlers. */
+static void
+cb_finish(struct om_cb *c, int ok, int async)
+{
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		if (c->target_counted[i]) {
+			IOSurfaceDecrementUseCount(om_root(c->targets[i])->surf);
+			c->target_counted[i] = 0;
+		}
+	}
+	log_commit(c, ok, async);
+	if (c->group) {
+		dispatch_group_leave(c->group);
+	}
+	fire_handlers(c, 1);
+}
+
+static void
+cb_scheduled(struct om_cb *c)
+{
+	uint64_t now = mach_absolute_time();
+	if (c->t_kernel_end == 0) {
+		c->t_kernel_end = c->t_gpu_start = now;
+	}
+	cb_status_set(c, CB_SCHEDULED);
+	if (c->sgroup) {
+		dispatch_group_leave(c->sgroup);
+	}
+	fire_handlers(c, 0);
+}
+
+/* ------------------------------------------------------------ synchronous path (API 1, legacy) */
+
+/* GPU range [from, to) of the IB through g_ring and OGPU_SUBMIT (gpu lock held). */
+static int
+run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
+{
+	if (!flush_targets(c)) {
+		c->why = "copying data to the GPU failed";
+		return 0;
+	}
+	if (!gpu_xfer(OGPU_WRITE, g_ring.handle, RING_IB, c->dw + from, (uint64_t)(to - from) * 4u)) {
+		c->why = "copying the command stream to the GPU failed";
+		return 0;
+	}
+	struct ogpu_submit sb = { g_ring.handle, to - from, RING_IB, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
+	int r = ioctl(g_fd, OGPU_SUBMIT, &sb);
+	*err = r ? *errno_ptr() : 0;
+	c->nsubmit++;
+	c->seq = sb.seq;
+	c->rbbm = sb.rbbm_status;
+	int ok = r == 0;
+	if (!ok) {
+		c->why = *err == 60 ? "GPU submit timed out (see the kernel log)" : "GPU submit failed (see the kernel log)";
+	}
+	if (!post_targets(c) && ok) {
+		c->why = "copying data from the GPU failed";
+		ok = 0;
+	}
+	return ok;
+}
+
+static void async_drain(void);
+
+static void
+commit_sync(struct om_cb *c)
+{
+	async_drain();
+	int ok = !c->bad, err = 0;
+	if (!ok) {
+		c->why = "the command buffer used something the driver does not support (see the log)";
+	} else if (c->s.n && !om_gpu_open(0)) {
+		ok = 0;
+		c->why = "no GPU (/dev/oceangpu not open)";
+	}
+	os_unfair_lock_lock(&g_gpu_lock);
+	c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
+	cb_scheduled(c);
+	if (ok) {
+		uint32_t pos = 0;
+		for (struct om_step *st = c->steps; ok && st; st = st->next) {
+			if (st->dw_end > pos) {
+				ok = run_gpu_sync(c, pos, st->dw_end, &err);
+				pos = st->dw_end;
+			}
+			if (ok && st->run) {
+				st->run(st);
+			}
+		}
+		if (ok && c->s.n > pos) {
+			ok = run_gpu_sync(c, pos, c->s.n, &err);
+		}
+	}
+	os_unfair_lock_unlock(&g_gpu_lock);
+	c->t_gpu_end = mach_absolute_time();
+	if (!ok) {
+		(void)make_error(c, err == 60 /* ETIMEDOUT */ ? 2 : 1, c->why ? c->why : "failed");
+	}
+	cb_status_set(c, ok ? CB_COMPLETED : CB_ERROR);
+	cb_finish(c, ok, 0);
+}
+
+/* ------------------------------------------------------------ asynchronous path (API 2) */
+
+static os_unfair_lock g_sched_lock;     /* g_sched, g_ibr, g_ib's contents, om_res.busy */
+static struct om_sched g_sched;
+static struct om_ibring g_ibr;
+static dispatch_semaphore_t g_wake;
+static int g_thread_state;              /* 0 not started, 1 running, -1 could not start */
+
+static int
+kwait(uint32_t seq, uint32_t timeout_ms, uint32_t *result, uint32_t *done)
+{
+	struct ogpu_wait w = { seq, timeout_ms, OGPU_WAIT_BUSY, 0 };
+	if (ioctl(g_fd, OGPU_WAIT, &w) != 0) {
+		return -1;
+	}
+	*result = w.result;
+	*done = w.done;
+	return 0;
+}
+
+/* om_ibring's wait: 1 finished, 0 still running (BLOCK 0), -1 error */
+static int
+ring_wait(void *ctx, uint32_t seq, int block)
+{
+	(void)ctx;
+	if (om_sched_seq_done(&g_sched, seq)) {
+		return 1;
+	}
+	for (;;) {
+		uint32_t res = OGPU_WAIT_BUSY, done = 0;
+		if (kwait(seq, block ? 1000u : 0u, &res, &done) != 0) {
+			return -1;
+		}
+		if (res != OGPU_WAIT_BUSY) {
+			return 1;
+		}
+		if (!block) {
+			return 0;
+		}
+	}
+}
+
+static int
+s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
+{
+	(void)ctx;
+	struct om_cb *c = j->owner;
+	uint32_t n = sg->to - sg->from;
+	if (c->t_kernel_end == 0) {
+		c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
+	}
+	if (!flush_targets(c)) {
+		c->why = "copying data to the GPU failed";
+		return 1;
+	}
+	int64_t off = om_ibring_alloc(&g_ibr, (uint64_t)n * 4u, ring_wait, NULL);
+	if (off < 0) {
+		c->why = "no room for the command stream in the IB ring (or a fence wait failed)";
+		return 1;
+	}
+	if (g_ib_cpu) {
+		om_memcpy(g_ib_cpu + off, c->dw + sg->from, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
+	} else if (!gpu_xfer(OGPU_WRITE, g_ib.handle, (uint64_t)off, c->dw + sg->from, (uint64_t)n * 4u)) {
+		c->why = "copying the command stream to the GPU failed";
+		return 1;
+	}
+	struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
+	if (ioctl(g_fd, OGPU_SUBMIT_ASYNC, &sb) != 0) {
+		int e = *errno_ptr();
+		c->why = "OGPU_SUBMIT_ASYNC failed (see the kernel log)";
+		return e ? e : 1;
+	}
+	om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, sb.seq);
+	c->nsubmit++;
+	c->seq = sb.seq;
+	/* copied resources this GPU work writes: later command buffers that use them wait for our retirement */
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		struct om_res *r = om_root(c->targets[i]);
+		if (c->target_written[i] && !c->target_busy[i] && res_copied(r)) {
+			r->busy++;
+			c->target_busy[i] = 1;
+		}
+	}
+	*seq = sb.seq;
+	return 0;
+}
+
+static int
+s_wait(void *ctx, uint32_t seq, uint32_t timeout_ms, uint32_t *result, uint32_t *done)
+{
+	(void)ctx;
+	return kwait(seq, timeout_ms, result, done);
+}
+
+static void
+s_post(void *ctx, struct om_job *j)
+{
+	(void)ctx;
+	struct om_cb *c = j->owner;
+	if (!post_targets(c) && !j->failed) {
+		j->failed = 1;
+		j->err = 1;
+		c->why = "copying data from the GPU failed";
+	}
+}
+
+static void
+s_cpu(void *ctx, struct om_job *j, const struct om_seg *sg)
+{
+	(void)ctx;
+	(void)j;
+	struct om_step *st = sg->step;
+	if (st && st->run) {
+		st->run(st);
+	}
+}
+
+static int
+s_can_start(void *ctx, struct om_job *j)
+{
+	(void)ctx;
+	struct om_cb *c = j->owner;
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		struct om_res *r = om_root(c->targets[i]);
+		if (res_copied(r) && r->busy > (int)c->target_busy[i]) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static void
+s_scheduled(void *ctx, struct om_job *j)
+{
+	(void)ctx;
+	cb_scheduled(j->owner);
+}
+
+static void
+s_retired(void *ctx, struct om_job *j)
+{
+	(void)ctx;
+	struct om_cb *c = j->owner;
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		if (c->target_busy[i]) {
+			om_root(c->targets[i])->busy--;
+			c->target_busy[i] = 0;
+		}
+	}
+	c->t_gpu_end = mach_absolute_time();
+	if (j->failed) {
+		if (j->aborted) {
+			c->why = "GPU work aborted after a hang or timeout (see the kernel log)";
+		}
+		(void)make_error(c, j->aborted || j->err == 60 /* ETIMEDOUT */ ? 2 : 1, c->why ? c->why : "failed");
+	}
+	cb_status_set(c, j->failed ? CB_ERROR : CB_COMPLETED);
+}
+
+static const struct om_sched_ops g_sched_ops = {
+	s_submit, s_wait, s_post, s_cpu, s_can_start, s_scheduled, s_retired,
+};
+
+static void *
+completion_main(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		void *pool = objc_autoreleasePoolPush();
+		uint32_t seq = 0;
+		os_unfair_lock_lock(&g_sched_lock);
+		int t = om_sched_wait_target(&g_sched, &seq);
+		os_unfair_lock_unlock(&g_sched_lock);
+		if (t < 0) {
+			objc_autoreleasePoolPop(pool);
+			(void)dispatch_semaphore_wait(g_wake, DISPATCH_TIME_FOREVER);
+			continue;
+		}
+		uint32_t res = OGPU_WAIT_BUSY, done = 0;
+		int r = t > 0 ? kwait(seq, 1000, &res, &done) : 0;
+		os_unfair_lock_lock(&g_sched_lock);
+		if (t > 0) {
+			om_sched_waited(&g_sched, seq, r, res, done);
+		}
+		const struct om_job *h0 = g_sched.head;
+		uint32_t cur0 = h0 ? h0->cur : 0;
+		struct om_job *fin = om_sched_collect(&g_sched);
+		om_sched_pump(&g_sched);
+		int stuck = t == 0 && fin == NULL && g_sched.head == h0 && (h0 == NULL || h0->cur == cur0);
+		os_unfair_lock_unlock(&g_sched_lock);
+		while (fin) {
+			struct om_job *next = fin->next;
+			struct om_cb *c = fin->owner;
+			id self = c->self;
+			free(fin->seg);
+			fin->seg = NULL;
+			cb_finish(c, !fin->failed, 1);
+			objc_release(self);     /* commit's retain */
+			fin = next;
+		}
+		objc_autoreleasePoolPop(pool);
+		if (stuck) {
+			(void)usleep(1000);     /* not expected (m10core's rules always let the oldest progress) */
+		}
+	}
+	return NULL;
+}
+
+/* sched lock held */
+static int
+start_thread(void)
+{
+	if (g_thread_state) {
+		return g_thread_state > 0;
+	}
+	g_wake = dispatch_semaphore_create(0);
+	om_sched_init(&g_sched, &g_sched_ops, NULL);
+	om_ibring_init(&g_ibr, g_ib.size);
+	pthread_t t;
+	if (g_wake == NULL || pthread_create(&t, NULL, completion_main, NULL) != 0) {
+		om_log("cannot start the completion thread: synchronous commits", NULL);
+		g_thread_state = -1;
+		return 0;
+	}
+	(void)pthread_detach(t);
+	g_thread_state = 1;
+	return 1;
+}
+
+/* wait until every asynchronous command buffer retired (before a synchronous commit) */
+static void
+async_drain(void)
+{
+	for (;;) {
+		os_unfair_lock_lock(&g_sched_lock);
+		int empty = g_thread_state <= 0 || g_sched.head == NULL;
+		os_unfair_lock_unlock(&g_sched_lock);
+		if (empty) {
+			return;
+		}
+		(void)usleep(200);
+	}
+}
+
+/* the steps as segments: GPU ranges between CPU steps */
+static int
+build_segs(struct om_cb *c)
+{
+	uint32_t cap = 2 * c->nsteps + 1, n = 0, pos = 0;
+	struct om_seg *sg = malloc(cap * sizeof(*sg));
+	if (sg == NULL) {
+		return 0;
+	}
+	for (struct om_step *st = c->steps; st; st = st->next) {
+		if (st->dw_end > pos) {
+			sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, st->dw_end, NULL };
+			pos = st->dw_end;
+		}
+		sg[n++] = (struct om_seg){ OM_SEG_CPU, 0, 0, st };
+	}
+	if (c->s.n > pos) {
+		sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, c->s.n, NULL };
+	}
+	c->job.seg = sg;
+	c->job.nseg = n;
+	return 1;
+}
+
+/* 0: take the synchronous path instead */
+static int
+commit_async(id self, struct om_cb *c)
+{
+	if (!(c->s.n == 0 || om_gpu_open(0)) || !om_async_ok()) {
+		return 0;
+	}
+	os_unfair_lock_lock(&g_sched_lock);
+	int ok = start_thread();
+	os_unfair_lock_unlock(&g_sched_lock);
+	if (!ok) {
+		return 0;
+	}
+	c->job.owner = c;
+	c->job.failed = 0;
+	c->job.err = 0;
+	if (c->bad || !build_segs(c)) {
+		c->job.failed = 1;
+		c->job.err = 1;
+		c->job.nseg = 0;
+		c->why = c->bad ? "the command buffer used something the driver does not support (see the log)"
+				: "out of memory at commit";
+	}
+	objc_retain(self);      /* released by the completion thread at retirement */
+	os_unfair_lock_lock(&g_sched_lock);
+	om_sched_add(&g_sched, &c->job);
+	os_unfair_lock_unlock(&g_sched_lock);
+	(void)dispatch_semaphore_signal(g_wake);
+	return 1;
+}
+
+/* ------------------------------------------------------------ command buffer: commit, wait */
 
 static void
 cb_commit(id self, SEL _cmd)
@@ -405,111 +893,19 @@ cb_commit(id self, SEL _cmd)
 		om_log("commit: command buffer already committed: ignored", NULL);
 		return;
 	}
+	c->self = self;
 	c->t_kernel_start = mach_absolute_time();
 	c->group = dispatch_group_create();
 	if (c->group) {
 		dispatch_group_enter(c->group);
 	}
+	c->sgroup = dispatch_group_create();
+	if (c->sgroup) {
+		dispatch_group_enter(c->sgroup);
+	}
 	cb_status_set(c, CB_COMMITTED);
-	int ok = !c->bad, gpu = c->s.n != 0;
-	long err = 0;
-	uint32_t nsubmit = 0;
-	const char *why = c->bad ? "the command buffer used something the driver does not support (see the log)" : NULL;
-	if (ok && gpu && !om_gpu_open(0)) {
-		ok = 0;
-		why = "no GPU (/dev/oceangpu not open)";
-	}
-	os_unfair_lock_lock(&g_gpu_lock);
-	c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
-	cb_status_set(c, CB_SCHEDULED);
-	if (ok) {
-		/* IOSurfaces may have been drawn by anyone since the last commit */
-		for (uint32_t i = 0; i < c->ntargets; i++) {
-			struct om_res *r = om_root(c->targets[i]);
-			if (r->surf) {
-				r->dirty = 1;
-			}
-		}
-		for (uint32_t i = 0; ok && i < c->nfs; i++) {
-			ok = gpu_xfer(OGPU_WRITE, g_ring.handle, i * 0x1000u, c->fs[i], sizeof(c->fs[i]));
-		}
-		uint32_t pos = 0;
-		for (struct om_step *st = c->steps; ok && st; st = st->next) {
-			if (st->dw_end > pos) {
-				ok = run_gpu(c, pos, st->dw_end, &err, &nsubmit);
-				pos = st->dw_end;
-			}
-			if (ok && st->run) {
-				st->run(st);
-			}
-		}
-		if (ok && c->s.n > pos) {
-			ok = run_gpu(c, pos, c->s.n, &err, &nsubmit);
-		}
-		if (!ok && why == NULL) {
-			why = err ? "GPU submit failed or timed out (see the kernel log)" : "copying data to or from the GPU failed";
-		}
-	}
-	os_unfair_lock_unlock(&g_gpu_lock);
-	c->t_gpu_end = mach_absolute_time();
-	for (uint32_t i = 0; i < c->ntargets; i++) {
-		if (c->target_counted[i]) {
-			IOSurfaceDecrementUseCount(om_root(c->targets[i])->surf);
-			c->target_counted[i] = 0;
-		}
-	}
-	if (!ok) {
-		(void)make_error(c, err == 60 /* ETIMEDOUT */ ? 2 : 1, why);
-	}
-	cb_status_set(c, ok ? CB_COMPLETED : CB_ERROR);
-	if (g_commits++ < 16 || !ok) {
-		struct line l;
-		line_begin(&l);
-		put_s(&l, "commit: ");
-		put_u(&l, c->ndraws);
-		put_s(&l, " draws, ");
-		put_u(&l, c->s.n);
-		put_s(&l, " dwords");
-		if (c->nsteps) {
-			put_s(&l, ", ");
-			put_u(&l, c->nsteps);
-			put_s(&l, " CPU steps");
-		}
-		if (nsubmit) {
-			put_s(&l, nsubmit > 1 ? ", SUBMITs " : ", SUBMIT ");
-			put_s(&l, err ? "failed" : "ok");
-			put_s(&l, " seq ");
-			put_u(&l, c->seq);
-			put_s(&l, " rbbm ");
-			put_x(&l, c->rbbm);
-		}
-		put_s(&l, ok ? ": Completed" : ": Error: ");
-		if (!ok) {
-			put_s(&l, why);
-		}
-		line_emit(&l);
-	}
-	if (c->group) {
-		dispatch_group_leave(c->group);
-	}
-	os_unfair_lock_lock(&c->hlock);
-	c->fired = 1;
-	int any = c->nsched || c->ndone;
-	os_unfair_lock_unlock(&c->hlock);
-	if (any) {
-		dispatch_handlers(self, c);
-	}
-}
-
-static BOOL cb_commitAndWait(id self, SEL _cmd) { cb_commit(self, _cmd); return YES; }
-
-static void
-cb_enqueue(id self, SEL _cmd)
-{
-	NOTE(self, _cmd);
-	struct om_cb *c = ST(self, K_CB);
-	if (c && cb_status_get(c) == CB_NOT_ENQUEUED) {
-		cb_status_set(c, CB_ENQUEUED);
+	if (!commit_async(self, c)) {
+		commit_sync(c);
 	}
 }
 
@@ -525,8 +921,47 @@ cb_wait(id self, SEL _cmd)
 		om_note(ORIG_IMPL, self, _cmd, "called before commit: returns at once (Metal would block forever)", NULL);
 		return;
 	}
-	if (cb_status_get(c) < CB_COMPLETED && c->group) {      /* commit is running on another thread */
+	if (cb_status_get(c) >= CB_COMPLETED) {
+		return;
+	}
+	/* the fence first (the kernel wakes us at its interrupt), then the completion thread's retirement */
+	os_unfair_lock_lock(&g_sched_lock);
+	int fence = c->job.full && c->job.has_gpu;
+	uint32_t seq = c->job.seq;
+	os_unfair_lock_unlock(&g_sched_lock);
+	for (uint32_t res = OGPU_WAIT_BUSY, done; fence && res == OGPU_WAIT_BUSY;) {
+		if (kwait(seq, 10000, &res, &done) != 0) {
+			break;
+		}
+	}
+	if (c->group) {
 		(void)dispatch_group_wait(c->group, DISPATCH_TIME_FOREVER);
+	}
+}
+
+static void
+cb_waitScheduled(id self, SEL _cmd)
+{
+	NOTE(self, _cmd);
+	struct om_cb *c = ST(self, K_CB);
+	if (c == NULL || cb_status_get(c) < CB_COMMITTED) {
+		return;
+	}
+	if (cb_status_get(c) < CB_SCHEDULED && c->sgroup) {
+		(void)dispatch_group_wait(c->sgroup, DISPATCH_TIME_FOREVER);
+	}
+}
+
+/* YES, after completion: the display path reads the IOSurface right after (K3) */
+static BOOL cb_commitAndWait(id self, SEL _cmd) { cb_commit(self, _cmd); cb_wait(self, _cmd); return YES; }
+
+static void
+cb_enqueue(id self, SEL _cmd)
+{
+	NOTE(self, _cmd);
+	struct om_cb *c = ST(self, K_CB);
+	if (c && cb_status_get(c) == CB_NOT_ENQUEUED) {
+		cb_status_set(c, CB_ENQUEUED);
 	}
 }
 
@@ -569,6 +1004,9 @@ cb_dealloc(id self, SEL _cmd)
 			}
 			objc_release(c->target_objs[i]);
 		}
+		for (uint32_t i = 0; i < c->nfs; i++) {
+			om_clear_fs_unpin(c->fs_slot[i]);       /* the GPU is done with it (or never ran it) */
+		}
 		for (struct om_step *st = c->steps, *n; st; st = n) {
 			n = st->next;
 			step_drop(st);
@@ -576,6 +1014,10 @@ cb_dealloc(id self, SEL _cmd)
 		if (c->group) {
 			dispatch_release(c->group);
 		}
+		if (c->sgroup) {
+			dispatch_release(c->sgroup);
+		}
+		free(c->job.seg);
 		set_obj(&c->queue, NULL);
 		set_obj(&c->label, NULL);
 		set_obj(&c->error, NULL);
@@ -613,7 +1055,7 @@ om_cmdbuf_init(Class dev)
 	ok &= om_add(c, "commitAndWaitUntilSubmitted", (void *)cb_commitAndWait, "B16@0:8");
 	ok &= om_add(c, "enqueue", (void *)cb_enqueue, "v16@0:8");
 	ok &= om_add(c, "waitUntilCompleted", (void *)cb_wait, "v16@0:8");
-	ok &= om_add(c, "waitUntilScheduled", (void *)cb_wait, "v16@0:8");
+	ok &= om_add(c, "waitUntilScheduled", (void *)cb_waitScheduled, "v16@0:8");
 	ok &= om_add(c, "addCompletedHandler:", (void *)cb_addCompleted, "v24@0:8@?16");
 	ok &= om_add(c, "addScheduledHandler:", (void *)cb_addScheduled, "v24@0:8@?16");
 	ok &= om_add(c, "status", (void *)cb_status, "Q16@0:8");

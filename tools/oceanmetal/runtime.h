@@ -163,6 +163,15 @@ void dispatch_group_enter(dispatch_group_t g);
 void dispatch_group_leave(dispatch_group_t g);
 long dispatch_group_wait(dispatch_group_t g, dispatch_time_t timeout);
 dispatch_time_t dispatch_time(dispatch_time_t when, int64_t delta_ns);
+typedef void *dispatch_semaphore_t;
+dispatch_semaphore_t dispatch_semaphore_create(long value);
+long dispatch_semaphore_wait(dispatch_semaphore_t s, dispatch_time_t timeout);
+long dispatch_semaphore_signal(dispatch_semaphore_t s);
+/* libsystem_pthread, libsystem_kernel (errno) */
+typedef struct _opaque_pthread_t *pthread_t;
+int pthread_create(pthread_t *thread, const void *attr, void *(*start)(void *), void *arg);
+int pthread_detach(pthread_t thread);
+int *__error(void);
 /* mach time (libsystem_kernel) */
 struct mach_timebase_info {
 	uint32_t numer, denom;

@@ -2,12 +2,13 @@
  * OceanMetal blit command encoder (docs/metal-ca-compositing.md checklist
  * item 6): texture <-> texture, buffer <-> buffer, buffer <-> texture
  * copies, generateMipmapsForTexture: and fillBuffer:range:value: on the CPU
- * copies of the resources. Each operation is a command buffer step
- * (cmdbuf.c): it runs at commit, after the GPU work encoded before it (whose
- * results have been read back by then) and before the GPU work encoded after
- * it (which sees its result: the destination is marked dirty and uploaded).
- * synchronize*, optimizeContents*, fences: nothing to do (one coherent copy,
- * commit is synchronous). A GPU blit path (CP_BLIT / a 2D engine pass) can
+ * view of the resources (their mapped GPU memory, or the shadow). Each
+ * operation is a command buffer step (cmdbuf.c, docs/metal-m10.md): it runs
+ * after all GPU work committed or encoded before it has finished and been
+ * invalidated / read back, and before the GPU work encoded after it (which
+ * sees its result: the destination is marked dirty, cleaned or uploaded).
+ * synchronize*, optimizeContents*, fences: nothing to do (that ordering
+ * covers them). A GPU blit path (CP_BLIT / a 2D engine pass) can
  * replace any of these later without changing the encoder's interface.
  *
  * SPDX-License-Identifier: MIT

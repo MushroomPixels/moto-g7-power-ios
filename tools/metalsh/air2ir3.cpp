@@ -908,8 +908,55 @@ split(const std::string &s, char ch)
    return r;
 }
 
+/* Conversions to half (air.convert, fptrunc, [su]itofp). Metal rounds them to nearest even.
+ * ir3 emits a plain f2f16 as cov with round mode 0, and ir3_cf folds that cov into the ALU
+ * instruction that produced the float (a full-precision op with a half destination); either way
+ * the A5xx rounds toward zero. One half ulp does not show in colour, but it does when the half's
+ * bits are used: CA's edr_scale indexes its gamma LUTs with as_type<ushort>(half(x)) >> 1 and read
+ * the neighbouring entry (sweep boot 102: 38 pixels off by up to 177/255; docs/metal-shader-sweep.md
+ * section 13). So a conversion whose result reaches a bitcast to an integer, or a store, is
+ * f2f16_rtne: cov (even), which ir3_cf does not fold. The others keep the plain f2f16: rounding
+ * all of them costs 1800 issue slots over the cache and occupancy in UI shaders (the rounded-
+ * corner mask: a half register more, 1024 -> 640 fibres). Integer sources go through float32
+ * (exact below 2^24). */
+static bool
+half_bits_observed(const Value *v)
+{
+   std::vector<const Value *> work{v};
+   std::set<const Value *> seen;
+   while (!work.empty()) {
+      const Value *x = work.back();
+      work.pop_back();
+      if (!seen.insert(x).second)
+         continue;
+      for (const User *u : x->users()) {
+         if (isa<StoreInst>(u) && cast<StoreInst>(u)->getValueOperand() == x)
+            return true;
+         if (auto *bc = dyn_cast<BitCastInst>(u)) {
+            if (bc->getDestTy()->isIntOrIntVectorTy())
+               return true;
+            continue;
+         }
+         if (isa<ShuffleVectorInst>(u) || isa<ExtractElementInst>(u) || isa<InsertElementInst>(u) ||
+             isa<PHINode>(u) || isa<SelectInst>(u) || isa<InsertValueInst>(u) || isa<ExtractValueInst>(u))
+            work.push_back(u);
+      }
+   }
+   return false;
+}
+
 static nir_def *
-convert(Ctx &c, const std::vector<std::string> &tk, nir_def *x, Type *dt)
+to_f16_rtne(nir_builder *b, nir_def *x, char sk)
+{
+   if (sk == 's')
+      x = nir_i2f32(b, x);
+   else if (sk == 'u')
+      x = nir_u2f32(b, x);
+   return x->bit_size == 16 ? x : nir_f2f16_rtne(b, nir_f2fN(b, x, 32));
+}
+
+static nir_def *
+convert(Ctx &c, const std::vector<std::string> &tk, nir_def *x, Type *dt, bool rtne)
 {
    /* air.convert.<dk>.<dt>.<sk>.<st>, k in {f,s,u} */
    nir_builder *b = &c.b;
@@ -921,6 +968,8 @@ convert(Ctx &c, const std::vector<std::string> &tk, nir_def *x, Type *dt)
       return nir_b2iN(b, x, db);
    }
    if (dk == 'f') {
+      if (db == 16 && rtne)
+         return to_f16_rtne(b, x, sk);
       if (sk == 'f')
          return nir_f2fN(b, x, db);
       if (sk == 's')
@@ -1154,7 +1203,7 @@ air_call(Ctx &c, const CallInst *ci)
       return;
    }
    if (base == "convert") {
-      set(c, ci, convert(c, tk, a(0), rt));
+      set(c, ci, convert(c, tk, a(0), rt, half_bits_observed(ci)));
       return;
    }
    if (base == "is_function_constant_defined") {
@@ -1333,11 +1382,14 @@ castop(Ctx &c, const CastInst *ci)
    nir_def *x = def(c, ci->getOperand(0));
    Type *dt = ci->getDestTy();
    unsigned db = bits(dt);
+   bool rtne = db == 16 && dt->isFPOrFPVectorTy() && half_bits_observed(ci);
    switch (ci->getOpcode()) {
    case Instruction::FPTrunc:
-   case Instruction::FPExt: return nir_f2fN(b, x, db);
-   case Instruction::SIToFP: return x->bit_size == 1 ? nir_b2fN(b, x, db) : nir_i2fN(b, x, db);
-   case Instruction::UIToFP: return x->bit_size == 1 ? nir_b2fN(b, x, db) : nir_u2fN(b, x, db);
+   case Instruction::FPExt: return rtne ? to_f16_rtne(b, x, 'f') : nir_f2fN(b, x, db);
+   case Instruction::SIToFP:
+      return x->bit_size == 1 ? nir_b2fN(b, x, db) : rtne ? to_f16_rtne(b, x, 's') : nir_i2fN(b, x, db);
+   case Instruction::UIToFP:
+      return x->bit_size == 1 ? nir_b2fN(b, x, db) : rtne ? to_f16_rtne(b, x, 'u') : nir_u2fN(b, x, db);
    case Instruction::FPToSI: return nir_f2iN(b, x, db);
    case Instruction::FPToUI: return nir_f2uN(b, x, db);
    case Instruction::ZExt: return x->bit_size == 1 ? nir_b2iN(b, x, db) : nir_u2uN(b, x, db);

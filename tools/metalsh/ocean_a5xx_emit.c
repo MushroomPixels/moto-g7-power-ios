@@ -1435,7 +1435,10 @@ emit_program(struct oa5_ring *r, const struct oa5_pipeline *p, const struct sh *
            F5_SP_FS_CTRL_REG0_THREADSIZE(fssz) | F5_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fs->e->max_half_reg + 1) |
            F5_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fs->e->max_reg + 1) |
            F5_SP_FS_CTRL_REG0_BRANCHSTACK(fs->e->branchstack_hw) |
-           F5_SP_FS_CTRL_REG0_PIXLODENABLE(!!(fs->e->flags & OSC_F_NEED_PIXLOD)));
+           F5_SP_FS_CTRL_REG0_PIXLODENABLE(!!(fs->e->flags & OSC_F_NEED_PIXLOD)) |
+           /* LODPIXMASK [17:17], a5xx.xml: "Enable ALL helper invocations in a quad"; Mesa's fd5
+            * never sets it; only the sweep's diagnostic variants do */
+           ((p->compat & OA5_COMPAT_FS_LODPIXMASK) && (fs->e->flags & OSC_F_NEED_PIXLOD) ? 1u << 17 : 0));
    reg1(r, REG5_HLSQ_UPDATE_CNTL, 0x020fffff);
    reg1(r, REG5_VPC_GS_SIV_CNTL, 0x0000ffff);
    reg1(r, REG5_SP_SP_CNTL, 0x00000010);

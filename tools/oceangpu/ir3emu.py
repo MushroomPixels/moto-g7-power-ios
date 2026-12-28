@@ -14,8 +14,10 @@ The varyings at the pixel come from the CPU reference (sweepref with SWEEPREF_TR
 constants are rebuilt from the scene's buffers and the cache entry's .json (UBO pushes,
 immediates); textures and samplers from the scene. Single-level textures: getsize at LOD k
 returns max(1, size >> k), sampling uses level 0. Quads run in lockstep (min-PC reconvergence),
-so dsx/dsy and helper lanes work. Not covered: fb fetch (isam.s2en), texel offsets (.o), 3D
-textures, SSBOs, images, kill: such shaders stop with NotImplementedError.
+so dsx/dsy and helper lanes work. Framebuffer fetch (isam.s2en at the [[color(n)]] slot 30 - n:
+the target's init pattern) and SSBO loads (ldgb) are emulated. Not covered: texel offsets (.o), 3D
+textures, images, kill, flat varyings (sweepref does not dump them): such shaders stop with
+NotImplementedError.
 
 With no X,Y every covered pixel of the scene's record (SCENE minus .scene plus .rec, kept by
 gen-sweep.py --keep) is compared, and one line "emu cov N bad N max N" printed: on the boot 96
@@ -26,7 +28,13 @@ compiled code; docs/metal-shader-sweep.md section 12).
 without (jp) is not a reconvergence point: lanes parked by a divergent br stay parked until the
 next (jp)), hlog2=0|op (hlog2 returns 0 / its operand), latetex (texture instructions read their
 source registers late: at the next (sy); latetex=ss: at the next (ss) or (sy); latetex=cN: N
-cycles after issue, or at the next (sy)).
+cycles after issue, or at the next (sy)); f16rtz=fold|cov|all (float32 -> half rounds toward zero
+for a full-precision op writing a half register / a cov.f32f16 with round mode 0 / every half
+write; '+' combines: boot 102 edr_scale_lpf matched fold, docs/metal-shader-sweep.md section 13),
+fbrtz (fb fetch to half toward zero), hcround=rne|rtz (half const reads rounded to half),
+helper=big|inf|nan|zero|VALUE with helperlanes=MASK (quad lanes) and helperloc=MASK (varying
+locations): what helper lanes read instead of the extrapolated varyings (pl213), varoff=LOC:D (add D
+to varying location LOC: interpolation error).
 """
 import argparse
 import json
@@ -63,6 +71,31 @@ def f16_bits(x):
         return 0x7c00 if x > 0 else 0xfc00
 
 
+def f16_bits_rtz(x):
+    """float -> half, rounding toward zero (overflow gives the largest finite half)"""
+    if not math.isfinite(x):
+        return f16_bits(x)
+    h = f16_bits(x)
+    if abs(bits_f16(h)) > abs(x):
+        h -= 1
+    return h
+
+
+HALF_RTZ = set()    # --emu f16rtz=fold|cov|all: which float32 -> half conversions round toward zero
+
+
+def pattern(i, seed):
+    """the render-target init pattern (sweepref.cpp / ogpu-sweep.c)"""
+    m = 0xffffffff
+    h = (i * 0x9e3779b1 + seed * 0x85ebca77) & m
+    h ^= h >> 15
+    h = (h * 0x2c1b3c6d) & m
+    h ^= h >> 12
+    h = (h * 0x297a2d39) & m
+    h ^= h >> 15
+    return h
+
+
 def fdiv(a, b):
     try:
         return a / b
@@ -79,6 +112,8 @@ def load_scene(path):
             continue
         if f[0] == 'name':
             sc['name'] = f[1]
+        elif f[0] == 'target':
+            sc['target'] = tuple(int(v) for v in f[1:5])     # W H nrt seed
         elif f[0] == 'fs':
             sc['fs'] = (f[1], f[2], f[3])
         elif f[0] == 'buffer' and f[1] == 'fs':
@@ -224,14 +259,17 @@ class Instr:
         ops = [o for o in (x.strip() for x in rest.split(',')) if o]
         self.dst = None
         self.dsat = False
+        self.round = None   # cat1 round mode: None (0), 'even', 'pos_infinity', 'neg_infinity'
         if ops and self.opc not in ('br', 'jump', 'end', 'nop', 'kill'):
             d = ops[0]
             while d.startswith('('):
-                m = re.match(r'^\((sat|ei|r)\)', d)
+                m = re.match(r'^\((sat|ei|r|even|pos_infinity|neg_infinity)\)', d)
                 if not m:
                     break
                 if m.group(1) == 'sat':
                     self.dsat = True
+                elif m.group(1) in ('even', 'pos_infinity', 'neg_infinity'):
+                    self.round = m.group(1)
                 d = d[m.end():]
             self.dst = Src(d)
             ops = ops[1:]
@@ -389,11 +427,18 @@ def rd(quad, l, s, i, ftype):
             # a3xx-a5xx half-precision const reads convert the float32 constant
             if ftype == 'f':
                 v = bits_f32(raw32)
+                if 'hcrne' in HALF_RTZ:     # --emu hcround=rne|rtz: the conversion rounds to half
+                    v = bits_f16(f16_bits(v))
+                elif 'hcrtz' in HALF_RTZ:
+                    v = bits_f16(f16_bits_rtz(v))
                 return mod(s, v)
             raw, bits = raw32 & 0xffff, 16
         else:
             raw, bits = raw32, 32
     elif k == 'fimm':
+        if ftype != 'f':    # h(1) in an integer instruction: an integer immediate
+            v = int(s.fimm)
+            return -v if s.neg else v
         return mod(s, s.fimm)
     elif k == 'iimm':
         v = s.iimm
@@ -424,7 +469,7 @@ def mod(s, v):
     return v
 
 
-def wr(quad, l, d, i, value, ftype, sat=False):
+def wr(quad, l, d, i, value, ftype, sat=False, rtz=False):
     n = d.num + i
     if d.kind == 'pred':
         quad.p[l][d.num] = 1 if value else 0
@@ -436,7 +481,7 @@ def wr(quad, l, d, i, value, ftype, sat=False):
         if sat and not math.isnan(value):
             value = min(max(value, 0.0), 1.0)
         if d.half:
-            quad.h[l][n] = f16_bits(value)
+            quad.h[l][n] = f16_bits_rtz(value) if rtz else f16_bits(value)
         else:
             quad.r[l][n] = f32_bits(f32(value)) if math.isfinite(value) else f32_bits(value)
     else:
@@ -454,8 +499,13 @@ def execute(ins, i, quad, l, lin, sc, js, smp_slot, emu):
     op, d, S = ins.opc, ins.dst, ins.srcs
     base = op.split('.')[0]
 
+    # a float32 result written to a half register: ir3_cf folded a cov.f32f16 into this ALU op
+    folded = d is not None and d.kind == 'r' and d.half and S and not any(is_half(s) for s in S
+                                                                         if s.kind in ('r', 'c'))
+    rtz = (('all' in HALF_RTZ) or (folded and 'fold' in HALF_RTZ)) and base not in ('cov', 'mov')
+
     def W(v, ft='f'):
-        return lambda lane: wr(quad, lane, d, i, v, ft, ins.dsat)
+        return lambda lane: wr(quad, lane, d, i, v, ft, ins.dsat, rtz)
 
     def F(k):
         return rd(quad, l, S[k], i, 'f')
@@ -564,7 +614,9 @@ def execute(ins, i, quad, l, lin, sc, js, smp_slot, emu):
         if dt == 'f':
             v = float(v)
             if db == 16:
-                v = bits_f16(f16_bits(v))
+                # round mode 0 (Mesa's ROUND_ZERO); (even) is round to nearest even
+                cv_rtz = st == 'f' and sb == 32 and ins.round is None and HALF_RTZ & {'cov', 'all'}
+                v = bits_f16(f16_bits_rtz(v) if cv_rtz else f16_bits(v))
             return W(v)
         if st == 'f':
             if math.isnan(v):
@@ -600,6 +652,42 @@ def execute(ins, i, quad, l, lin, sc, js, smp_slot, emu):
         except (ValueError, OverflowError):
             v = math.nan
         return W(rnd(v))
+    if op.startswith('isam.s2en'):
+        # framebuffer fetch: texture index (last source) = the render target's fb_fetch_texture slot;
+        # integer pixel coordinates in src0, src0 + 1; RGBA8 unorm from the target's init pattern
+        tidx = U(len(S) - 1)
+        rt = [b for b in js['bindings'] if b.get('fb_fetch_texture') == tidx]
+        if not rt:
+            raise NotImplementedError(ins.line)
+        rtn = 30 - tidx     # air2ir3: [[color(n)]] reads texture slot 30 - n (gen-sweep.py)
+        x = rd(quad, l, S[0], 0, 'u')
+        cc = Src(S[0].text)
+        cc.num += 1
+        y = rd(quad, l, cc, 0, 'u')
+        tw, th, _, seed = sc['target']
+        pitch_px = ((tw * 4 + 63) & ~63) // 4
+        p = pattern(y * pitch_px + x, seed + rtn) if 0 <= x < tw and 0 <= y < th else 0
+        vals = [float(struct.unpack('<f', struct.pack('<f', (p >> (8 * k) & 255) / 255.0))[0]) for k in range(4)]
+
+        def w_fb(lane):     # component k at dst + k, as sam (the printed dst is component x's)
+            for k in range(4):
+                if ins.wrmask >> k & 1:
+                    h = (f16_bits_rtz if 'fbrtz' in emu else f16_bits)(vals[k])
+                    wr(quad, lane, d, k, bits_f16(h) if ins.ttype == 'f16' else vals[k], 'f')
+        return w_fb
+    if op.startswith('ldgb'):
+        # ldgb.untyped.4d.u32.N dst, g[ssbo], byte offset (+ 0), dword offset
+        ssbo = int(re.match(r'^g\[(\d+)\]$', S[0].text).group(1))
+        n = int(op.split('.')[-1])
+        at = rd(quad, l, S[1], 0, 'u')
+        data = sc['buffers'].get(ssbo, b'')
+        vals = [struct.unpack_from('<I', data, at + 4 * k)[0] if at + 4 * k + 4 <= len(data) else 0
+                for k in range(n)]
+
+        def w_ldgb(lane):
+            for k, v in enumerate(vals):
+                wr(quad, lane, d, k, v, 'u')
+        return w_ldgb
     if base in ('sam', 'samb', 'saml', 'getsize') and op.split('.')[-1] in ('o', 's2en') or '.3d' in op:
         raise NotImplementedError(ins.line)    # texel offsets, bindless, 3D: not emulated
     if base in ('sam', 'samb', 'saml', 'getsize'):
@@ -703,6 +791,7 @@ def run_quad(sc, js, prog, labels, c, inputs, qx, qy, emu, trace=False):
     quad = Quad(c, sc['buffers'])
     ins = [bb for bb in b if 'hw_input' in bb]
     args = {bb['slot']: bb['varying'] for bb in b if bb.get('kind') == 'air.fragment_input' and 'slot' in bb}
+
     lanes = []
     for l in range(4):
         px, py = qx + (l & 1), qy + (l >> 1)
@@ -714,11 +803,26 @@ def run_quad(sc, js, prog, labels, c, inputs, qx, qy, emu, trace=False):
                     quad.r[l][hi['regid']] = int((px + 0.5) * 16)
                     quad.r[l][hi['regid'] + 1] = int((py + 0.5) * 16)
                 continue
+            if vals and hi['flat'] and args.get(f'VAR{hi["slot"] - 32}') not in vals:
+                raise NotImplementedError('flat varying: sweepref does not dump those')
             v = vals.get(args.get(f'VAR{hi["slot"] - 32}'), [0.0] * 4)
+            hv = [k[7:] for k in emu if k.startswith('helper=')]
+            hl = [int(k[12:], 0) for k in emu if k.startswith('helperlanes=')]
+            hc = [int(k[10:], 0) for k in emu if k.startswith('helperloc=')]
+            helper = sc.get('mask') and sc['mask'][py * 32 + px] == 0 and (not hl or hl[0] >> l & 1)
             comps = [k for k in range(4) if hi['compmask'] >> k & 1]
             for j, k in enumerate(comps):
                 vary[hi['inloc'] + j] = v[k]
+                if hv and helper and (not hc or hc[0] >> (hi['inloc'] + j) & 1):
+                    # helper lane (pixel outside the triangle): hypothesis for its varyings
+                    vary[hi['inloc'] + j] = {'inf': math.inf, 'nan': math.nan, 'zero': 0.0,
+                                             'big': 65504.0}.get(hv[0]) if hv[0] in ('inf', 'nan', 'zero', 'big') \
+                        else float(hv[0])
                 flat[hi['inloc'] + j] = f32_bits(v[k])
+        for k in emu:     # varoff=LOC:D: add D to varying component LOC (interpolation error)
+            if k.startswith('varoff='):
+                loc, dv = k[7:].split(':')
+                vary[int(loc)] = vary.get(int(loc), 0.0) + float(dv)
         lanes.append(dict(vary=vary, flat=flat))
     run(prog, labels, quad, lanes, sc, js, emu, trace)
     res = []
@@ -751,10 +855,16 @@ def main():
     ap.add_argument('--trace', action='store_true')
     a = ap.parse_args()
     emu = set(a.emu.split(',')) if a.emu else set()
+    for k in emu:
+        if k.startswith('hcround='):
+            HALF_RTZ.add('hc' + k[8:])
+        if k.startswith('f16rtz'):
+            HALF_RTZ.update(k.split('=')[1].split('+') if '=' in k else ['all'])
     sc, js, prog, labels, c = setup(a, a.scene)
     inputs = ref_inputs(a, a.scene)
     rec = a.scene[:-6] + '.rec'
     tol, w, h, rts, mask = read_rec(rec) if os.path.exists(rec) else (1, 32, 32, [], b'')
+    sc['mask'] = mask
     if a.pixel:
         x, y = (int(v) for v in a.pixel.split(','))
         res = run_quad(sc, js, prog, labels, c, inputs, x & ~1, y & ~1, emu, a.trace)

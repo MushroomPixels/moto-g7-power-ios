@@ -122,6 +122,9 @@ struct oa5_shader {
 enum oa5_compat {
    OA5_COMPAT_FS_TWO_QUADS = 1,      /* FS thread size TWO_QUADS even for double-threadsize code */
    OA5_COMPAT_VARMASK_WITH_POS = 2,  /* VPC_VAR_DISABLE also enables the position locations */
+   /* diagnostic only (the shader sweep's helper-lane variants, docs/metal-shader-sweep.md section 13):
+    * SP_FS_CTRL_REG0.LODPIXMASK, all helper invocations of a quad, for an FS that needs PIXLOD */
+   OA5_COMPAT_FS_LODPIXMASK = 4,
 };
 
 struct oa5_pipeline {

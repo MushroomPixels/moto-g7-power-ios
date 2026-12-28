@@ -227,7 +227,7 @@ se_build(const void *cache, size_t cache_len, const struct se_scene *s, struct s
       if (s->attr_fmt[i])
          p.attr[i] = (struct oa5_vertex_attr){s->attr_fmt[i], s->attr_off[i], 30};
    p.layout[30] = (struct oa5_vertex_layout){s->stride, 1, 1};
-   p.compat = s->mesa ? 0 : OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS;
+   p.compat = (s->mesa ? 0 : OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS) | s->compat_or;
    char msg[192];
    if (oa5_check_pipeline(&p, msg, sizeof(msg)))
       FAIL("pipeline: %s", msg);

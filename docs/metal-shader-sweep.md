@@ -2,9 +2,12 @@
 
 Status 2026-12-28: boot 88 **108/459 PASS** (§10: three root causes, fixed); boot 92 (sweep from 5d50ebd)
 401/459 (§11); boot 96 (sweep from 2efacfe, log `device-info/logs/live-20261228-023955.txt`) **435/459 PASS,
-24 FAIL, 0 HANG**. 20 of the 24 were input or reference bugs, not compiler bugs (§12). A new ISA-level
-emulator of the compiled code (`tools/oceangpu/ir3emu.py`) agrees with the reference on all 297 tests it can
-run. The rebuilt sweep has not run yet.
+24 FAIL, 0 HANG**. 20 of the 24 were input or reference bugs, not compiler bugs (§12). Boot 102 (sweep from
+21c6d7c, log `device-info/logs/live-20261228-035635.txt`): **453/458 PASS, 5 FAIL**. One of the five was a
+compiler bug (float -> half rounding, §13), two were reference precision gaps, one is a 2/255 pixel, and
+`pl213` (helper lanes) is open; the rebuilt sweep (461 tests, three of them diagnostic variants) has not run
+yet. The ISA-level emulator of the compiled code (`tools/oceangpu/ir3emu.py`) now also runs framebuffer fetch
+and SSBO loads: it agrees with the reference on 454 tests.
 M7 (docs/metal-m7-validation.md) ran 2 CoreAnimation shader pairs on the Adreno 506 and matched an
 LLVM-JIT CPU reference within 1/255 (boots 83-85). The sweep does the same for every vertex/fragment
 pairing the AOT shader cache (docs/metal-shader-cache.md) can draw, in one boot: **459 tests**, one file
@@ -447,3 +450,117 @@ ogpu-sweep --tests 0,1,3,4,5,10,22,23,245,270,280,318,348,423,431,432,433,434,43
 Root-causing with the emulator: `ir3emu.py SCENE X,Y` prints the emulated pixel next to the record's.
 `--emu latetex[=ss|=cN|=onlyK]` reads texture sources late, `--emu nojp` parks lanes at a branch
 target without `(jp)`, `--emu hlog2=0|op`, and `--trace` prints the executed instructions.
+
+## 13. Boot 102: 453/458, a float -> half rounding bug, and helper lanes
+
+5 FAIL, 0 HANG (sweep from 21c6d7c). `ir3emu.py` now emulates framebuffer fetch (`isam.s2en` at the
+`[[color(n)]]` slot 30 - n reads the target's init pattern), `ldgb` from SSBOs and the cat1 round mode, so
+all five could be run on the compiled code.
+
+1. **`edr_scale_lpf`: float -> half conversions round toward zero** (38 pixels, up to 177/255). Compiler bug.
+   - The shader indexes CA's two gamma LUTs (2 × 32768 halves, an SSBO) with
+     `as_type<ushort>(half(x)) >> 1`. The index is the half's bit pattern, so one ulp picks the next entry.
+   - ir3 emits a plain `f2f16` as `cov.f32f16` with round mode 0 (Mesa's `ROUND_ZERO`). `ir3_cf` folds such a
+     cov into the ALU instruction that makes the float: here `mul.f hr0.z, r1.w, c0.x`, a full-precision mul
+     with a half destination. It folds only round-mode-0 covs, which agrees with the hardware rounding the
+     folded conversion toward zero.
+   - Evidence: `ir3emu --emu f16rtz=fold` (round toward zero for a full-precision op writing a half
+     register) gives the phone's first mismatch exactly: (6, 3) = 0x1fa4ffc0 for 0x1fffffff, max 177 (phone
+     177), 35 bad (phone 38). Without it the emulator gives the reference's value. `SWEEPREF_EMU=f16rtz`
+     (all float -> half conversions toward zero) also gives 0x1fa4ffc0 at (6, 3).
+   - Metal rounds conversions to nearest even. Fix in air2ir3: a conversion to half (`air.convert`, `fptrunc`,
+     `[su]itofp`) whose result reaches a bitcast to an integer or a store is `f2f16_rtne`. That is
+     `cov.f32f16 (even)`, which `ir3_cf` does not fold. `half_bits_observed()` in air2ir3.cpp has the rule.
+   - The other conversions keep the folded form. There one half ulp does not show in a colour. Rounding all
+     of them was measured: 457 compiled functions change and the cache gains 1800 issue slots. UI shaders
+     also lose occupancy: the rounded-corner mask needs one half register more, 1024 -> 640 fibres.
+   - With the rule, 12 compiled functions change, +166 issue slots over the cache:
+     - `edr_scale_lpf`, `harmony_lpf`, `p3_clamp_lpf`, `alpha_linear_premultiply_lpf`;
+     - `display_overdrive_{linearize,srgb_sampler}_lpf`, `sum_apl_and_compute_dimming_factor`;
+     - the generic `fixed_frag_lph_cpf` (pipelinelib 001/002 and three CA variants of it).
+   - Corpus unchanged at QuartzCore 137/141 and pipelinelib 451/451. The four M7 `.bin` files are
+     unchanged, and so are `check-emit.py` (M7 grad/tex identical) and `tools/oceanmetal/check.sh`.
+   - The new code under every rounding model (`f16rtz=fold|cov|all`) gives the reference's image.
+     `(even)` on A5xx is Mesa's encoding (isaspec cat1 `ROUND`) but has not run on hardware yet: test 283.
+   - The reference models the rest: in its precision runs the conversions air2ir3 leaves folded move by one
+     half ulp (`f16_conversion_rtz`). 194 of 176 269 compared pixels become don't care, most of them in
+     AA-edge uber variants: pl185 31, pl260 42, pl359 25, pl213 12.
+   - With `f16rtz=fold`, the emulator agrees with the reference on all 454 tests it runs, as it does without.
+2. **`asg_frag_lpf`, 1 pixel off by 5: a floor at an exact half texel.** Reference gap.
+   - The shader snaps its centre tap with `floor(tc - 0.5) + 0.5` (then `mix`). At (11, 4) the interpolated
+     tc is exactly (15.5, 6.5), so both floors sit on an integer.
+   - `ir3emu --emu varoff=1:-0.001` (v a little below 6.5, u at or above 15.5) gives the phone's 0xe79b5b87
+     exactly. u below 15.5 gives 0xdca26188. So the GPU's interpolation put v below and u above.
+   - The precision runs scaled every varying component the same way, so they never tried that mix.
+   - Fix, sweepref: two more precision runs move the odd components of each varying the other way
+     (`g_var_alt`). The pixel is now don't care.
+3. **`pl250`, 1 pixel off by 4: a half dot product at a nearest texel boundary.** Reference gap.
+   - The shader computes a half luminance `dot(rgb, (0.2125, 0.7154, 0.0721))` and samples a LUT with it
+     (nearest). At (3, 7) the coordinate lands 0.0156 texel from a boundary, which is one half ulp
+     × 32 texels. The ambiguity window is 1/64.
+   - The compiled code sums in another order (g, b, r with `mad.f16`). The emulator reproduces the phone's
+     0x99c8dacf exactly, so this is not a hardware difference.
+   - `ir3emu --emu fbrtz` (fb fetch to half toward zero) does not match. So the unorm8 -> half fetch rounds
+     to nearest.
+   - Fix, sweepref: the precision runs also move half `dot` results by one ulp. Not `fma` or `mix`:
+     `downsample_8` chains 16 of them, and an ulp on each adds up past the tolerance (that test lost every
+     pixel when they were included). pl250 now compares 387 pixels instead of 401.
+4. **`pl406`, 1 pixel off by 2 (G channel): open, precision.**
+   - The pixel sits in an fb-fetch blend with half divisions and a squared luminance term.
+   - The emulator gives 0xb76b9e3e (B +1, within the tolerance). The phone gives 0xb76a9c3e and the
+     reference 0xb76a9e3e.
+   - None of these models moves G: `f16rtz`, `fbrtz`, half constants rounded (`hcround=rne|rtz`),
+     `SWEEPREF_EMU=varulp=±64` (divisions, transcendentals and varyings off by 64 ulp), `rcpdiv`.
+   - `fbq` with 8-11 bits moves G by one. Not enough to decide. Left as is: one pixel, 2/255.
+5. **`pl213`, derivatives at the quad holding vertex 0 (29 pixels, max 126): open, hardware helper lanes.**
+   - At (2, 1) every channel is half the expected value. Max 126 ≈ 252 / 2 means every bad pixel has one of
+     the two AA factors `sat((1 - |t|) / max(fwidth(t), eps) + 0.5)` at exactly 0.5. That needs
+     `fwidth` of one texcoord component to be in the hundreds or more, not 0.04.
+   - In the quad (2, 0)-(3, 1), lanes 0 and 1 are helpers. With the reference's extrapolated helper values
+     the compiled code gives the expected value.
+   - `ir3emu --emu helper=big,helperloc=1` (a huge value in one texcoord component of the helper lanes)
+     gives 0x7e102075 at (2, 1), the phone's 0x7f102075 within one step. The bad-pixel count depends on which
+     helper lanes carry it: all helpers 39, lanes 0+1 16, lane 0 11 (of 395 compared now).
+   - A huge value in *both* components would quarter (2, 1), and would also break `pl263` (47 pixels), which
+     passes on the phone. One component does not break pl263. So the phone fits one bad component.
+   - So the hardware's helper lanes feed `dsx`/`dsy` with values that are not the extrapolated varyings, at
+     least at this vertex quad. The value has been the same in boots 92, 96 and 102.
+   - Why only pl213:
+     - Its AA term uses TC0, which crosses |t| = 1. Its AA band is where fwidth matters.
+     - The other half-precision derivative tests (pl201-210, pl372, pl420) differentiate TC1 with |t| ≤ 0.875.
+       Their AA factor saturates for any fwidth below 0.25, so wrong helper values do not show there.
+       `pl263` (TC0 and TC1) writes a single colour.
+   - The register setup matches Mesa's fd5: `SP_FS_CTRL_REG0.PIXLODENABLE` (from `need_pixlod`, §10) and
+     the IJ / `GRAS_CNTL` / `RB_RENDER_CONTROL0` bits, and dsx/dsy are coarse as in ir3.
+   - a5xx.xml documents bit 17 of the same register, `LODPIXMASK`: "Enable ALL helper invocations in a
+     quad. Necessary for fine derivatives and quad subgroup ops. Set by the blob for fine derivatives." Mesa
+     never sets it. With PIXLODENABLE alone the hardware may run fewer helpers than ir3's coarse dsx/dsy
+     read.
+   - Diagnostic variants for the next run (gen-sweep.py `DIAG`, scene line `diag MESA COMPAT`, emitter flag
+     `OA5_COMPAT_FS_LODPIXMASK`, used only there):
+     - 246 `+lodpix`: LODPIXMASK set;
+     - 247 `+mesa`: Mesa's FOUR_QUADS FS threads, as the driver runs it;
+     - 248 `+mesa+lodpix`: both.
+   - If 246/248 pass, the driver should set LODPIXMASK for every FS whose code has dsx/dsy. That is a small
+     cost, since those quads already run helpers. `--verbose` on 245 shows where the 29 pixels are.
+   - UI impact until then: anti-aliased edges computed with `fwidth` (CA's uber AA variants) can be wrong in
+     quads at triangle vertices and edges whose helper lanes are affected.
+
+The driver cache must be rebuilt for fix 1 to reach OceanMetal: tools/metalsh/build.sh, then
+`mkcache.py --variants build/metalsh/misses.variants`. The sweep must be rebuilt for the reference fixes and
+the variants (`tools/oceangpu/build-sweep.sh`: 461 tests, 0 errors, 461 streams decode, self-check 8/8).
+Expected next run: 459-460/461. `pl406` may stay, and so may `pl213` without LODPIXMASK. Quick run, indices of
+the rebuilt file:
+
+```
+ogpu-sweep --tests 10,245,246,247,248,239,283,284,285,351,426,441,443,279,281,4,90 --verbose
+```
+
+What the indices are: asg_frag_lpf 10; pl213 245 and its variants 246-248; pl201 239 (control: the same
+helper lanes, insensitive data); the shaders whose code changed: edr_scale_lpf 283, harmony_lpf 285,
+alpha_linear_premultiply_lpf 441, p3_clamp_lpf 443, display_overdrive 279/281; edr_scale_lph 284; pl250 351;
+pl406 426; apply_apl_dimming_lpf 4; the M7 pair 90.
+
+New tool options: `ir3emu.py --emu` gains `f16rtz=fold|cov|all` (with `+` to combine), `fbrtz`,
+`hcround=rne|rtz`, `helper=big|inf|nan|zero|VALUE` with `helperlanes=MASK` and `helperloc=MASK`, and
+`varoff=LOC:D`. `SWEEPREF_EMU` gains `f16rtz` and `varulp=U`.

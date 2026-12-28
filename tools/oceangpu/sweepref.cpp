@@ -30,7 +30,7 @@
 //
 // Root-causing phone mismatches: SWEEPREF_EMU=a,b=v,... emulates suspected hardware
 // behaviour (s16wrap, hexp2m=N, hlog2m=N, nearbias=D, linbias=D, linq=B, subtex=B,
-// unnorm_ignored, cwrap=M, cfilt=F, fbq=B, rcpdiv, sizelod; see emu()/emuv() uses),
+// unnorm_ignored, cwrap=M, cfilt=F, fbq=B, rcpdiv, sizelod, f16rtz, varulp=U; see emu()/emuv() uses),
 // SWEEPREF_PIX="x,y;..." prints the computed values of those pixels, SWEEPREF_TRACE=x,y the
 // samples and interpolated inputs of one pixel, SWEEPREF_DUMPIN the inputs of every lane (for
 // tools/oceangpu/ir3emu.py, which runs the compiled ir3 code on them). Records written with
@@ -114,6 +114,8 @@ struct Scene {
    double vp[6] = {0, 0, 32, 32, 0, 1};
    int stride = 0, nvert = 3;
    uint32_t tex_pitch_align = 0; // bytes, 0: sweep-emit's default (Mesa's fd5 layout)
+   int diag_mesa = -1;           // "diag MESA COMPAT": a diagnostic variant's emitter choices
+   uint32_t diag_compat = 0;
    std::vector<uint8_t> vbuf;
    std::map<int, std::pair<int, int>> attrs; // location -> MTLVertexFormat, offset
    std::map<int, std::vector<uint8_t>> bufs[2];
@@ -174,6 +176,8 @@ load_scene(const char *path)
          in >> s.tol;
       } else if (k == "timeout") {
          in >> s.timeout_ms;
+      } else if (k == "diag") {
+         in >> s.diag_mesa >> s.diag_compat;
       } else if (k == "texalign") {
          in >> s.tex_pitch_align;
          if (s.tex_pitch_align % 64)
@@ -577,6 +581,54 @@ parse_stage(Module &M, const char *mdname, const char *st)
 extern "C" {
 float sweep_pert[2] = {1.0f, 1.0f};
 }
+// in the third and fourth precision runs a varying's odd components move the other way: the GPU's
+// interpolation errors are independent per component (asg_frag_lpf: floor(tc - 0.5) at tc = (15.5,
+// 6.5) exactly, the GPU's u above and v below the half texel; sweep boot 102, §13)
+static bool g_var_alt;
+// air2ir3's rule (tools/metalsh/air2ir3.cpp half_bits_observed): a float -> half conversion whose
+// result reaches a bitcast to an integer or a store rounds to nearest even (cov (even)); the others
+// are plain covs, folded into the ALU op that makes the float, and the A5xx rounds those toward zero
+// (sweep boot 102, edr_scale_lpf; docs/metal-shader-sweep.md section 13). Those are one half ulp off
+// RNE at most: the precision runs move them by one half ulp.
+static bool
+half_bits_observed(const Value *v)
+{
+   std::vector<const Value *> work{v};
+   std::set<const Value *> seen;
+   while (!work.empty()) {
+      const Value *x = work.back();
+      work.pop_back();
+      if (!seen.insert(x).second)
+         continue;
+      for (const User *u : x->users()) {
+         if (isa<StoreInst>(u) && cast<StoreInst>(u)->getValueOperand() == x)
+            return true;
+         if (auto *bc = dyn_cast<BitCastInst>(u)) {
+            if (bc->getDestTy()->isIntOrIntVectorTy())
+               return true;
+            continue;
+         }
+         if (isa<ShuffleVectorInst>(u) || isa<ExtractElementInst>(u) || isa<InsertElementInst>(u) ||
+             isa<PHINode>(u) || isa<SelectInst>(u) || isa<InsertValueInst>(u) || isa<ExtractValueInst>(u))
+            work.push_back(u);
+      }
+   }
+   return false;
+}
+
+static bool
+f16_conversion_rtz(const Instruction *I)
+{
+   if (!I->getType()->getScalarType()->isHalfTy())
+      return false;
+   bool conv = I->getOpcode() == Instruction::FPTrunc;
+   if (auto *ci = dyn_cast<CallInst>(I))
+      if (Function *f = ci->getCalledFunction())
+         conv = f->getName().starts_with("air.convert.f.") && ci->arg_size() == 1 &&
+                ci->getArgOperand(0)->getType()->getScalarType()->isFloatTy();
+   return conv && !half_bits_observed(I);
+}
+
 static Value *
 perturb(IRBuilder<> &b, Module &M, Value *v)
 {
@@ -618,7 +670,7 @@ strip_fast_math(Module &M)
    for (Function &F : M)
       for (BasicBlock &B : F)
          for (Instruction &I : B)
-            if (I.getOpcode() == Instruction::FDiv)
+            if (I.getOpcode() == Instruction::FDiv || f16_conversion_rtz(&I))
                fdivs.push_back(&I);
    for (Instruction *I : fdivs) {
       IRBuilder<> b(I->getNextNode());
@@ -775,8 +827,19 @@ implement_air(Module &M)
          if (rt->getScalarType()->isIntegerTy(1)) // to bool: x != 0 (C++/MSL), not a truncation
             r = st->isFPOrFPVectorTy() ? b.CreateFCmpUNE(x, Constant::getNullValue(st))
                                        : b.CreateICmpNE(x, Constant::getNullValue(st));
-         else if (rt->isFPOrFPVectorTy() && st->isFPOrFPVectorTy())
+         else if (rt->isFPOrFPVectorTy() && st->isFPOrFPVectorTy()) {
             r = b.CreateFPCast(x, rt);
+            if (emu("f16rtz") && rt->getScalarType()->isHalfTy() && st->getScalarType()->isFloatTy()) {
+               // emulation: float -> half rounds toward zero (step the RNE result back one ulp
+               // towards zero when it is larger in magnitude than the source)
+               Value *e = b.CreateFPExt(r, st);
+               Value *fab = b.CreateUnaryIntrinsic(Intrinsic::fabs, e), *xab = b.CreateUnaryIntrinsic(Intrinsic::fabs, x);
+               Type *it = rt->getWithNewType(b.getInt16Ty());
+               Value *ri = b.CreateBitCast(r, it);
+               Value *dn = b.CreateBitCast(b.CreateSub(ri, ConstantInt::get(it, 1)), rt);
+               r = b.CreateSelect(b.CreateFCmpOGT(fab, xab), dn, r);
+            }
+         }
          else if (rt->isFPOrFPVectorTy())
             r = p[4] == "s" ? b.CreateSIToFP(x, rt) : b.CreateUIToFP(x, rt);
          else if (st->isFPOrFPVectorTy())
@@ -854,7 +917,10 @@ implement_air(Module &M)
       }
       if (r->getType() != rt)
          die(name + ": body type mismatch");
-      if (g_transcendental.count(op))
+      // a half dot: its summation order, and so its last bit, is the compiler's (pl250: a half
+      // luminance dot 0.0156 texel from a nearest texel boundary; sweep boot 102, §13). Not fma or
+      // mix: CA chains 16 of them (downsample_8), and an ulp on each adds up past the tolerance
+      if (g_transcendental.count(op) || (op == "dot" && rt->getScalarType()->isHalfTy()))
          r = perturb(b, M, r);
       b.CreateRet(r);
       F.setLinkage(GlobalValue::InternalLinkage);
@@ -1281,9 +1347,12 @@ main(int argc, char **argv)
             double vx[3][4];
             for (int k = 0; k < 3; k++)
                get(vv.v[k], vv.ty, vx[k]);
-            for (int c = 0; c < 4; c++)
-               v[c] = (float)(wt[0] * vx[0][c] + wt[1] * vx[1][c] + wt[2] * vx[2][c]) *
-                      sweep_pert[ai.ty->getScalarType()->isHalfTy() ? 1 : 0];
+            for (int c = 0; c < 4; c++) {
+               float pt = sweep_pert[ai.ty->getScalarType()->isHalfTy() ? 1 : 0];
+               if (g_var_alt && (c & 1)) // the odd components the other way (1 - ulp for 1 + ulp)
+                  pt = 2.0f - pt;
+               v[c] = (float)(wt[0] * vx[0][c] + wt[1] * vx[1][c] + wt[2] * vx[2][c]) * pt;
+            }
             put(fa[l][i], ai.ty, v);
             if (((g_tracing && x == g_trace_x && y == g_trace_y) || g_dumpin) && sweep_pert[0] == 1.0f)
                printf("trace input %d %d %s %.9g %.9g %.9g %.9g\n", x, y, ai.name.c_str(), v[0], v[1], v[2], v[3]);
@@ -1378,7 +1447,10 @@ main(int argc, char **argv)
             continue;
          uint32_t oc[4][SE_MAXRT], of[4][SE_MAXRT];
          bool nanc[4], nanf[4];
+         if (double u = emuv("varulp", 0)) // emulation: divisions / transcendentals / varyings off by u ulp
+            sweep_pert[0] = 1.0f + (float)u * ldexpf(1.0f, -20), sweep_pert[1] = 1.0f + (float)u * ldexpf(1.0f, -10);
          bool okc = run_quad(qx, qy, false, oc, nanc);
+         sweep_pert[0] = sweep_pert[1] = 1.0f;
          bool amb[4];
          for (int l = 0; l < 4; l++)
             amb[l] = g_amb[l];
@@ -1392,7 +1464,9 @@ main(int argc, char **argv)
          // float 2^-20); the pixel is don't care where that moves it by more than the tolerance
          int prec[4] = {0, 0, 0, 0};
          if (!g_no_perturb)
-            for (int sgn = -1; sgn <= 1; sgn += 2) {
+            for (int run = 0; run < 4; run++) {
+               int sgn = run & 1 ? 1 : -1;
+               g_var_alt = run >= 2;
                uint32_t op[4][SE_MAXRT];
                bool nanp[4];
                sweep_pert[0] = 1.0f + sgn * ldexpf(1.0f, -20), sweep_pert[1] = 1.0f + sgn * ldexpf(1.0f, -10);
@@ -1400,6 +1474,7 @@ main(int argc, char **argv)
                run_quad(qx, qy, false, op, nanp);
                sweep_pert[0] = sweep_pert[1] = 1.0f;
                g_lin_pert = 0;
+               g_var_alt = false;
                for (int l = 0; l < 4; l++)
                   for (int r = 0; r < sc.nrt; r++)
                      if (maxdiff(oc[l][r], op[l][r], chanmask[r]) > sc.tol)
@@ -1530,7 +1605,8 @@ main(int argc, char **argv)
          if (s.first < 16)
             ss.st[st].smp[s.first] = s.second.s;
    }
-   ss.mesa = mesa;
+   ss.mesa = sc.diag_mesa >= 0 ? sc.diag_mesa : mesa;
+   ss.compat_or = sc.diag_compat;
    ss.tex_pitch_align = sc.tex_pitch_align;
    static uint8_t mem[4 << 20];
    static se_reloc rel[4096];

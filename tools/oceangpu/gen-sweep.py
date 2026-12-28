@@ -51,6 +51,13 @@ HEADER = 64
 FLAGS = ['fbfetch', 'deriv', 'vs_ssbo', 'linear', 'transc', 'flat', 'branch', 'ldc', 'indirect', 'mrt', 'kill',
          'vertex_id']
 
+# diagnostic variants of a test (name suffix, Mesa's emitter choices, extra OA5_COMPAT_* bits):
+# pl213 (boot 102: half of the expected value at the quad holding a triangle vertex, 29 pixels)
+# with all helper invocations of a quad (LODPIXMASK, 4) and with Mesa's FOUR_QUADS FS threads,
+# as the driver runs it (docs/metal-shader-sweep.md section 13)
+DIAG = {'pl213:fixed_frag_lph_cpf<pl005:fixed_vert_lph_spc': [('+lodpix', 0, 4), ('+mesa', 1, 0),
+                                                              ('+mesa+lodpix', 1, 4)]}
+
 # geometry: pixel coordinates (window y down), on a 1/4 grid
 TRI = [(1.75, 1.25), (30.25, 3.75), (4.75, 30.25)]
 TC0 = [(0.125, 0.0625), (1.1875, 0.1875), (0.1875, 1.25)]      # crosses |tc| = 1 (circle masks)
@@ -645,6 +652,26 @@ def main():
         pending = [j for j in todo if results[j[0]][0] == 3 and j[2].uses_vertex_id() and retry.search(results[j[0]][1])]
         if not pending:
             break
+    # diagnostic variants: the same scene with other emitter choices (diag MESA COMPAT), for
+    # telling hardware behaviours apart on the phone (docs/metal-shader-sweep.md section 13)
+    if not a.only:
+        dj = []
+        for i, fs, vs, b, nrt in list(jobs):
+            for k, (suffix, mesa, compat) in enumerate(DIAG.get(f'{fs.short}<{vs.short}', [])):
+                if i not in results or results[i][0] != 0:
+                    continue
+                L = open(b + '.scene').read().splitlines()
+                L = [f'name {fs.short}<{vs.short}{suffix}' if ln.startswith('name ') else ln for ln in L]
+                L.append(f'diag {mesa} {compat}')
+                db = os.path.join(tmp, f'{2000 + 10 * i + k:05d}')
+                with open(db + '.scene', 'w') as f:
+                    f.write('\n'.join(L) + '\n')
+                dj.append((2000 + 10 * i + k, fs, vs, db, nrt))
+        for j in dj:
+            results[j[0]] = run_one((sweepref, cache, j[3] + '.scene', j[3] + '.rec', a.mesa)) + (0,)
+            with open(j[3] + '.log', 'w') as f:
+                f.write(results[j[0]][1] + results[j[0]][2])
+        jobs += dj
     t_ref = time.time() - t0
 
     records, errors = [], []
@@ -698,7 +725,8 @@ def main():
     lines = [f'# {a.out}: {len(records)} tests, {total} bytes, {ident}',
              f'# {len(fss)} fragment entries, {len(vss)} vertex entries: {len(records)} tests '
              f'({sum(1 for x in records if x[0] < 1000)} fragment pairings + '
-             f'{sum(1 for x in records if x[0] >= 1000)} for otherwise unused vertex functions), '
+             f'{sum(1 for x in records if 1000 <= x[0] < 2000)} for otherwise unused vertex functions + '
+             f'{sum(1 for x in records if x[0] >= 2000)} diagnostic variants), '
              f'{len(skipped)} skipped, {len(errors)} errors; reference + emitter {t_ref:.1f} s with -j {a.j}',
              f'# stream decode (a5xx.xml): {decode_ok} ok; reference self-check: {same}/{len(chk)} identical',
              '# n  flags  covered dontcare distinct  ib_dw  buf  name']

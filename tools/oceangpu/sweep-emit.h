@@ -47,6 +47,7 @@ struct se_scene {
    uint32_t attr_fmt[31], attr_off[31]; /* MTLVertexFormat (0 = none), offset in the vertex */
    struct se_stage st[2];   /* 0 VS, 1 FS */
    int mesa;                /* 0: gen-pipe / M7 compat flags (as validated on hardware), 1: Mesa's choices */
+   uint32_t compat_or;      /* more OA5_COMPAT_* bits (the sweep's diagnostic variants) */
    int keep_vertex_id;      /* 1: do not relabel SYSTEM_VALUE_VERTEX_ID as VERTEX_ID_ZERO_BASE (see se_build) */
    uint32_t tex_pitch_align; /* texture row alignment in bytes (multiple of 64); 0: 256, Mesa's fd5 layout */
 };

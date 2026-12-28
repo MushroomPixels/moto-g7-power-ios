@@ -1,0 +1,143 @@
+ocean: GPU: free client page-table pages by their kmem address, not the phystokv alias
+
+Boot 112 (2096/2097, default oceangpuiso=7) panicked when the payload
+loader's waitgpu first opened /dev/oceangpu as root, did OGPU_INFO and
+closed it: the close freed the client's GPU page table (od_reap ->
+ocean_gpu_pt_destroy -> og_pt_free_locked), which walked the table and
+called kmem_free on the level-2 and level-3 table addresses it found
+through phystokv. Those are the physical-aperture aliases of the pages,
+not the kernel_map addresses kmem_alloc_contig returned, so kmem_free was
+given an address with no kernel_map entry. (The level-1 page was freed by
+its real address; the kernel's own table is permanent and never freed,
+which is why the boot self-tests passed.)
+
+Each client table now records the kmem address of every page it
+allocates (og_pt.pg, grown with kalloc_data) and og_pt_free_locked frees
+exactly those. The walk still reads and writes the lower tables through
+phystokv (same physical page, cacheable alias, cleaned to the PoC as
+before).
+
+Also: the allowlist's executable path check (2097) takes its MAXPATHLEN
+buffer from kalloc_data instead of the open path's stack.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 22c9520..c32be90 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -923,6 +923,14 @@ struct og_pt {
+ 	uint32_t tables, pages; /* 4 KB tables in use, mapped 4 KB pages */
+ 	uint32_t id;            /* for the log: 0 = the kernel's */
+ 	bool permanent;         /* og_ptk: KMA_PERMANENT, never freed */
++	/*
++	 * Patch 2100: the kmem addresses of this table's pages, for kmem_free.
++	 * The walk reaches lower tables through phystokv, which gives their
++	 * physical-aperture alias; kmem_free of that alias (2096) panicked at
++	 * the first close of a client (boot 112).
++	 */
++	vm_offset_t *pg;        /* kalloc_data, cappg entries */
++	uint32_t npg, cappg;
+ };
+ static struct og_pt og_ptk = { .permanent = true };
+ static struct og_pt *og_pt_cur;         /* what TTBR0 points at (og_sub_lock) */
+@@ -1002,6 +1010,19 @@ static uint64_t *
+ og_pt_alloc(struct og_pt *pt, uint64_t *pa)
+ {
+ 	vm_offset_t va = 0;
++	if (!pt->permanent && pt->npg == pt->cappg) {
++		uint32_t cap = pt->cappg ? 2u * pt->cappg : 16u;
++		vm_offset_t *pg = kalloc_data((vm_size_t)cap * sizeof(*pg), Z_WAITOK | Z_ZERO);
++		if (pg == NULL) {
++			return NULL;
++		}
++		if (pt->pg != NULL) {
++			memcpy(pg, pt->pg, (size_t)pt->npg * sizeof(*pg));
++			kfree_data(pt->pg, (vm_size_t)pt->cappg * sizeof(*pg));
++		}
++		pt->pg = pg;
++		pt->cappg = cap;
++	}
+ 	if (kmem_alloc_contig(kernel_map, &va, 0x1000, 0xfff, 0, 0, KMA_DATA | KMA_ZERO |
+ 	    (pt->permanent ? KMA_PERMANENT : KMA_NONE), VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return NULL;
+@@ -1015,6 +1036,9 @@ og_pt_alloc(struct og_pt *pt, uint64_t *pa)
+ 	}
+ 	clean_dcache64((addr64_t)*pa, 0x1000, TRUE);
+ 	pt->tables++;
++	if (!pt->permanent) {
++		pt->pg[pt->npg++] = va;         /* the address kmem_free needs */
++	}
+ 	return (uint64_t *)va;
+ }
+ 
+@@ -1314,26 +1338,19 @@ og_pt_map_cp(struct og_pt *pt)
+ 	return err;
+ }
+ 
+-/* every table page of pt, then pt itself; og_pt_lock held, pt not in TTBR0 */
++/*
++ * Every table page of pt, then pt itself; og_pt_lock held, pt not in TTBR0.
++ * By the kmem addresses recorded at allocation (pt->pg), never through
++ * phystokv: that is the physical aperture, not a kernel_map entry.
++ */
+ static void
+ og_pt_free_locked(struct og_pt *pt)
+ {
+-	if (pt->l1 != NULL) {
+-		for (unsigned i1 = 0; i1 < 4; i1++) {
+-			int err = 0;
+-			uint64_t *l2 = og_pt_next(pt, &pt->l1[i1], false, &err);
+-			if (l2 == NULL) {
+-				continue;
+-			}
+-			for (unsigned i2 = 0; i2 < 512; i2++) {
+-				uint64_t *l3 = og_pt_next(pt, &l2[i2], false, &err);
+-				if (l3 != NULL) {
+-					kmem_free(kernel_map, (vm_offset_t)l3, 0x1000);
+-				}
+-			}
+-			kmem_free(kernel_map, (vm_offset_t)l2, 0x1000);
+-		}
+-		kmem_free(kernel_map, (vm_offset_t)pt->l1, 0x1000);
++	for (uint32_t i = 0; i < pt->npg; i++) {
++		kmem_free(kernel_map, pt->pg[i], 0x1000);
++	}
++	if (pt->pg != NULL) {
++		kfree_data(pt->pg, (vm_size_t)pt->cappg * sizeof(pt->pg[0]));
+ 	}
+ 	kfree_type(struct og_pt, pt);
+ }
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 59056d6..0282922 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -924,8 +924,13 @@ od_exec_check(proc_t p, const char *path, char *why, size_t len)
+ 		strlcpy(why, "no executable vnode", len);
+ 		return EPERM;
+ 	}
+-	char got[MAXPATHLEN];
+-	int glen = sizeof(got);
++	char *got = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);         /* not on the open path's stack */
++	if (got == NULL) {
++		vnode_put(vp);
++		strlcpy(why, "no memory for the executable's path", len);
++		return EPERM;
++	}
++	int glen = MAXPATHLEN;
+ 	int err = vn_getpath(vp, got, &glen);
+ 	struct vnode_attr va;
+ 	VATTR_INIT(&va);
+@@ -934,8 +939,12 @@ od_exec_check(proc_t p, const char *path, char *why, size_t len)
+ 	int aerr = err == 0 ? vnode_getattr(vp, &va, vfs_context_current()) : err;
+ 	bool reg = vnode_isreg(vp);
+ 	vnode_put(vp);
+-	if (err != 0 || strcmp(got, path) != 0) {
++	bool same = err == 0 && strcmp(got, path) == 0;
++	if (!same) {
+ 		snprintf(why, len, "executable %s, not %s", err == 0 ? got : "(no path)", path);
++	}
++	kfree_data(got, MAXPATHLEN);
++	if (!same) {
+ 		return EPERM;
+ 	}
+ 	if (aerr != 0 || !reg || !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) || va.va_uid != 0 ||

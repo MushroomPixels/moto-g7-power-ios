@@ -259,6 +259,12 @@ def oceanmetal(root, build_dir):
         os.chmod(dst_bundle, 0o755)
     copy_file(os.path.join(src_bundle, 'OceanMetal'), os.path.join(dst_bundle, 'OceanMetal'), 0o755)
     copy_file(os.path.join(src_bundle, 'Info.plist'), os.path.join(dst_bundle, 'Info.plist'), 0o644)
+    # M8: the AOT shader cache (tools/metalsh/mkcache.py), if build.sh put one in the bundle
+    cache = os.path.join(src_bundle, 'ocean-shaders.cache')
+    if os.path.isfile(cache):
+        copy_file(cache, os.path.join(dst_bundle, 'ocean-shaders.cache'), 0o644)
+    else:
+        log('oceanmetal: no ocean-shaders.cache in the bundle: pipelines with shader functions will fail')
     log('oceanmetal:', src_probe, '->', '/usr/local/bin/mtl-probe')
     copy_file(src_probe, os.path.join(root, 'usr/local/bin/mtl-probe'), 0o755)
     key = '/System/Library/LaunchDaemons/com.ocean.mtl-probe.plist'

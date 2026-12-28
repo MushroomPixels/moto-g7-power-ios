@@ -8,12 +8,14 @@ to), look it up in the export trie of that dylib in the 20H392 dyld shared
 cache (build/dyld/..., read with build/glre/dsc.py and build/metalre/ann.py,
 both local and git-ignored). libSystem.B.dylib only re-exports, so its
 symbols are looked up in the libsystem_* / libdyld images it re-exports.
+Re-exported names count (memcpy & co. are re-exports in libsystem_c).
 Exit status 1 if any symbol is missing.
 
 SPDX-License-Identifier: MIT
 """
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -34,12 +36,49 @@ IMAGES = {
 _cache = {}
 
 
+def trie_names(base):
+    """every name in the image's export trie, re-exports included (ann.exports
+    skips EXPORT_SYMBOL_FLAGS_REEXPORT entries; libsystem_c re-exports
+    memcpy/memset/memcmp/strcmp/strlen from libsystem_platform that way)"""
+    h = ann.dsc.rd(base, 32)
+    ncmds, sz = struct.unpack_from('<II', h, 16)
+    lc = ann.dsc.rd(base + 32, sz)
+    off, le, tri = 0, None, None
+    for _ in range(ncmds):
+        cmd, cs = struct.unpack_from('<II', lc, off)
+        if cmd == 0x19 and lc[off + 8:off + 24].split(b'\0')[0] == b'__LINKEDIT':
+            le = struct.unpack_from('<QQQ', lc, off + 24)
+        if cmd == 0x80000033:
+            tri = struct.unpack_from('<II', lc, off + 8)
+        if cmd == 0x80000022:
+            tri = struct.unpack_from('<II', lc, off + 40)
+        off += cs
+    if not tri or not tri[1] or not le:
+        return set()
+    d = ann.dsc.rd(le[0] + (tri[0] - le[2]), tri[1])
+    out, stack = set(), [(0, '')]
+    while stack:
+        i, pre = stack.pop()
+        ts, j = ann.uleb(d, i)
+        if ts:
+            out.add(pre)
+        j += ts
+        nc = d[j]
+        j += 1
+        for _ in range(nc):
+            e = d.index(b'\0', j)
+            s = d[j:e].decode('latin1')
+            o, j = ann.uleb(d, e + 1)
+            stack.append((o, pre + s))
+    return out
+
+
 def exports(lib):
     if lib not in _cache:
         names = set()
         for path in IMAGES.get(lib, []):
             if path in ann.IM:
-                names.update(n for _, n in ann.exports(ann.IM[path]))
+                names.update(trie_names(ann.IM[path]))
         _cache[lib] = names
     return _cache[lib]
 

@@ -9,6 +9,9 @@
 #   exists in the export trie of the real image (check-cache.py);
 # - om_pm4.h's stream equals gen-tri.py's M5 streams word for word and its
 #   shader words equal build/oceangpu/tri-*.bin (pm4-check.py; needs build/mesa);
+# - the M8 path's stream for mtl-probe's M8 test equals gen-pipe.py's M7
+#   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
+#   and build/oceangpu/m7/sh);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -57,6 +60,15 @@ fi
 
 echo "== PM4 emitter (om_pm4.h) against tools/oceangpu/gen-tri.py"
 python3 -I "$here/pm4-check.py" || fail=1
+
+echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
+python3 -I "$here/m8-check.py" || fail=1
+
+if [ -f "$out/OceanMetal.bundle/ocean-shaders.cache" ]; then
+	echo "== bundle shader cache: $(stat -c %s "$out/OceanMetal.bundle/ocean-shaders.cache") bytes"
+else
+	echo "== bundle shader cache: none (build/metalsh/ocean-shaders.cache missing at build time)"
+fi
 
 echo "== constructor (__init_offsets -> function)"
 off=$(llvm-objdump --macho --full-contents -j __init_offsets "$bundle" | awk '/^[0-9a-f]+\t/{print $2; exit}')

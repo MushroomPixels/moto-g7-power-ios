@@ -1,7 +1,7 @@
 /*
- * mtl-probe: test client for OceanMetal.bundle (milestone M6).
+ * mtl-probe: test client for OceanMetal.bundle (milestones M6 and M8).
  *
- *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--gpu-wait=SECONDS]
+ *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--gpu-wait=SECONDS]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -28,7 +28,14 @@
  *    "M6 triangle": clear to black and draw the M5 triangle with the built-in
  *    pipeline: exactly the 32768 pixels whose centres are inside must be
  *    0xffff8000 (+-1), the rest 0xff000000. Each test prints a PASS/FAIL line,
- *    then "mtl-probe: M6 PASS" or "M6 FAIL"; the exit status follows it.
+ *    then "mtl-probe: M6 PASS" or "M6 FAIL".
+ * 5. M8 (unless --no-m8; mtl-probe-m8.c): QuartzCore's default.metallib through
+ *    newLibraryWithURL:, then the two M7 CoreAnimation pipelines (gradient and
+ *    textured) from default.pipelinelib through newLibraryWithData:,
+ *    newFunctionWithName:, newRenderPipelineStateWithDescriptor:error: and the
+ *    render encoder's buffer/bytes/texture/sampler/viewport calls, compared with
+ *    the M7 CPU reference; "mtl-probe: M8 PASS" or "M8 FAIL". The exit status
+ *    follows M6 and M8.
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -500,12 +507,13 @@ m6(id dev, unsigned gpu_wait)
 	return ok;
 }
 
+int mtl_probe_m8(id dev, void (*say)(const char *));
 int main(int argc, char **argv);
 
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1;
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1;
 	unsigned delay = 0, gpu_wait = 600;
 	for (int i = 1; i < argc; i++) {
 		if (streq(argv[i], "--no-direct")) {
@@ -514,6 +522,8 @@ main(int argc, char **argv)
 			to_stdout = 1;
 		} else if (streq(argv[i], "--no-m6")) {
 			m6_run = 0;
+		} else if (streq(argv[i], "--no-m8")) {
+			m8_run = 0;
 		} else if (prefix(argv[i], "--gpu-wait=")) {
 			gpu_wait = 0;
 			for (const char *p = argv[i] + 11; *p >= '0' && *p <= '9'; p++) {
@@ -551,6 +561,17 @@ main(int argc, char **argv)
 	int ok = 1;
 	if (m6_run) {
 		ok = m6(dev, gpu_wait);
+	}
+	if (m8_run) {
+		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {
+			say("mtl-probe: M8: not an OceanMTLDevice: skipped\n");
+			ok = 0;
+		} else if (!((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"), m6_run ? 0 : gpu_wait)) {
+			say("mtl-probe: M8: no /dev/oceangpu: FAIL\n");
+			ok = 0;
+		} else {
+			ok &= mtl_probe_m8(dev, say);
+		}
 	}
 	objc_autoreleasePoolPop(pool);
 	return ok ? 0 : 1;

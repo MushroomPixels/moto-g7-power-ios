@@ -1,0 +1,1061 @@
+/*
+ * OceanMetal M8: render pipelines from the AOT shader cache, sampler
+ * states, and the render command encoder's state and draws, emitted with
+ * tools/metalsh/ocean_a5xx_emit (Mesa freedreno a5xx port) through
+ * m8core.c.
+ *
+ * Pipeline: newRenderPipelineStateWithDescriptor:error: (objects.c calls
+ * om_m8_pipeline_new when the descriptor has functions) reads the vertex and
+ * fragment OceanMTLFunctions' cache entries, the vertex descriptor and the
+ * colour attachments (format, blending, write mask), checks them with
+ * oa5_check_pipeline (varying linkage by name, vertex attributes, formats)
+ * and uploads both shaders' code into a shared code heap (OceanMTLBuffers of
+ * 512 KB, one copy per cache entry). The options/reflection and
+ * completionHandler variants go through the same path (reflection nil).
+ *
+ * Encoder: the vertex / fragment buffer, bytes, texture and sampler slots,
+ * viewport, scissor, cull mode, winding and blend colour are kept per
+ * encoder; each draw emits the complete sequence (restore, sysmem prep,
+ * state, draw, CCU flush) into the command buffer, as the M6 draws do.
+ * Constant-buffer ranges the shaders push (ubo_push) are copied into the
+ * stream when the draw is encoded (so a buffer written after the draw is
+ * encoded but before commit is not seen there: differs from Metal); vertex
+ * buffers, index buffers, ldc/SSBO buffers and textures are read by the GPU
+ * at execution. set*Bytes: data lives in a per-encoder arena buffer kept
+ * alive by the command buffer.
+ *
+ * Default state is Mesa-faithful except two choices of tools/oceangpu/
+ * gen-pipe.py (M7: FS thread size TWO_QUADS, VPC_VAR_DISABLE with the
+ * position locations), so the M8 test's stream equals M7's dword for dword
+ * (m8-check.py); OCEANMETAL_MESA_STATE=1 drops them.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "runtime.h"
+#include "om.h"
+#include "m8.h"
+#include "om_objc.h"
+#include "m8core.h"
+
+#define NOTE(self, cmd) om_note(ORIG_IMPL, (self), (cmd), NULL, NULL)
+
+static uint32_t g_compat = OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS;
+
+static void
+logm(const char *a, const char *b, const char *c)
+{
+	struct line l;
+	line_begin(&l);
+	put_s(&l, a);
+	if (b) {
+		put_s(&l, b);
+	}
+	if (c) {
+		put_s(&l, c);
+	}
+	line_emit(&l);
+}
+
+static int
+add(Class c, const char *sel, void *imp, const char *types)
+{
+	if (!class_addMethod(c, sel_registerName(sel), (IMP)imp, types)) {
+		om_log("class_addMethod failed: ", sel);
+		return 0;
+	}
+	return 1;
+}
+
+static struct oa5_addr
+ga_addr(uint64_t ga)
+{
+	struct oa5_addr a = { ga ? 0u : OA5_NO_BO, 0, ga };
+	return a;
+}
+
+/* ------------------------------------------------------------ code heap */
+
+#define HEAP_CHUNK      (512u << 10)
+#define HEAP_MAXCHUNKS  8
+#define HEAP_MAXENT     1024
+
+static os_unfair_lock g_heap_lock;
+static id g_heap[HEAP_MAXCHUNKS];
+static uint32_t g_heap_used[HEAP_MAXCHUNKS], g_nheap;
+static struct {
+	const struct osc_entry *e;
+	uint32_t chunk, off;
+} g_heap_ent[HEAP_MAXENT];
+static uint32_t g_nheap_ent;
+
+/* the code of cache entry E in the heap: chunk and offset; -1 on failure */
+static int
+heap_code(id dev, const struct osc_file *f, const struct osc_entry *e, uint32_t *chunk, uint32_t *off)
+{
+	int ok = -1;
+	os_unfair_lock_lock(&g_heap_lock);
+	for (uint32_t i = 0; i < g_nheap_ent; i++) {
+		if (g_heap_ent[i].e == e) {
+			*chunk = g_heap_ent[i].chunk;
+			*off = g_heap_ent[i].off;
+			ok = 0;
+			goto out;
+		}
+	}
+	uint32_t bytes = e->code_dwords * 4u;
+	if (bytes > HEAP_CHUNK || g_nheap_ent >= HEAP_MAXENT) {
+		goto out;
+	}
+	if (g_nheap == 0 || g_heap_used[g_nheap - 1] + bytes > HEAP_CHUNK) {
+		if (g_nheap >= HEAP_MAXCHUNKS) {
+			goto out;
+		}
+		id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"),
+		    HEAP_CHUNK, 0);
+		if (b == NULL) {
+			goto out;
+		}
+		(void)m_id_id(b, "setLabel:", OCEAN_CFSTR("com.ocean.metal.shader-code"));
+		g_heap[g_nheap] = b;
+		g_heap_used[g_nheap++] = 0;
+	}
+	uint32_t c = g_nheap - 1, o = g_heap_used[c];
+	uint8_t *cpu = ((uint8_t *(*)(id, SEL))objc_msgSend)(g_heap[c], S_("contents"));
+	if (cpu == NULL) {
+		goto out;
+	}
+	memcpy(cpu + o, osc_code(f, e), bytes);
+	g_heap_used[c] = (o + bytes + 63u) & ~63u;
+	g_heap_ent[g_nheap_ent].e = e;
+	g_heap_ent[g_nheap_ent].chunk = c;
+	g_heap_ent[g_nheap_ent++].off = o;
+	*chunk = c;
+	*off = o;
+	ok = 0;
+out:
+	os_unfair_lock_unlock(&g_heap_lock);
+	return ok;
+}
+
+/* ------------------------------------------------------------ pipeline */
+
+struct m8_pipe {
+	struct oa5_pipeline p;
+	uint32_t vs_chunk, vs_off, fs_chunk, fs_off;
+};
+
+static void
+pipe_error(id *error, const char *msg)
+{
+	logm("newRenderPipelineStateWithDescriptor: ", msg, ": nil");
+	if (error) {
+		*error = om_nserror("newRenderPipelineStateWithDescriptor", msg);
+	}
+}
+
+void *
+om_m8_pipeline_new(id dev, id desc, id *error)
+{
+	if (error) {
+		*error = NULL;
+	}
+	const struct osc_file *f = om_shader_cache();
+	id vf = m_id(desc, "vertexFunction"), ff = m_id(desc, "fragmentFunction");
+	if (f == NULL) {
+		pipe_error(error, "no shader cache (OCEANMETAL_SHADER_CACHE or OceanMetal.bundle/ocean-shaders.cache)");
+		return NULL;
+	}
+	if (!om_is_function(vf) || !om_is_function(ff)) {
+		pipe_error(error, "needs a vertex and a fragment function from an OceanMTLLibrary");
+		return NULL;
+	}
+	const char *why = NULL;
+	const struct osc_entry *vs = om_function_entry(vf, &why);
+	if (vs == NULL) {
+		pipe_error(error, why ? why : "vertex function has no cache entry");
+		return NULL;
+	}
+	const struct osc_entry *fs = om_function_entry(ff, &why);
+	if (fs == NULL) {
+		pipe_error(error, why ? why : "fragment function has no cache entry");
+		return NULL;
+	}
+	struct om_m8_color color[8];
+	memset(color, 0, sizeof(color));
+	id cas = m_id(desc, "colorAttachments");
+	for (unsigned i = 0; i < 8; i++) {
+		id ca = m_at(cas, i);
+		color[i].pixel_format = (uint32_t)m_u64(ca, "pixelFormat");
+		color[i].blend.enable = m_bool(ca, "isBlendingEnabled");
+		color[i].blend.rgb_op = (uint8_t)m_u64(ca, "rgbBlendOperation");
+		color[i].blend.alpha_op = (uint8_t)m_u64(ca, "alphaBlendOperation");
+		color[i].blend.src_rgb = (uint8_t)m_u64(ca, "sourceRGBBlendFactor");
+		color[i].blend.dst_rgb = (uint8_t)m_u64(ca, "destinationRGBBlendFactor");
+		color[i].blend.src_alpha = (uint8_t)m_u64(ca, "sourceAlphaBlendFactor");
+		color[i].blend.dst_alpha = (uint8_t)m_u64(ca, "destinationAlphaBlendFactor");
+		color[i].blend.write_mask = (uint8_t)m_u64(ca, "writeMask");
+	}
+	struct oa5_vertex_attr attr[31];
+	struct oa5_vertex_layout layout[31];
+	memset(attr, 0, sizeof(attr));
+	memset(layout, 0, sizeof(layout));
+	id vd = m_id(desc, "vertexDescriptor");
+	if (vd) {
+		id as = m_id(vd, "attributes"), ls = m_id(vd, "layouts");
+		for (unsigned i = 0; i < 31; i++) {
+			id a = m_at(as, i), lo = m_at(ls, i);
+			attr[i].format = (uint32_t)m_u64(a, "format");
+			attr[i].offset = (uint32_t)m_u64(a, "offset");
+			attr[i].buffer = (uint32_t)m_u64(a, "bufferIndex");
+			layout[i].stride = (uint32_t)m_u64(lo, "stride");
+			layout[i].step_function = (uint32_t)m_u64(lo, "stepFunction");
+			layout[i].step_rate = (uint32_t)m_u64(lo, "stepRate");
+			if (attr[i].format && attr[i].buffer >= 31) {
+				pipe_error(error, "vertex attribute buffer index >= 31");
+				return NULL;
+			}
+		}
+	}
+	uint64_t samples = m_u64(desc, "rasterSampleCount");
+	if (samples > 1) {
+		pipe_error(error, "MSAA (rasterSampleCount > 1) is not supported");
+		return NULL;
+	}
+	if (m_u64(desc, "depthAttachmentPixelFormat") || m_u64(desc, "stencilAttachmentPixelFormat")) {
+		om_log("newRenderPipelineStateWithDescriptor: depth/stencil attachment formats are ignored ",
+		    "(no depth/stencil rendering yet)");
+	}
+	struct m8_pipe *P = calloc(1, sizeof(*P));
+	if (P == NULL) {
+		return NULL;
+	}
+	char msg[192];
+	if (om_m8_pipeline_init(&P->p, f, vs, fs, 8, color, attr, layout, m_bool(desc, "isAlphaToCoverageEnabled"),
+	        g_compat, msg, sizeof(msg)) != 0) {
+		pipe_error(error, msg);
+		free(P);
+		return NULL;
+	}
+	if (heap_code(dev, f, vs, &P->vs_chunk, &P->vs_off) != 0 || heap_code(dev, f, fs, &P->fs_chunk, &P->fs_off) != 0) {
+		pipe_error(error, "shader code heap full or no buffer");
+		free(P);
+		return NULL;
+	}
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "newRenderPipelineStateWithDescriptor: ");
+	put_s(&l, osc_str(f, vs->name));
+	put_s(&l, " (entry ");
+	put_u(&l, (uint64_t)(vs - f->entries));
+	put_s(&l, ") + ");
+	put_s(&l, osc_str(f, fs->name));
+	put_s(&l, " (entry ");
+	put_u(&l, (uint64_t)(fs - f->entries));
+	put_s(&l, "), ");
+	put_u(&l, P->p.nr_cbufs);
+	put_s(&l, " colour attachment(s), format ");
+	put_u(&l, P->p.color_format[0]);
+	put_s(&l, P->p.blend[0].enable ? ", blending" : "");
+	put_s(&l, ": ok");
+	line_emit(&l);
+	return P;
+}
+
+void
+om_m8_pipeline_free(void *p)
+{
+	free(p);        /* the code stays in the heap (shared, one copy per cache entry) */
+}
+
+/* -[device newRenderPipelineStateWithDescriptor:options:reflection:error:] */
+static id
+dev_newRPSOptions(id self, SEL _cmd, id desc, uint64_t options, id *reflection, id *error)
+{
+	(void)options;
+	NOTE(self, _cmd);
+	if (reflection) {
+		*reflection = NULL;
+	}
+	return ((id (*)(id, SEL, id, id *))objc_msgSend)(self, S_("newRenderPipelineStateWithDescriptor:error:"), desc,
+	    error);
+}
+
+/* completionHandler variants: synchronous, then the block (pipeline, error) */
+static void
+dev_newRPSHandler(id self, SEL _cmd, id desc, void *block)
+{
+	NOTE(self, _cmd);
+	id err = NULL;
+	id ps = ((id (*)(id, SEL, id, id *))objc_msgSend)(self, S_("newRenderPipelineStateWithDescriptor:error:"), desc,
+	    &err);
+	if (block) {
+		((void (*)(void *, id, id))((struct om_block_lit *)block)->invoke)(block, ps, err);
+	}
+	if (ps) {
+		objc_release(ps);
+	}
+}
+
+static void
+dev_newRPSOptionsHandler(id self, SEL _cmd, id desc, uint64_t options, void *block)
+{
+	(void)options;
+	NOTE(self, _cmd);
+	id err = NULL;
+	id ps = ((id (*)(id, SEL, id, id *))objc_msgSend)(self, S_("newRenderPipelineStateWithDescriptor:error:"), desc,
+	    &err);
+	if (block) {
+		((void (*)(void *, id, id, id))((struct om_block_lit *)block)->invoke)(block, ps, NULL, err);
+	}
+	if (ps) {
+		objc_release(ps);
+	}
+}
+
+/* ------------------------------------------------------------ sampler */
+
+static Class g_samp_cls;
+static id g_device_any;          /* the device that made the samplers (not retained) */
+static long g_samp_ivoff;
+
+struct m8_samp {
+	struct oa5_sampler s;
+	id label;
+};
+
+static struct m8_samp *
+SAMP(id o)
+{
+	if (o == NULL || object_getClass(o) != g_samp_cls) {
+		return NULL;
+	}
+	return *(struct m8_samp **)((char *)o + g_samp_ivoff);
+}
+
+static id
+dev_newSamplerStateWithDescriptor(id self, SEL _cmd, id d)
+{
+	NOTE(self, _cmd);
+	g_device_any = self;
+	struct m8_samp *S = calloc(1, sizeof(*S));
+	if (S == NULL) {
+		return NULL;
+	}
+	if (d) {
+		om_m8_sampler_init(&S->s, (uint32_t)m_u64(d, "minFilter"), (uint32_t)m_u64(d, "magFilter"),
+		    (uint32_t)m_u64(d, "mipFilter"), (uint32_t)m_u64(d, "sAddressMode"), (uint32_t)m_u64(d, "tAddressMode"),
+		    (uint32_t)m_u64(d, "rAddressMode"), (uint32_t)m_u64(d, "maxAnisotropy"),
+		    (uint32_t)m_u64(d, "compareFunction"), m_bool(d, "normalizedCoordinates"),
+		    (uint32_t)m_u64(d, "borderColor"), m_float(d, "lodMinClamp"), m_float(d, "lodMaxClamp"));
+		m_set(&S->label, m_id(d, "label"));
+	} else {
+		/* MTLSamplerDescriptor defaults */
+		om_m8_sampler_init(&S->s, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);
+	}
+	if (S->s.border_color) {
+		om_log("newSamplerStateWithDescriptor: only a transparent black border colour is supported; ",
+		    "draws that clamp to border will fail");
+	}
+	id o = m_id(m_id((id)g_samp_cls, "alloc"), "init");
+	if (o == NULL) {
+		free(S);
+		return NULL;
+	}
+	*(struct m8_samp **)((char *)o + g_samp_ivoff) = S;
+	return o;
+}
+
+static id samp_label(id self, SEL _cmd) { NOTE(self, _cmd); struct m8_samp *S = SAMP(self); return S ? S->label : NULL; }
+
+static id samp_device(id self, SEL _cmd) { NOTE(self, _cmd); return g_device_any; }
+
+static void
+samp_dealloc(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct m8_samp *S = SAMP(self);
+	if (S) {
+		m_set(&S->label, NULL);
+		free(S);
+	}
+	struct objc_super sup = { self, objc_getClass("NSObject") };
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, S_("dealloc"));
+}
+
+static id
+samp_forward(id self, SEL _cmd, SEL sel)
+{
+	(void)_cmd;
+	om_note(ORIG_FWD, self, sel, "not implemented: forwarded to the null sink (returns 0/nil)", NULL);
+	return g_sink;
+}
+
+/* ------------------------------------------------------------ encoder state */
+
+#define ARENA_SIZE      (64u << 10)
+#define DRAW_MAXDW      (24u << 10)
+#define DRAW_MAXRELOCS  1024u
+
+struct m8_bind {
+	id obj;                 /* retained */
+	uint64_t off;
+	uint64_t len;           /* 0: to the end of the buffer (set*Buffer); set*Bytes: the length */
+};
+
+struct m8_enc {
+	struct m8_bind buf[2][31];      /* [0] vertex stage (also vertex fetch), [1] fragment */
+	id tex[2][31];
+	id samp[2][16];
+	double vp[6];
+	int vp_set;
+	uint64_t sc[4];
+	int sc_set;
+	uint8_t cull;
+	uint64_t winding;               /* MTLWinding: 0 clockwise, 1 counter-clockwise */
+	float blend[4];
+	id arena;                       /* current set*Bytes arena, retained */
+	uint8_t *arena_cpu;
+	uint32_t arena_used;
+	uint32_t *dw;
+	struct oa5_reloc *rel;
+	uint32_t ndraws;
+	int fill_logged;
+};
+
+static struct m8_enc *
+enc_state(id enc)
+{
+	void **slot = om_enc_m8(enc);
+	if (slot == NULL) {
+		return NULL;
+	}
+	if (*slot == NULL) {
+		*slot = calloc(1, sizeof(struct m8_enc));
+	}
+	return *slot;
+}
+
+void
+om_m8_enc_free(void *p)
+{
+	struct m8_enc *st = p;
+	if (st == NULL) {
+		return;
+	}
+	for (int s = 0; s < 2; s++) {
+		for (int i = 0; i < 31; i++) {
+			m_set(&st->buf[s][i].obj, NULL);
+			m_set(&st->tex[s][i], NULL);
+		}
+		for (int i = 0; i < 16; i++) {
+			m_set(&st->samp[s][i], NULL);
+		}
+	}
+	m_set(&st->arena, NULL);
+	free(st->dw);
+	free(st->rel);
+	free(st);
+}
+
+/* LEN bytes of the arena (16-byte aligned): buffer object and offset */
+static int
+arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uint8_t **cpu)
+{
+	if (len == 0 || len > ARENA_SIZE) {
+		return 0;
+	}
+	if (st->arena == NULL || st->arena_used + len > ARENA_SIZE) {
+		id dev = m_id(enc, "device");
+		id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"),
+		    ARENA_SIZE, 0);
+		if (b == NULL) {
+			return 0;
+		}
+		(void)m_id_id(b, "setLabel:", OCEAN_CFSTR("com.ocean.metal.bytes-arena"));
+		m_set(&st->arena, b);
+		objc_release(b);        /* the new +1; st->arena holds it */
+		st->arena_cpu = ((uint8_t *(*)(id, SEL))objc_msgSend)(b, S_("contents"));
+		st->arena_used = 0;
+		if (st->arena_cpu == NULL) {
+			m_set(&st->arena, NULL);
+			return 0;
+		}
+	}
+	*obj = st->arena;
+	*off = st->arena_used;
+	*cpu = st->arena_cpu + st->arena_used;
+	st->arena_used = (st->arena_used + len + 15u) & ~15u;
+	return 1;
+}
+
+static void
+bind_buffer(id enc, int stage, id buf, uint64_t off, uint64_t idx)
+{
+	struct m8_enc *st = enc_state(enc);
+	if (st == NULL || idx >= 31) {
+		return;
+	}
+	m_set(&st->buf[stage][idx].obj, buf);
+	st->buf[stage][idx].off = off;
+	st->buf[stage][idx].len = 0;
+}
+
+static void
+bind_bytes(id enc, int stage, const void *bytes, uint64_t len, uint64_t idx)
+{
+	struct m8_enc *st = enc_state(enc);
+	if (st == NULL || idx >= 31) {
+		return;
+	}
+	id obj = NULL;
+	uint64_t off = 0;
+	uint8_t *cpu = NULL;
+	if (bytes == NULL || !arena_alloc(enc, st, (uint32_t)(len > ARENA_SIZE ? 0 : len), &obj, &off, &cpu)) {
+		om_log("set*Bytes:length:atIndex: no arena memory (length 0 or > 64 KB): ", "slot cleared");
+		m_set(&st->buf[stage][idx].obj, NULL);
+		return;
+	}
+	memcpy(cpu, bytes, len);
+	m_set(&st->buf[stage][idx].obj, obj);
+	st->buf[stage][idx].off = off;
+	st->buf[stage][idx].len = len;
+}
+
+static void enc_setVertexBuffer(id self, SEL _cmd, id b, uint64_t off, uint64_t i) { NOTE(self, _cmd); bind_buffer(self, 0, b, off, i); }
+static void enc_setFragmentBuffer(id self, SEL _cmd, id b, uint64_t off, uint64_t i) { NOTE(self, _cmd); bind_buffer(self, 1, b, off, i); }
+static void enc_setVertexBytes(id self, SEL _cmd, const void *p, uint64_t n, uint64_t i) { NOTE(self, _cmd); bind_bytes(self, 0, p, n, i); }
+static void enc_setFragmentBytes(id self, SEL _cmd, const void *p, uint64_t n, uint64_t i) { NOTE(self, _cmd); bind_bytes(self, 1, p, n, i); }
+
+static void
+buffer_offset(id enc, int stage, uint64_t off, uint64_t idx)
+{
+	struct m8_enc *st = enc_state(enc);
+	if (st && idx < 31 && st->buf[stage][idx].len == 0) {
+		st->buf[stage][idx].off = off;
+	}
+}
+
+static void enc_setVertexBufferOffset(id self, SEL _cmd, uint64_t off, uint64_t i) { NOTE(self, _cmd); buffer_offset(self, 0, off, i); }
+static void enc_setFragmentBufferOffset(id self, SEL _cmd, uint64_t off, uint64_t i) { NOTE(self, _cmd); buffer_offset(self, 1, off, i); }
+
+struct ns_range {
+	uint64_t loc, len;
+};
+
+static void
+buffers_range(id enc, int stage, const id *bufs, const uint64_t *offs, struct ns_range r)
+{
+	for (uint64_t k = 0; bufs && k < r.len; k++) {
+		bind_buffer(enc, stage, bufs[k], offs ? offs[k] : 0, r.loc + k);
+	}
+}
+
+static void enc_setVertexBuffers(id self, SEL _cmd, const id *b, const uint64_t *o, struct ns_range r) { NOTE(self, _cmd); buffers_range(self, 0, b, o, r); }
+static void enc_setFragmentBuffers(id self, SEL _cmd, const id *b, const uint64_t *o, struct ns_range r) { NOTE(self, _cmd); buffers_range(self, 1, b, o, r); }
+
+static void
+bind_texture(id enc, int stage, id tex, uint64_t idx)
+{
+	struct m8_enc *st = enc_state(enc);
+	if (st && idx < 31) {
+		m_set(&st->tex[stage][idx], tex);
+	}
+}
+
+static void
+bind_sampler(id enc, int stage, id s, uint64_t idx)
+{
+	struct m8_enc *st = enc_state(enc);
+	if (st && idx < 16) {
+		if (s && SAMP(s) == NULL) {
+			om_log("set*SamplerState:atIndex: not an OceanMTLSamplerState: ", "ignored");
+			s = NULL;
+		}
+		m_set(&st->samp[stage][idx], s);
+	}
+}
+
+static void enc_setVertexTexture(id self, SEL _cmd, id t, uint64_t i) { NOTE(self, _cmd); bind_texture(self, 0, t, i); }
+static void enc_setFragmentTexture(id self, SEL _cmd, id t, uint64_t i) { NOTE(self, _cmd); bind_texture(self, 1, t, i); }
+static void enc_setVertexSamplerState(id self, SEL _cmd, id s, uint64_t i) { NOTE(self, _cmd); bind_sampler(self, 0, s, i); }
+static void enc_setFragmentSamplerState(id self, SEL _cmd, id s, uint64_t i) { NOTE(self, _cmd); bind_sampler(self, 1, s, i); }
+
+static void
+enc_setFragmentTextureSampler(id self, SEL _cmd, id t, uint64_t ti, id s, uint64_t si)
+{
+	NOTE(self, _cmd);
+	bind_texture(self, 1, t, ti);
+	bind_sampler(self, 1, s, si);
+}
+
+static void
+enc_setFragmentTextures(id self, SEL _cmd, const id *t, struct ns_range r)
+{
+	NOTE(self, _cmd);
+	for (uint64_t k = 0; t && k < r.len; k++) {
+		bind_texture(self, 1, t[k], r.loc + k);
+	}
+}
+
+static void
+enc_setFragmentSamplerStates(id self, SEL _cmd, const id *s, struct ns_range r)
+{
+	NOTE(self, _cmd);
+	for (uint64_t k = 0; s && k < r.len; k++) {
+		bind_sampler(self, 1, s[k], r.loc + k);
+	}
+}
+
+struct mtl_viewport {
+	double x, y, w, h, znear, zfar;
+};
+struct mtl_scissor {
+	uint64_t x, y, w, h;
+};
+
+static void
+enc_setViewport(id self, SEL _cmd, struct mtl_viewport v)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st) {
+		st->vp[0] = v.x, st->vp[1] = v.y, st->vp[2] = v.w, st->vp[3] = v.h, st->vp[4] = v.znear, st->vp[5] = v.zfar;
+		st->vp_set = 1;
+	}
+}
+
+static void
+enc_setScissorRect(id self, SEL _cmd, struct mtl_scissor s)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st) {
+		st->sc[0] = s.x, st->sc[1] = s.y, st->sc[2] = s.w, st->sc[3] = s.h;
+		st->sc_set = 1;
+	}
+}
+
+static void
+enc_setCullMode(id self, SEL _cmd, uint64_t m)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st) {
+		st->cull = (uint8_t)(m <= 2 ? m : 0);
+	}
+}
+
+static void
+enc_setFrontFacingWinding(id self, SEL _cmd, uint64_t w)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st) {
+		st->winding = w;
+	}
+}
+
+static void
+enc_setTriangleFillMode(id self, SEL _cmd, uint64_t m)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st && m != 0 && !st->fill_logged) {
+		st->fill_logged = 1;
+		om_log("setTriangleFillMode: Lines (wireframe) is not implemented: ", "triangles are filled");
+	}
+}
+
+static void
+enc_setBlendColor(id self, SEL _cmd, float r, float g, float b, float a)
+{
+	NOTE(self, _cmd);
+	struct m8_enc *st = enc_state(self);
+	if (st) {
+		st->blend[0] = r, st->blend[1] = g, st->blend[2] = b, st->blend[3] = a;
+	}
+}
+
+static void enc_setDepthBias(id self, SEL _cmd, float b, float s, float c) { (void)b; (void)s; (void)c; NOTE(self, _cmd); /* no depth buffer */ }
+
+/* ------------------------------------------------------------ draws */
+
+static int
+buffer_view(id cb, const struct m8_bind *b, struct oa5_buffer *out)
+{
+	struct om_res_view v;
+	if (b->obj == NULL || !om_res_view(b->obj, &v) || v.is_tex || !v.ga || b->off >= v.len) {
+		return 0;
+	}
+	out->gpu = ga_addr(v.ga + b->off);
+	out->cpu = v.cpu + b->off;
+	uint64_t n = b->len ? b->len : v.len - b->off;
+	out->size = (uint32_t)(n > 0xffffffffu ? 0xffffffffu : n);
+	m_keep(cb, b->obj);
+	return 1;
+}
+
+static int
+texture_view(id cb, id tex, struct oa5_texture *t)
+{
+	struct om_res_view v;
+	if (tex == NULL || !om_res_view(tex, &v) || !v.is_tex || !v.ga) {
+		return 0;
+	}
+	memset(t, 0, sizeof(*t));
+	t->pixel_format = (uint32_t)v.fmt;
+	t->texture_type = 2;
+	t->width = v.w;
+	t->height = v.h;
+	t->array_length = 1;
+	t->mip_levels = 1;
+	t->pitch = v.pitch;
+	t->layer_size = om_m8_layer_size(v.pitch, v.h);
+	t->base = ga_addr(v.ga);
+	m_keep(cb, tex);
+	return om_cb_use_texture(cb, tex);
+}
+
+static void
+m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
+{
+	id cb = NULL;
+	struct om_res_view rt;
+	if (!om_enc_pass(enc, &cb, &rt)) {
+		return;
+	}
+	struct m8_enc *st = enc_state(enc);
+	if (st == NULL) {
+		om_cb_fail(cb, "out of memory (encoder state)");
+		return;
+	}
+	if (st->dw == NULL) {
+		st->dw = malloc(DRAW_MAXDW * 4u);
+		st->rel = malloc(DRAW_MAXRELOCS * sizeof(*st->rel));
+		if (st->dw == NULL || st->rel == NULL) {
+			om_cb_fail(cb, "out of memory (draw buffer)");
+			return;
+		}
+	}
+	const char *fail = NULL;
+	struct oa5_framebuffer fb;
+	memset(&fb, 0, sizeof(fb));
+	fb.width = rt.w;
+	fb.height = rt.h;
+	fb.nr_cbufs = 1;
+	fb.cbuf[0].pixel_format = (uint32_t)rt.fmt;
+	fb.cbuf[0].width = rt.w;
+	fb.cbuf[0].height = rt.h;
+	fb.cbuf[0].pitch = rt.pitch;
+	fb.cbuf[0].layer_size = rt.pitch * rt.h;
+	fb.cbuf[0].base = ga_addr(rt.ga);
+	if (P->p.color_format[0] != rt.fmt) {
+		fail = "the pipeline's colour attachment 0 format differs from the render pass texture";
+	}
+	struct oa5_pipeline p = P->p;
+	if (p.nr_cbufs > 1) {
+		p.nr_cbufs = 1;         /* only attachment 0 exists in the pass (objects.c) */
+	}
+	struct om_res_view hv, hf;
+	if (!om_res_view(g_heap[P->vs_chunk], &hv) || !om_res_view(g_heap[P->fs_chunk], &hf) || !hv.ga || !hf.ga) {
+		fail = "no GPU memory for the shader code";
+	}
+	p.vs.code = ga_addr(hv.ga + P->vs_off);
+	p.fs.code = ga_addr(hf.ga + P->fs_off);
+	m_keep(cb, g_heap[P->vs_chunk]);
+	m_keep(cb, g_heap[P->fs_chunk]);
+
+	static struct oa5_draw_state ds;        /* large: one draw at a time (lock) */
+	static struct oa5_texture texs[2][31];
+	static os_unfair_lock lock;
+	os_unfair_lock_lock(&lock);
+	memset(&ds, 0, sizeof(ds));
+	if (st->vp_set) {
+		oa5_viewport_from_metal(&ds, st->vp[0], st->vp[1], st->vp[2], st->vp[3], st->vp[4], st->vp[5]);
+	} else {
+		oa5_viewport_from_metal(&ds, 0, 0, rt.w, rt.h, 0, 1);
+	}
+	if (st->sc_set) {
+		for (int i = 0; i < 4; i++) {
+			uint64_t v = st->sc[i];
+			ds.scissor[i] = (uint32_t)(v > 0xffffu ? 0xffffu : v);
+		}
+		if (st->sc[2] == 0 || st->sc[3] == 0) {
+			ds.scissor[0] = rt.w;   /* empty: clamped to an empty rectangle by the emitter */
+			ds.scissor[2] = 1;
+		}
+	}
+	ds.cull_mode = st->cull;
+	ds.front_cw = st->winding == 0;
+	for (int i = 0; i < 4; i++) {
+		ds.blend_color[i] = st->blend[i];
+	}
+	int need_border = 0;
+	for (int s = 0; s < 2; s++) {
+		struct oa5_stage_bindings *b = s ? &ds.fs : &ds.vs;
+		for (int i = 0; i < 31; i++) {
+			b->buffers[i].gpu = ga_addr(0);
+			if (st->buf[s][i].obj && !buffer_view(cb, &st->buf[s][i], &b->buffers[i])) {
+				fail = "a bound buffer has no GPU memory or the offset is past its end";
+			}
+			if (s == 0) {
+				ds.vertex_buffers[i] = b->buffers[i];
+			}
+			if (st->tex[s][i]) {
+				if (texture_view(cb, st->tex[s][i], &texs[s][i])) {
+					b->textures[i] = &texs[s][i];
+				} else {
+					fail = "a bound texture has no GPU memory";
+				}
+			}
+		}
+		for (int i = 0; i < 16; i++) {
+			struct m8_samp *S = SAMP(st->samp[s][i]);
+			if (S) {
+				b->samplers[i] = &S->s;
+				need_border |= om_m8_sampler_uses_border(&S->s);
+			}
+		}
+	}
+	/* border colours, indirect texture tables: arena memory */
+	id aobj = NULL;
+	uint64_t aoff = 0;
+	uint8_t *acpu = NULL;
+	struct om_res_view av;
+	if (need_border && !fail) {
+		if (arena_alloc(enc, st, 16 * 0x80, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+			memset(acpu, 0, 16 * 0x80);
+			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), 16 * 0x80 };
+			m_keep(cb, aobj);
+		} else {
+			fail = "no memory for the border colours";
+		}
+	}
+	for (int s = 0; s < 2 && !fail; s++) {
+		uint32_t n = oa5_tex_table_size(s ? &p.fs : &p.vs);
+		if (n) {
+			if (arena_alloc(enc, st, n, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+				(s ? &ds.fs : &ds.vs)->tex_table = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), n };
+				m_keep(cb, aobj);
+			} else {
+				fail = "no memory for the texture table";
+			}
+		}
+	}
+	struct oa5_draw dd = *d;
+	if (ibuf) {
+		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0 };
+		struct oa5_buffer v;
+		if (!buffer_view(cb, &ib, &v)) {
+			fail = "the index buffer has no GPU memory or the offset is past its end";
+		} else {
+			dd.index_buffer = v.gpu;
+			dd.index_buffer_size = v.size;
+		}
+	}
+	uint64_t scratch = om_gpu_scratch();
+	if (!scratch) {
+		fail = "the GPU is not open";
+	}
+	struct oa5_ring r;
+	oa5_ring_init(&r, st->dw, DRAW_MAXDW, st->rel, DRAW_MAXRELOCS);
+	r.markers = true;
+	if (!fail && om_m8_emit(&r, &fb, &p, &ds, &dd, ga_addr(scratch)) != 0) {
+		fail = r.msg;
+	}
+	os_unfair_lock_unlock(&lock);
+	if (fail) {
+		logm("draw: ", fail, ": the command buffer will fail");
+		om_cb_fail(cb, fail);
+		return;
+	}
+	if (!om_cb_append(cb, st->dw, r.n)) {
+		om_cb_fail(cb, "command stream full");
+		return;
+	}
+	if (st->ndraws++ == 0) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "draw: first M8 draw of the encoder: prim ");
+		put_u(&l, d->primitive);
+		put_s(&l, ", ");
+		put_u(&l, d->vertex_count);
+		put_s(&l, d->index_type ? " indices, " : " vertices, ");
+		put_u(&l, d->instance_count);
+		put_s(&l, " instance(s): ");
+		put_u(&l, r.n);
+		put_s(&l, " dwords");
+		line_emit(&l);
+	}
+}
+
+void
+om_m8_draw_primitives(id enc, void *pipe, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst,
+                      uint64_t base_inst)
+{
+	struct oa5_draw d;
+	memset(&d, 0, sizeof(d));
+	d.primitive = (uint32_t)prim;
+	d.vertex_start = (uint32_t)start;
+	d.vertex_count = (uint32_t)count;
+	d.instance_count = (uint32_t)inst;
+	d.base_instance = (uint32_t)base_inst;
+	d.index_buffer.bo = OA5_NO_BO;
+	if (count == 0 || inst == 0) {
+		return;
+	}
+	m8_draw(enc, pipe, &d, NULL);
+}
+
+static void
+draw_indexed(id enc, uint64_t prim, uint64_t count, uint64_t type, id ib, uint64_t ib_off, uint64_t inst,
+             int64_t base_vertex, uint64_t base_inst)
+{
+	void *pipe = om_enc_pipeline_m8(enc);
+	id cb = NULL;
+	struct om_res_view rt;
+	if (pipe == NULL) {
+		if (om_enc_pass(enc, &cb, &rt)) {
+			om_cb_fail(cb, "drawIndexedPrimitives: needs a pipeline with shader functions");
+		}
+		return;
+	}
+	if (count == 0 || inst == 0) {
+		return;
+	}
+	struct oa5_draw d;
+	memset(&d, 0, sizeof(d));
+	d.primitive = (uint32_t)prim;
+	d.vertex_count = (uint32_t)count;
+	d.instance_count = (uint32_t)inst;
+	d.base_instance = (uint32_t)base_inst;
+	d.index_type = type == 0 ? 1 : 2;       /* MTLIndexTypeUInt16 / UInt32 */
+	d.index_buffer.offset = ib_off;
+	d.base_vertex = (int32_t)base_vertex;
+	m8_draw(enc, pipe, &d, ib);
+}
+
+static void
+enc_drawIndexed5(id self, SEL _cmd, uint64_t prim, uint64_t count, uint64_t type, id ib, uint64_t off)
+{
+	NOTE(self, _cmd);
+	draw_indexed(self, prim, count, type, ib, off, 1, 0, 0);
+}
+
+static void
+enc_drawIndexed6(id self, SEL _cmd, uint64_t prim, uint64_t count, uint64_t type, id ib, uint64_t off, uint64_t inst)
+{
+	NOTE(self, _cmd);
+	draw_indexed(self, prim, count, type, ib, off, inst, 0, 0);
+}
+
+static void
+enc_drawIndexed8(id self, SEL _cmd, uint64_t prim, uint64_t count, uint64_t type, id ib, uint64_t off, uint64_t inst,
+                 int64_t bv, uint64_t bi)
+{
+	NOTE(self, _cmd);
+	draw_indexed(self, prim, count, type, ib, off, inst, bv, bi);
+}
+
+static void
+enc_drawPrimitives5(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst, uint64_t bi)
+{
+	NOTE(self, _cmd);
+	void *pipe = om_enc_pipeline_m8(self);
+	if (pipe) {
+		om_m8_draw_primitives(self, pipe, prim, start, count, inst, bi);
+		return;
+	}
+	if (bi == 0) {      /* the built-in M6 triangle path (objects.c) */
+		((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(self,
+		    S_("drawPrimitives:vertexStart:vertexCount:instanceCount:"), prim, start, count, inst);
+		return;
+	}
+	id cb = NULL;
+	struct om_res_view rt;
+	if (om_enc_pass(self, &cb, &rt)) {
+		om_cb_fail(cb, "drawPrimitives:...baseInstance: needs a pipeline with shader functions");
+	}
+}
+
+/* ------------------------------------------------------------ registration */
+
+#define VP "{?=dddddd}"
+#define SC "{?=QQQQ}"
+#define RANGE "{_NSRange=QQ}"
+
+int
+om_m8_init(Class dev, Class renc)
+{
+	int ok = 1;
+	const char *e = getenv("OCEANMETAL_MESA_STATE");
+	if (e && e[0] == '1') {
+		g_compat = 0;
+	}
+	ok &= om_library_init(dev);
+
+	g_samp_cls = objc_allocateClassPair(objc_getClass("NSObject"), "OceanMTLSamplerState", 0);
+	if (g_samp_cls == NULL) {
+		om_log("objc_allocateClassPair failed for ", "OceanMTLSamplerState");
+		return 0;
+	}
+	(void)class_addIvar(g_samp_cls, "_om", sizeof(void *), 3, "^v");
+	ok &= add(g_samp_cls, "label", (void *)samp_label, "@16@0:8");
+	ok &= add(g_samp_cls, "device", (void *)samp_device, "@16@0:8");
+	ok &= add(g_samp_cls, "dealloc", (void *)samp_dealloc, "v16@0:8");
+	ok &= add(g_samp_cls, "forwardingTargetForSelector:", (void *)samp_forward, "@24@0:8:16");
+	Protocol *pr = objc_getProtocol("MTLSamplerState");
+	if (pr) {
+		(void)class_addProtocol(g_samp_cls, pr);
+	}
+	objc_registerClassPair(g_samp_cls);
+	Ivar iv = class_getInstanceVariable(g_samp_cls, "_om");
+	g_samp_ivoff = iv ? ivar_getOffset(iv) : -1;
+	if (g_samp_ivoff <= 0) {
+		om_log("no _om ivar on ", "OceanMTLSamplerState");
+		ok = 0;
+	}
+
+	ok &= add(dev, "newSamplerStateWithDescriptor:", (void *)dev_newSamplerStateWithDescriptor, "@24@0:8@16");
+	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)dev_newRPSOptions,
+	    "@48@0:8@16Q24^@32^@40");
+	ok &= add(dev, "newRenderPipelineStateWithDescriptor:completionHandler:", (void *)dev_newRPSHandler,
+	    "v32@0:8@16@?24");
+	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:completionHandler:",
+	    (void *)dev_newRPSOptionsHandler, "v40@0:8@16Q24@?32");
+
+	Class c = renc;
+	ok &= add(c, "setVertexBuffer:offset:atIndex:", (void *)enc_setVertexBuffer, "v40@0:8@16Q24Q32");
+	ok &= add(c, "setFragmentBuffer:offset:atIndex:", (void *)enc_setFragmentBuffer, "v40@0:8@16Q24Q32");
+	ok &= add(c, "setVertexBytes:length:atIndex:", (void *)enc_setVertexBytes, "v40@0:8r^v16Q24Q32");
+	ok &= add(c, "setFragmentBytes:length:atIndex:", (void *)enc_setFragmentBytes, "v40@0:8r^v16Q24Q32");
+	ok &= add(c, "setVertexBufferOffset:atIndex:", (void *)enc_setVertexBufferOffset, "v32@0:8Q16Q24");
+	ok &= add(c, "setFragmentBufferOffset:atIndex:", (void *)enc_setFragmentBufferOffset, "v32@0:8Q16Q24");
+	ok &= add(c, "setVertexBuffers:offsets:withRange:", (void *)enc_setVertexBuffers, "v48@0:8r^@16r^Q24" RANGE "32");
+	ok &= add(c, "setFragmentBuffers:offsets:withRange:", (void *)enc_setFragmentBuffers,
+	    "v48@0:8r^@16r^Q24" RANGE "32");
+	ok &= add(c, "setVertexTexture:atIndex:", (void *)enc_setVertexTexture, "v32@0:8@16Q24");
+	ok &= add(c, "setFragmentTexture:atIndex:", (void *)enc_setFragmentTexture, "v32@0:8@16Q24");
+	ok &= add(c, "setFragmentTextures:withRange:", (void *)enc_setFragmentTextures, "v40@0:8r^@16" RANGE "24");
+	ok &= add(c, "setVertexSamplerState:atIndex:", (void *)enc_setVertexSamplerState, "v32@0:8@16Q24");
+	ok &= add(c, "setFragmentSamplerState:atIndex:", (void *)enc_setFragmentSamplerState, "v32@0:8@16Q24");
+	ok &= add(c, "setFragmentSamplerStates:withRange:", (void *)enc_setFragmentSamplerStates, "v40@0:8r^@16" RANGE "24");
+	ok &= add(c, "setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:", (void *)enc_setFragmentTextureSampler,
+	    "v48@0:8@16Q24@32Q40");
+	ok &= add(c, "setViewport:", (void *)enc_setViewport, "v64@0:8" VP "16");
+	ok &= add(c, "setScissorRect:", (void *)enc_setScissorRect, "v48@0:8" SC "16");
+	ok &= add(c, "setCullMode:", (void *)enc_setCullMode, "v24@0:8Q16");
+	ok &= add(c, "setFrontFacingWinding:", (void *)enc_setFrontFacingWinding, "v24@0:8Q16");
+	ok &= add(c, "setTriangleFillMode:", (void *)enc_setTriangleFillMode, "v24@0:8Q16");
+	ok &= add(c, "setBlendColorRed:green:blue:alpha:", (void *)enc_setBlendColor, "v32@0:8f16f20f24f28");
+	ok &= add(c, "setDepthBias:slopeScale:clamp:", (void *)enc_setDepthBias, "v28@0:8f16f20f24");
+	ok &= add(c, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (void *)enc_drawPrimitives5,
+	    "v56@0:8Q16Q24Q32Q40Q48");
+	ok &= add(c, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", (void *)enc_drawIndexed5,
+	    "v56@0:8Q16Q24Q32@40Q48");
+	ok &= add(c, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+	    (void *)enc_drawIndexed6, "v64@0:8Q16Q24Q32@40Q48Q56");
+	ok &= add(c, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:"
+	             "baseInstance:", (void *)enc_drawIndexed8, "v80@0:8Q16Q24Q32@40Q48Q56q64Q72");
+	return ok;
+}

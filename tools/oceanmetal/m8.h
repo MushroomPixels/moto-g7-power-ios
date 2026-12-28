@@ -1,0 +1,68 @@
+/*
+ * M8 (real shaders and render state) inside OceanMetal: the interface
+ * between objects.c (M6 queue / command buffer / encoder / resources) and
+ * library.c (MTLLibrary / MTLFunction, the shader cache) and render.c
+ * (pipelines from the cache, samplers, render encoder state and draws).
+ * Include after runtime.h. All hidden (-fvisibility=hidden).
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef OM_M8_H
+#define OM_M8_H
+
+struct osc_file;
+struct osc_entry;
+
+/* ---- provided by objects.c */
+
+/* what render.c needs to know about an OceanMTLBuffer / OceanMTLTexture;
+ * the GPU allocation is made if it is missing (ga 0 if that fails) */
+struct om_res_view {
+	uint64_t ga;
+	uint8_t *cpu;           /* the CPU copy (-contents); uploaded at commit */
+	uint64_t len;
+	uint32_t w, h, pitch;   /* textures */
+	uint64_t fmt;           /* MTLPixelFormat (textures) */
+	int is_tex;
+};
+int om_res_view(id obj, struct om_res_view *v);
+/* begin the encoder's pass if needed (its loadAction clear goes first);
+ * the command buffer and colour attachment 0; 0 if the pass cannot draw */
+int om_enc_pass(id enc, id *cb, struct om_res_view *rt);
+/* append a finished draw's dwords to the command buffer's IB */
+int om_cb_append(id cb, const uint32_t *dw, uint32_t n);
+void om_cb_fail(id cb, const char *why);
+/* a texture the GPU reads in this command buffer (uploaded if the CPU changed it) */
+int om_cb_use_texture(id cb, id tex);
+/* render.c's per-encoder state slot (freed with om_m8_enc_free) */
+void **om_enc_m8(id enc);
+/* the M8 pipeline bound to the encoder, NULL if none or the built-in one */
+void *om_enc_pipeline_m8(id enc);
+/* GPU address of the 16-byte CCU flush scratch (0 if the GPU is not open) */
+uint64_t om_gpu_scratch(void);
+
+/* ---- library.c */
+
+/* shader cache (loaded on first use), NULL if there is none */
+const struct osc_file *om_shader_cache(void);
+/* the cache entry behind an OceanMTLFunction (NULL: no entry; *why says why) */
+const struct osc_entry *om_function_entry(id fn, const char **why);
+int om_is_function(id fn);
+int om_library_init(Class dev);
+
+/* ---- render.c */
+
+int om_m8_init(Class dev, Class renc);
+/* newRenderPipelineStateWithDescriptor:error: with vertex/fragment functions */
+void *om_m8_pipeline_new(id dev, id desc, id *error);
+void om_m8_pipeline_free(void *pipe);
+void om_m8_enc_free(void *st);
+/* drawPrimitives:... with an M8 pipeline */
+void om_m8_draw_primitives(id enc, void *pipe, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst,
+                           uint64_t base_inst);
+
+/* ---- shared helpers (render.c, library.c) */
+id om_nserror(const char *what, const char *detail);
+id om_nsstring(const char *s);
+const char *om_cstring(id nsstring);
+
+#endif

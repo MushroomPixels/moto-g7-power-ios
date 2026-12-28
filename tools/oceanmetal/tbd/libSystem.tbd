@@ -6,5 +6,7 @@ current-version:       1319.100.3
 compatibility-version: 1
 exports:
   - targets:           [ arm64-ios ]
-    symbols:           [ dyld_stub_binder, _dladdr, _dlopen, _dlerror, _open, _write, _getpid, _getprogname, _getenv, _sleep, _sysctlbyname, _os_unfair_lock_lock, _os_unfair_lock_unlock, __os_log_impl, __os_log_default, _close, _ioctl, _malloc, _calloc, _free, __Block_copy, __Block_release, __NSConcreteGlobalBlock ]
+    symbols:           [ dyld_stub_binder, _dladdr, _dlopen, _dlerror, _open, _write, _getpid, _getprogname, _getenv, _sleep, _sysctlbyname, _os_unfair_lock_lock, _os_unfair_lock_unlock, __os_log_impl, __os_log_default, _close, _ioctl, _malloc, _calloc, _free, __Block_copy, __Block_release, __NSConcreteGlobalBlock,
+                         _memcpy, _memmove, _memset, _memcmp, _strcmp, _strlen, _snprintf, _vsnprintf, _read, _lseek,
+                         _dispatch_data_create, _dispatch_data_create_map, _dispatch_release ]
 ...

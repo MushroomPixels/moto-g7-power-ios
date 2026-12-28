@@ -35,6 +35,7 @@
 #include "om.h"
 #include "oceangpu.h"
 #include "om_pm4.h"
+#include "m8.h"
 
 /* Metal enums (MTLPixelFormat, MTLTextureType, ...) */
 #define MTL_PF_RGBA8UNORM       70
@@ -458,8 +459,11 @@ dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
 	put_x(&l, usage);
 	int ok = type == MTL_TEX_2D && (fmt == MTL_PF_BGRA8UNORM || fmt == MTL_PF_RGBA8UNORM) && w >= 1 && h >= 1 &&
 	    w <= 4096 && h <= 4096 && depth <= 1 && mips <= 1 && samples <= 1 && layers <= 1;
-	uint32_t pitch = (uint32_t)((w * 4 + 63) & ~63ull);
-	if (ok && (uint64_t)pitch * h > OD_MAXSIZE_GUESS) {
+	/* fd5 linear layout (as Mesa's fd5_layout and the M8 texture descriptors):
+	 * pitch aligned to 64 pixels, rows padded to 32 (the sampler over-fetches) */
+	uint32_t pitch = (uint32_t)(((w + 63) & ~63ull) * 4);
+	uint64_t len = (uint64_t)pitch * ((h + 31) & ~31ull);
+	if (ok && len > OD_MAXSIZE_GUESS) {
 		ok = 0;
 	}
 	put_s(&l, ok ? "" : ": not supported (2D BGRA8Unorm/RGBA8Unorm, 1 mip, 1 sample, <= 16 MB): nil");
@@ -479,7 +483,7 @@ dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
 	r->swap = fmt == MTL_PF_BGRA8UNORM ? 1 : 0;
 	r->usage = usage;
 	r->options = options;
-	r->len = (uint64_t)pitch * h;
+	r->len = len;
 	r->cpu = calloc(1, r->len);
 	if (r->cpu == NULL) {
 		free(r);
@@ -584,11 +588,12 @@ res_dealloc(id self, SEL _cmd)
 
 /* ------------------------------------------------------------ pipeline */
 
-enum { PIPE_M5_TRIANGLE = 1 };
+enum { PIPE_M5_TRIANGLE = 1, PIPE_M8 = 2 };
 
 struct om_pipe {
 	int kind;
 	uint64_t fmt;
+	void *m8;               /* PIPE_M8: render.c's pipeline */
 	id label;
 };
 
@@ -606,9 +611,17 @@ dev_newRenderPipelineStateWithDescriptor(id self, SEL _cmd, id desc, id *error)
 	id ca = msg_id_u64(msg_id(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0);
 	uint64_t fmt = ca ? msg_u64(ca, "pixelFormat") : 0;
 	if (vf || ff) {
-		om_log("newRenderPipelineStateWithDescriptor: shader functions given: ",
-		    "no compiler in the driver yet (only the built-in M5 triangle: no vertex/fragment function): nil");
-		return NULL;
+		/* M8: shaders from the AOT cache (render.c) */
+		void *m8 = om_m8_pipeline_new(self, desc, error);
+		struct om_pipe *p = m8 ? calloc(1, sizeof(*p)) : NULL;
+		if (p == NULL) {
+			om_m8_pipeline_free(m8);
+			return NULL;
+		}
+		p->kind = PIPE_M8;
+		p->fmt = fmt;
+		p->m8 = m8;
+		return om_create(K_PIPE, p);
 	}
 	logf2("newRenderPipelineStateWithDescriptor: no functions: the built-in M5 triangle pipeline",
 	    ", color format ", fmt, NULL, 0);
@@ -627,6 +640,7 @@ pipe_dealloc(id self, SEL _cmd)
 	(void)_cmd;
 	struct om_pipe *p = ST(self, K_PIPE);
 	if (p) {
+		om_m8_pipeline_free(p->m8);
 		set_obj(&p->label, NULL);
 		free(p);
 	}
@@ -932,6 +946,7 @@ struct om_enc {
 	id pipe;                /* retained */
 	int started;
 	int ended;
+	void *m8;               /* render.c's state (buffers, textures, samplers, viewport, ...) */
 	id label;
 };
 
@@ -1065,6 +1080,10 @@ enc_draw(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count, uint6
 		return;
 	}
 	struct om_pipe *p = ST(e->pipe, K_PIPE);
+	if (p && p->kind == PIPE_M8) {
+		om_m8_draw_primitives(self, p->m8, prim, start, count, inst, 0);
+		return;
+	}
 	if (p == NULL || p->kind != PIPE_M5_TRIANGLE || prim != MTL_PRIM_TRIANGLE || start != 0 || count != 3 || inst != 1) {
 		logf2("drawPrimitives: only the built-in M5 triangle pipeline, Triangle, start 0, count 3, 1 instance; got prim ",
 		    "", prim, ", count ", count);
@@ -1096,6 +1115,114 @@ enc_endEncoding(id self, SEL _cmd)
 	e->ended = 1;
 }
 
+/* ---- M8 hooks (m8.h): what library.c / render.c use */
+
+int
+om_res_view(id obj, struct om_res_view *v)
+{
+	struct om_res *r = ST(obj, K_TEX);
+	if (r == NULL) {
+		r = ST(obj, K_BUF);
+	}
+	if (r == NULL) {
+		return 0;
+	}
+	v->ga = res_gpu(r) ? r->ga : 0;
+	v->cpu = r->cpu;
+	v->len = r->len;
+	v->w = r->w;
+	v->h = r->ht;
+	v->pitch = r->pitch;
+	v->fmt = r->fmt;
+	v->is_tex = r->is_tex;
+	return 1;
+}
+
+int
+om_enc_pass(id enc, id *cb, struct om_res_view *rt)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c == NULL || e->ended || !enc_begin(e, c)) {
+		return 0;
+	}
+	*cb = e->cb;
+	return om_res_view(e->tex, rt) && rt->ga;
+}
+
+int
+om_cb_append(id cb, const uint32_t *dw, uint32_t n)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	if (c == NULL) {
+		return 0;
+	}
+	if (c->dw == NULL) {
+		c->dw = malloc(IB_MAX_DW * 4u);
+		if (c->dw == NULL) {
+			return 0;
+		}
+		c->s.dw = c->dw;
+		c->s.n = 0;
+		c->s.cap = IB_MAX_DW;
+		c->s.overflow = 0;
+	}
+	if (n > c->s.cap - c->s.n) {
+		return 0;
+	}
+	om_memcpy(c->dw + c->s.n, dw, (uint64_t)n * 4u);
+	c->s.n += n;
+	c->ndraws++;
+	return 1;
+}
+
+void
+om_cb_fail(id cb, const char *why)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	if (c) {
+		cb_fail(c, why);
+	}
+}
+
+int
+om_cb_use_texture(id cb, id tex)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	struct om_res *r = ST(tex, K_TEX);
+	if (c == NULL || r == NULL) {
+		return 0;
+	}
+	/* in the targets list: uploaded before the submit if the CPU changed it
+	 * (and read back after it, which is harmless) */
+	if (!cb_add_target(c, tex, r)) {
+		cb_fail(c, "more than 16 textures/render targets in one command buffer");
+		return 0;
+	}
+	return 1;
+}
+
+void **
+om_enc_m8(id enc)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	return e ? &e->m8 : NULL;
+}
+
+void *
+om_enc_pipeline_m8(id enc)
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_pipe *p = e ? ST(e->pipe, K_PIPE) : NULL;
+	return p && p->kind == PIPE_M8 ? p->m8 : NULL;
+}
+
+uint64_t
+om_gpu_scratch(void)
+{
+	return g_fd >= 0 && g_ctl.gpu_addr ? g_ctl.gpu_addr + CTL_SCR : 0;
+}
+
 static void enc_debug_s(id self, SEL _cmd, id s) { (void)s; NOTE(self, _cmd); }
 static void enc_debug(id self, SEL _cmd) { NOTE(self, _cmd); }
 
@@ -1112,6 +1239,7 @@ enc_dealloc(id self, SEL _cmd)
 		set_obj(&e->tex, NULL);
 		set_obj(&e->pipe, NULL);
 		set_obj(&e->label, NULL);
+		om_m8_enc_free(e->m8);
 		free(e);
 	}
 	super_dealloc(self);
@@ -1330,6 +1458,9 @@ om_objects_init(Class dev)
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:error:", (void *)dev_newRenderPipelineStateWithDescriptor,
 	    "@32@0:8@16^@24");
 	ok &= add(dev, "oceanOpenGPUWithTimeout:", (void *)dev_oceanOpenGPU, "B20@0:8I16");
+	/* M8: libraries/functions, pipelines from the shader cache, samplers,
+	 * render encoder state and draws (library.c, render.c) */
+	ok &= om_m8_init(dev, g_cls[K_RENC]);
 	return ok;
 }
 

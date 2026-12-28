@@ -63,6 +63,11 @@
 #                       --metal-apps, and "run bin/mtl-app --delay=$MTL_APP_DELAY --as-mobile
 #                       --seconds=60" (default delay 300: after --m9's backboardd restart): an
 #                       animated CAMetalLayer composited by backboardd. Use with --m9.
+#   --wkfix[=PROG,...]  wallpaper at @2x (docs/wallpaper-statusbar.md section 7): build/oceandev/
+#                       ocean-wkfix.dylib ($OCEANDEV_DIR) -> lib/, and the line "inject
+#                       lib/ocean-wkfix.dylib CollectionsPoster" (or the listed programs): WallpaperKit
+#                       then loads the @3x-only wallpaper bundles (only the 375w-812h@3x variant).
+#                       Give it before --m9, so the inject line is not behind --m9's waitgpu.
 #   --no-mgcache        leave out the "mgcache" line every payload otherwise starts m9.conf
 #                       with: the payload's loader moves MobileGestalt's answer cache aside
 #                       (to /private/var/ocean/orig/, never deleted) when the ADT hash in
@@ -83,6 +88,7 @@ gens=()
 out=
 have_bundle=0
 have_caenv=0
+have_wkfix=0
 metal_apps=()
 # --m9's CoreAnimation options for backboardd (reasons: docs/m9-bringup.md, section 3)
 M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
@@ -192,6 +198,16 @@ plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
               open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' "$gen/com.apple.UIKit.plist" "$cls"
 		items+=("$putfile:bin/ocean-putfile" "$gen/com.apple.UIKit.plist:prefs/com.apple.UIKit.plist")
 		conf+=("wait bin/ocean-putfile /private/var/ocean/dev/prefs/com.apple.UIKit.plist /private/var/mobile/Library/Preferences/com.apple.UIKit.plist 501 501 600")
+		shift ;;
+	--wkfix|--wkfix=*)
+		progs=CollectionsPoster
+		[ "$1" = --wkfix ] || progs=${1#--wkfix=}
+		[[ $progs =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || { echo "ocean-devpayload: bad --wkfix list '$progs'" >&2; exit 1; }
+		lib=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-wkfix.dylib
+		[ -f "$lib" ] || { echo "ocean-devpayload: $lib missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+		[ $have_wkfix = 1 ] || items+=("$lib:lib/ocean-wkfix.dylib")
+		have_wkfix=1
+		m9line "inject lib/ocean-wkfix.dylib ${progs//,/ }"
 		shift ;;
 	--metal-apps)
 		for id in $2; do

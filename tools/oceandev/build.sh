@@ -4,6 +4,8 @@
 #   build/oceandev/ocean-devload-host   the same code for this PC (tools/oceandev/host-test.sh)
 #   build/oceandev/ocean-caenv.dylib    arm64 dylib the payload injects into backboardd (ocean-caenv.c)
 #   build/oceandev/ocean-caenv-host.so  the same for this PC (host-test.sh preloads it)
+#   build/oceandev/ocean-wkfix.dylib    arm64 dylib injected into CollectionsPoster (ocean-wkfix.c,
+#                                       docs/wallpaper-statusbar.md section 7)
 #   tools/oceandev/build.sh [OUTDIR]    (default build/oceandev)
 # Freestanding like tools/oceanmetal: no SDK, prototypes in the source, the one
 # library is the stub libSystem.tbd here (symbols checked with check.sh).
@@ -26,6 +28,10 @@ clang "${cflags[@]}" -c "$here/ocean-caenv.c" -o "$tmp/ocean-caenv.o"
 ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-caenv.dylib \
 	-o "$out/ocean-caenv.dylib" "$tmp/ocean-caenv.o" "$here/libSystem.tbd"
 cc -DOD_HOST -O2 -Wall -Wextra -Werror -shared -fPIC -o "$out/ocean-caenv-host.so" "$here/ocean-caenv.c"
+# ocean-wkfix.dylib: WallpaperKit loads its @3x wallpaper bundles at @2x (docs/wallpaper-statusbar.md 7)
+clang "${cflags[@]}" -c "$here/ocean-wkfix.c" -o "$tmp/ocean-wkfix.o"
+ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-wkfix.dylib \
+	-o "$out/ocean-wkfix.dylib" "$tmp/ocean-wkfix.o" "$here/libSystem.tbd" "$here/libobjc.tbd"
 # ocean-putfile: copies one payload file into /private/var/mobile/Library/Preferences/
 clang "${cflags[@]}" -c "$here/ocean-putfile.c" -o "$tmp/ocean-putfile.o"
 ld64.lld "${ldflags[@]}" -o "$out/ocean-putfile" "$tmp/ocean-putfile.o" "$here/libSystem.tbd"
@@ -33,4 +39,5 @@ echo "$out/ocean-devload"
 echo "$out/ocean-devload-host"
 echo "$out/ocean-caenv.dylib"
 echo "$out/ocean-caenv-host.so"
+echo "$out/ocean-wkfix.dylib"
 echo "$out/ocean-putfile"

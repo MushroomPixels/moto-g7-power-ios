@@ -20,6 +20,7 @@ There are two separate problems. Neither is a GPU problem.
 | --- | --- | --- |
 | red "rdar:45025538" bar instead of the status bar | UIKit finds no status bar layout for a 720-pixel-wide notched screen. It then uses `_UIStatusBarVisualProvider_Fallback`, which is a red bar | set `UIStatusBarVisualProviderClassName` in the `com.apple.UIKit` defaults of `mobile` (§1.4) |
 | black wallpaper | since `oceanlean=1` (boot 43+), the poster renderer process is never started: PosterBoard stops before its keybag call and before it asks for a render (§2.2). Before that, the renderer started, drew its images, and was killed with "extension check-in timeout" (§2.3) | bisect `oceanlean` (`duetexpertd` is the first suspect), then keep the renderer from blocking on the HEVC decode in mediaserverd (§3) |
+| black wallpaper, boot 122 and later (`oceanlean=0`: the renderer runs, draws only 1x1 surfaces) | since the @2x display scale (boot 97+) WallpaperKit's screen class is `...@2x~iphone`, and every bundle of the iOS 16 collection is `@3x` only, so the default wallpaper 7400 is never loaded (§7) | dev payload `--wkfix` (`lib/ocean-wkfix.dylib` injected into CollectionsPoster), no root change (§7.4) |
 
 PosterBoard and the poster extensions do not crash in the current boots (boots 94 and 95). They
 also need no Metal device for the default poster (§4).
@@ -402,6 +403,9 @@ Phone data store (from `build/iosroot-phone.img`):
   `_stateLock_setupSwitcherConfigurationForFirstTime` (`PBFWallpaperKitBridge
   shouldInstallCollectionsPosterAsDefaultLockScreenWallpaper` / `defaultWallpaperIdentifier`). That
   probably picks 7400 again, so it is not useful against HEIC [inf].
+- **Correction (§7):** at @2x this change alone does not help. 7390 is a `375w-812h@3x` bundle
+  like 7400 and is skipped for the same screen-class reason. It needs `--wkfix` too (§7.4), or
+  a wallpaper whose `logicalScreenClass` is `any` (§7.5).
 - The Gradient/Emoji posters would also avoid HEIC. But they need a new configuration directory
   (descriptor copy, providerInfo, new UUID in the ordering), which is more than one value.
 
@@ -431,3 +435,169 @@ Phone data store (from `build/iosroot-phone.img`):
      `mediaserverd trap` lines;
    - no check-in-timeout kill;
    - a blue striped lock screen.
+
+## 7. Boots 121 and 122: the renderer runs and draws nothing (2026-12-28, third pass)
+
+Sources: `live-20261228-082225.txt` (boot 121, `oceanlean=1
+oceanleanallow=biomed,duetexpertd,contextstored,triald`), `live-20261228-082956.txt` (boot 122,
+`oceanlean=1 oceanlean=0`: the last one wins, nothing refused), `build/boot122-lock.png`,
+`build/iosroot-next.img` (root listing and the wallpaper plists, read in scratch) and the dyld
+cache (WallpaperKit `0x1b23ba000`, disassembled with `rz-asm`, symbols from `a2s.cache`).
+Nothing was written to the phone or its image.
+
+### 7.1 What boot 122 shows [obs]
+- PosterBoard (pid 206) reaches `SWEET AKS: PosterBoard sel 17` twice (line 3215) right after the
+  seven provider `exec`s. Then two more `exec CollectionsPoster` follow (3217, 3219): the renderer.
+- The planned M9 restart (`kickstart com.apple.backboardd`, `SSDROP backboardd` at 3271, `exec
+  backboardd` 3278) also restarts SpringBoard and PosterBoard (pid 313, line 3620). The second
+  PosterBoard gets to sel 17 at once (3679) and starts the renderer again (3780, pid 321, still
+  alive at the end: `TOP CollectionsPoste[321] cpu 2289 ms`).
+- **CollectionsPoster's only surfaces are 1x1 `BGRA`** (ids 7, 11, 12, 30, 31, 35, 36, 40, 41;
+  16-byte rows, 11 keys). No 1326x1326 `BGRA`, no `L008` masks, no `420f` planes. **No `SWEET SURF:
+  mediaserverd` line at all.** In the rendering boot 140418 (12-26, @3x) the first renderer surface
+  was a 1326x1326 `L008`, followed at once by `mediaserverd trap 1/4/5`.
+  No other process in any log creates 1x1 surfaces.
+- PosterBoard creates 31 surfaces of 720x1520 `BGRA` (ids 15 to 53). These are its poster snapshots
+  (720x1520 is the whole panel). AegirPoster (Astronomy) is started about 30 times for them and
+  aborts each time (`sig 6`, no Metal device: §2.3).
+- GCWidgets (3x), ScreenTimeWidget, PhotosReliveWidget, PeopleWidget and SleepWidget are killed with
+  "extension check-in timeout" between lines 1628 and 1982, before PosterBoard starts. They are
+  WidgetKit extensions for chronod, not on the wallpaper path. The first CollectionsPoster
+  (discovery, pid 267) and ExtragalacticPoster are killed the same way (3183, 3178). The renderers
+  are not.
+- `TOP mediaserverd[28] cpu 9940 ms (usr 841) pageins 2770` (line 1583) is early in the boot,
+  before PosterBoard. It is system time with many page-ins, so it is start-up I/O [inf]. Nothing on
+  the wallpaper path talks to mediaserverd in boot 122.
+
+So the HEIC/VideoToolbox candidate is not reached, mobileassetd is not involved (7400's assets are
+on the root and it is not an offloaded wallpaper), and the check-in timeouts do not hit the
+renderer. **CollectionsPoster runs and has no wallpaper to draw.** The 1x1 surfaces are the backing
+stores of empty layers (placeholders, nothing to show) [inf]. PosterBoard's snapshots and the lock
+screen then show the poster scene's empty, black background. The clock and date are SpringBoard's
+own layers above it.
+
+### 7.2 Why there is no wallpaper: WallpaperKit's screen class [obs, code]
+- The poster's configuration (§6.6) names wallpaper 7400 ("WWDC 2022", iOS 16 collection). The
+  collection has only three variants of it, and of every other wallpaper in it:
+  `7400.WWDC_2022-375w-812h@3x~iphone.wallpaper`, `-393w-852h@3x~iphone` and `-430w-932h@3x~iphone`.
+  Each one's `Wallpaper.plist` has `logicalScreenClass` = its own class (e.g. `375w-812h@3x~iphone`).
+  There are no @2x variants. Bokeh (`5010` to `5090`) and `Stills/Any` have `logicalScreenClass` =
+  `any`.
+- `+[WKWallpaperRepresentingCollection _loadWallpaperRepresentingContentFromURL:collectionMetadata:isLegacyContent:]`
+  keeps only the bundles for which `+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]`
+  (`0x1b23beca0`) says YES. After the file checks, that method:
+  - skips the screen check if `-[NSUserDefaults(WKAdditions) wk_ignoreLogicalScreenClassForWallpaperBundle]`
+    is YES (`0x1b23bf024`). That method (`0x1b23c8e60`) reads its default
+    (`ignoreLogicalScreenClassForWallpaperBundle`) only when `-[UIDevice sf_isInternalInstall]` is
+    true, so on a customer root it is always NO;
+  - otherwise compares the bundle's `logicalScreenClass` with `_WKLogicalScreenClassString()`
+    (`0x1b23cbc60`) and with `any` (`WKWallpaperRepresentingLogicalScreenClassAny`). Neither
+    equal: the bundle is not loaded (`0x1b23bf0cc` → `0x1b23bf280`, an os_log line we do not see).
+- `_WKLogicalScreenClassString()` is `[NSString stringWithFormat:@"%.0fw-%.0fh@%@x~%@", w, h,
+  @([UIScreen mainScreen].scale), [MGCopyAnswer(@"DeviceClass") lowercaseString]]`. w/h are
+  `[[UIScreen mainScreen] _referenceBounds].size`, or, when `-[UIDevice sf_deviceSupportsDisplayZoom]`,
+  `_WKStandardDisplayModeScreenSize()`: entries 1 and 3 of the `default` array of a MobileGestalt
+  answer (the Display Zoom sizes, from ArtworkDeviceSubType 2436), i.e. 375x812.
+- Boot 140418 ran at @3x (before commit 7164565, ADT `display-scale` 2). Its reference bounds were
+  240x506.67 points, which would not have matched. It rendered, so the Display Zoom branch is the one
+  taken, and the class was `375w-812h@3x~iphone`: an exact match [inf, from the two boots]. Since the
+  @2x change (boots 97 and later) the class is `375w-812h@2x~iphone`, and **no bundle of the iOS 16
+  collection matches any more**. The lean boots never got this far, so boot 122 is the first boot
+  that shows it.
+
+### 7.3 What else was checked
+- **HEIC/HEVC via mediaserverd:** not reached in boot 122 (no mediaserverd surface lookups). It is
+  the next possible blocker once 7400 loads (§2.3: the 140418 renderer was killed inside
+  `VTDecompressionSessionRemote` while disposing the HEIF decoder). CMPhoto has a
+  `PreferSoftwareCodec` option string [obs, string]; whether a software HEVC path exists for an A11
+  identity was not checked.
+- **mobileassetd / `com.apple.MobileAsset.Wallpaper`:** used by
+  `-[WKWallpaperBundleDownloadManager downloadWallpaperRepresentingIfNeeded:...]` for offloaded
+  wallpapers only. 7400 is on the root. Not involved.
+- **Extension check-in timeouts:** they hit discovery instances and widgets, not the renderer
+  (pid 321 lives to the end of the log).
+
+### 7.4 The fix: `ocean-wkfix.dylib` in CollectionsPoster (dev payload, no root change)
+`tools/oceandev/ocean-wkfix.c`, built by `tools/oceandev/build.sh` into
+`build/oceandev/ocean-wkfix.dylib`. Payload option `tools/ocean-devpayload.sh --wkfix` copies it to
+`lib/` and adds `inject lib/ocean-wkfix.dylib CollectionsPoster` to m9.conf. Through the kernel's
+`kern.exec_inject` (several `LIB NAME...` groups, joined with `;`), CollectionsPoster then starts with
+`DYLD_INSERT_LIBRARIES` set, as backboardd does with ocean-caenv (docs/m9-bringup.md §2).
+- The constructor sets `wk_ignoreLogicalScreenClassForWallpaperBundle` to return YES and wraps
+  `shouldLoadWallpaperBundleAtURL:`. A bundle whose file name carries a screen class other than
+  `375w-812h@3x~` is refused. Others go to the original method, which then skips only the screen
+  check. Result: exactly the bundles a real iPhone X loads (one per wallpaper identifier, 1125x2436
+  assets drawn into 360x760 points), and the `any` bundles unchanged.
+- CollectionsPoster links WallpaperKit, so its classes are there when the constructor runs. If not,
+  it retries on each new image (`_dyld_register_func_for_add_image`).
+- Its imports were checked against the 20H392 cache (`tools/oceanmetal/check-cache.py`: all present).
+  It needs no file access: inside the extension's sandbox its one console line
+  (`ocean-wkfix[CollectionsPoster]: wallpaper bundles: screen class ignored, ...`) may not appear.
+- Give `--wkfix` **before** `--m9`, so the inject line comes before `--m9`'s `waitgpu`. The renderer
+  that matters is the one started after the backboardd restart anyway.
+- `--wkfix=CollectionsPoster,PosterBoard` also injects it into PosterBoard (for its gallery). It is
+  not needed for the lock screen.
+
+### 7.5 Root-image alternatives (describe only: each needs the user's OK)
+1. In the nine `Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/*-375w-812h@3x~iphone.wallpaper/Wallpaper.plist`
+   files (7365 to 7420), change one string: `logicalScreenClass` `375w-812h@3x~iphone` → `any`. Same
+   effect as §7.4 for every process, but it changes Apple files on the root (keep binary plist,
+   owner root, mode 644). Needed only if the injection cannot be used.
+2. Switch the poster to a wallpaper that is already `any` and needs no image decode: in the
+   data-store file of §6.6, `wallpaperRepresentingIdentifier` `"7400"` → `"5070"` (Bokeh "Blue",
+   procedural bubbles, no image files). It loads without §7.4. Whether CollectionsPoster draws Bokeh
+   with no feature flags set (`Wallpapers/LayeredBokeh` is an os feature check in WallpaperKit) was
+   not checked [inf]. It also avoids the HEIC path.
+3. §6.6's 7390 (Stripe) works only together with §7.4 or with change 1.
+
+### 7.6 Which lean daemons PosterBoard needs [obs; the answer is not complete]
+- Boot 121 (`allow=biomed,duetexpertd,contextstored,triald`): contextstored and triald run, but
+  PosterBoard (two starts, 1785 and 3702) stops after sel 0/7 again. These four are not enough.
+- The refusals there with the most retries during PosterBoard's first start (each one means a
+  pending request): wcd, UsageTrackingAgent, sociallayerd, sleepd, siriknowledged, siriactionsd,
+  sharingd, ScreenTimeAgent, nanoregistryd, mapspushd, gamed, fmfd, corespeechd, assistantd,
+  amsengagementd, amsaccountsd (6 each), then parsecd, **ospredictiond**, ManagedSettingsAgent,
+  cloudd (5), searchd, homed (4).
+- New since §6.4: **ospredictiond** is now requested and refused (25 times in boot 121). In boot
+  96 nobody asked for it. In boot 122 `exec ospredictiond` and `exec intelligenceplatformd` come for
+  the first time between PosterBoard's start and its sel 17. In 121 intelligenceplatformd was never
+  asked for, probably because its client waits on ospredictiond first [inf]. Both are Proactive
+  prediction daemons, on the same path as duetexpertd's face-gallery answer (§6.3). **ospredictiond
+  is the first suspect now**, then sleepd, siriactionsd, the ScreenTime trio and homed (homed's sel 17
+  calls come just before PosterBoard's sel 17 in 140418 and again in boot 122, line 3208).
+- **Boot-args budget:** boot 121's args were 598 bytes against the 607 limit (mkpayload.py), so
+  `oceanleanallow` can grow by 9 characters at most, i.e. one more name. Boot 122's
+  `oceanlean=1 oceanlean=0` (567 bytes) leaves 40 bytes. Bisecting with the boot-arg is not
+  practical.
+- **Kernel-side proposal (for the kernel agent; not done here, no xnu/patches edited):** a writable
+  sysctl next to the boot-arg, e.g. `kern.ocean_lean_allow` (string, 512 bytes, same comma format,
+  checked in `exec_sweet_noexec_match` together with `exec_ocean_lean_allow`), plus an ocean-devload
+  line `leanallow NAME,...` that writes it early in m9.conf. launchd retries a refused daemon every
+  ~10 s, so names allowed after launchd started still come up at the next retry. That moves the
+  allow list into the dev payload and costs no boot-arg bytes. Once the needed names are known,
+  take them out of `exec_ocean_lean[]` (as was done for biomed, healthd, suggestd, familycircled).
+
+### 7.7 Next boot (main session)
+- Payload: `tools/oceandev/build.sh`, then `tools/ocean-devpayload.sh --wkfix --m9 ...` (the
+  current options with `--wkfix` added in front of `--m9`).
+- Boot-args: as boot 122, but `oceanlean=0` only (drop the extra `oceanlean=1`, 12 bytes). Keep
+  lean off until the wallpaper works, so there is only one change between 122 and this boot.
+- Look for, in order:
+  1. `ocean-devload: inject: kern.exec_inject = /private/var/ocean/dev/lib/ocean-wkfix.dylib
+     CollectionsPoster`, and on the next inject line the same with `; .../ocean-caenv.dylib
+     backboardd` appended.
+  2. `exec CollectionsPoster` after `SWEET AKS: PosterBoard sel 17`, and no crash of it right
+     after start. A crash at once, with dyld in the backtrace, means the library did not load.
+  3. Maybe `ocean-wkfix[CollectionsPoster]: wallpaper bundles: screen class ignored, variant
+     375w-812h@3x~ only` (it may be blocked by the sandbox).
+  4. **`SWEET SURF: CollectionsPoster create` with real sizes** instead of 1x1: `L008` masks
+     (`0x4c303038`), `BGRA` (`0x42475241`) and `420f` (`0x34323066`) surfaces of several hundred
+     to ~1300 pixels, then `SWEET SURF: mediaserverd trap` lines (HEIC decode through
+     VideoToolbox's remote session).
+  5. Screenshot: the WWDC 2022 wallpaper, or still black.
+- If 4 shows the big surfaces but the screen stays black or the renderer gets `extension check-in
+  timeout` inside VideoToolbox (§2.3): the HEIC decode is the next blocker. Then use §7.5 option 2
+  (Bokeh, no images) with the user's OK, or add `CollectionsPoster` and `mediaserverd` to
+  `sweetsample` for backtraces.
+- If 4 still shows only 1x1 surfaces: the injection did not take (check line 1 and whether the
+  constructor's line shows up), or another filter applies. Then try `--wkfix=CollectionsPoster,PosterBoard`.

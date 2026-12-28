@@ -7,10 +7,6 @@ compatibility-version: 1
 exports:
   - targets:           [ arm64-ios ]
     symbols:           [ dyld_stub_binder, _open, _close, _read, _write, _mkdir, _access, _mount, ___error, _sleep, _posix_spawn, _waitpid, _sysctlbyname,
-<<<<<<< Updated upstream
-                         _kill, _proc_listallpids, _proc_name, _setenv, _getenv, _getpid, _getprogname, _ioctl ]
-=======
-                         _kill, _proc_listallpids, _proc_name, _setenv, _getenv, _getpid, _getprogname,
+                         _kill, _proc_listallpids, _proc_name, _setenv, _getenv, _getpid, _getprogname, _ioctl,
                          _fchown, _fchmod, _fsync, _rename, _unlink ]
->>>>>>> Stashed changes
 ...

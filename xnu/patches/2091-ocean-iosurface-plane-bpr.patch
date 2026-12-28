@@ -1,0 +1,197 @@
+ocean: IOSurface plane bytesPerRow at the framework's offset, default '420f'/'420v' planes
+
+mtl-probe (boot 103) made two-plane '420f' surfaces and read every plane's
+bytesPerRow as 0 (width, height and offset right), so OceanMetal's
+newTextureWithDescriptor:iosurface:plane: returned nil for them, and
+CoreAnimation's wallpaper images (PosterBoard, '420f' two planes) cannot
+reach the GPU compositor.
+
+IOSurface.framework copies the lock result to IOSurfaceClient + 0x68 and
+reads plane i at IOSurfaceClient + 0xd0 + i * 0x80 (IOSurfaceGet*OfPlane):
+width 0x0, height 0x4, offset 0xc, bytesPerRow 0x10, size 0x14,
+bytesPerElement 0x18 (u16), element width/height 0x1a/0x1b; nothing reads
+0x8, where the kernel put bytesPerRow. Byte 0x54 == 1 makes
+GetBytesPerRowOfPlane/GetBaseAddressOfPlane answer 0; it stays 0.
+
+The kernel already kept bytesPerRow per plane from IOSurfacePlaneInfo (or
+the 64-byte-aligned default); it is now written at 0x10.
+
+'420f'/'420v' created from a size and pixel format only (no
+IOSurfacePlaneInfo) get the format's two planes: Y w x h 1 byte, CbCr
+ceil(w/2) x ceil(h/2) 2 bytes, rows aligned to 64 (the alignment
+kSweetSurfaceLimits gives the framework: IOSurfaceGetPropertyAlignment
+for IOSurfaceBytesPerRow/IOSurfacePlaneBytesPerRow answers limit + 1),
+plane 1 on the next 16 KiB page, top-level bytesPerElement 1. Before
+they were one 4-byte plane. Per-plane layout moved to
+sweet_surface_plane_layout(); sizes over 256 MiB are refused instead of
+wrapping. Plane offsets were and are part of the allocation (end covers
+every plane's offset + size); OGPU_IMPORT maps the whole surface memory,
+so imports cover all planes. Surfaces without planes are unchanged.
+
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 4274864..199e012 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -526,6 +526,46 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
+ 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
+ }
+ 
++/*
++ * One plane's geometry: the IOSurfacePlaneInfo entry pd's keys, or (pd NULL,
++ * a pixel format with known planes) the given defaults. next: where the plane
++ * starts when no IOSurfacePlaneOffset is given (after the previous one, on a
++ * user page boundary).
++ */
++static IOReturn
++sweet_surface_plane_layout(struct sweet_surface_plane *p, OSDictionary *pd, uint32_t w, uint32_t h,
++    uint32_t bpe, uint64_t next)
++{
++	p->width = pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneWidth", w) : w;
++	p->height = pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneHeight", h) : h;
++	p->bytesPerElement = (uint16_t)(pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", bpe) : bpe);
++	p->elementWidth = (uint8_t)(pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1) : 1);
++	p->elementHeight = (uint8_t)(pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1) : 1);
++	if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
++	    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t row = sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement);
++	p->bytesPerRow = pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow", row) : row;
++	if (next > SWEET_SURFACE_MAX_ALLOC) {
++		return kIOReturnNoMemory;
++	}
++	p->offset = pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next) : (uint32_t)next;
++	uint64_t size = (uint64_t)p->bytesPerRow * sweet_div_up(p->height, p->elementHeight);
++	if (size > SWEET_SURFACE_MAX_ALLOC) {
++		return kIOReturnNoMemory;
++	}
++	p->size = pd != NULL ? sweet_dict_u32(pd, "IOSurfacePlaneSize", (uint32_t)size) : (uint32_t)size;
++	return kIOReturnSuccess;
++}
++
++/* Bi-planar 4:2:0 YCbCr, 8-bit: '420f' (full range), '420v' (video range). */
++static bool
++sweet_format_biplanar_420(uint32_t fmt)
++{
++	return fmt == 0x34323066u || fmt == 0x34323076u;
++}
++
+ /* Geometry from the creation properties (IOSurface.h keys). */
+ static IOReturn
+ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+@@ -534,9 +574,6 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 
+ 	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
+ 	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
+-	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", 4);
+-	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
+-	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+ 	/*
+ 	 * (from HackiOS) 10-bit formats a wide-gamut iPhone asks for ('w30r', 'l10r', 'w30R' and
+@@ -550,6 +587,18 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 		s->pixelFormat = 0x42475241u;
+ 		one_plane = true;
+ 	}
++	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	/*
++	 * '420f'/'420v' given as a size and pixel format only: the planes the format
++	 * has, as IOSurface lays them out (plane 0 Y, w x h, 1 byte; plane 1 CbCr,
++	 * w/2 x h/2 rounded up, 2 bytes; rows 64-byte aligned, the alignment
++	 * kSweetSurfaceLimits gives the framework). Before, such a surface was one
++	 * 4-byte-per-pixel plane.
++	 */
++	bool planar_default = planes == NULL && !one_plane && sweet_format_biplanar_420(s->pixelFormat);
++	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", planar_default ? 1 : 4);
++	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
++	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+@@ -563,40 +612,37 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+-	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	uint32_t nplanes = planes != NULL ? planes->getCount() : planar_default ? 2 : 0;
+ 	s->planeCount = 0;
+-	if (planes != NULL) {
+-		uint64_t next = s->offset;
+-		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
+-			return kIOReturnBadArgument;
+-		}
+-		for (unsigned int i = 0; i < planes->getCount(); i++) {
+-			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
+-			struct sweet_surface_plane *p = &s->planes[i];
++	if (nplanes > SWEET_SURFACE_MAX_PLANES) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t next = s->offset;
++	for (uint32_t i = 0; i < nplanes; i++) {
++		struct sweet_surface_plane *p = &s->planes[i];
++		OSDictionary *pd = NULL;
++		IOReturn r;
++		bzero(p, sizeof(*p));
++		if (planes != NULL) {
++			pd = OSDynamicCast(OSDictionary, planes->getObject(i));
+ 			if (pd == NULL) {
+ 				return kIOReturnBadArgument;
+ 			}
+-			p->width = sweet_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
+-			p->height = sweet_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
+-			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
+-			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
+-			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
+-			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
+-			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
+-				return kIOReturnBadArgument;
+-			}
+-			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
+-			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
+-			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
+-			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
+-			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
+-			next = sweet_round_upage((uint64_t)p->offset + p->size);
+-			if ((uint64_t)p->offset + p->size > end) {
+-				end = (uint64_t)p->offset + p->size;
+-			}
++			r = sweet_surface_plane_layout(p, pd, s->width, s->height, 1, next);
++		} else if (i == 0) {
++			r = sweet_surface_plane_layout(p, NULL, s->width, s->height, 1, next);
++		} else {
++			r = sweet_surface_plane_layout(p, NULL, sweet_div_up(s->width, 2), sweet_div_up(s->height, 2), 2, next);
++		}
++		if (r != kIOReturnSuccess) {
++			return r;
++		}
++		next = sweet_round_upage((uint64_t)p->offset + p->size);
++		if ((uint64_t)p->offset + p->size > end) {
++			end = (uint64_t)p->offset + p->size;
+ 		}
+-		s->planeCount = planes->getCount();
+ 	}
++	s->planeCount = nplanes;
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
+ 	if (alloc < end) {
+@@ -875,10 +921,18 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+ 		uint8_t *p = out + 0x68 + i * 0x80;
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
++		/*
++		 * IOSurface.framework's plane record (IOSurfaceClient + 0xd0 + i * 0x80):
++		 * width 0x0, height 0x4, offset 0xc (GetBaseAddressOfPlane adds it to the
++		 * base), bytesPerRow 0x10, size 0x14, bytesPerElement 0x18 (u16), element
++		 * width / height 0x1a / 0x1b (u8). Nothing reads 0x8. Byte 0x54 == 1
++		 * makes GetBytesPerRowOfPlane / GetBaseAddressOfPlane answer 0: left 0.
++		 * bytesPerRow was at 0x8 before, so every plane's read as 0.
++		 */
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
+ 		put32(p, 0x0c, pl->offset);
++		put32(p, 0x10, pl->bytesPerRow);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+ 		p[0x1a] = pl->elementWidth;

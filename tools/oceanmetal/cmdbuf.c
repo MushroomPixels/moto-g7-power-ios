@@ -85,6 +85,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "om_obj.h"
+#include "omlife.h"
 
 /* ------------------------------------------------------------ time */
 
@@ -455,6 +456,34 @@ cb_stream_put(struct om_cb *c)
 	} else if (e.dw) {
 		free(e.dw);
 	}
+}
+
+/* memory warning (life.c): the pooled streams go, GPU ones (a handle each) and malloc'ed ones; the
+ * next command buffers make theirs again */
+uint32_t
+om_cmdbuf_trim(void)
+{
+	struct ib_stream spare[IB_POOL];
+	os_unfair_lock_lock(&g_ibpool_lock);
+	uint32_t n = g_nibpool;
+	for (uint32_t i = 0; i < n; i++) {
+		spare[i] = g_ibpool[i];
+		g_nibgpu -= spare[i].h != 0;
+	}
+	g_nibpool = 0;
+	os_unfair_lock_unlock(&g_ibpool_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		if (spare[i].h) {
+			if (spare[i].gen == g_gpu_gen) {
+				os_unfair_lock_lock(&g_gpu_lock);
+				gpu_free(spare[i].h);   /* also removes the mapping */
+				os_unfair_lock_unlock(&g_gpu_lock);
+			}
+		} else {
+			free(spare[i].dw);
+		}
+	}
+	return n;
 }
 
 /* the segment list build_segs made: c->seg_inline (part of the command buffer) or malloc'ed.
@@ -1017,6 +1046,7 @@ cb_finish(struct om_cb *c, int ok, int async)
 	}
 	log_commit(c, ok, async);
 	fl_frame(c, ok);
+	om_life_cb_done(c, ok);                 /* life.c: OCEANMETAL_TEST_HANG_AT's report */
 	om_ev_cb_done(c, completion_queue(c));  /* events.c: encodeSignalEvent:, presentDrawable: */
 	if (c->group) {
 		dispatch_group_leave(c->group);
@@ -1707,6 +1737,36 @@ commit_async(id self, struct om_cb *c, int fast)
 
 /* ------------------------------------------------------------ command buffer: commit, wait */
 
+/* Metal's maxCommandBufferCount: a commit waits while OM_MAX_QUEUED command buffers are queued
+ * (bounded by the watchdog limit + 2 s, then it goes ahead, logged), so a GPU that falls behind
+ * cannot grow the completion queue, and what its command buffers retain, without end. The
+ * completion thread never commits, so it cannot wait on itself. Returns the queue length. */
+static uint32_t g_nroom_gaveup;
+
+static uint32_t
+wait_room(void)
+{
+	uint64_t t0 = 0;
+	for (;;) {
+		os_unfair_lock_lock(&g_sched_lock);
+		uint32_t n = g_thread_state > 0 ? g_sched.njobs : 0;
+		os_unfair_lock_unlock(&g_sched_lock);
+		if (n < OM_MAX_QUEUED) {
+			return n;
+		}
+		uint64_t now = om_now_ms();
+		if (t0 == 0) {
+			t0 = now;
+		} else if (now - t0 > watchdog_ms() + 2000) {
+			if (g_nroom_gaveup++ < 8) {
+				logf2("commit: the completion queue stayed full: committed anyway", ", queued ", n, ", ms ", now - t0);
+			}
+			return n;
+		}
+		(void)usleep(500);
+	}
+}
+
 static void
 cb_commit(id self, SEL _cmd)
 {
@@ -1719,6 +1779,8 @@ cb_commit(id self, SEL _cmd)
 		om_log("commit: command buffer already committed: ignored", NULL);
 		return;
 	}
+	/* life.c: the import cache's clock, the usage line, OCEANMETAL_TEST_HANG_AT (appends to the stream) */
+	om_life_commit(c, wait_room());
 	c->self = self;
 	uint64_t t0 = c->t_kernel_start = mach_absolute_time();
 	c->group = dispatch_group_create();
@@ -2009,23 +2071,49 @@ dev_oceanEncodeGPUHang(id self, SEL _cmd, id cb)
 {
 	NOTE(self, _cmd);
 	struct om_cb *c = ST(cb, K_CB);
-	if (c == NULL || cb_status_get(c) >= CB_COMMITTED || !om_gpu_open(0) || g_ctl.gpu_addr == 0) {
+	if (c == NULL || cb_status_get(c) >= CB_COMMITTED) {
 		return NO;
 	}
-	if (!cb_stream(c)) {
-		return NO;
+	return om_cb_encode_hang(c) ? YES : NO;
+}
+
+/* the hang itself, also for OCEANMETAL_TEST_HANG_AT (life.c, at commit before Committed) */
+int
+om_cb_encode_hang(struct om_cb *c)
+{
+	if (!om_gpu_open(0) || g_ctl.gpu_addr == 0 || !cb_stream(c)) {
+		return 0;
 	}
 	uint64_t poll = g_ctl.gpu_addr + CTL_SCR + 0x800u;
 	/* CP_WAIT_REG_MEM (0x3c): FUNCTION WRITE_EQ (3) | POLL POLL_MEMORY (1 << 4), POLL_ADDR, REF,
 	 * MASK, DELAY_LOOP_CYCLES (adreno_pm4.xml) */
 	om_p7(&c->s, 0x3cu, 6, 0x13u, (uint32_t)poll, (uint32_t)(poll >> 32), 0x0badf00du, 0xffffffffu, 0x10u);
 	if (c->s.overflow) {
-		return NO;
+		return 0;
 	}
 	c->ndraws++;
-	logf2("oceanEncodeGPUHang: a CP_WAIT_REG_MEM that never matches: the kernel's time limit must end it", ", ms ",
-	    om_gpu_timeout_ms(), NULL, 0);
-	return YES;
+	static uint32_t nlog;
+	if (__atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 8) {
+		logf2("oceanEncodeGPUHang: a CP_WAIT_REG_MEM that never matches: the kernel's time limit must end it", ", ms ",
+		    om_gpu_timeout_ms(), NULL, 0);
+	}
+	return 1;
+}
+
+/* -oceanSimulateMemoryWarning (mtl-probe --soak): what a DISPATCH_SOURCE_TYPE_MEMORYPRESSURE warning does */
+static void
+dev_oceanSimulateMemoryWarning(id self, SEL _cmd)
+{
+	NOTE(self, _cmd);
+	om_life_memory_warning(0);
+}
+
+/* -oceanUsageCounters:count: (mtl-probe --soak): life.c om_life_counters */
+static uint32_t
+dev_oceanUsageCounters(id self, SEL _cmd, uint64_t *out, uint32_t n)
+{
+	NOTE(self, _cmd);
+	return out ? om_life_counters(out, n) : 0;
 }
 
 static uint32_t dev_oceanGPUTimeoutMS(id self, SEL _cmd) { NOTE(self, _cmd); return om_gpu_timeout_ms(); }
@@ -2095,5 +2183,8 @@ om_cmdbuf_init(Class dev)
 	ok &= om_add(dev, "oceanEncodeGPUHang:", (void *)dev_oceanEncodeGPUHang, "B24@0:8@16");
 	ok &= om_add(dev, "oceanGPUTimeoutMS", (void *)dev_oceanGPUTimeoutMS, "I16@0:8");
 	ok &= om_add(dev, "oceanGPULost", (void *)dev_oceanGPULost, "B16@0:8");
+	ok &= om_add(dev, "oceanSimulateMemoryWarning", (void *)dev_oceanSimulateMemoryWarning, "v16@0:8");
+	ok &= om_add(dev, "oceanUsageCounters:count:", (void *)dev_oceanUsageCounters, "I28@0:8^Q16I24");
+	om_life_init();         /* life.c: memory warnings release the pools and idle imports */
 	return ok;
 }

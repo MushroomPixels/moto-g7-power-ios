@@ -73,6 +73,7 @@ typedef void *CFMutableDictionaryRef;
 BOOL CFStringGetCString(CFStringRef s, char *buf, long size, uint32_t encoding);
 CFTypeRef CFRetain(CFTypeRef cf);
 void CFRelease(CFTypeRef cf);
+long CFGetRetainCount(CFTypeRef cf);
 #define OCEAN_CFSTR(s) ((id)__builtin___CFStringMakeConstantString(s))
 
 /* IOKit */
@@ -97,6 +98,7 @@ typedef struct __IOSurface *IOSurfaceRef;
 #define kIOSurfaceLockReadOnly 0x1u
 IOSurfaceRef IOSurfaceCreate(CFTypeRef properties);     /* CFDictionaryRef */
 uint32_t IOSurfaceGetID(IOSurfaceRef s);
+uint32_t IOSurfaceGetSeed(IOSurfaceRef s);
 kern_return_t IOSurfaceLock(IOSurfaceRef s, uint32_t options, uint32_t *seed);
 kern_return_t IOSurfaceUnlock(IOSurfaceRef s, uint32_t options, uint32_t *seed);
 void *IOSurfaceGetBaseAddress(IOSurfaceRef s);
@@ -177,6 +179,14 @@ typedef void *dispatch_semaphore_t;
 dispatch_semaphore_t dispatch_semaphore_create(long value);
 long dispatch_semaphore_wait(dispatch_semaphore_t s, dispatch_time_t timeout);
 long dispatch_semaphore_signal(dispatch_semaphore_t s);
+typedef void *dispatch_source_t;
+extern const struct dispatch_source_type_s _dispatch_source_type_memorypressure;   /* DISPATCH_SOURCE_TYPE_MEMORYPRESSURE */
+dispatch_source_t dispatch_source_create(const struct dispatch_source_type_s *type, uintptr_t handle, unsigned long mask,
+                                         dispatch_queue_t q);
+void dispatch_source_set_event_handler_f(dispatch_source_t s, void (*handler)(void *ctx));
+unsigned long dispatch_source_get_data(dispatch_source_t s);
+void dispatch_set_context(void *obj, void *ctx);
+void dispatch_resume(void *obj);
 /* libsystem_pthread, libsystem_kernel (errno) */
 typedef struct _opaque_pthread_t *pthread_t;
 int pthread_create(pthread_t *thread, const void *attr, void *(*start)(void *), void *arg);

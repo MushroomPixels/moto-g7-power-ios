@@ -13,6 +13,8 @@ exports:
                          _dispatch_group_create, _dispatch_group_enter, _dispatch_group_leave, _dispatch_group_wait,
                          _dispatch_time, _mach_absolute_time, _mach_timebase_info,
                          _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
+                         _dispatch_source_create, _dispatch_source_set_event_handler_f, _dispatch_source_get_data,
+                         _dispatch_set_context, _dispatch_resume, __dispatch_source_type_memorypressure,
                          _pthread_create, _pthread_detach, ___error,
                          _setenv, _execv, _fork, _pipe, _kill, __exit, _proc_listallpids, _proc_name, _getuid, _setuid, _setgid,
                          _mach_task_self_ ]

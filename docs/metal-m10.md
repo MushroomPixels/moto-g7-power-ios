@@ -25,6 +25,8 @@ which mtl-probe uses for the comparison).
 | `render.c` | registers every buffer an M8 draw reads (`om_cb_use_buffer`), makes the code heap and arenas write-combined, reuses arenas from a pool |
 | `surface.c` | `newTextureWithDescriptor:` gets mapped memory |
 | `mtl-probe.c`, `mtl-probe-m8.c` | the M10 timing tests |
+| `omlife.[ch]`, `life.c` | section 5: the IOSurface import cache, the process's handle / byte usage, memory warnings, `OCEANMETAL_TEST_HANG_AT` |
+| `life-host.c`, `mtl-probe-soak.c` | section 5.5: 100000 frames against a mock kernel with its limits (`check.sh`), `mtl-probe --soak N` on the phone |
 
 ## 1. Memory
 
@@ -361,13 +363,11 @@ Imports are freed promptly: a command buffer releases the resources it retained 
 it completes, as Metal does, so a texture the client already dropped goes at once, and with it its
 `OGPU_IMPORT` handle (`surf_destroy`), not only when the command buffer object is deallocated.
 
-**Eviction (not implemented).** The driver never evicts: there is no backing store to page GPU memory
-to, and every handle belongs to a live object and is freed with it. If backboardd's imports turn out to
-press against the 256 handles, the next step is a small LRU of imports keyed by IOSurface id: an IOSurface
-texture drops its import after N frames in which no command buffer referenced it and re-imports at its
-next use (the stale-handle path already re-imports); when an import fails with ENOSPC, evict the least
-recently used unreferenced imports first and retry once. Plain buffers cannot be evicted without a copy,
-so their allocation failures stay nil.
+**Idle imports and pressure (section 5).** Plain buffers are never evicted (there is no backing store to
+page GPU memory to), so their allocation failures stay nil. IOSurface imports go through the import cache
+(`life.c`, section 5.2): one import per surface, shared by its textures, idle ones kept briefly for reuse;
+when an import or an `OGPU_ALLOC` fails with ENOSPC / ENOMEM / EMFILE / ENFILE, every idle import is
+freed first and the call retried once.
 
 ### Test
 
@@ -397,6 +397,170 @@ The hang is a `CP_WAIT_REG_MEM` (WRITE_EQ, POLL_MEMORY) on a scratch word nothin
 private `-[OceanMTLDevice oceanEncodeGPUHang:]`; T should be about the timeout plus the recovery. The
 kernel log shows the timeout, the hang decode and the recovery. Without `oceanrecover=1` the GPU stays
 hung: the next command buffer fails at once with code 4, and the probe says to boot with it.
+
+## 5. Long runs: resource lifetime, faults and memory under backboardd
+
+Status 2026-12-28: implemented, host-checked (`life-host`, 100000 frames in `check.sh`), **not run on the
+phone**. The goal: backboardd composites for hours without running out of the kernel's handles, VA
+window or memory, and a GPU hang costs a few frames, not the compositor.
+
+### 5.1 What boots 104-108 show
+
+`device-info/logs/live-20261228-051438.txt` and `-052223.txt` (backboardd, pids 487 and 503, about 13 frames/s at
+best, mostly idle later):
+
+| | 051438 | 052223 |
+|---|---|---|
+| commits (last guard frame line) | 224 | 227 |
+| `OCEAN GPU: client 0 imported IOSurface N` | 224 (ids 7..232) | 227 (ids 7..235) |
+| size of each | 1356 pages (5.3 MB, a 720x1520 BGRA swap surface), 339 physical runs | same |
+| handles used for them | 6, 7, 11 (8 once) | 6, 7, 11 |
+| refusals (ENOSPC / ENOMEM / EFBIG) | none | none |
+
+So CoreAnimation renders every frame into a **new** IOSurface (the id grows by one per commit) and the
+driver imports each one once. The handle numbers cycle through two or three values: each import was freed
+as soon as its texture died, which is at the command buffer's completion (section 4), and the kernel
+handed the handle out again. At most three of these imports were alive at once (15.9 MB of the 768 MB
+window). Extrapolated to 60 frames/s this is about 216000 imports and frees an hour: on the driver's side
+neither handles nor VA ranges grow. What did grow in boot 108 is the surfaces' memory (wired +1.2 GB, one
+5.5 MB swap surface per frame, until backboardd stopped in `IOSurfaceCreate`; docs/m9-bringup.md
+section 13): the released surfaces stayed alive in the kernel, and CA's swap pool never reused one. The
+import cache below must not make that worse, so it holds a surface CoreAnimation has let go of only until
+the next commit (the orphan rule), and its retain is not counted by surface.c's leak diagnostic
+(`om_life_holds`).
+
+### 5.2 The import cache (`omlife.c`, `life.c`)
+
+`om_surf_gpu` / `surf_destroy` (surface.c) import and release through `om_life_import` /
+`om_life_unimport`:
+
+- **One import per IOSurface id**, shared by every texture on the surface (the planes of a bi-planar
+  surface, CoreAnimation wrapping the same surface in a new `MTLTexture`). The cache retains the
+  IOSurface, so the id (IOSurfaceRoot reuses ids) cannot name another surface while the entry exists:
+  the id alone is the key. The seed (`IOSurfaceGetSeed`) is recorded and counted ("seed changed"), not
+  matched: the import maps memory, not contents, and every listed import is cleaned at each commit
+  anyway (`OGPU_SUBMIT2`), so a re-import on a new seed would only cost a handle and a VA range.
+- When the last texture goes the entry is **idle** (an LRU). It is freed at the next commit if nobody else
+  holds the surface (`CFGetRetainCount` 1: CoreAnimation dropped it, which is the per-frame swap surface
+  of 5.1), after 240 commits or 3 s idle, oldest first beyond 8 idle entries or 48 MB
+  (`OCEANMETAL_IMPORT_CACHE=COUNT[,MB]`; `0` frees at the last texture as before), on a memory warning,
+  and all at once when an import or allocation fails with a pressure errno (then retried once).
+- Never while the GPU uses it: a command buffer retains its textures until it completes, and the kernel
+  keeps memory and VA range until the GPU retired every submit queued before the free anyway.
+- A re-open of `/dev/oceangpu` (new client): entries of the old one are forgotten without `OGPU_FREE`
+  (the handle numbers may already be the new client's); textures re-import at their next use.
+
+Usage line (`OCEANMETAL_USAGE_S`, default every 60 s while commits come, `0` off; also after the first
+8 imports under pressure and the first 4 memory warnings):
+
+```
+oceanmetal[P backboardd]: usage: commits C; handles H (peak P, kernel limit 256 for all): allocs A x.x MB,
+  imports I y.y MB (idle K z.z MB), peak w.w MB; imports created N reused R (seed changed S),
+  freed orphan/age/cap/pressure/trim/stale a/b/c/d/e/f, failed F (retry ok G); queue peak Q; memory warnings W
+```
+
+(one line on the console). Expected in backboardd: H about 20-40 (control buffers, IB ring, GPU command
+streams (up to 12), code heap
+chunks, arenas, 2-3 swap imports, the layer surfaces), I small and flat, `freed` close to `created`
+(mostly orphans), F 0, Q at most 64. Steady growth of H or I over an hour is a leak.
+
+### 5.3 A GPU hang while compositing
+
+What happens (section 4's rules, nothing backboardd-specific): the hung submit is ended by the kernel
+after `OCEANMETAL_GPU_TIMEOUT_MS` (2 s), the recovery (`oceanrecover=1`) aborts every unfinished submit,
+the completion thread retires the hung command buffer with status Error and `MTLCommandBufferError`
+2 (Timeout) and everything queued behind it with 1 (Internal, Metal's InnocentVictim), in order, and runs
+their completed handlers (CoreAnimation's handler reads `status` / `error` and logs). Later command
+buffers run normally. SwapEnd is never left waiting: the kernel's surface fence waits 100 ms at most
+and counts an aborted submit as finished, so the frames of those 2 s are shown late or unfinished, not
+stuck; `commitAndWaitUntilSubmitted` returns once queued (fast frames) or after completion (bounded:
+the GPU timeout + recovery, then the watchdog). Commits never block for long: at most 64 command buffers
+are queued (`OM_MAX_QUEUED`, Metal's default `maxCommandBufferCount`); beyond that `commit` waits,
+bounded by the watchdog limit + 2 s. Without `oceanrecover=1` the GPU stays hung: every later command
+buffer fails at once with 4 (AccessRevoked) and the panel keeps its last frame.
+
+**Test hook:** `OCEANMETAL_TEST_HANG_AT=N[,M]` in a process's environment appends the
+`-oceanEncodeGPUHang:` `CP_WAIT_REG_MEM` to its Nth commit with draws (then every Mth). For backboardd,
+through ocean-caenv (docs/m9-bringup.md section 2): `tools/ocean-devpayload.sh --m9 --caenv "backboardd
+OCEANMETAL_TEST_HANG_AT=600"`, boot-arg `oceanrecover=1`. Expected lines:
+
+```
+oceanmetal[P backboardd]: OCEANMETAL_TEST_HANG_AT: a GPU hang (CP_WAIT_REG_MEM that never matches) goes into commit with draws #600
+oceanmetal[P backboardd]: oceanEncodeGPUHang: a CP_WAIT_REG_MEM that never matches: the kernel's time limit must end it, ms 2000
+oceanmetal[P backboardd]: test hang: commit with draws #600: GPU hang appended; expected: this command buffer Error, MTLCommandBufferError 2 (Timeout) after about the GPU timeout + recovery (ms 2000), the ones queued behind it Error 1 (victims), then frames Completed again
+OCEAN GPU: ... timeout ..., the hang decode, recovery ...            (kernel; docs/gpu-uapi.md)
+oceanmetal[P backboardd]: commit: N draws, W dwords, SUBMIT2 x1 seq S: Error: the kernel aborted its GPU work: it held the oldest submit ...
+oceanmetal[P backboardd]: test hang: hang commit #600: Error, MTLCommandBufferError 2 (Timeout: expected), ms since the hang T (about 2000-2500)
+oceanmetal[P backboardd]: commit: ...: Error: the kernel aborted its GPU work while recovering from an earlier submit's hang   (0..few)
+oceanmetal[P backboardd]: test hang: command buffer after the hang: Error, MTLCommandBufferError 1 (victim of the recovery: expected), ms since the hang T   (first 4)
+oceanmetal[P backboardd]: test hang: recovered: the first command buffer Completed after the hang commit #600, K failed in between, ms since the hang T
+```
+
+then the guard's frame lines keep counting and the panel updates again. Failure signs: `test hang:
+... (GPU lost: no oceanrecover=1?)`, `NOT recovered: 4096 command buffers failed`, a backboardd exit
+(the guard records it), or frames that stop after the recovery line.
+
+### 5.4 Memory: what the driver keeps
+
+| what | bound | released on a memory warning |
+|---|---|---|
+| idle IOSurface imports | 8 entries / 48 MB, 240 commits / 3 s, orphans at the next commit | all |
+| command streams (`cb_stream`, 192 KB each: GPU buffers, at most 12, else malloc) | pool of 8 | the pool (GPU ones freed, a handle each) |
+| `set*Bytes` arenas (64 KB GPU buffers) | pool of 8 | the pool (busy ones go when their command buffer does) |
+| shader code heap | 8 x 512 KB chunks, one copy per cache entry | no (pipelines point into it) |
+| queued command buffers (and what they retain) | 64 (`OM_MAX_QUEUED`) | - |
+| IB ring | 1 MB, 512 in-flight records | - |
+| completed / scheduled handlers | 16 per command buffer (more dropped, logged) | - |
+| fc-miss log | 512 distinct per process, then silent (one line); the miss file is not appended past 4 MB | - |
+| `OCEANMETAL_DUMP` | N frames / 8N draws | - |
+| log lines | each kind rate-limited (first N, then every Kth) | - |
+
+Memory warnings come from a `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` source (warn, critical) on a private
+queue: `memory warning (warn, #1): freed I idle imports (x MB), S pooled command streams, A pooled
+set*Bytes arenas`, then a usage line. The private `-oceanSimulateMemoryWarning` does the same
+("simulated").
+
+### 5.5 Tests
+
+**Host (`check.sh`):** `life-host 100000` runs 100000 CoreAnimation-like frames through `omlife.c` and
+`m10core.c` against a mock kernel that enforces 256 handles and 128 MB shared with a second client (whose
+use wanders and sometimes takes nearly everything), the 768 MB / 256-range VA window, deferred frees and
+reused handle numbers; with a new swap surface most frames (ids reused once a surface is gone), layer
+surfaces cached or wrapped anew (two-plane ones as two textures), layer churn, GPU stalls that fill the
+queue, a hang every ~2000 frames, memory warnings and re-opens. It checks that the kernel never sees a
+free or a submit of a handle that is not ours and live, that imports never fail while the demand fits,
+the idle caps and the orphan / age rules, that our imports stay within what live textures use plus the
+idle cap, the usage table against the kernel, the queue bound, the hang / victim / recovery outcomes and
+that nothing leaks at the end. Removing the pressure retry, the orphan rule, the cap, the surface retain,
+the re-open rule or the reuse makes it fail.
+
+```
+life-host: 100000 frames, 100000 commits (99731 ok, 52 Timeout, 217 victims), 52 recoveries, 98 GPU stalls, queue peak 64 of 64: ok
+life-host: imports 73837 (created 73837, reused 201995, ...), freed 73837 (orphan 72232 age 2 cap 222 pressure 1093 trim 134 stale 154), 994 pressure events (994 retried ok), ...: ok
+life-host: 47 memory warnings, 3 re-opens, 25067 swap surfaces wrapped again, usage peak 117 handles: nothing leaked: ok
+```
+
+**Phone:** `mtl-probe --soak N [--soak-hang=M] --no-m6 --no-m8 --no-m11 --no-drawable --no-ca` (root,
+backboardd may keep running: it is another client). N frames, each a clear into a 256x256 BGRA IOSurface
+wrapped by a new texture (a new surface three frames in four) plus 1..4 of 12 layer surfaces wrapped
+anew; three in flight; statuses, a pixel grid every 97th frame; a simulated memory warning and a usage
+line every 1000 frames:
+
+```
+mtl-probe: soak: frames 100000, hang every 0 (no hangs)
+mtl-probe: soak: usage: handles H (peak P; allocs A K KB, imports I K KB, idle 0), imports created C reused R failed 0 freed F, memory warnings W, queue peak Q, frame 1000, ms T
+...
+mtl-probe: soak: end: handles H0-or-less (...imports 0 ...), ...
+mtl-probe: soak: frames completed 100000, hangs as Timeout 0, victims 0: PASS
+mtl-probe: soak: at the end imports 0, failed 0, handles H (after warm-up H0): orphans freed at the next commit: PASS
+mtl-probe: soak PASS
+```
+
+H must stay flat through the run (imports about 13-16: the layers plus the recent swap surfaces), R grows
+with every frame (re-wrapped layers reuse their import), `failed` stays 0. With `--soak-hang=500`
+(`oceanrecover=1`) every 500th frame hangs: `hangs as Timeout` = N/500, a few victims, every other frame
+completed. If the end line says "freed by the age rule", IOSurface holds a reference of its own and the
+orphan rule never fires on the phone (harmless: idle imports then go after 3 s or beyond the caps).
 
 ## Gaps
 - `OGPU_SUBMIT2` (API 3) is not run on the phone yet. The `OGPU_SYNC_INVAL` of every written import at

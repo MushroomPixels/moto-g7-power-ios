@@ -35,6 +35,10 @@
 #   with it the robustness rules (docs/metal-m10.md "Robustness"): kernel aborts,
 #   submit errors (ENOMEM, ...) and the watchdog as Metal's error codes, a GPU
 #   that stops or stays hung (device lost, fail fast, recovery), the nil rule;
+# - a long run (life-host.c: omlife.c's import cache and usage table with m10core.c, docs/metal-m10.md
+#   section 5): 100000 CoreAnimation-like frames against a mock kernel with its limits (256 handles,
+#   128 MB shared with another client, the VA window, deferred frees), surface churn, hangs, memory
+#   warnings and re-opens: no stale free or submit, no import failing while it fits, caps, no leak;
 # - library.c's function-constant digest of CoreAnimation's constant sets finds
 #   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
 #   the generic pipelines (CA_FORCE_GENERIC_SHADERS) and the specialised ones
@@ -165,6 +169,16 @@ else
 	fail=1
 fi
 rm -rf "$m10tmp"
+
+echo "== long run (omlife.c + m10core.c, life-host.c): 100000 CoreAnimation-like frames against a mock kernel with its limits (256 handles, 128 MB, VA window, deferred frees), surface churn, hangs, memory warnings, re-opens"
+lhtmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/life-host.c" "$here/omlife.c" "$here/m10core.c" -o "$lhtmp/life-host"; then
+	"$lhtmp/life-host" 100000 || fail=1
+else
+	echo "  life-host did not build"
+	fail=1
+fi
+rm -rf "$lhtmp"
 
 echo "== events (evcore.c): waiters and held commits of encodeWaitForEvent: (docs/metal-cametallayer.md)"
 evtmp=$(mktemp -d)

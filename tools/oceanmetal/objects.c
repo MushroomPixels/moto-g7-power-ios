@@ -39,6 +39,7 @@
 #include "om_obj.h"
 #include "m8.h"
 #include "ocean_a5xx_emit.h"
+#include "omlife.h"
 
 void
 logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2)
@@ -135,10 +136,20 @@ gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga)
 	struct ogpu_alloc a = { size, 0, 0, 0 };
 	if (g_fd < 0 || ioctl(g_fd, OGPU_ALLOC, &a) != 0) {
 		g_gpu_errno = g_fd < 0 ? OM_ENXIO : *__error();
-		return 0;
+		/* out of handles or memory: idle IOSurface imports (life.c) go first, then once more */
+		if (g_fd < 0 || !om_impc_pressure_errno(g_gpu_errno) || om_life_reclaim() == 0) {
+			return 0;
+		}
+		a.size = size;
+		a.handle = 0;
+		if (ioctl(g_fd, OGPU_ALLOC, &a) != 0) {
+			g_gpu_errno = *__error();
+			return 0;
+		}
 	}
 	*h = a.handle;
 	*ga = a.gpu_addr;
+	om_life_note(a.handle, OM_USE_ALLOC, size);
 	return 1;
 }
 
@@ -155,6 +166,7 @@ gpu_free(uint32_t h)
 {
 	if (g_fd >= 0 && h) {
 		(void)ioctl(g_fd, OGPU_FREE, &h);
+		om_life_note_free(h);
 	}
 }
 

@@ -52,6 +52,7 @@
 #else
 #include "runtime.h"
 #include "om.h"
+int64_t lseek(int fd, int64_t off, int whence);    /* as om_objc.h */
 #define fc_lock_t os_unfair_lock
 #define fc_lock(l) os_unfair_lock_lock(l)
 #define fc_unlock(l) os_unfair_lock_unlock(l)
@@ -270,6 +271,7 @@ om_fc_strict(void)
 }
 
 #define FC_SEEN 512
+#define FC_MISS_FILE_MAX (4ll << 20)    /* the miss file is not appended to past 4 MB */
 static fc_lock_t g_fc_seen_lock;
 static struct {
 	uint64_t fn, digest;
@@ -315,16 +317,29 @@ om_fc_miss_log(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned n
 		key = (key ^ fn->hash[i]) * 0x100000001b3ull;
 	}
 	fc_lock(&g_fc_seen_lock);
-	for (unsigned i = 0; i < g_nfc_seen; i++) {
+	for (unsigned i = 0; i < g_nfc_seen && i < FC_SEEN; i++) {
 		if (g_fc_seen[i].fn == key && g_fc_seen[i].digest == digest) {
 			fc_unlock(&g_fc_seen_lock);
 			return 0;
 		}
 	}
-	if (g_nfc_seen < FC_SEEN) {
-		g_fc_seen[g_nfc_seen].fn = key;
-		g_fc_seen[g_nfc_seen++].digest = digest;
+	if (g_nfc_seen >= FC_SEEN) {
+		/* bounded: past FC_SEEN distinct misses the table could not deduplicate any more, and every
+		 * repeat would be a console line and a miss-file line: stop logging (said once) */
+		int first = g_nfc_seen == FC_SEEN;
+		g_nfc_seen = FC_SEEN + 1;
+		fc_unlock(&g_fc_seen_lock);
+#ifndef OM_FC_HOST
+		if (first) {
+			om_log("fc-miss: more than 512 distinct misses in this process: no more are logged", NULL);
+		}
+#else
+		(void)first;
+#endif
+		return 0;
 	}
+	g_fc_seen[g_nfc_seen].fn = key;
+	g_fc_seen[g_nfc_seen++].digest = digest;
 	fc_unlock(&g_fc_seen_lock);
 	static char line[4096];       /* under the lock below */
 	static fc_lock_t lock;
@@ -340,6 +355,11 @@ om_fc_miss_log(const struct om_mlib_fn *fn, const struct osc_fc *rec, unsigned n
 	const char *path = om_fc_miss_path();
 	if (path[0]) {
 		int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+		/* bounded: a crash-looping process appends its misses at every start */
+		if (fd >= 0 && lseek(fd, 0, 2 /* SEEK_END */) > FC_MISS_FILE_MAX) {
+			(void)close(fd);
+			fd = -1;
+		}
 		if (fd >= 0) {
 			int r = fchmod(fd, 0666);
 			ssize_t w = write(fd, line, n);

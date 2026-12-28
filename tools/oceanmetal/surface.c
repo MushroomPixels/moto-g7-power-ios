@@ -57,6 +57,7 @@
  */
 #include "om_obj.h"
 #include "om_surfplan.h"
+#include "omlife.h"
 #include "ocean_a5xx_emit.h"
 
 /* ------------------------------------------------------------ formats, layout */
@@ -339,7 +340,7 @@ surfleak_release(const struct om_res *r)
 	if (!surfleak_on() || !surfleak_tracked(r)) {
 		return;
 	}
-	CFIndex rc = CFGetRetainCount(r->surf);
+	CFIndex rc = CFGetRetainCount(r->surf) - om_life_holds(r->surf);       /* not the import cache's own */
 	os_unfair_lock_lock(&g_sl_lock);
 	g_sl.released++;
 	g_sl.held_by_process += rc > 1;
@@ -396,9 +397,13 @@ surfleak_import(const struct om_res *r)
 static void
 surf_destroy(struct om_res *r)
 {
-	if (r->h && r->gen == g_gpu_gen) {     /* prompt: the import's handle is one of 256 for everyone */
+	if (r->h && (r->import || r->gen == g_gpu_gen)) {     /* prompt: the import's handle is one of 256 for everyone */
 		os_unfair_lock_lock(&g_gpu_lock);
-		gpu_free(r->h);
+		if (r->import) {
+			om_life_unimport(r->surf, r->h, r->gen);        /* life.c: idle in the import cache, or freed */
+		} else {
+			gpu_free(r->h);
+		}
 		os_unfair_lock_unlock(&g_gpu_lock);
 		r->h = 0;
 	}
@@ -439,6 +444,11 @@ om_surf_gpu(struct om_res *r)
 	if (r->h && r->gen == g_gpu_gen) {
 		return 1;
 	}
+	if (r->h && r->import) {        /* the import cache's entry of the old open: let it go */
+		os_unfair_lock_lock(&g_gpu_lock);
+		om_life_unimport(r->surf, r->h, r->gen);
+		os_unfair_lock_unlock(&g_gpu_lock);
+	}
 	r->h = 0;       /* none, or one of a /dev/oceangpu open that is gone: import again */
 	r->import = 0;
 	r->surf_mode = OM_SURF_NONE;
@@ -450,9 +460,10 @@ om_surf_gpu(struct om_res *r)
 	/* zero copy only for a 64-byte-multiple bytesPerRow (else the copy repacks the rows) at a
 	 * 64-byte-aligned plane base: the import maps the whole surface, the plane is at hoff */
 	if (g_api >= 2 && !r->gpitch && r->hoff % OM_SURF_ALIGN == 0) {
+		/* through the import cache (life.c): one import per IOSurface, shared by its textures */
 		struct ogpu_import im = { OGPU_IMPORT_SURFACE, IOSurfaceGetID(r->surf), 0, 0, 0, 0 };
-		int ir = ioctl(g_fd, OGPU_IMPORT, &im);
-		g_gpu_errno = ir ? *__error() : 0;
+		int ir = om_life_import(r->surf, &im.handle, &im.gpu_addr, &im.size);
+		g_gpu_errno = ir;
 		if (ir == 0) {
 			misaligned = !om_surf_base_ok(im.gpu_addr, r->hoff);
 			if (r->hoff + surf_footprint(r) <= im.size && !misaligned) {
@@ -463,7 +474,7 @@ om_surf_gpu(struct om_res *r)
 				r->surf_mode = OM_SURF_IMPORT;
 				ok = 1;
 			} else {
-				gpu_free(im.handle);
+				om_life_unimport(r->surf, im.handle, g_gpu_gen);
 			}
 		}
 		if (misaligned && !g_base_fail_logged) {

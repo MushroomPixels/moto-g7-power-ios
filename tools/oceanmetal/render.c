@@ -530,6 +530,26 @@ arena_put(id b)
 id om_arena_get(id dev) { return arena_get(dev); }
 void om_arena_put(id b) { arena_put(b); }
 
+/* memory warning (life.c): the pool lets go of its arenas (one GPU handle each; an arena an
+ * in-flight command buffer still holds goes when that one is released) */
+uint32_t om_render_trim(void);
+uint32_t
+om_render_trim(void)
+{
+	id spare[ARENA_POOL];
+	os_unfair_lock_lock(&g_arena_lock);
+	uint32_t n = g_narena;
+	for (uint32_t i = 0; i < n; i++) {
+		spare[i] = g_arena_pool[i];
+	}
+	g_narena = 0;
+	os_unfair_lock_unlock(&g_arena_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		objc_release(spare[i]);
+	}
+	return n;
+}
+
 static struct m8_enc *
 enc_state(id enc)
 {

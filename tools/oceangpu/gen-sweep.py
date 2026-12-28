@@ -451,8 +451,15 @@ def parse_record(b):
     r['rt'] = [struct.unpack_from('<4I', b, 160 + 16 * i) for i in range(r['nrt'])]
     r['mask_off'], r['covered'], r['dontcare'], r['distinct'] = struct.unpack_from('<4I', b, 224)
     r['chunks'] = [struct.unpack_from('<4I', b, r['chunks_off'] + 16 * i) for i in range(r['nchunks'])]
-    ch = next(c for c in r['chunks'] if c[3] == 0 and c[0] <= r['ib_off'] and r['ib_off'] + 4 * r['ib_ndw'] <= c[0] + c[1])
-    r['ib'] = list(struct.unpack_from(f'<{r["ib_ndw"]}I', b, ch[2] + r['ib_off'] - ch[0]))
+    # the IB as the client builds it: a zero fill, then the data chunks (sweepref drops zero
+    # runs of 256 bytes and more, so an IB with inline zero constants spans several chunks)
+    lo, hi = r['ib_off'], r['ib_off'] + 4 * r['ib_ndw']
+    ib = bytearray(hi - lo)
+    for at, size, src, kind in r['chunks']:
+        if kind == 0 and at < hi and at + size > lo:
+            s0, s1 = max(at, lo), min(at + size, hi)
+            ib[s0 - lo:s1 - lo] = b[src + s0 - at:src + s1 - at]
+    r['ib'] = list(struct.unpack(f'<{r["ib_ndw"]}I', ib))
     return r
 
 

@@ -42,10 +42,10 @@ build/metalsh/emit-test build/metalsh/ocean-shaders.cache info
 ## 2. Cache contents (current build)
 
 - With the CA sets (default): **1335 entries**, 100 vertex, 1232 fragment, 3 kernel, of which 821 are
-  specialised. **3,261,056 bytes**, of which 1,212,432 bytes are code. All 821 CA sets compile
+  specialised. **3,232,384 bytes**, of which 1,184,840 bytes are code. All 821 CA sets compile
   (`docs/metal-ca-variants.md` §5).
 - With `--ca-set none` (the counts below): **514 entries**: 46 vertex, 465 fragment, 3 kernel.
-  **858,368 bytes**, of which 500,168 bytes are code.
+  **848,896 bytes**, of which 490,928 bytes are code.
   - 588 (library, function) aliases: 137 QuartzCore + 451 pipelinelib functions.
   - 74 pipelinelib functions have the same bitcode (same HASH) as another one and share its entry.
 - 4 failures: `tile_downsample_{1,2,4,8}` (imageblock). With `--tile-fallback` the cache has 518 entries and no failures (§6).
@@ -57,11 +57,11 @@ Feature counts over the entries, from the flags (§3.5):
 
 | | VS | FS | CS |
 |---|---|---|---|
-| double thread size | | 450 | 1 |
+| double thread size (FOUR_QUADS, the A506 policy of `docs/metal-shader-perf.md` §4; ir3 alone chose 450) | | 400 | 1 |
 | framebuffer fetch (RT as texture 30) | | 169 | |
 | indirect texture access (`sam*.s2en`: fb fetch and constexpr samplers s#16+k) | | 221 | 1 |
-| flow control | 5 | 36 | 3 |
-| `ldc` UBO reads | 3 | 27 | 2 |
+| flow control | 5 | 18 | 3 |
+| `ldc` UBO reads (before `docs/metal-shader-perf.md` §3.1: 3, 27, 2) | 3 | 4 | 1 |
 | SSBO (device buffers) | 23 | 18 | 3 |
 | writable textures (images) | | 2 (`inplace_copy_*`) | |
 | instrlen > 64 units (runs from memory) | | 2 (generic uber shader) | |
@@ -177,7 +177,8 @@ Aliases are sorted by (library, function). They give name-based lookup without a
 | 124 | u32 | imm_off | relative to data_off |
 | 128 | 8 × {u32 off, u16 count, u16 size} | arr[8] | per-entry arrays. off is relative to data_off and 8-aligned. size is the record size |
 
-Flags: `DOUBLE_THREADSIZE` 1<<0, `NEED_PIXLOD` 1<<1, `NEED_FULL_QUAD` 1<<2, `HAS_KILL` 1<<3,
+Flags: `DOUBLE_THREADSIZE` 1<<0 (run the FS at FOUR_QUADS; mkcache's A506 occupancy policy on top of ir3's
+choice, `docs/metal-shader-perf.md` §4; the code is the same either way and is always correct at TWO_QUADS), `NEED_PIXLOD` 1<<1, `NEED_FULL_QUAD` 1<<2, `HAS_KILL` 1<<3,
 `NO_EARLYZ` 1<<4, `HAS_SSBO` 1<<5, `FRAG_FACE` 1<<6, `MERGEDREGS` 1<<7, `NEED_DRIVER_PARAMS` 1<<8,
 `HAS_BRANCH` 1<<9, `USES_LDC` 1<<10, `USES_GLOBAL_MEM` 1<<11 (ldg/stg), `USES_PRIVATE_MEM` 1<<12,
 `USES_INDIRECT_TEX` 1<<13 (`.s2en`), `WRITES_PSIZE` 1<<14, `WRITES_DEPTH` 1<<15, `USES_IMAGE` 1<<16,
@@ -311,7 +312,7 @@ Fixed-point fields take floats, and `shr` is applied. Of the first draft, one na
      the position (`link_vs` copies `varmask` before `ir3_link_add(POS)`). gen-pipe also enables the
      4 position locations (grad 0xffffff00 → 0xfffffff0, tex 0xfffffc00 → 0xffffffc0).
    - `HLSQ_CONTROL_0_REG.FSTHREADSIZE` and `SP_FS_CTRL_REG0.THREADSIZE`. ir3 compiled 450 of the 465
-     FS, including both M7 FS, for double thread size. Mesa then programs FOUR_QUADS. gen-pipe always
+     FS, including both M7 FS, for double thread size (the cache now flags 400 of them, §2). Mesa then programs FOUR_QUADS. gen-pipe always
      uses TWO_QUADS (0x880 → 0x881, 0x...806 → 0x...80e).
    - Both deviations are probably harmless. Running double-threadsize code at TWO_QUADS only lowers
      occupancy, and gen-pipe's mask only enables more locations. But they are what to flip first if M7

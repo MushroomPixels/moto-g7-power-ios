@@ -261,11 +261,47 @@ def binding_record(x, strings):
             strings(x.get('type', '')), strings(x.get('varying', '')), size, 0)
 
 
+# A506 occupancy (Mesa freedreno_devices.py / ir3.c): 32-fibre waves (TWO_QUADS), 64 with
+# double thread size (FOUR_QUADS); register file 64 vec4 per wave slot unit, at most 16 waves,
+# branch stack 256 entries shared by the waves.
+A506_THREADSIZE, A506_REG_VEC4, A506_MAX_WAVES, A506_BRANCHSTACK = 32, 64, 16, 256
+
+
+def a506_fibres(regs, bs_hw, double):
+    """fibres in flight on the A506 SP for a shader of REGS vec4 (full + half / 2)"""
+    waves = A506_MAX_WAVES
+    if bs_hw:
+        waves = min(waves, A506_BRANCHSTACK // bs_hw)
+    if regs:
+        waves = min(waves, A506_REG_VEC4 // (regs * (2 if double else 1)))
+    return waves * A506_THREADSIZE * (2 if double else 1)
+
+
+def a506_double_threadsize(j):
+    """The FS thread size the cache records (docs/metal-shader-perf.md §4). ir3 decides with
+    its a6xx-tuned heuristic (ir3_should_double_threadsize: any FS that fits twice in the
+    register file when it is mostly fp16, else up to 8 vec4). The code does not depend on it:
+    it only sets HLSQ/SP_FS THREADSIZE. A FOUR_QUADS wave holds twice the fibres and twice the
+    registers, so for 7, 9, 11-12, 14-15 and 17-21 vec4 it leaves fewer fibres in flight than
+    TWO_QUADS (rounding of 64 / regs). Those go back to TWO_QUADS; everything else keeps ir3's
+    choice (FOUR_QUADS doubles the fibres for <= 3 vec4, the hot CA shaders). Vertex and compute
+    entries keep ir3's value (VS has no double mode on a5xx; for CS it is the SIMD-group width)."""
+    hw = j['hw']
+    dbl = bool(hw['double_threadsize'])
+    if not dbl or j['stage'] != 'MESA_SHADER_FRAGMENT':
+        return dbl
+    regs = j['max_reg'] + 1 + (hw['max_half_reg'] + 2) // 2   # ir3_collect_info regs_count
+    bs_hw = (min(hw['branchstack'], 64) + 1) & ~1
+    return a506_fibres(regs, bs_hw, True) >= a506_fibres(regs, bs_hw, False)
+
+
 def build_entry(r, strings, data):
     j, hw = r['json'], r['json']['hw']
     b = j['bindings']
     flags = 0
-    for name in ('double_threadsize', 'need_pixlod', 'need_full_quad', 'has_kill', 'no_earlyz', 'has_ssbo',
+    if a506_double_threadsize(j):
+        flags |= EF['DOUBLE_THREADSIZE']
+    for name in ('need_pixlod', 'need_full_quad', 'has_kill', 'no_earlyz', 'has_ssbo',
                  'frag_face', 'mergedregs', 'need_driver_params'):
         if hw[name]:
             flags |= EF[name.upper()]
@@ -562,7 +598,9 @@ def main(argv):
         for w in uniq:
             j = w['json']
             rep.write(f'{w["hash"].hex()} {fc_digest(w["fcs"]):016x} {w["libname"]}:{w["name"]} '
-                      f'{j["stage"][12:].lower()} dwords={j["dwords"]} constlen={j["constlen"]}\n')
+                      f'{j["stage"][12:].lower()} dwords={j["dwords"]} constlen={j["constlen"]}'
+                      + (f' threads={"FOUR" if a506_double_threadsize(j) else "TWO"}_QUADS'
+                         if j['stage'] == 'MESA_SHADER_FRAGMENT' else '') + '\n')
     # the CoreAnimation sets that made it into the cache, by name and CA's types, for
     # tools/oceanmetal/fc-host.c (library.c's digest of them must find these entries)
     have = {(w['name'], fc_digest(w['fcs'])) for w in ok}

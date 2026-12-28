@@ -254,6 +254,7 @@ only and supports no graphics stages or IO.
 | `air2ir3.cpp` | AIR → LLVM pre-pass → NIR → ir3 (a506) → `.bin` + disassembly + JSON reflection |
 | `build.sh` | builds `build/metalsh/air2ir3` against `llvm-config` and `build/mesa/_b` (reuses the ir3 libraries from `tools/oceangpu/build-ir3asm.sh`) |
 | `run-corpus.sh` | compiles every `.bc` in the given directories → `build/metalsh/out/<lib>/` and summarises failures |
+| `shstats.py` | per-shader instruction, nop, sync, register, thread-size and ldc/texture counts of a mkcache build, ranked by what CA draws for normal UI (`docs/metal-shader-perf.md`) |
 
 Reproduce:
 ```

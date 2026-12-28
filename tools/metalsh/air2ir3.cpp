@@ -15,6 +15,8 @@
 //     -o          raw ir3 machine code      -r  JSON reflection (bindings, regs, consts)
 //     -nir / -ll  dump NIR / the prepared LLVM module
 //     -tile-fallback  experimental: imageblock reads become texel fetches of the render target (texture 30 - rt)
+//     -no-ubo-speculate / -ubo-speculate-all  constant-buffer reads behind branches: never / always
+//                 pushable to the const file (default: only for buffers also read unconditionally)
 //
 // Written from observation of AIR as emitted by Apple's metal compiler (see
 // docs/metal-shader-path.md). No Apple code. Supported: single and multi
@@ -163,6 +165,7 @@ struct Ctx {
    std::map<std::string, int> varying_slot; /* user(generated) name -> VARn */
    int fb_fetch_tex = -1;
    bool tile_fallback = false;         /* -tile-fallback: imageblock = render target read as texture */
+   int ubo_speculate = 1;              /* 0 -no-ubo-speculate, 1 buffers read unconditionally, 2 -ubo-speculate-all */
    std::map<long, int> imageblock_rt;  /* implicit imageblock member offset -> render target */
    std::string json; /* reflection */
    unsigned max_ubo = 0, max_ssbo = 0;
@@ -1794,6 +1797,61 @@ build_nir(Ctx &c, const nir_shader_compiler_options *opts)
    return b->shader;
 }
 
+/* Let ir3 push constant-buffer reads that sit behind branches.
+ *
+ * ir3 turns a load_ubo with a constant offset into a const-file read (the
+ * driver uploads the range before the draw) only when the load is in the
+ * top-level block or marked CAN_SPECULATE (ir3_nir_is_prefetchable). Without
+ * the flag every Metal `constant` read inside an if stayed an ldc, a memory
+ * load with an (sy) wait. A Metal constant buffer is read-only for the whole
+ * draw, so reading it early returns the same bytes and the results do not
+ * change; the flag also lets NIR flatten such ifs into selects.
+ *
+ * The catch is binding: a pushed range is uploaded for every draw, and the
+ * emitter refuses a draw whose pushed buffer is not bound, while an ldc behind
+ * an untaken branch never touches it. So by default only buffers the shader
+ * reads unconditionally anyway (a top-level load after ir3_finalize_nir's
+ * optimisation, i.e. with the function constants folded) get the flag: the
+ * draw needs them bound already. -ubo-speculate-all flags every constant
+ * buffer (for an emitter that uploads zeros for an unbound pushed buffer);
+ * -no-ubo-speculate restores the old code. docs/metal-shader-perf.md §3.1. */
+static unsigned
+mark_ubo_speculatable(nir_shader *nir, int mode)
+{
+   if (!mode)
+      return 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   uint32_t always = 0; /* UBO blocks with a load in the top-level block */
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(in->src[0]) &&
+             block->cf_node.parent->type == nir_cf_node_function && nir_src_as_uint(in->src[0]) < 32)
+            always |= 1u << nir_src_as_uint(in->src[0]);
+      }
+   }
+   unsigned n = 0;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) ||
+             block->cf_node.parent->type == nir_cf_node_function)
+            continue;
+         unsigned blk = nir_src_as_uint(in->src[0]);
+         if (mode < 2 && (blk >= 32 || !(always & (1u << blk))))
+            continue;
+         nir_intrinsic_set_access(in, (gl_access_qualifier)(nir_intrinsic_access(in) | ACCESS_NON_WRITEABLE |
+                                                            ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE));
+         n++;
+      }
+   }
+   return n;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1812,6 +1870,10 @@ main(int argc, char **argv)
          dump_ll = true;
       else if (a == "-tile-fallback")
          c.tile_fallback = true;
+      else if (a == "-no-ubo-speculate")
+         c.ubo_speculate = 0;
+      else if (a == "-ubo-speculate-all")
+         c.ubo_speculate = 2;
       else if (a == "-fc" && i + 1 < argc) {
          std::string kv = argv[++i];
          auto eq = kv.find('=');
@@ -1828,7 +1890,7 @@ main(int argc, char **argv)
          in = a;
    }
    if (in.empty()) {
-      fprintf(stderr, "usage: air2ir3 [-fc ID=VAL]... [-o OUT.bin] [-r OUT.json] [-nir] FUNC.bc\n");
+      fprintf(stderr, "usage: air2ir3 [-fc ID=VAL]... [-o OUT.bin] [-r OUT.json] [-nir] [-tile-fallback] [-no-ubo-speculate | -ubo-speculate-all] FUNC.bc\n");
       return 2;
    }
 
@@ -1869,6 +1931,7 @@ main(int argc, char **argv)
    options.api_wavesize = IR3_SINGLE_OR_DOUBLE;
    options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
    ir3_finalize_nir(compiler, &options.nir_options, nir);
+   mark_ubo_speculatable(nir, c.ubo_speculate);
    ir3_nir_lower_io(nir);
    if (dump_nir)
       nir_print_shader(nir, stdout);

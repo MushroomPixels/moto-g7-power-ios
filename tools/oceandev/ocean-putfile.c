@@ -57,14 +57,31 @@
  */
 #ifdef OD_HOST
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #define O_CLOEXEC_ 0
 #define O_NOCTTY_ 0
 #define d_name_(e) ((e)->d_name)
+#define errno_() (errno)
+/* free blocks, block size, read-only flag of the volume holding PATH */
+static int
+vol_info(const char *path, unsigned long long *bfree, unsigned long long *blocks, unsigned *bsize, int *ro)
+{
+	struct statvfs v;
+	if (statvfs(path, &v) != 0) {
+		return -1;
+	}
+	*bfree = v.f_bavail;
+	*blocks = v.f_blocks;
+	*bsize = (unsigned)v.f_frsize;
+	*ro = (v.f_flag & ST_RDONLY) != 0;
+	return 0;
+}
 /* Linux has no F_FULLFSYNC: fsync stands in for it */
 static int
 full_fsync(int fd)
@@ -124,6 +141,33 @@ DIR *opendir(const char *path);
 struct dirent *readdir(DIR *d);
 int closedir(DIR *d);
 #define d_name_(e) ((e)->d_name)
+#define errno_() (*__error())
+/* struct statfs of arm64 Darwin (the 64-bit layout, the only one there) */
+struct statfs {
+	unsigned int f_bsize;
+	int f_iosize;
+	unsigned long long f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+	int f_fsid[2];
+	unsigned int f_owner, f_type, f_flags, f_fssubtype;
+	char f_fstypename[16], f_mntonname[1024], f_mntfromname[1024];
+	unsigned int f_flags_ext, f_reserved[7];
+};
+_Static_assert(__builtin_offsetof(struct statfs, f_flags) == 64 && sizeof(struct statfs) == 2168, "arm64 Darwin struct statfs");
+int statfs(const char *path, struct statfs *buf);
+#define MNT_RDONLY 0x1
+static int
+vol_info(const char *path, unsigned long long *bfree, unsigned long long *blocks, unsigned *bsize, int *ro)
+{
+	static struct statfs v;
+	if (statfs(path, &v) != 0) {
+		return -1;
+	}
+	*bfree = v.f_bavail;
+	*blocks = v.f_blocks;
+	*bsize = v.f_bsize;
+	*ro = (v.f_flags & MNT_RDONLY) != 0;
+	return 0;
+}
 #define F_FULLFSYNC 51
 static int
 full_fsync(int fd)
@@ -183,6 +227,73 @@ static void
 say(const char *a, const char *b)
 {
 	say3(a, b, 0);
+}
+
+/* " (errno N)" for the last failed call, in a static buffer */
+static const char *
+eno(void)
+{
+	static char t[24];
+	int e = errno_(), k = 0;
+	char d[12];
+	int n = 0;
+	unsigned v = e < 0 ? 0u : (unsigned)e;
+	do {
+		d[n++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v && n < 11);
+	const char *pre = " (errno ";
+	while (*pre) {
+		t[k++] = *pre++;
+	}
+	while (n) {
+		t[k++] = d[--n];
+	}
+	t[k++] = ')';
+	t[k] = 0;
+	return t;
+}
+
+static char *cat3(char *dst, size_t n, const char *a, const char *b, const char *c);
+
+/* decimal V into T (at least 24 bytes) */
+static char *
+dec(char *t, unsigned long long v)
+{
+	char d[24];
+	int n = 0;
+	do {
+		d[n++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v && n < 23);
+	int k = 0;
+	while (n) {
+		t[k++] = d[--n];
+	}
+	t[k] = 0;
+	return t;
+}
+
+/* once per run, after the first create failure: is the volume full or read-only? (boot 138) */
+static void
+vol_report(const char *opened_path)
+{
+	static int done;
+	if (done) {
+		return;
+	}
+	done = 1;
+	unsigned long long fr = 0, bl = 0;
+	unsigned bs = 0;
+	int ro = 0;
+	char a[24], b[24], c[24], line[200];
+	if (vol_info(opened_path, &fr, &bl, &bs, &ro) != 0) {
+		say3("volume: statfs failed", eno(), " for that directory");
+		return;
+	}
+	cat3(line, sizeof(line), dec(a, fr), " of ", dec(b, bl));
+	cat3(line + slen(line), sizeof(line) - slen(line), " blocks free, block size ", dec(c, bs), 0);
+	say3("volume: ", line, ro ? ", mounted READ-ONLY" : ", mounted read-write");
 }
 
 /* dst = a + b + c; 0 if it does not fit */
@@ -361,13 +472,22 @@ put(const char *src, const char *dst, unsigned uid, unsigned gid, unsigned mode)
 	}
 	int in = open(src, O_RDONLY | O_CLOEXEC_);
 	if (in < 0) {
-		say("cannot open ", src);
+		say3("cannot open ", src, eno());
 		return 1;
 	}
 	int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC_, 0600);
 	if (out < 0) {
 		(void)close(in);
-		say("cannot create ", tmpdev);
+		say3("cannot create ", tmpdev, eno());
+		/* the directory, as opened */
+		char dir[600];
+		size_t dl = slen(tmp);
+		cat3(dir, sizeof(dir), tmp, 0, 0);
+		while (dl > 1 && dir[dl - 1] != '/') {
+			dl--;
+		}
+		dir[dl] = 0;
+		vol_report(dir);
 		return 1;
 	}
 	int bad = 0;
@@ -387,11 +507,25 @@ put(const char *src, const char *dst, unsigned uid, unsigned gid, unsigned mode)
 		total += n;
 	}
 	(void)close(in);
-	bad = bad || total == 0 || fchown(out, uid, gid) != 0 || fchmod(out, (mode_t)mode) != 0 || fsync(out) != 0;
+	const char *step = bad ? "read/write" : total == 0 ? "empty source" : 0;
+	if (!step && fchown(out, uid, gid) != 0) {
+		step = "fchown";
+	}
+	if (!step && fchmod(out, (mode_t)mode) != 0) {
+		step = "fchmod";
+	}
+	if (!step && fsync(out) != 0) {
+		step = "fsync";
+	}
 	(void)close(out);
-	if (bad || rename(tmp, d) != 0) {
+	if (!step && rename(tmp, d) != 0) {
+		step = "rename";
+	}
+	if (step) {
+		char m[64];
+		const char *e = eno();
 		(void)unlink(tmp);
-		say("write/chown/rename failed for ", dst);
+		say3(cat3(m, sizeof(m), step, " failed", e), " for ", dst);
 		return 1;
 	}
 	(void)cat3(last_written, sizeof(last_written), dst, 0, 0);
@@ -506,6 +640,30 @@ wallpaper_rel(const char *rel, int *is_caml, const char **why)
 	return ca;
 }
 
+/* 1 if the file (device path) names a PNG asset (src="assets/X.png"): our main.caml, not Apple's */
+static int
+names_png(const char *dev)
+{
+	static char t[65536];
+	char b[600];
+	const char *p = rp(b, sizeof(b), dev);
+	int fd = p ? open(p, O_RDONLY | O_CLOEXEC_) : -1;
+	if (fd < 0) {
+		return 0;
+	}
+	ssize_t n = read(fd, t, sizeof(t) - 1);
+	(void)close(fd);
+	if (n <= 0) {
+		return 0;
+	}
+	for (ssize_t i = 0; i + 5 <= n; i++) {
+		if (t[i] == '.' && t[i + 1] == 'p' && t[i + 2] == 'n' && t[i + 3] == 'g' && t[i + 4] == '"') {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* install SRC (opened path) at REL inside the bundle copy R, or say why not */
 static int
 wallpaper_put(const struct wp_root *r, const char *src, const char *rel)
@@ -563,7 +721,13 @@ wallpaper_put(const struct wp_root *r, const char *src, const char *rel)
 			return 2;
 		}
 		if (stat_is(bak, S_IFREG_, &st)) {
-			say("wallpaper: original kept from an earlier run: ", bak);
+			/* an earlier run saved it; it must be Apple's (HEIC) version */
+			say(names_png(bak) ? "wallpaper: WARNING: the saved original names PNG files (not Apple's), kept as it is: "
+					   : "wallpaper: original kept from an earlier run: ",
+			    bak);
+		} else if (names_png(dst)) {
+			/* our version is already in place (its original was lost): nothing to save */
+			say("wallpaper: main.caml already names PNG files, no original to save: ", dst);
 		} else {
 			(void)mkdir(rp(b, sizeof(b), "/private/var/ocean"), 0755);
 			(void)mkdir(rp(b, sizeof(b), ORIG), 0755);
@@ -730,6 +894,47 @@ poster_copies(struct wp_root *out, int max)
 	return n;
 }
 
+/*
+ * A data-store copy is used only when it is complete: its three NAME.ca are real
+ * directories with a plain main.caml. Otherwise *why says what is missing and how
+ * it looks (old versions may keep only part of the bundle, section 8.7).
+ */
+static int
+copy_complete(const struct wp_root *r, char *why, size_t n)
+{
+	for (int i = 0; i < N_CA; i++) {
+		char p[600];
+		struct stat st;
+		const char *what = "/main.caml";
+		if (!cat3(p, sizeof(p), r->root, "/", WALLPAPER_CA[i])) {
+			cat3(why, n, "path too long", 0, 0);
+			return 0;
+		}
+		char *end = p + slen(p);
+		int ok = lstat_is(p, S_IFDIR_, &st);
+		if (ok) {
+			cat3(end, sizeof(p) - (size_t)(end - p), "/main.caml", 0, 0);
+			ok = lstat_is(p, S_IFREG_, &st);
+		} else {
+			what = "";
+		}
+		if (!ok) {
+			char rp_[600];
+			const char *q = rp(rp_, sizeof(rp_), p);
+			int ex = q && lstat(q, &st) == 0;
+			const char *kind = !ex ? "missing" : (st.st_mode & S_IFMT_) == 0120000 ? "a symlink"
+						     : (st.st_mode & S_IFMT_) == S_IFDIR_ ? "a directory"
+						     : (st.st_mode & S_IFMT_) == S_IFREG_ ? "a file"
+											   : "not a plain file";
+			char a[300];
+			cat3(a, sizeof(a), WALLPAPER_CA[i], what, " is ");
+			cat3(why, n, a, kind, 0);
+			return 0;
+		}
+	}
+	return 1;
+}
+
 /* --wallpaper SRC DST: DST a full device path in the /Library bundle */
 static int
 wallpaper_one(const char *src, const char *dst)
@@ -813,6 +1018,13 @@ wallpaper_list(const char *list)
 	for (int c = -1; c < ncopies; c++) {
 		const struct wp_root *r = c < 0 ? &BUNDLE_ROOT : &copies[c];
 		if (c >= 0) {
+			char why[400];
+			if (!copy_complete(r, why, sizeof(why))) {
+				char m[500];
+				cat3(m, sizeof(m), "wallpaper: poster data store copy skipped, incomplete (", why, "): ");
+				say(m, r->root);
+				continue;
+			}
 			say("wallpaper: poster data store copy: ", r->root);
 		}
 		for (int i = 0; i < nl; i++) {
@@ -855,6 +1067,11 @@ restore_root(const struct wp_root *r, int *found)
 		(*found)++;
 		if (!lstat_is(dst, S_IFREG_, &rs)) {
 			say("wallpaper: restore: no main.caml to restore at ", dst);
+			rc = 1;
+			continue;
+		}
+		if (names_png(bak)) {
+			say("wallpaper: restore: refused, the saved file names PNG files (not Apple's): ", bak);
 			rc = 1;
 			continue;
 		}

@@ -204,6 +204,7 @@ wb=Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/74
 w393=Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper
 bg=7400.WWDC_2022_Background-375w-812h@3x~iphone.ca
 fl=7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca
+fg=7400.WWDC_2022_Foreground-375w-812h@3x~iphone.ca        # present with its main.caml, no files in the list
 pf=$t/bin/ocean-putfile-host
 ds="private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"
 cfg=configurations/9156B490-7A02-4791-8DAF-44C121D448D4
@@ -222,6 +223,7 @@ wproot() {        # fake root: the bundle with fake HEIC layers and main.caml fi
 	printf 'heic' > "$t/root/$wb/$bg/assets/Head Mask.HEIC"
 	printf 'heic' > "$t/root/$wb/$fl/assets/Arm.HEIC"
 	chmod 640 "$t/root/$wb/$bg/main.caml" "$t/root/$wb/$fl/main.caml"
+	mkdir -p "$t/root/$wb/$fg/assets"; printf '<caml/>\n' > "$t/root/$wb/$fg/main.caml"
 	mkdir -p "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/assets"
 	printf 'x' > "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml"
 	cp -R "$t/wsrc" "$t/root/wsrc"        # sources for direct calls ($OD_ROOT prefixes their paths too)
@@ -236,7 +238,15 @@ wproot() {        # fake root: the bundle with fake HEIC layers and main.caml fi
 		printf 'heic' > "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/assets/Head Mask.HEIC"
 		printf 'heic' > "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/assets/Arm.HEIC"
 		chmod 644 "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/main.caml" "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml"
+		mkdir -p "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fg"; printf '<caml/>\n' > "$c/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fg/main.caml"
 	done
+	# boot 138: older versions of a descriptor that are not complete bundles (skipped with the reason, no error)
+	local v10=$cp/$dsc/versions/10/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper
+	mkdir -p "$v10/$bg/assets" "$v10/$fl/assets" "$v10/$fg"
+	printf 'heic' > "$v10/$bg/assets/Head Mask.HEIC"
+	local v12=$cp/$dsc/versions/12/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper
+	mkdir -p "$v12/$bg/assets" "$v12/$fl" "$v12/$fg"
+	ln -s "../../../../11/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$bg/main.caml" "$v12/$bg/main.caml"
 	mkdir -p "$cp/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl"
 	printf 'x' > "$cp/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl/main.caml"
 	mkdir -p "$cp/$lnk"; ln -s "$t/elsewhere/versions" "$cp/$lnk/versions"        # a symlinked component: skipped
@@ -283,14 +293,18 @@ check "wallpaper poster copies" "$out" "wallpaper: poster data store copy: $cfgw
 	"wallpaper: saved the original to /private/var/ocean/orig/poster.59.$(tr / . <<<"$cfg").1.$bg.main.caml" \
 	"wallpaper: saved the original to /private/var/ocean/orig/poster.59.$(tr / . <<<"$dsc").11.$fl.main.caml" \
 	"wallpaper: committed to disk (F_FULLFSYNC, sync)"
-[ "$(grep -c 'poster data store copy' <<<"$out")" = 2 ] && echo "ok   exactly two poster copies" || { echo "FAIL poster copies: $(grep 'poster data store copy' <<<"$out")"; fail=1; }
+check "wallpaper incomplete copies skipped" "$out" \
+	"poster data store copy skipped, incomplete ($bg/main.caml is missing): $pc/$dsc/versions/10/contents/" \
+	"poster data store copy skipped, incomplete ($bg/main.caml is a symlink): $pc/$dsc/versions/12/contents/" \
+	"bin/ocean-putfile exited 0"
+[ "$(grep -c 'poster data store copy:' <<<"$out")" = 2 ] && echo "ok   exactly two poster copies" || { echo "FAIL poster copies: $(grep 'poster data store copy' <<<"$out")"; fail=1; }
 grep -n "wallpaper: wrote\|poster data store copy" <<<"$out" | head -1 | grep -q "/$wb/" && echo "ok   /Library bundle first" || { echo "FAIL order"; fail=1; }
 cmp -s "$t/wsrc/$fl/main.caml" "$t/root$cfgw/$fl/main.caml" && cmp -s "$t/wsrc/$bg/assets/Head Mask.png" "$t/root$dscw/$bg/assets/Head Mask.png" \
 	&& [ "$(stat -c %a "$t/root$dscw/$fl/assets/Arm.png")" = 644 ] && [ "$(cat "$t/root$cfgw/$fl/assets/Arm.HEIC")" = heic ] \
 	&& grep -q HEIC "$t/root/private/var/ocean/orig/poster.59.$(tr / . <<<"$dsc").11.$fl.main.caml" \
 	&& echo "ok   poster copies written, mode from their main.caml, HEIC kept" || { echo "FAIL poster copy files"; fail=1; }
 nd=$(find "$t/root/$ds" "$t/elsewhere" -name '*.png' | grep -v -F -e "$t/root$cfgw/" -e "$t/root$dscw/" | wc -l || true)
-[ "$nd" = 0 ] && grep -q HEIC "$t/elsewhere/versions/2/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml" \
+[ "$nd" = 0 ] && [ ! -e "$t/root$pc/$dsc/versions/10/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml" ] && grep -q HEIC "$t/elsewhere/versions/2/contents/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/$fl/main.caml" \
 	&& [ "$(cat "$t/root$pc/$dsc/versions/11/contents/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/$fl/main.caml")" = x ] \
 	&& echo "ok   decoys untouched (other provider, bad names, symlink, other variant)" || { echo "FAIL a decoy was written ($nd PNGs)"; fail=1; }
 out=$(run)
@@ -298,6 +312,36 @@ check "wallpaper install again" "$out" "wallpaper: unchanged /$wb/$fl/main.caml"
 	"wallpaper: unchanged $cfgw/$fl/main.caml" "wallpaper: unchanged $dscw/$bg/assets/Head Mask.png"
 grep -q "committed to disk" <<<"$out" && { echo "FAIL commit with nothing written"; fail=1; } || echo "ok   no commit when nothing changed"
 grep -q "saved the original" <<<"$out" && { echo "FAIL original saved twice"; fail=1; } || echo "ok   original saved once"
+# boot 138: a directory where nothing can be created -> the errno is shown, main.caml is not replaced
+if [ "$(id -u)" != 0 ]; then
+	cp "$t/root/wsrc/$fl/assets/Arm.png" "$t/root/arm.keep"
+	printf '\x89PNG\r\n\x1a\narm2' > "$t/root/wsrc/$fl/assets/Arm.png"
+	printf '%s\n' "$fl/assets/Arm.png" > "$t/root/wsrc/files-arm.txt"
+	chmod 555 "$t/root$cfgw/$fl/assets"
+	rc=0; out=$(OD_ROOT=$t/root "$pf" --wallpaper-list /wsrc/files-arm.txt 2>&1) || rc=$?
+	chmod 755 "$t/root$cfgw/$fl/assets"
+	check "wallpaper: create fails, errno shown" "$out" "cannot create $cfgw/$fl/assets/Arm.png.ocean-new (errno 13)" "blocks free, block size" "mounted read-write" \
+		"wallpaper: wrote $dscw/$fl/assets/Arm.png" "done, with errors"
+	[ $rc = 1 ] && [ "$(cat "$t/root$cfgw/$fl/assets/Arm.png")" != "$(cat "$t/root/wsrc/$fl/assets/Arm.png")" ] \
+		&& echo "ok   failed file left as it was, exit 1" || { echo "FAIL create failure (exit $rc)"; fail=1; }
+	mv "$t/root/arm.keep" "$t/root/wsrc/$fl/assets/Arm.png"
+	OD_ROOT=$t/root "$pf" --wallpaper-list /wsrc/files-arm.txt >/dev/null 2>&1 || { echo "FAIL Arm.png put back"; fail=1; }
+fi
+# main.caml already the PNG version and its original lost (boots 136/137): proceeds, saves nothing
+mv "$t/root/private/var/ocean/orig/$fl.main.caml" "$t/root/orig-fl.keep"
+printf '<caml><contents src="assets/Arm.png"/><!-- ours, older --></caml>\n' > "$t/root/$wb/$fl/main.caml"
+out=$(OD_ROOT=$t/root "$pf" --wallpaper "/wsrc/$fl/main.caml" "/$wb/$fl/main.caml" 2>&1)
+check "wallpaper: main.caml already ours, no backup" "$out" "main.caml already names PNG files, no original to save: /$wb/$fl/main.caml" \
+	"wallpaper: wrote /$wb/$fl/main.caml"
+[ ! -e "$t/root/private/var/ocean/orig/$fl.main.caml" ] && echo "ok   no PNG version saved as the original" || { echo "FAIL PNG version saved as original"; fail=1; }
+# a saved "original" that names PNG files: warned about, and never restored
+cp "$t/root/$wb/$fl/main.caml" "$t/root/private/var/ocean/orig/$fl.main.caml"
+printf '<caml><contents src="assets/Arm.png"/><!-- ours, v3 --></caml>\n' > "$t/root/wsrc/$fl/main.caml"
+check "wallpaper: PNG original warned" "$(OD_ROOT=$t/root "$pf" --wallpaper "/wsrc/$fl/main.caml" "/$wb/$fl/main.caml" 2>&1)" \
+	"WARNING: the saved original names PNG files (not Apple's), kept as it is" "wallpaper: wrote /$wb/$fl/main.caml"
+check "wallpaper: PNG original not restored" "$(OD_ROOT=$t/root "$pf" --wallpaper-restore 2>&1 || true)" \
+	"restore: refused, the saved file names PNG files (not Apple's): /private/var/ocean/orig/$fl.main.caml"
+mv "$t/root/orig-fl.keep" "$t/root/private/var/ocean/orig/$fl.main.caml"
 # a newer main.caml: the saved original stays the first one
 printf '<caml><contents src="assets/Arm.png"/><!-- v2 --></caml>\n' > "$t/root/wsrc/$fl/main.caml"
 check "wallpaper: newer main.caml" "$(OD_ROOT=$t/root "$pf" --wallpaper "/wsrc/$fl/main.caml" "/$wb/$fl/main.caml" 2>&1)" \

@@ -845,12 +845,12 @@ Each layer is named once in its `main.caml` (`<contents type="CGImage" src="asse
   are byte-identical to them (§8.6).
 
 ### 8.5 Next boot (main session)
-Boot 134's options with `--wallpaper-png` in front, as for boot 136, with the new `ocean-putfile`:
+Boot 134's options with `--wallpaper-png` in front, as for boots 136-138, with the new `ocean-putfile` (boot 138 and what changed since: §8.7):
 ```bash
 tools/oceandev/build.sh
 M9_SHADERS=specialised tools/ocean-devpayload.sh --wallpaper-png build/wallpaper-7400/png --wkfix --m9 \
     --caenv "backboardd OCEANMETAL_DUMP=0" --caenv "backboardd OCEANMETAL_FRAMELOG_S=2" \
-    --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" --oceanmetal build/devpayload-138.img
+    --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" --oceanmetal build/devpayload-139.img
 ```
 Expected lines, in this order, right after `ocean-devload: running /private/var/ocean/dev/m9.conf` and
 `mgcache` (`/Library/...` is the full bundle path of §8.1, `STORE` is
@@ -957,3 +957,47 @@ is drawn names it. CoreAnimation loads `<contents src=...>` with `CGImageSourceC
 imports no `kCGImageSourceTypeIdentifierHint` [obs: QuartzCore imports], so ImageIO picks the decoder
 from the file's bytes, not its name [inf]. PNG data under the `.HEIC` name would therefore probably
 decode too, but it changes Apple's files and is not needed; it was not done.
+
+### 8.7 Boot 138: nothing could be created (`live-20261228-114518.txt`) [obs unless marked]
+- The installer of 1aa8a73 ran (`exec ocean-putfile` 929, lines 1876-3263) and ended `done, with
+  errors`. **Every file it tried to write failed at the first step:** `cannot create ….ocean-new`
+  for the five PNGs and the three originals in `/Library` and `/private/var/ocean/orig/`, and for
+  every file of the data-store copy `descriptors/1D1CB739-98FD-4BC2-9619-471937C8A9DF/versions/13`.
+  `cannot save the original, main.caml NOT replaced` follows from that: there was no saved original
+  (else the line is `original kept from an earlier run`, which was already allowed to go on), so it
+  tried to create one and could not. The backups of boots 136/137 were not on disk either.
+- Reading worked (the `same` comparisons and the copy scan ran). That error message had no errno,
+  so the cause is not known. Candidates: the volume full, the root read-only by then, or a damaged
+  directory after three journal replays in a row (`hfs: Removed 31 orphaned / unlinked files and 201
+  directories`, line 256; boot 137: 16 and 100) [inf]. Other daemons wrote early in that boot
+  (`UMD_INIT: diskSaveUserSessions Success`, 610), and the store itself changed since 12-27 (a new
+  descriptor UUID with versions 11 to 13), so the volume is not read-only from the start [inf].
+- Versions 11 and 12 of that descriptor were found but each line was refused with `no such wallpaper
+  on this root` for its `NAME.ca/main.caml`: in those versions the `.ca` directory or its `main.caml`
+  is missing or not a plain file (a symlink, say). Which one was not printed. Only version 13 was a
+  complete copy. No configuration copy exists. CollectionsPoster still made 9 `420f` and 2 `444f`
+  surfaces: nothing had changed on disk.
+
+What changed in ocean-putfile:
+- every failure says why: `cannot create X (errno N)`, `cannot open X (errno N)`, `fchown|fchmod|
+  fsync|rename|read/write failed (errno N) for X`; after the first failed create, one line
+  `ocean-putfile: volume: F of B blocks free, block size S, mounted read-write|READ-ONLY` (statfs);
+- a data-store copy is used only if all three `NAME.ca` are real directories with a plain
+  `main.caml`. Otherwise one line `wallpaper: poster data store copy skipped, incomplete (NAME.ca/
+  main.caml is missing|a symlink|a directory|...): ROOT`, which is not an error (exit 0);
+- a `main.caml` that already names PNG files (ours, its original lost) is not saved as the
+  "original": `main.caml already names PNG files, no original to save`, and the write goes on. A saved
+  original that names PNG files gets a `WARNING` line, and `--wallpaper-restore` refuses to put it
+  back.
+Host tests for each (an `assets/` directory with mode 555: errno 13 and the volume line, the file
+left as it was, exit 1; versions 10 and 12 of a descriptor with a missing and a symlinked
+`main.caml`; our `main.caml` with no backup; a PNG "original").
+
+Next boot: the command of §8.5 (`build/devpayload-139.img`).
+- If the `cannot create` lines come back, the errno and the `volume:` line say what to do:
+  errno 28 (ENOSPC) or few free blocks: free space (with the user's OK: the image is synced from the
+  PC, `tools/ocean-image-sync.py`); errno 30 (EROFS) or `READ-ONLY`: find what remounts `/`; errno 5
+  (EIO) or 2 (ENOENT) in only these directories: check the volume offline with `fsck.hfsplus -n` on a
+  fresh copy of the phone's root (`docs/display-scaling.md` describes the copy and sync steps).
+- If the writes work: the lines of §8.5, with `skipped, incomplete` for the descriptor's versions 11
+  and 12 and `poster data store copy:` for version 13; on the boot after, all `unchanged`.

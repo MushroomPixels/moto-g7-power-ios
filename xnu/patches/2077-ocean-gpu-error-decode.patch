@@ -1,0 +1,269 @@
+ocean: GPU error decode: CP/RBBM cause read before the reset, a reason line
+
+Boot 82 found CP_INTERRUPT_STATUS / CP_HW_FAULT 0 after a CP_HW_ERROR
+interrupt and every register 0 after the soft reset, so the cause of a
+failed submit was never seen. Now:
+
+- og_gpu_irq reads CP_INTERRUPT_STATUS (0xb18) before RBBM_INT_CLEAR_CMD
+  and, per bit (a5xx.xml A5XX_CP_INT; which register explains which bit as
+  in mainline a5xx_cp_err_irq), the PFP opcode (CP_PFP_STAT_ADDR 0x808 = 0,
+  CP_PFP_STAT_DATA 0x809 read twice, entry 1), CP_HW_FAULT 0xb1a,
+  CP_PROTECT_STATUS 0xb1c, CP_AHB_FAULT 0xb1b. Status is OR-ed and the first
+  non-zero detail kept: boot 82 had two interrupts for the one error.
+- og_hang_decode(), on a failed submit before og_cp_state and before any
+  reset: one register line (INT_0, CP_INT and details, RBBM_STATUS,
+  STATUS3 bit 24 SMMU stall, AHB error status, ME/PFP/ETS split status,
+  UCHE_TRAP_LOG, IB1/IB2 base and remaining size, ring pointers, ME_CNTL,
+  CB0 FSR) and a "hang reason:" line: SMMU fault, CP opcode / reserved
+  bit / HW fault / DMA / protect / AHB error, CP error without detail,
+  hang detect, UCHE OOB, RBBM timeouts, RBBM AHB error, ring not fetched,
+  only the CP busy (a wait that never ends, with where), other busy
+  blocks by name, or idle with the fence lost. AHB_ERROR_STATUS is only
+  decoded with INT_0 bit 1 (otherwise it latches an ordinary access: boot
+  82's 0x13d0 is a read of 0x4f4); SMMU FSR bits 10:9 are FORMAT.
+- Recovery: RBBM_STATUS stayed 0x800001c1 (GPU_BUSY_IGN_AHB, hysteresis
+  bits, CP_BUSY, HI_BUSY) from the reset until the next submit's
+  CP_WAIT_FOR_IDLE. The recovery ring now ends with CP_WAIT_FOR_IDLE and
+  RBBM_STATUS is polled (up to 10 ms) for idle, as mainline does after
+  ME_INIT; the result is logged and does not fail the recovery.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 034c0bd..2deb498 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -1073,6 +1073,23 @@ ocean_gpu_ready(void)
+ /* transfer / ME / PFP / ETS timeouts, CP hardware error, hang detect, UCHE out of bounds */
+ #define OG_INT_ERRORS           ((0xfu << 2) | OG_INT_CP_HW_ERROR | (1u << 23) | (1u << 24))
+ 
++/* CP_INTERRUPT_STATUS 0xb18 (a5xx.xml A5XX_CP_INT) */
++#define OG_CP_OPCODE_ERROR      (1u << 0)
++#define OG_CP_RESERVED_BIT      (1u << 1)
++#define OG_CP_HW_FAULT_ERROR    (1u << 2)
++#define OG_CP_DMA_ERROR         (1u << 3)
++#define OG_CP_PROTECT_ERROR     (1u << 4)
++#define OG_CP_AHB_ERROR         (1u << 5)
++
++/* CP_PFP_STAT_ADDR 0x808 = 0, then CP_PFP_STAT_DATA 0x809 auto-increments: entry 1 is the opcode */
++static uint32_t
++og_pfp_opcode(void)
++{
++	og_gpu_w(0x808, 0);
++	(void)og_r(og_gpu, 0x809u * 4);
++	return og_r(og_gpu, 0x809u * 4);
++}
++
+ typedef void (*og_spi_fn_t)(void *arg, uint32_t intid);
+ extern int sweet_gicv2_spi_register(uint32_t intid, og_spi_fn_t fn, void *arg, int edge);
+ extern void sweet_gicv2_spi_mask(uint32_t intid, int masked);
+@@ -1083,6 +1100,7 @@ static bool og_irq_on;
+ static int og_fence_ev;                 /* wait event */
+ static volatile uint32_t og_irq_status; /* RBBM_INT_0 bits seen since the submit began */
+ static volatile uint32_t og_irq_count, og_irq_cp_status, og_irq_hw_fault, og_irq_ahb_status;
++static volatile uint32_t og_irq_cp_errs, og_irq_cp_opcode, og_irq_protect, og_irq_cp_ahb;
+ static volatile uint32_t og_smmu_irq_count, og_smmu_irq_fsr, og_smmu_irq_fsynr0;
+ static volatile uint64_t og_smmu_irq_far;
+ static thread_call_t og_fault_tc;
+@@ -1091,16 +1109,34 @@ static void
+ og_gpu_irq(void *arg __unused, uint32_t intid __unused)
+ {
+ 	uint32_t st = og_r(og_gpu, 0x4e1u * 4);
++	/*
++	 * CP error details first, before RBBM_INT_CLEAR_CMD (boot 82 read them
++	 * after the clear and got 0); OR-ed / first non-zero kept, as a second
++	 * interrupt of the same error may find them gone
++	 */
++	if (st & OG_INT_CP_HW_ERROR) {
++		uint32_t cs = og_r(og_gpu, 0xb18u * 4);
++		__atomic_fetch_or(&og_irq_cp_status, cs, __ATOMIC_SEQ_CST);
++		__atomic_fetch_add(&og_irq_cp_errs, 1u, __ATOMIC_RELAXED);
++		if (cs & OG_CP_OPCODE_ERROR) {
++			og_irq_cp_opcode = og_pfp_opcode();
++		}
++		if ((cs & OG_CP_HW_FAULT_ERROR) && og_irq_hw_fault == 0) {
++			og_irq_hw_fault = og_r(og_gpu, 0xb1au * 4);
++		}
++		if ((cs & OG_CP_PROTECT_ERROR) && og_irq_protect == 0) {
++			og_irq_protect = og_r(og_gpu, 0xb1cu * 4);
++		}
++		if ((cs & OG_CP_AHB_ERROR) && og_irq_cp_ahb == 0) {
++			og_irq_cp_ahb = og_r(og_gpu, 0xb1bu * 4);
++		}
++	}
+ 	og_w(og_gpu, 0x37u * 4, st & ~OG_INT_AHB_ERROR);
+ 	if (st & OG_INT_AHB_ERROR) {
+ 		og_irq_ahb_status = og_r(og_gpu, 0x4f4u * 4);
+ 		og_w(og_gpu, 0x96u * 4, 1u << 4);
+ 		og_w(og_gpu, 0x37u * 4, OG_INT_AHB_ERROR);
+ 	}
+-	if (st & OG_INT_CP_HW_ERROR) {
+-		og_irq_cp_status = og_r(og_gpu, 0xb18u * 4);
+-		og_irq_hw_fault = og_r(og_gpu, 0xb1au * 4);
+-	}
+ 	__atomic_fetch_or(&og_irq_status, st, __ATOMIC_SEQ_CST);
+ 	__atomic_fetch_add(&og_irq_count, 1u, __ATOMIC_RELAXED);
+ 	thread_wakeup((event_t)&og_fence_ev);
+@@ -1209,6 +1245,119 @@ og_wait_irq(uint32_t seq, uint32_t timeout_ms)
+ 	return got;
+ }
+ 
++/*
++ * Why a submit failed, read before any reset (RBBM_SW_RESET_CMD clears all
++ * of it: boot 82 read zeros after the reset). Live registers, combined with
++ * what og_gpu_irq kept: RBBM_INT_0_STATUS, CP_INTERRUPT_STATUS 0xb18 with
++ * its detail registers (PFP opcode via CP_PFP_STAT, CP_HW_FAULT 0xb1a,
++ * CP_PROTECT_STATUS 0xb1c, CP_AHB_FAULT 0xb1b), RBBM_STATUS, RBBM_STATUS3
++ * (bit 24 SMMU stalled on a fault), the AHB split-transaction status
++ * 0x4f0/0x4f1/0x4f3 for the master timeouts, UCHE_TRAP_LOG 0xeb1 for an
++ * out-of-bounds access, CP_IB1/IB2 base and remaining size and the ring
++ * pointers. RBBM_AHB_ERROR_STATUS 0x4f4 (bit 28 write, bits 19:0 byte
++ * address, 21:20 / 27:24 ports) only means something with INT_0 bit 1: it
++ * otherwise latches an ordinary access (boot 82: 0x13d0, a read of 0x4f4).
++ * SMMU FSR bits 10:9 are FORMAT, not a fault (0x200 after every clear).
++ * Bit names from Mesa's a5xx.xml; which register explains which bit follows
++ * mainline a5xx_irq.
++ */
++static const char *const og_busy_names[32] = {
++	[1] = "ME", [2] = "PFP", [3] = "CP_ETS", [4] = "CP_CRASH", [5] = "GPMU_MASTER", [6] = "CP",
++	[9] = "VBIF", [10] = "TSE", [11] = "RAS", [12] = "RB", [13] = "CCUFCHE", [14] = "A2D_DSP", [15] = "LRZ",
++	[16] = "COM", [17] = "DCOM", [18] = "GPMU_SLAVE", [19] = "PC_DCALL", [20] = "PC_VSD", [21] = "TESS",
++	[22] = "VFD", [23] = "VFDP", [24] = "VPC", [25] = "UCHE", [26] = "SP", [27] = "TPL1", [28] = "VSC",
++	[29] = "HLSQ",
++};
++
++static void
++og_hang_decode(const char *why, uint32_t seen)
++{
++	uint32_t int0 = og_r(og_gpu, 0x4e1u * 4) | seen;
++	uint32_t cp = og_r(og_gpu, 0xb18u * 4) | og_irq_cp_status;
++	uint32_t opcode = (cp & OG_CP_OPCODE_ERROR) ? (og_irq_cp_opcode ? og_irq_cp_opcode : og_pfp_opcode()) : 0;
++	uint32_t hwf = og_irq_hw_fault ? og_irq_hw_fault : og_r(og_gpu, 0xb1au * 4);
++	uint32_t prot = og_irq_protect ? og_irq_protect : og_r(og_gpu, 0xb1cu * 4);
++	uint32_t cpahb = og_irq_cp_ahb ? og_irq_cp_ahb : og_r(og_gpu, 0xb1bu * 4);
++	uint32_t st = og_r(og_gpu, 0x4f5u * 4), st3 = og_r(og_gpu, 0x530u * 4);
++	uint32_t ahb = og_irq_ahb_status ? og_irq_ahb_status : og_r(og_gpu, 0x4f4u * 4);
++	uint32_t me_split = og_r(og_gpu, 0x4f0u * 4), pfp_split = og_r(og_gpu, 0x4f1u * 4);
++	uint32_t ets_split = og_r(og_gpu, 0x4f3u * 4);
++	uint64_t trap = og_r(og_gpu, 0xeb1u * 4) | (uint64_t)og_r(og_gpu, 0xeb2u * 4) << 32;
++	uint64_t ib1 = og_r(og_gpu, 0xb1fu * 4) | (uint64_t)og_r(og_gpu, 0xb20u * 4) << 32;
++	uint64_t ib2 = og_r(og_gpu, 0xb22u * 4) | (uint64_t)og_r(og_gpu, 0xb23u * 4) << 32;
++	uint32_t ib1sz = og_r(og_gpu, 0xb21u * 4), ib2sz = og_r(og_gpu, 0xb24u * 4);
++	uint32_t rptr = og_r(og_gpu, 0x806u * 4), wptr = og_r(og_gpu, 0x807u * 4), mecntl = og_r(og_gpu, 0x832u * 4);
++	uint32_t fsr = og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_FSR) : 0;
++	uint32_t fsr_fault = fsr & ~0x600u;
++
++	printf("OCEAN GPU: hang decode (%s): INT_0 %#x CP_INT %#x (%u CP error interrupts) PFP opcode %#x HW_FAULT %#x "
++	    "PROTECT %#x CP_AHB_FAULT %#x RBBM_STATUS %#x STATUS3 %#x AHB_ERR %#x split ME %#x PFP %#x ETS %#x "
++	    "UCHE trap %#llx IB1 %#llx+%u IB2 %#llx+%u RPTR %u WPTR %u ME_CNTL %#x CB0 FSR %#x\n", why, int0, cp,
++	    og_irq_cp_errs, opcode, hwf, prot, cpahb, st, st3, ahb, me_split, pfp_split, ets_split, trap, ib1, ib1sz,
++	    ib2, ib2sz, rptr, wptr, mecntl, fsr);
++
++	char busy[160] = "";
++	uint32_t blocks = st & ~(1u | 1u << 7 | 1u << 8 | 1u << 30 | 1u << 31);
++	for (unsigned b = 0; b < 32; b++) {
++		if ((blocks >> b & 1u) && og_busy_names[b] != NULL) {
++			if (busy[0] != '\0') {
++				strlcat(busy, " ", sizeof(busy));
++			}
++			strlcat(busy, og_busy_names[b], sizeof(busy));
++		}
++	}
++	const char *where = ib2sz ? "IB2" : ib1sz ? "IB1" : "the ring";
++	uint64_t where_pa = ib2sz ? ib2 : ib1;
++	uint32_t where_left = ib2sz ? ib2sz : ib1sz;
++	if (fsr_fault != 0 || (st3 & (1u << 24))) {
++		printf("OCEAN GPU: hang reason: SMMU fault (FSR %#x%s%s, FAR %#x:%08x)\n", fsr,
++		    fsr & 2u ? " translation" : "", fsr & 8u ? " permission" : "",
++		    og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_FAR_HI) : 0, og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_FAR_LO) : 0);
++	} else if (cp & OG_CP_OPCODE_ERROR) {
++		printf("OCEAN GPU: hang reason: CP opcode error: the PFP did not know packet/opcode %#x (in %s at %#llx)\n",
++		    opcode, where, where_pa);
++	} else if (cp & OG_CP_RESERVED_BIT) {
++		printf("OCEAN GPU: hang reason: CP reserved bit error: a packet header with a reserved bit or bad parity "
++		    "(in %s at %#llx)\n", where, where_pa);
++	} else if (cp & OG_CP_HW_FAULT_ERROR) {
++		printf("OCEAN GPU: hang reason: CP ringbuffer hardware fault, CP_HW_FAULT %#x\n", hwf);
++	} else if (cp & OG_CP_DMA_ERROR) {
++		printf("OCEAN GPU: hang reason: CP DMA error\n");
++	} else if (cp & OG_CP_PROTECT_ERROR) {
++		printf("OCEAN GPU: hang reason: CP protected register %s at register %#x (CP_PROTECT_STATUS %#x)\n",
++		    prot & (1u << 24) ? "write" : "read", (prot & 0xfffffu) >> 2, prot);
++	} else if (cp & OG_CP_AHB_ERROR) {
++		printf("OCEAN GPU: hang reason: CP AHB error: %s of %#x, error %u (CP_AHB_FAULT %#x)\n",
++		    cpahb & (1u << 20) ? "write" : "read", cpahb & 0xfffffu, (cpahb >> 21) & 0xfu, cpahb);
++	} else if (int0 & OG_INT_CP_HW_ERROR) {
++		printf("OCEAN GPU: hang reason: CP hardware error interrupt with CP_INTERRUPT_STATUS 0 (no detail)\n");
++	} else if (int0 & (1u << 23)) {
++		printf("OCEAN GPU: hang reason: hang detect: a GPU interface stalled (busy: %s)\n", busy);
++	} else if (int0 & (1u << 24)) {
++		printf("OCEAN GPU: hang reason: UCHE out-of-bounds access at %#llx\n", trap);
++	} else if (int0 & (0xfu << 2)) {
++		printf("OCEAN GPU: hang reason: RBBM %s timeout (split status ME %#x PFP %#x ETS %#x)\n",
++		    int0 & (1u << 2) ? "AHB transfer" : int0 & (1u << 3) ? "ME master split" :
++		    int0 & (1u << 4) ? "PFP master split" : "ETS master split", me_split, pfp_split, ets_split);
++	} else if (int0 & OG_INT_AHB_ERROR) {
++		printf("OCEAN GPU: hang reason: RBBM AHB bus error: %s of register %#x, ports %u:%u\n",
++		    ahb & (1u << 28) ? "write" : "read", (ahb & 0xfffffu) >> 2, (ahb >> 20) & 3u, (ahb >> 24) & 0xfu);
++	} else if (rptr != wptr) {
++		printf("OCEAN GPU: hang reason: the CP stopped fetching the ring (RPTR %u, WPTR %u; busy: %s)\n", rptr, wptr,
++		    busy[0] ? busy : "nothing");
++	} else if ((blocks & ~0x7eu) == 0 && (blocks & (1u << 6))) {
++		printf("OCEAN GPU: hang reason: no error, only the CP busy: it is waiting (CP_WAIT_REG_MEM / "
++		    "WAIT_FOR_ME / a condition never met) in %s at %#llx, %u dwords left\n", where, where_pa, where_left);
++	} else if (blocks != 0) {
++		printf("OCEAN GPU: hang reason: no error, still busy: %s (in %s at %#llx, %u dwords left)\n", busy, where,
++		    where_pa, where_left);
++	} else {
++		printf("OCEAN GPU: hang reason: no error and the GPU is idle: the fence write was lost or too late\n");
++	}
++	og_irq_cp_status = og_irq_hw_fault = og_irq_protect = og_irq_cp_ahb = og_irq_cp_opcode = 0;
++	og_irq_cp_errs = og_irq_ahb_status = 0;
++}
++
+ /*
+  * Hang recovery (boot-arg oceanrecover=1): after a submit timeout or an
+  * error interrupt, instead of marking the GPU hung for good, soft-reset it
+@@ -1254,9 +1403,26 @@ og_recover(const char *why)
+ 		og_pkt7(0x48, 8), 0x2f, 0x3, 0x20000000u, 0, 0, 0xb, 0, 0,
+ 		og_pkt7(0x66, 1), 0,
+ 		og_pkt4(0xb7a, 1), 0xcafe0000u | n,             /* SCRATCH2 = 0xcafe0000 + recovery number */
++		og_pkt7(0x26, 0),                               /* CP_WAIT_FOR_IDLE */
+ 	};
+ 	bool ok = og_ring_submit(og_ring_va, og_ring_pa, &og_wptr, init, sizeof(init) / 4, "recovery ME_INIT");
+ 	ok = ok && og_r(og_gpu, 0xb7au * 4) == (0xcafe0000u | n);
++	/*
++	 * Boot 82: RBBM_STATUS stayed 0x800001c1 (GPU_BUSY_IGN_AHB, both
++	 * hysteresis bits, CP_BUSY, HI_BUSY) from the reset until the next
++	 * submit, whose CP_WAIT_FOR_IDLE brought it to 0x1. Mainline waits for
++	 * idle (RBBM_STATUS without HI_BUSY = 0) after CP_ME_INIT; so do we, for
++	 * up to 10 ms, and report it (a still-busy CP does not fail recovery: the
++	 * submit after it worked in boot 82).
++	 */
++	uint32_t idle_us = 0, rst = og_r(og_gpu, 0x4f5u * 4);
++	while ((rst & ~1u) != 0 && idle_us < 10000) {
++		delay(10);
++		idle_us += 10;
++		rst = og_r(og_gpu, 0x4f5u * 4);
++	}
++	printf("OCEAN GPU: recovery %u: RBBM_STATUS %#x %s %u us after ME_INIT + WAIT_FOR_IDLE\n", n, rst,
++	    (rst & ~1u) == 0 ? "idle" : "still busy", idle_us);
+ 	uint32_t sctlr = og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_SCTLR) : 0;
+ 	if (og_irq_on) {
+ 		og_w(og_gpu, 0x37u * 4, 0xffffffffu);
+@@ -1325,15 +1491,12 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 		    got == seq ? ((seen & OG_INT_CACHE_FLUSH_TS) ? "signalled by the CACHE_FLUSH_TS interrupt" :
+ 		    "reached without its interrupt") : "NOT reached", ns / 1000, seen, og_irq_count - irqs0,
+ 		    og_smmu_irq_count - faults0, og_irq_count, og_smmu_irq_count, sweet_gicv2_spi_storms);
+-		if (seen & OG_INT_CP_HW_ERROR) {
+-			printf("OCEAN GPU: CP error interrupt: CP_INTERRUPT_STATUS %#x CP_HW_FAULT %#x\n", og_irq_cp_status,
+-			    og_irq_hw_fault);
+-		}
+ 	}
+ 	int ret = 0;
+ 	if (got != seq) {
+ 		printf("OCEAN GPU: M4 submit %u (IB %#llx, %u dwords) %s after %llu ms: fence %#x\n", seq, ib_pa, ndw,
+ 		    (seen & OG_INT_ERRORS) ? "failed with an error interrupt" : "timed out", ns / 1000000, got);
++		og_hang_decode((seen & OG_INT_ERRORS) ? "error interrupt" : "timeout", seen);
+ 		og_cp_state("submit timeout");
+ 		ret = ETIMEDOUT;
+ 		if ((og_recover_flags & 1u) == 0 || !og_recover((seen & OG_INT_ERRORS) ? "error interrupt" : "timeout")) {

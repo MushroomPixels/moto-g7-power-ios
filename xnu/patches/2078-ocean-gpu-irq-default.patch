@@ -1,0 +1,73 @@
+ocean: GPU interrupts on by default (oceanirq=0 to poll)
+
+Boot 81 and 82 ran every submit (self-test, triangles, SMMU fault test,
+user space, the broken IBs and their recovery) with oceanirq=1: one
+CACHE_FLUSH_TS interrupt per submit, no storms, the SMMU fault reported by
+its interrupt. og_irq_flags now starts at 1, so the GPU and SMMU fault
+interrupts are taken whenever the GPU reaches M4 (oceangpu=5 or more);
+oceanirq=0 keeps the polled fences (and logs that it does). The per-submit
+IRQ line is kept for the first 8 submits, for a failed one, or always with
+oceanirq=3, so a busy user-space client does not flood the log.
+
+oceansmmu and oceanrecover stay opt-in. SMMU translation faults any GPU
+address not mapped on purpose; only the kernel's own buffers, /dev/oceangpu
+ALLOC buffers and the panel target of od_panel_tri are mapped, so a
+client that points the GPU at other memory (the framebuffer, say) would
+break by default. Recovery was only exercised for two hand-made broken
+IBs in one boot and the zap shader / secure state is never redone; it
+only matters after a failure, so it stays a boot-arg until it has seen
+real hangs.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 2deb498..06f41de 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -12,7 +12,9 @@
+  * oceangpu=5 then opens /dev/oceangpu for root (M4, ocean_gpudev.c).
+  * oceansmmu=1 turns on GPU SMMU translation after M3 (a sparse identity map,
+  * see og_smmu_enable); oceansmmu=3 also runs a deliberate fault test.
+- * oceanirq=1 takes the GPU (RBBM) and SMMU fault interrupts (og_irq_setup).
++ * The GPU (RBBM) and SMMU fault interrupts are taken by default from M4 on
++ * (og_irq_setup); oceanirq=0 polls fences instead, oceanirq=3 also logs
++ * every submit.
+  * oceanrecover=1 soft-resets and restarts a hung GPU (og_recover); =3 also
+  * runs broken command buffers to test it (ocean_gpudev.c).
+  *
+@@ -1095,7 +1097,7 @@ extern int sweet_gicv2_spi_register(uint32_t intid, og_spi_fn_t fn, void *arg, i
+ extern void sweet_gicv2_spi_mask(uint32_t intid, int masked);
+ extern uint32_t sweet_gicv2_spi_storms;
+ 
+-static uint32_t og_irq_flags;           /* boot-arg oceanirq */
++static uint32_t og_irq_flags = 1;       /* boot-arg oceanirq: bit 0 interrupts (default 1; 0 = poll), bit 1 log every submit */
+ static bool og_irq_on;
+ static int og_fence_ev;                 /* wait event */
+ static volatile uint32_t og_irq_status; /* RBBM_INT_0 bits seen since the submit began */
+@@ -1200,7 +1202,7 @@ og_irq_setup(void)
+ 		}
+ 	}
+ 	og_irq_on = g != 0;
+-	printf("OCEAN GPU: interrupts: INT_0 was %#x, now %#x, mask %#x; GPU SPI INTID %u %s, SMMU CB0 fault INTID %u %s "
++	printf("OCEAN GPU: interrupts (default, oceanirq=0 polls): INT_0 was %#x, now %#x, mask %#x; GPU SPI INTID %u %s, SMMU CB0 fault INTID %u %s "
+ 	    "(SCTLR %#x)\n", st, og_r(og_gpu, 0x4e1u * 4), og_r(og_gpu, 0x38u * 4), OG_SPI_GPU,
+ 	    g ? "enabled" : "NOT enabled", OG_SPI_SMMU_CB0, m ? "enabled" : og_smmu_live ? "NOT enabled" : "unused",
+ 	    og_smmu_cb0 ? og_r(og_smmu_cb0, OG_CB_SCTLR) : 0);
+@@ -1485,7 +1487,8 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 		*seq_out = seq;
+ 	}
+ 	uint32_t seen = og_irq_status;
+-	if (og_irq_on) {
++	/* every submit the first 8 times, with oceanirq=3, or when it failed */
++	if (og_irq_on && (seq <= 8 || (og_irq_flags & 2u) || got != seq)) {
+ 		printf("OCEAN GPU: IRQ submit %u: fence %#x %s after %llu us; INT_0 bits %#x, %u GPU / %u SMMU fault "
+ 		    "interrupts in this submit (%u / %u total, %u storms masked)\n", seq, got,
+ 		    got == seq ? ((seen & OG_INT_CACHE_FLUSH_TS) ? "signalled by the CACHE_FLUSH_TS interrupt" :
+@@ -1707,6 +1710,8 @@ og_thread(void *arg __unused, wait_result_t wr __unused)
+ 				if (og_irq_flags & 1u) {
+ 					og_pause("GPU interrupts next");
+ 					og_irq_setup();
++				} else {
++					printf("OCEAN GPU: interrupts off (oceanirq=0): fences are polled\n");
+ 				}
+ 				og_ready = true;
+ 				printf("OCEAN GPU: M4: ready for submissions\n");

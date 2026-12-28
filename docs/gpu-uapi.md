@@ -296,6 +296,46 @@ Log lines:
 - `OCEAN GPU: swap: surface N still in use by GPU submit S after 100 ms (done D), shown anyway (K times
   so far)` when the bound runs out (the first 16 times, then every 100th).
 
+### The display's GPU copy (patch 2092, `oceanfbgpu=1`, needs `oceansmmu=1`)
+
+Kernel only; nothing in the user API changes. On ocean the display has no MDP access, so every frame
+used to reach the panel by CPU: SwapEnd waited for the frame's SUBMIT2 and invalidated the CPU caches
+over the 4.4 MB surface (K3), and the next vsync tick (`sweetfb_hz`) memcpy'd 720x1520x4 into the
+boot framebuffer. With `oceanfbgpu=1` a one-layer frame whose surface a SUBMIT2 wrote last (no
+IOSurface write lock/unlock since) and which a client imported is copied by the GPU instead:
+SwapEnd queues a 2D-engine blit (CP_BLIT, Mesa's fd5_blitter sequence after the M5 stream's restore
+part) from the surface's GPU address to the framebuffer, right behind the frame's own submit on the
+ring, and returns. No wait, no cache maintenance, no CPU copy; the frame is on the panel when the
+blit's fence passes (a few ms after the frame finished, not at the next tick). Everything else
+(several layers, CPU-drawn surfaces, a surface not imported, the console, power off) takes the CPU
+path unchanged; a CPU copy first waits for a GPU copy queued before it, and a pending CPU frame is
+dropped when a newer GPU frame was queued. The cache maintenance at SUBMIT2 (K5) stays: the kernel
+cannot know whether the CPU wrote the surface (OceanMetal's replaceRegion: and CPU blits write it
+without a lock), so skipping it would need a hint from user space.
+
+At start, after the other self-tests, a 768x1520 IOSurface (3072-byte rows, CoreAnimation's) is
+blitted into a 720x1520 buffer with a guard behind it; every pixel, the guard and the SMMU fault
+counter are checked. Only a PASS turns the copy on; the kernel then keeps the framebuffer imported
+(a client's `OGPU_IMPORT_FRAMEBUFFER` gets EBUSY). A copy aborted by a GPU hang turns it off again.
+
+Log lines:
+- `OCEAN FB: GPU copy self-test: IOSurface N (768x1520, 3072 bytes a row) import 0, target 0, copy 0
+  (seq S, RBBM_STATUS 0x...) 720x1520 in G us on the GPU, Q us from queue to fence; 0 pixels wrong
+  (first 0,0: 0), 0 guard words changed, 0 SMMU faults (FSR 0); a CPU copy of the same rows: C us: PASS`
+  then `OCEAN FB: GPU copy on: GPU-drawn frames go into the framebuffer (0x90001000) by CP_BLIT right
+  behind the frame; SwapEnd neither waits nor invalidates, no CPU copy`. On failure `: FAIL: the
+  display keeps the CPU copy`; without the GPU or SMMU `OCEAN FB: GPU copy (oceanfbgpu=1) needs the
+  GPU ready and oceansmmu=1: stays off`.
+- Every `oceanfbstat=N` frames (default 300, 0 = off), per path, also without `oceanfbgpu`:
+  `OCEAN FB: 300 frames by CPU copy: present latency avg A max B us (SwapEnd to copied at the vsync
+  tick), copy avg C max D us on the CPU, SwapEnd avg E us (GPU wait + cache invalidate)` and
+  `OCEAN FB: 300 frames by GPU copy: present latency avg A max B us (SwapEnd to the copy's fence),
+  copy avg C max D us on the GPU, SwapEnd avg E us on the CPU (no wait, no cache maintenance, no CPU
+  copy); CPU copy instead: a not drawn by the GPU, b geometry / not imported, c no free slot, d queue
+  errors`.
+- `OCEAN FB: GPU copy off after K copies: a copy was aborted (GPU hang / recovery); the display is
+  back to the CPU copy`.
+
 ### Boot self-test (patch 2085, `oceangpu>=5` and `oceansmmu=1`)
 
 After the API 2 self-test, an IOSurface made in the kernel like CoreAnimation's (1024x64 BGRA, 256 KB

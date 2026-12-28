@@ -443,7 +443,10 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
    mapping and needs no invalidate.
 6. **K6 in-flight use counts**: while a command buffer that references a surface runs, raise the +0x18
    in-use counter (and make trap 0/1 real) so CA and apps do not recycle it.
-7. **K7 (M10)** GPU-written frames scanned out directly, triple buffering, no CPU copy.
+7. **K7 (M10)** GPU-written frames scanned out directly, triple buffering, no CPU copy. Ocean has no
+   MDP access; the step there (patch 2092, `oceanfbgpu=1`) is a GPU blit of the frame into the boot
+   framebuffer queued behind the frame at SwapEnd, no CPU copy, wait or swap-side cache maintenance
+   (docs/gpu-uapi.md, "The display's GPU copy").
 
 ### Suggested order on the phone
 1. Driver items 1-5 + K1 + K2 stopgap. Run a standalone client that renders into a

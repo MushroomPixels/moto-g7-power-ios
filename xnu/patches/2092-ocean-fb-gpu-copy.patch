@@ -1,0 +1,1039 @@
+ocean: the display's GPU copy: GPU-drawn frames into the framebuffer by CP_BLIT, behind the frame
+
+With backboardd compositing on the Adreno (boot 104) a frame still reached
+the panel by CPU: SwapEnd waited for the frame's SUBMIT2 and invalidated
+the CPU caches over the 4.4 MB surface (K3), then the next vsync tick
+memcpy'd 720x1520x4 from it into the boot framebuffer (up to a tick of
+waiting plus the copy on the workloop thread).
+
+oceanfbgpu=1 (with oceansmmu=1): AppleCLCD::gpuPresent takes a one-layer
+frame whose surface a SUBMIT2 wrote last (ocean_gpu_surface_gpu_drawn: no
+IOSurface write lock/unlock since, the seed is kept at SUBMIT2) and which
+a client imported, and queues ocean_gpu_fbcopy: a 2D-engine blit (Mesa
+fd5_blitter.c emit_setup/emit_blit after the M5 stream's fd5_emit_restore
+part, then the sysmem_fini CCU flushes; linear R8G8B8A8 both sides, a bit
+copy) from the surface's GPU address into the framebuffer, on the ring
+right behind the frame's own submit. SwapEnd returns at once: no fence
+wait, no cache invalidate, no CPU copy; the frame is on the panel when the
+blit's fence passes. The rectangle is the CPU copy's (clipLayer, moved out
+of present() unchanged). Eight IB slots of 2 KB in one kernel buffer, each
+with start (CACHE_FLUSH_TS) and end (CCU_FLUSH_COLOR_TS) timestamps; a slot
+still busy, a surface not imported or odd geometry fall back.
+
+Everything else keeps the CPU path as it was. A CPU copy first waits for
+a GPU copy queued before it (fGpuSeq); fCopyLock orders the two, and a
+pending CPU frame taken by the vsync tick is dropped when a newer GPU frame
+was queued meanwhile (fGpuGen). The frame a GPU frame replaces keeps its
+in-use hold until the next tick or GPU frame. SUBMIT2's cache maintenance
+(K5) stays: OceanMetal's replaceRegion:/CPU blits write imported surfaces
+without a lock, so the kernel cannot tell a CPU-clean surface.
+
+Boot self-test first (od_fbctest, after the other ones): a 768x1520
+IOSurface made like CoreAnimation's is blitted into a 720x1520 buffer with
+a 64 KB guard; every pixel, the guard and the SMMU fault count are checked,
+and a CPU copy of the same rows is timed. Only a PASS turns it on; the
+kernel then keeps the framebuffer imported. A copy aborted by a hang turns
+it off.
+
+Statistics for both paths, a line every oceanfbstat=N frames (default 300,
+0 off): present latency (SwapEnd to copied / to the copy's fence), copy
+time (CPU memcpy / GPU timestamps), SwapEnd CPU time, fallbacks.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 5ab4fb0..8119004 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -46,6 +46,9 @@
+  * oceangpufreq=2 / 3NN then sweeps or holds a GPU clock level (od_freqsweep,
+  * od_freqhold; patch 2087; up to the oceangpumax cap, patch 2088);
+  * oceangpufreq=4 starts the governor after the self-tests (patch 2089).
++ * oceanfbgpu=1 (patch 2092) tests the 2D engine copy and then has the
++ * display copy GPU-drawn frames into the framebuffer with it (od_fbctest,
++ * ocean_gpu_fbcopy).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -1668,6 +1671,410 @@ od_freqhold(unsigned lvl)
+ 	printf("OCEAN GPUFREQ: holding level %u for user space (TSENS 15 checked every second)\n", lvl);
+ }
+ 
++/*
++ * The display's GPU copy (patch 2092, boot-arg oceanfbgpu=1): a frame the
++ * GPU drew into an imported IOSurface goes into the boot framebuffer by the
++ * Adreno's 2D engine (CP_BLIT), queued on the ring right behind the frame's
++ * own submit, instead of SwapEnd waiting for the frame, invalidating the CPU
++ * caches over the 4.4 MB surface and the vsync timer copying it with the
++ * CPU (AppleCLCD::gpuPresent in SweetFramebuffer.cpp). The stream follows
++ * Mesa's freedreno fd5_blitter.c (MIT; emit_setup, emit_blit) after the
++ * fd5_emit_restore part of the M5 stream (ot_stream up to its marker 2),
++ * then fd5_emit_sysmem_fini's CCU flushes; register offsets as in Mesa's
++ * a5xx.xml. Linear R8G8B8A8_UNORM on both sides (the same format and swap:
++ * a bit copy, BGRA stays BGRA). A start timestamp (CACHE_FLUSH_TS, when the
++ * work before it is done) and an end timestamp (CCU_FLUSH_COLOR_TS) go to
++ * the slot. CP_SCRATCH_REG6 shows 0xfb000001 / 0xfb000002 around it.
++ *
++ * Off unless the boot self-test passes (od_fbctest: a 768 x 1520 IOSurface
++ * made like CoreAnimation's, every pixel compared, a guard after the
++ * destination, no SMMU fault). The framebuffer stays imported by the kernel
++ * from then on (a client's OGPU_IMPORT_FRAMEBUFFER gets EBUSY).
++ */
++#define OFC_SLOTS       8u
++#define OFC_SLOT        0x800u          /* bytes a slot: the IB (up to 496 dwords), then the timestamps */
++#define OFC_TS          0x7c0u          /* start, end, depth flush: 8 bytes each */
++#define OFC_FMT         0x30u           /* RB5_R8G8B8A8_UNORM, TILE5_LINEAR, WZYX */
++#define OFC_BLIT_CNTL   0x86000000u     /* ROP_COPY << 23 | R2D_UNORM8 << 28 | UNK31 */
++#define OFC_TW          768u            /* self-test surface: CoreAnimation's 720-wide screen surface (3072 bytes a row) */
++#define OFC_W           720u
++#define OFC_H           1520u
++#define OFC_GUARD       0x10000u
++
++extern uintptr_t ocean_gpu_surface_kva(void *ref);     /* SweetSurface.cpp */
++bool ocean_gpu_fbcopy_on(void);
++int ocean_gpu_fbcopy(void *surface, uint32_t sw, uint32_t sh, uint32_t soff, uint32_t spitch,
++    uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, uint32_t *seq_out);
++int ocean_gpu_fbcopy_gpu_us(uint32_t seq, uint32_t *us);
++void ocean_gpu_fbcopy_off(const char *why);
++
++static struct {
++	bool ok;                /* the self-test passed: the display may queue copies */
++	uint32_t restore;       /* dwords of ot_stream's fd5_emit_restore part (after marker 1) */
++	uint32_t ib_h, fb_h;    /* kernel buffers: the IB slots, the framebuffer import */
++	vm_offset_t ib_va;
++	uint64_t ib_pa;
++	uint64_t fb_pa;
++	uint32_t fb_w, fb_hgt, fb_pitch;
++	uint32_t seq[OFC_SLOTS];        /* the copy in each slot (0: free) */
++	unsigned next;
++	uint32_t copies, busy;
++} od_fbc;
++
++/* where fd5_emit_restore ends in ot_stream (its marker 2), checked to hold no address placeholder */
++static bool
++od_fbc_restore(void)
++{
++	const uint32_t n = sizeof(ot_stream) / 4;
++	for (uint32_t i = 2; i + 1 < n; i++) {
++		if ((ot_stream[i] >> 16) == 0xadd0u) {
++			return false;
++		}
++		if (ot_stream[i] == od_pkt4(0xb7e, 1) && ot_stream[i + 1] == 2u) {
++			od_fbc.restore = i - 2;
++			return ot_stream[0] == od_pkt4(0xb7e, 1) && ot_stream[1] == 1u;
++		}
++	}
++	return false;
++}
++
++/* the copy stream into ib; ts: 24 bytes for the timestamps. Returns its dwords. */
++static uint32_t
++od_fbc_emit(uint32_t *ib, uint64_t ts, uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch, uint64_t dst,
++    uint32_t dpitch, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h)
++{
++	uint32_t n = 0;
++#define OFC_R1(reg, v)  do { ib[n++] = od_pkt4((reg), 1); ib[n++] = (v); } while (0)
++#define OFC_LO(a)       ((uint32_t)(a))
++#define OFC_HI(a)       ((uint32_t)((a) >> 32))
++	OFC_R1(0xb7e, 0xfb000001u);                     /* CP_SCRATCH_REG6 */
++	for (uint32_t i = 0; i < od_fbc.restore; i++) {
++		ib[n++] = ot_stream[2 + i];             /* fd5_emit_restore (ends with CP_WAIT_FOR_IDLE inside) */
++	}
++	ib[n++] = od_pkt7(0x46, 4);                     /* CP_EVENT_WRITE CACHE_FLUSH_TS | timestamp: start */
++	ib[n++] = (1u << 30) | 0x4u;
++	ib[n++] = OFC_LO(ts);
++	ib[n++] = OFC_HI(ts);
++	ib[n++] = 0;
++	/* fd5_emit_sysmem_prep, what a 2D blit needs of it */
++	ib[n++] = od_pkt7(0x1d, 1);                     /* CP_SKIP_IB2_ENABLE_GLOBAL */
++	ib[n++] = 0;
++	ib[n++] = od_pkt7(0x46, 1);                     /* CP_EVENT_WRITE PC_CCU_INVALIDATE_COLOR */
++	ib[n++] = 0x19u;
++	ib[n++] = od_pkt7(0x26, 0);                     /* CP_WAIT_FOR_IDLE */
++	OFC_R1(0x0cc7, 0x04000000u);                    /* RB_CCU_CNTL */
++	/* fd5_blitter.c emit_setup (highest bank bit 14, as RB_MODE_CNTL 0x42 in the restore) */
++	OFC_R1(0xe141, 0x00000008u);                    /* RB_RENDER_CNTL */
++	OFC_R1(0x2100, OFC_BLIT_CNTL);                  /* RB_2D_BLIT_CNTL */
++	OFC_R1(0x2180, OFC_BLIT_CNTL);                  /* GRAS_2D_BLIT_CNTL */
++	OFC_R1(0x2184, 0x00000009u);                    /* UNKNOWN_2184 */
++	OFC_R1(0xe140, 1u << 17);                       /* RB_CNTL BYPASS */
++	OFC_R1(0x0cc6, 1u << 1);                        /* RB_MODE_CNTL HIGHESTBANKBIT 1 */
++	OFC_R1(0x0ec2, 0x0000000cu);                    /* SP_MODE_CNTL CONSTANT_DEMOTION_ENABLE | 0x8 */
++	OFC_R1(0x0f02, 0x00000244u | 1u << 7);          /* TPL1_MODE_CNTL, HIGHESTBANKBIT 1 */
++	OFC_R1(0x0e06, 0x00000002u);                    /* HLSQ_MODE_CNTL */
++	OFC_R1(0xe000, 0x00000181u);                    /* GRAS_CL_CNTL */
++	/* emit_blit: one layer, no scaling */
++	ib[n++] = od_pkt7(0x6c, 1);                     /* CP_SET_RENDER_MODE BLIT2D */
++	ib[n++] = 5u;
++	ib[n++] = od_pkt4(0x2107, 9);                   /* RB_2D_SRC_INFO, RB_2D_SRC, RB_2D_SRC_SIZE, 5 zeros */
++	ib[n++] = OFC_FMT;
++	ib[n++] = OFC_LO(src);
++	ib[n++] = OFC_HI(src);
++	ib[n++] = spitch >> 6;                          /* PITCH; ARRAY_PITCH 0 (one layer) */
++	for (int i = 0; i < 5; i++) {
++		ib[n++] = 0;
++	}
++	OFC_R1(0x2181, OFC_FMT);                        /* GRAS_2D_SRC_INFO */
++	ib[n++] = od_pkt4(0x2110, 9);                   /* RB_2D_DST_INFO, RB_2D_DST, RB_2D_DST_SIZE, 5 zeros */
++	ib[n++] = OFC_FMT;
++	ib[n++] = OFC_LO(dst);
++	ib[n++] = OFC_HI(dst);
++	ib[n++] = dpitch >> 6;
++	for (int i = 0; i < 5; i++) {
++		ib[n++] = 0;
++	}
++	OFC_R1(0x2182, OFC_FMT);                        /* GRAS_2D_DST_INFO */
++	ib[n++] = od_pkt4(0x2000, 5);                   /* TPL1_A2D_SRC_TEXTURE_INFO, _SIZE, _BASE, _PITCH */
++	ib[n++] = OFC_FMT;
++	ib[n++] = sw | sh << 15;
++	ib[n++] = OFC_LO(src);
++	ib[n++] = OFC_HI(src);
++	ib[n++] = (spitch >> 6) << 9;
++	OFC_R1(0x2040, OFC_FMT << 3);                   /* SP_A2D_OUTPUT_INFO: OUTPUT_IFMT_2D_FLOAT, R8G8B8A8_UNORM */
++	ib[n++] = od_pkt7(0x2c, 5);                     /* CP_BLIT BLIT_OP_SCALE */
++	ib[n++] = 3u;
++	ib[n++] = sx | sy << 16;
++	ib[n++] = (sx + w - 1u) | (sy + h - 1u) << 16;
++	ib[n++] = dx | dy << 16;
++	ib[n++] = (dx + w - 1u) | (dy + h - 1u) << 16;
++	ib[n++] = od_pkt7(0x6c, 1);                     /* CP_SET_RENDER_MODE END2D */
++	ib[n++] = 8u;
++	/* fd5_emit_sysmem_fini: the CCU flushes (the colour one's timestamp: the end) */
++	ib[n++] = od_pkt7(0x1d, 1);
++	ib[n++] = 0;
++	ib[n++] = od_pkt7(0x46, 4);                     /* PC_CCU_FLUSH_COLOR_TS */
++	ib[n++] = (1u << 30) | 0x1du;
++	ib[n++] = OFC_LO(ts + 8u);
++	ib[n++] = OFC_HI(ts + 8u);
++	ib[n++] = 0;
++	ib[n++] = od_pkt7(0x46, 4);                     /* PC_CCU_FLUSH_DEPTH_TS */
++	ib[n++] = (1u << 30) | 0x1cu;
++	ib[n++] = OFC_LO(ts + 16u);
++	ib[n++] = OFC_HI(ts + 16u);
++	ib[n++] = 0;
++	ib[n++] = od_pkt7(0x26, 0);
++	OFC_R1(0xb7e, 0xfb000002u);
++#undef OFC_R1
++#undef OFC_LO
++#undef OFC_HI
++	return n;
++}
++
++/* GPU ticks (19.2 MHz always-on counter) between the slot's start and end timestamps, in us; 0 if not written */
++static uint32_t
++od_fbc_ts_us(unsigned k)
++{
++	vm_offset_t t = od_fbc.ib_va + k * OFC_SLOT + OFC_TS;
++	flush_dcache64((addr64_t)(od_fbc.ib_pa + k * OFC_SLOT + OFC_TS), 64, TRUE);
++	uint64_t t0 = *(volatile uint64_t *)t, t1 = *(volatile uint64_t *)(t + 8);
++	return t0 != 0 && t1 > t0 ? (uint32_t)((t1 - t0) * 10u / 192u) : 0;
++}
++
++/* build slot k for a copy and queue it; od_lock held */
++static int
++od_fbc_queue(unsigned k, uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch, uint64_t dst, uint32_t dpitch,
++    uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, uint32_t tmo, uint32_t *seq)
++{
++	vm_offset_t va = od_fbc.ib_va + k * OFC_SLOT;
++	uint64_t pa = od_fbc.ib_pa + k * OFC_SLOT;
++	bzero((void *)(va + OFC_TS), 24);
++	uint32_t n = od_fbc_emit((uint32_t *)va, pa + OFC_TS, src, sw, sh, spitch, dst, dpitch, sx, sy, dx, dy, w, h);
++	clean_dcache64((addr64_t)pa, OFC_SLOT, TRUE);
++	int err = ocean_gpu_queue(pa, n, tmo, seq);
++	od_fbc.seq[k] = err == 0 ? *seq : 0;
++	return err;
++}
++
++/* the source pattern of the self-test: unique for every pixel of 720 x 1520 */
++static inline uint32_t
++od_fbc_px(uint32_t x, uint32_t y)
++{
++	return (y << 20) | (x << 8) | ((x ^ y) & 0xffu);
++}
++
++/*
++ * oceanfbgpu=1: the self-test, then the display's copy is on. A CPU copy of
++ * the same frame (from the surface's kernel mapping after invalidating it,
++ * as the vsync copy reads it, into cached memory) is timed for comparison.
++ */
++static void
++od_fbctest(void)
++{
++	PE_Video video;
++	PE_current_console(&video);
++	if (video.v_baseAddr == 0 || video.v_width != OFC_W || video.v_height != OFC_H || video.v_rowBytes != OFC_W * 4u) {
++		printf("OCEAN FB: GPU copy: unexpected framebuffer %#lx %lux%lu stride %lu: stays off\n",
++		    (unsigned long)video.v_baseAddr, (unsigned long)video.v_width, (unsigned long)video.v_height,
++		    (unsigned long)video.v_rowBytes);
++		return;
++	}
++	if (!od_fbc_restore()) {
++		printf("OCEAN FB: GPU copy: the M5 stream has no restore part: stays off\n");
++		return;
++	}
++	struct ogpu_alloc ia = { .size = OFC_SLOTS * OFC_SLOT };
++	int err = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&ia, OD_KERNEL);
++	if (err != 0) {
++		printf("OCEAN FB: GPU copy: no IB buffer (%d): stays off\n", err);
++		return;
++	}
++	od_fbc.ib_h = ia.handle;
++	od_fbc.ib_va = od_buf[ia.handle - 1].va;
++	od_fbc.ib_pa = ia.gpu_addr;
++
++	const uint32_t spitch = OFC_TW * 4u, dpitch = OFC_W * 4u, dbytes = dpitch * OFC_H;
++	uint32_t sid = 0, seq = 0, status = 0, wrong = 0, guard = 0, first_x = 0, first_y = 0, got0 = 0;
++	uint32_t c0 = 0, c1 = 0, fsr0 = 0, fsr = 0, fsynr = 0, gpu_us = 0;
++	uint64_t far = 0, q_ns = 0, cpu_ns = 0;
++	uintptr_t kva = 0;
++	int ierr = -1, aerr = -1, qerr = -1;
++	struct ogpu_import im = { .kind = OGPU_IMPORT_SURFACE };
++	struct ogpu_alloc da = { .size = dbytes + OFC_GUARD };
++	void *surf = ocean_gpu_test_surface(OFC_TW, OFC_H, &sid, &kva);
++	if (surf != NULL && kva != 0) {
++		for (uint32_t y = 0; y < OFC_H; y++) {
++			uint32_t *row = (uint32_t *)(kva + (uint64_t)y * spitch);
++			for (uint32_t x = 0; x < OFC_TW; x++) {
++				row[x] = x < OFC_W ? od_fbc_px(x, y) : 0xdeadbeefu;     /* (past the copied width) */
++			}
++		}
++		im.id = sid;
++		ierr = od_ioctl_locked(OGPU_IMPORT, (caddr_t)&im, OD_KERNEL);
++	}
++	if (ierr == 0) {
++		od_cache(im.handle - 1, 0, im.size, false);     /* the pixels in memory, as the GPU leaves a frame */
++		aerr = od_ioctl_locked(OGPU_ALLOC, (caddr_t)&da, OD_KERNEL);
++	}
++	if (aerr == 0) {
++		vm_offset_t dva = od_buf[da.handle - 1].va;
++		memset((void *)dva, 0x55, dbytes + OFC_GUARD);
++		clean_dcache64((addr64_t)da.gpu_addr, dbytes + OFC_GUARD, TRUE);
++		(void)ocean_gpu_smmu_irq_fault(&far, &fsynr, &c0);
++		fsr0 = ocean_gpu_smmu_fault(&far, &fsynr, false);     /* (one left from an earlier test is not ours) */
++		uint64_t t0 = mach_absolute_time();
++		qerr = od_fbc_queue(0, im.gpu_addr, OFC_TW, OFC_H, spitch, da.gpu_addr, dpitch, 0, 0, 0, 0, OFC_W, OFC_H,
++		    2000, &seq);
++		if (qerr == 0) {
++			qerr = ocean_gpu_finish(seq, &status);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &q_ns);
++		(void)ocean_gpu_smmu_irq_fault(&far, &fsynr, &c1);
++		fsr = ocean_gpu_smmu_fault(&far, &fsynr, false);
++		gpu_us = od_fbc_ts_us(0);
++		flush_dcache64((addr64_t)da.gpu_addr, dbytes + OFC_GUARD, TRUE);
++		for (uint32_t y = 0; y < OFC_H && qerr == 0; y++) {
++			const uint32_t *row = (const uint32_t *)(dva + (uint64_t)y * dpitch);
++			for (uint32_t x = 0; x < OFC_W; x++) {
++				if (row[x] != od_fbc_px(x, y) && wrong++ == 0) {
++					first_x = x;
++					first_y = y;
++					got0 = row[x];
++				}
++			}
++		}
++		for (uint32_t i = 0; i < OFC_GUARD / 4u; i++) {
++			guard += ((const uint32_t *)(dva + dbytes))[i] != 0x55555555u;
++		}
++		/* the CPU copy for comparison: the vsync copy's reads (after SwapEnd's invalidate), into cached memory */
++		uintptr_t skva = ocean_gpu_surface_kva(surf);
++		if (skva != 0) {
++			od_cache(im.handle - 1, 0, im.size, true);
++			uint64_t t1 = mach_absolute_time();
++			for (uint32_t y = 0; y < OFC_H; y++) {
++				memcpy((void *)(dva + (uint64_t)y * dpitch), (const void *)(skva + (uint64_t)y * spitch), dpitch);
++			}
++			absolutetime_to_nanoseconds(mach_absolute_time() - t1, &cpu_ns);
++		}
++		uint32_t h = da.handle;
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	}
++	if (ierr == 0) {
++		uint32_t h = im.handle;
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	}
++	if (surf != NULL) {
++		ocean_gpu_test_surface_destroy(surf);
++	}
++	bool pass = ierr == 0 && aerr == 0 && qerr == 0 && wrong == 0 && guard == 0 && c1 == c0 && (fsr == 0 || fsr == fsr0);
++	printf("OCEAN FB: GPU copy self-test: IOSurface %u (%ux%u, %u bytes a row) import %d, target %d, copy %d (seq %u, "
++	    "RBBM_STATUS %#x) %ux%u in %u us on the GPU, %llu us from queue to fence; %u pixels wrong (first %u,%u: %#x), "
++	    "%u guard words changed, %u SMMU faults (FSR %#x); a CPU copy of the same rows: %llu us: %s\n", sid, OFC_TW,
++	    OFC_H, spitch, ierr, aerr, qerr, seq, status, OFC_W, OFC_H, gpu_us, q_ns / 1000, wrong, first_x, first_y, got0,
++	    guard, c1 - c0, fsr, cpu_ns / 1000, pass ? "PASS" : "FAIL: the display keeps the CPU copy");
++	if (pass) {
++		struct ogpu_import fb = { .kind = OGPU_IMPORT_FRAMEBUFFER };
++		err = od_ioctl_locked(OGPU_IMPORT, (caddr_t)&fb, OD_KERNEL);
++		if (err == 0) {
++			od_fbc.fb_h = fb.handle;
++			od_fbc.fb_pa = fb.gpu_addr;
++			od_fbc.fb_w = OFC_W;
++			od_fbc.fb_hgt = OFC_H;
++			od_fbc.fb_pitch = dpitch;
++			od_fbc.ok = true;
++			printf("OCEAN FB: GPU copy on: GPU-drawn frames go into the framebuffer (%#llx) by CP_BLIT right behind "
++			    "the frame; SwapEnd neither waits nor invalidates, no CPU copy\n", fb.gpu_addr);
++			return;
++		}
++		printf("OCEAN FB: GPU copy: framebuffer import %d: stays off\n", err);
++	}
++	uint32_t h = od_fbc.ib_h;
++	(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	od_fbc.ib_h = 0;
++}
++
++bool
++ocean_gpu_fbcopy_on(void)
++{
++	return od_fbc.ok && ocean_gpu_ready();
++}
++
++void
++ocean_gpu_fbcopy_off(const char *why)
++{
++	if (od_fbc.ok) {
++		od_fbc.ok = false;
++		printf("OCEAN FB: GPU copy off after %u copies: %s; the display is back to the CPU copy\n", od_fbc.copies, why);
++	}
++}
++
++/*
++ * Queue the copy of a GPU-drawn surface (sw x sh, its pixels at soff in it,
++ * spitch bytes a row) from (sx, sy) to (dx, dy) of the framebuffer, w x h.
++ * The surface must be imported by a client (its GPU address). 0 and the
++ * fence, or ENOTSUP (off), ENOENT (not imported), EBUSY (no free slot),
++ * EINVAL (geometry), or ocean_gpu_queue's error.
++ */
++int
++ocean_gpu_fbcopy(void *surface, uint32_t sw, uint32_t sh, uint32_t soff, uint32_t spitch,
++    uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, uint32_t *seq_out)
++{
++	if (!od_fbc.ok) {
++		return ENOTSUP;
++	}
++	if (w == 0 || h == 0 || sw > 0x3fffu || sh > 0x3fffu || sx >= sw || sy >= sh || w > sw - sx || h > sh - sy ||
++	    dx >= od_fbc.fb_w || dy >= od_fbc.fb_hgt || w > od_fbc.fb_w - dx || h > od_fbc.fb_hgt - dy ||
++	    (spitch & 63u) != 0 || (uint64_t)sw * 4u > spitch || (dx & 15u) != 0) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&od_lock);
++	od_reap();
++	int b = -1;
++	for (unsigned i = 0; i < OD_MAXBUF; i++) {
++		if (od_buf[i].state == OD_LIVE && od_buf[i].kind == OD_SURFACE && od_buf[i].surface == surface) {
++			b = (int)i;
++			break;
++		}
++	}
++	int err = 0;
++	uint64_t src = b >= 0 ? od_buf[b].gva + soff : 0;
++	if (b < 0) {
++		err = ENOENT;
++	} else if ((src & 63u) != 0 || (uint64_t)soff + (uint64_t)(sh - 1u) * spitch + (uint64_t)sw * 4u > od_buf[b].size) {
++		err = EINVAL;
++	} else if (od_fbc.seq[od_fbc.next] != 0 && !ocean_gpu_retired(od_fbc.seq[od_fbc.next])) {
++		od_fbc.busy++;
++		err = EBUSY;
++	} else {
++		unsigned k = od_fbc.next;
++		uint64_t dst = od_fbc.fb_pa + (uint64_t)dy * od_fbc.fb_pitch + (uint64_t)dx * 4u;
++		err = od_fbc_queue(k, src, sw, sh, spitch, dst, od_fbc.fb_pitch, sx, sy, dx, dy, w, h, 500, seq_out);
++		if (err == 0) {
++			od_fbc.next = (k + 1u) % OFC_SLOTS;
++			od_fbc.copies++;
++		}
++	}
++	lck_mtx_unlock(&od_lock);
++	return err;
++}
++
++/* the GPU time of a finished copy in us (its timestamps); ENOENT once its slot was reused */
++int
++ocean_gpu_fbcopy_gpu_us(uint32_t seq, uint32_t *us)
++{
++	int err = ENOENT;
++	lck_mtx_lock(&od_lock);
++	for (unsigned k = 0; k < OFC_SLOTS && od_fbc.ib_h != 0; k++) {
++		if (seq != 0 && od_fbc.seq[k] == seq) {
++			*us = od_fbc_ts_us(k);
++			err = 0;
++			break;
++		}
++	}
++	lck_mtx_unlock(&od_lock);
++	return err;
++}
++
+ void
+ ocean_gpudev_init(void)
+ {
+@@ -1717,6 +2124,13 @@ ocean_gpudev_init(void)
+ 	if ((recover & 3u) == 3u && ocean_gpu_ready()) {
+ 		od_hangtest();
+ 	}
++	uint32_t fbgpu = 0;
++	(void)PE_parse_boot_argn("oceanfbgpu", &fbgpu, sizeof(fbgpu));
++	if (fbgpu != 0 && ocean_gpu_ready() && ocean_gpu_smmu_on()) {
++		od_fbctest();           /* patch 2092: the display's GPU copy */
++	} else if (fbgpu != 0) {
++		printf("OCEAN FB: GPU copy (oceanfbgpu=%u) needs the GPU ready and oceansmmu=1: stays off\n", fbgpu);
++	}
+ 	uint32_t freq = ocean_gpufreq_mode();   /* 0 (default): nothing */
+ 	if (freq == 2 && ocean_gpu_ready()) {
+ 		od_freqsweep();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 83cab67..3c0bf3d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,6 +52,13 @@ uint32_t sweet_shot_w, sweet_shot_h, sweet_shot_stride;
+ }
+ extern "C" void topaz_adreno_init(void);           /* iokit/Kernel/arm/TopazAdreno.cpp (boot-arg gpu=1) */
+ bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* RedwoodGPU.cpp */
++/* ocean (patch 2092): the GPU copies GPU-drawn frames into the framebuffer (bsd/dev/ocean_gpudev.c) */
++extern "C" bool ocean_gpu_fbcopy_on(void);
++extern "C" int ocean_gpu_fbcopy(void *surface, uint32_t sw, uint32_t sh, uint32_t soff, uint32_t spitch,
++    uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, uint32_t *seq_out);
++extern "C" int ocean_gpu_fbcopy_gpu_us(uint32_t seq, uint32_t *us);
++extern "C" void ocean_gpu_fbcopy_off(const char *why);
++extern "C" int ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out);  /* bsd/dev/ocean_gpu.c */
+ 
+ /*
+  * topaz: a surface the MDP may still be fetching counts as in use, so
+@@ -118,6 +125,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
++#include <sys/errno.h>
+ 
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+@@ -159,6 +167,76 @@ class IOMobileFramebuffer : public IOService {
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
++/*
++ * ocean (patch 2092): present statistics, one line every N frames each path showed (boot-arg
++ * oceanfbstat=N, default 300, 0 = none). Present latency: from SwapEnd until the frame is in the
++ * framebuffer (CPU path: the vsync copy done; GPU path: the GPU copy's fence, seen by gpuWatch).
++ * Copy: the CPU's memcpy, or the GPU's time between its start and end timestamps. SwapEnd: what
++ * SwapEnd spends on the CPU (CPU path: its wait for the frame's GPU submit + the cache invalidate).
++ */
++struct sweet_pstat {
++	uint32_t n;
++	uint64_t lat, lat_max, copy, copy_max;  /* ns */
++};
++static struct sweet_pstat sweet_pstat_cpu, sweet_pstat_gpu;
++static uint64_t sweet_swapend_ns[2];    /* [gpu]: SwapEnd CPU time this window */
++static uint32_t sweet_swapend_n[2];
++static uint32_t sweet_gpu_cpu[4];       /* GPU path not taken: not GPU-drawn, geometry / not imported, no slot, queue error */
++
++static uint32_t
++sweet_pstat_every(void)
++{
++	static int every = -1;
++	if (every < 0) {
++		uint32_t v = 300;
++		(void)PE_parse_boot_argn("oceanfbstat", &v, sizeof(v));
++		every = (int)(v > 100000 ? 100000 : v);
++	}
++	return (uint32_t)every;
++}
++
++static void
++sweet_swapend_add(bool gpu, uint64_t ns)
++{
++	sweet_swapend_ns[gpu] += ns;
++	sweet_swapend_n[gpu]++;
++}
++
++static void
++sweet_pstat_add(bool gpu, uint64_t lat, uint64_t copy)
++{
++	uint32_t every = sweet_pstat_every();
++	if (every == 0) {
++		return;
++	}
++	struct sweet_pstat *p = gpu ? &sweet_pstat_gpu : &sweet_pstat_cpu;
++	p->n++;
++	p->lat += lat;
++	p->lat_max = lat > p->lat_max ? lat : p->lat_max;
++	p->copy += copy;
++	p->copy_max = copy > p->copy_max ? copy : p->copy_max;
++	if (p->n < every) {
++		return;
++	}
++	uint32_t sn = sweet_swapend_n[gpu];
++	uint64_t savg = sn ? sweet_swapend_ns[gpu] / sn / 1000 : 0;
++	sweet_swapend_ns[gpu] = 0;
++	sweet_swapend_n[gpu] = 0;
++	if (gpu) {
++		IOLog("OCEAN FB: %u frames by GPU copy: present latency avg %llu max %llu us (SwapEnd to the copy's fence), "
++		    "copy avg %llu max %llu us on the GPU, SwapEnd avg %llu us on the CPU (no wait, no cache maintenance, no CPU "
++		    "copy); CPU copy instead: %u not drawn by the GPU, %u geometry / not imported, %u no free slot, %u queue errors\n",
++		    p->n, p->lat / p->n / 1000, p->lat_max / 1000, p->copy / p->n / 1000, p->copy_max / 1000, savg,
++		    sweet_gpu_cpu[0], sweet_gpu_cpu[1], sweet_gpu_cpu[2], sweet_gpu_cpu[3]);
++		bzero(sweet_gpu_cpu, sizeof(sweet_gpu_cpu));
++	} else {
++		IOLog("OCEAN FB: %u frames by CPU copy: present latency avg %llu max %llu us (SwapEnd to copied at the vsync "
++		    "tick), copy avg %llu max %llu us on the CPU, SwapEnd avg %llu us (GPU wait + cache invalidate)\n",
++		    p->n, p->lat / p->n / 1000, p->lat_max / 1000, p->copy / p->n / 1000, p->copy_max / 1000, savg);
++	}
++	bzero(p, sizeof(*p));
++}
++
+ class IOMobileFramebufferUserClient;
+ 
+ class AppleCLCD : public IOMobileFramebuffer {
+@@ -258,6 +336,23 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void clipLayer(SweetSurface *s, int32_t &sx, int32_t &sy, int32_t &dx, int32_t &dy, int32_t &w, int32_t &h);
++	/*
++	 * ocean (patch 2092, oceanfbgpu=1): a GPU-drawn one-layer frame is copied into the framebuffer
++	 * by the GPU, queued at SwapEnd behind the frame (gpuPresent); fGpuSeq is the newest such copy,
++	 * which a CPU copy waits for first. fCopyLock orders the two. gpuWatch times the copies.
++	 */
++	bool          gpuPresent(const uint8_t *rec, SweetSurface **held);
++	uint32_t      fGpuSeq;
++	uint32_t      fGpuGen;                /* GPU frames queued (fCopyLock and fLock held) */
++	IOLock       *fCopyLock;
++	uint64_t      fSwapAt, fPendAt;       /* SwapEnd of the frame being swapped / of fPending */
++	uint64_t      fCopyNs;                /* the last present's CPU copy */
++	IOLock       *fStatLock;
++	thread_call_t fStatCall;
++	struct { uint32_t seq; uint64_t at; } fGpuRecs[16];
++	unsigned      fGpuRecFirst, fGpuRecN;
++	static void   gpuWatch(thread_call_param_t p0, thread_call_param_t p1);
+ };
+ 
+ /*
+@@ -539,6 +634,13 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 	}
+ 
++	if (ocean) {
++		fCopyLock = IOLockAlloc();
++		fStatLock = IOLockAlloc();
++		fStatCall = thread_call_allocate_with_options(&AppleCLCD::gpuWatch, this, THREAD_CALL_PRIORITY_KERNEL,
++		    THREAD_CALL_OPTIONS_ONCE);
++	}
++
+ 	publishModes();
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -650,10 +752,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
++	uint64_t pendAt = 0;
++	uint32_t gpuGen = 0;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++			pendAt = fb->fPendAt;
++			gpuGen = fb->fGpuGen;
+ 			fb->fDirty = false;
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+ 			bzero(fb->fPendHold, sizeof(fb->fPendHold));
+@@ -671,12 +777,39 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->flipBack();
+ 	}
+ 	if (rec != NULL) {
+-		fb->present(rec);
++		/*
++		 * ocean 2092: a GPU copy queued since this frame was taken is newer: this one is dropped
++		 * (fCopyLock: the GPU path queues and takes the pending frame away under it).
++		 */
++		bool stale = false;
++		if (fb->fCopyLock != NULL) {
++			IOLockLock(fb->fCopyLock);
++			stale = fb->fGpuGen != gpuGen;
++		}
++		fb->fCopyNs = 0;
++		if (!stale) {
++			fb->present(rec);
++		}
++		if (fb->fCopyLock != NULL) {
++			IOLockUnlock(fb->fCopyLock);
++		}
++		if (pendAt != 0 && fb->fCopyNs != 0) {
++			uint64_t lat = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - pendAt, &lat);
++			sweet_pstat_add(false, lat, fb->fCopyNs);
++		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		SweetSurface *gone[4];
+ 		IOLockLock(fb->fLock);
+-		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+-		memcpy(fb->fShowHold, taken, sizeof(taken));
++		if (stale) {
++			memcpy(gone, taken, sizeof(gone));
++		} else {
++			memcpy(gone, fb->fRetireHold, sizeof(gone));      /* (empty unless a GPU frame came meanwhile) */
++			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
++			memcpy(fb->fShowHold, taken, sizeof(taken));
++		}
+ 		IOLockUnlock(fb->fLock);
++		sweet_hold_set(gone, false);
+ 	}
+ 	sender->setTimeoutUS(fb->fVLock ? fb->vsyncNext() : SWEET_FB_VSYNC_US);
+ }
+@@ -879,6 +1012,7 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	sweet_fps_count();
++	fSwapAt = mach_absolute_time();
+ 	SweetSurface *held[4] = {};
+ 	uint32_t mask = get32(rec, 0x104);
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+@@ -889,6 +1023,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			}
+ 		}
+ 	}
++	/*
++	 * ocean (patch 2092, oceanfbgpu=1): a frame the GPU drew is copied into the framebuffer by
++	 * the GPU, queued right behind the frame's own submit: no wait here, no cache maintenance,
++	 * no CPU copy at the next tick. Anything else takes the path below, unchanged.
++	 */
++	if (gpuPresent(rec, held)) {
++		return;
++	}
+ 	/*
+ 	 * ocean K3 (patch 2084): a surface the GPU still renders into
+ 	 * (/dev/oceangpu SUBMIT2) is not shown before that submit finished:
+@@ -899,6 +1041,11 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			(void)ocean_gpu_surface_wait(held[i], 100);
+ 		}
+ 	}
++	if (fCopyLock != NULL) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - fSwapAt, &ns);
++		sweet_swapend_add(false, ns);
++	}
+ 	/*
+ 	 * topaz GPU: a frame that is one GPU-pool surface (the window server's, drawn by the GPU, scanned
+ 	 * by the MDP itself) is shown at once rather than at the next tick of our timer, and the frame
+@@ -932,6 +1079,131 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	showPending(rec, held);
+ }
+ 
++/*
++ * ocean (patch 2092): show a frame through the GPU copy. Taken for one enabled layer whose
++ * surface a SUBMIT2 wrote last (no CPU write lock since: ocean_gpu_surface_gpu_drawn) and which
++ * a client imported, 4-byte pixels; the rectangle is the CPU copy's (clipLayer). The copy is
++ * queued behind the frame's submit (the ring runs in order), so SwapEnd returns at once. The
++ * frame replaced keeps its in-use hold until the next vsync tick or GPU frame (vsyncFired lets
++ * fRetireHold go); its copy was queued before anything CoreAnimation draws into it next.
++ * false: the CPU path (counted in the statistics line).
++ */
++bool
++AppleCLCD::gpuPresent(const uint8_t *rec, SweetSurface **held)
++{
++	if (fCopyLock == NULL || fPowerOff || fConsShown || !ocean_gpu_fbcopy_on()) {
++		return false;
++	}
++	uint32_t mask = get32(rec, 0x104);
++	int layer = -1;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++			layer = layer < 0 ? (int)i : -2;
++		}
++	}
++	SweetSurface *s = layer >= 0 ? held[layer] : NULL;
++	if (s == NULL || s == fSurface || s->memory == NULL || s->bytesPerElement != 4 || s->elementWidth != 1 ||
++	    s->elementHeight != 1) {
++		return false;
++	}
++	if (!ocean_gpu_surface_gpu_drawn(s)) {
++		sweet_gpu_cpu[0]++;
++		return false;
++	}
++	const uint8_t *a = rec + 0x64 + 16 * layer;
++	const uint8_t *b = rec + 0xc4 + 16 * layer;
++	int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++	int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++	clipLayer(s, sx, sy, dx, dy, w, h);
++	uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4;
++	if (w <= 0 || h <= 0 || last > s->memory->getLength()) {
++		sweet_gpu_cpu[1]++;
++		return false;
++	}
++	uint32_t seq = 0;
++	SweetSurface *dropped[4], *retired[4];
++	IOLockLock(fCopyLock);
++	int err = ocean_gpu_fbcopy(s, s->width, s->height, s->offset, s->bytesPerRow, (uint32_t)sx, (uint32_t)sy,
++	    (uint32_t)dx, (uint32_t)dy, (uint32_t)w, (uint32_t)h, &seq);
++	if (err != 0) {
++		IOLockUnlock(fCopyLock);
++		sweet_gpu_cpu[err == EBUSY ? 2 : (err == ENOENT || err == EINVAL) ? 1 : 3]++;
++		return false;
++	}
++	__atomic_store_n(&fGpuSeq, seq, __ATOMIC_RELEASE);
++	IOLockLock(fLock);
++	fGpuGen++;
++	memcpy(dropped, fPendHold, sizeof(dropped));    /* a CPU frame not shown yet: older, not shown at all */
++	bzero(fPendHold, sizeof(fPendHold));
++	fDirty = false;
++	fLastVA = NULL;
++	memcpy(retired, fRetireHold, sizeof(retired));
++	memcpy(fRetireHold, fShowHold, sizeof(fRetireHold));
++	memcpy(fShowHold, held, sizeof(fShowHold));
++	IOLockUnlock(fLock);
++	IOLockUnlock(fCopyLock);
++	sweet_hold_set(dropped, false);
++	sweet_hold_set(retired, false);
++	if (!fConsolePaused) {
++		int quiet = 0;
++		fConsolePaused = true;
++		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++			sweet_console_muted = 1;
++		}
++	}
++	if ((++sweet_fb_swap_count % 1000) == 0) {
++		IOLog("SWEET FB: %llu swaps (GPU copy)\n", sweet_fb_swap_count);
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - fSwapAt, &ns);
++	sweet_swapend_add(true, ns);
++	if (sweet_pstat_every() != 0 && fStatLock != NULL && fStatCall != NULL) {
++		IOLockLock(fStatLock);
++		if (fGpuRecN < 16) {
++			unsigned k = (fGpuRecFirst + fGpuRecN) % 16;
++			fGpuRecs[k].seq = seq;
++			fGpuRecs[k].at = fSwapAt;
++			fGpuRecN++;
++		}
++		IOLockUnlock(fStatLock);
++		thread_call_enter(fStatCall);
++	}
++	return true;
++}
++
++/* thread call: wait for each GPU copy's fence, for the present latency and the copy's GPU time */
++void
++AppleCLCD::gpuWatch(thread_call_param_t p0, thread_call_param_t p1 __unused)
++{
++	AppleCLCD *fb = (AppleCLCD *)p0;
++	for (;;) {
++		IOLockLock(fb->fStatLock);
++		if (fb->fGpuRecN == 0) {
++			IOLockUnlock(fb->fStatLock);
++			return;
++		}
++		uint32_t seq = fb->fGpuRecs[fb->fGpuRecFirst].seq;
++		uint64_t at = fb->fGpuRecs[fb->fGpuRecFirst].at;
++		fb->fGpuRecFirst = (fb->fGpuRecFirst + 1) % 16;
++		fb->fGpuRecN--;
++		IOLockUnlock(fb->fStatLock);
++		uint32_t done = 0, us = 0;
++		int err = ocean_gpu_wait(seq, 1000, &done);
++		uint64_t lat = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - at, &lat);
++		if (err == EIO) {
++			ocean_gpu_fbcopy_off("a copy was aborted (GPU hang / recovery)");
++			continue;
++		}
++		if (err != 0) {
++			continue;
++		}
++		(void)ocean_gpu_fbcopy_gpu_us(seq, &us);
++		sweet_pstat_add(true, lat, (uint64_t)us * 1000);
++	}
++}
++
+ bool
+ AppleCLCD::directEligible(const uint8_t *rec, SweetSurface **held)
+ {
+@@ -1019,6 +1291,7 @@ AppleCLCD::showPending(const uint8_t *rec, SweetSurface **heldIn)
+ 	memcpy(held, heldIn, sizeof(held));
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fPendAt = fSwapAt;
+ 	fDirty = true;
+ 	SweetSurface *dropped[4];
+ 	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
+@@ -1395,6 +1668,47 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	return ok;
+ }
+ 
++/* a layer's source origin, panel origin and size: defaults, logical -> panel coordinates, clipped */
++void
++AppleCLCD::clipLayer(SweetSurface *s, int32_t &sx, int32_t &sy, int32_t &dx, int32_t &dy, int32_t &w, int32_t &h)
++{
++	if (w <= 0 || h <= 0) {
++		w = (int32_t)s->width;
++		h = (int32_t)s->height;
++	}
++	if (sx < 0 || sy < 0) {
++		sx = sy = 0;
++	}
++	if (dx < 0 || dy < 0) {
++		dx = dy = 0;
++	}
++	/* Logical (presented) display coordinates -> panel coordinates. */
++	dx -= fOffX;
++	dy -= fOffY;
++	if (dx < 0) {
++		sx -= dx;
++		w += dx;
++		dx = 0;
++	}
++	if (dy < 0) {
++		sy -= dy;
++		h += dy;
++		dy = 0;
++	}
++	if (w > (int32_t)s->width - sx) {
++		w = (int32_t)s->width - sx;
++	}
++	if (h > (int32_t)s->height - sy) {
++		h = (int32_t)s->height - sy;
++	}
++	if (w > (int32_t)fWidth - dx) {
++		w = (int32_t)fWidth - dx;
++	}
++	if (h > (int32_t)fHeight - dy) {
++		h = (int32_t)fHeight - dy;
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+@@ -1424,6 +1738,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	fLastVA = NULL;
+ 	IOLockUnlock(fLock);
++	uint32_t gseq = __atomic_exchange_n(&fGpuSeq, 0u, __ATOMIC_ACQ_REL);
++	if (gseq != 0) {
++		(void)ocean_gpu_wait(gseq, 100, NULL);  /* ocean 2092: a GPU copy queued before lands first */
++	}
+ 	/*
+ 	 * copy path (several layers): compose into the cached back buffer and
+ 	 * flip, like the direct path. Composing into the scanned, uncached boot
+@@ -1472,41 +1790,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		(void)ocean_gpu_surface_wait(s, 0);     /* (SwapEnd waited; a later submit is not waited for here) */
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+-		if (w <= 0 || h <= 0) {
+-			w = (int32_t)s->width;
+-			h = (int32_t)s->height;
+-		}
+-		if (sx < 0 || sy < 0) {
+-			sx = sy = 0;
+-		}
+-		if (dx < 0 || dy < 0) {
+-			dx = dy = 0;
+-		}
+-		/* Logical (presented) display coordinates -> panel coordinates. */
+-		dx -= fOffX;
+-		dy -= fOffY;
+-		if (dx < 0) {
+-			sx -= dx;
+-			w += dx;
+-			dx = 0;
+-		}
+-		if (dy < 0) {
+-			sy -= dy;
+-			h += dy;
+-			dy = 0;
+-		}
+-		if (w > (int32_t)s->width - sx) {
+-			w = (int32_t)s->width - sx;
+-		}
+-		if (h > (int32_t)s->height - sy) {
+-			h = (int32_t)s->height - sy;
+-		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
+-		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
+-		}
++		clipLayer(s, sx, sy, dx, dy, w, h);
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+ 		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+@@ -1538,11 +1822,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    (unsigned long)dst);
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			uint64_t c0 = mach_absolute_time(), cns = 0;
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
++			absolutetime_to_nanoseconds(mach_absolute_time() - c0, &cns);
++			fCopyNs += cns;
+ 		}
+ 		s->release();
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 199e012..904abdd 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1906,6 +1906,8 @@ ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote)
+ 		return;
+ 	}
+ 	if (wrote) {
++		s->oceanDrawnSeed = *sweet_surface_seed(s);
++		__atomic_store_n(&s->oceanDrawn, true, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&s->oceanWriteSeq, seq, __ATOMIC_RELEASE);
+ 	}
+ 	__atomic_store_n(&s->oceanSeq, seq, __ATOMIC_RELEASE);
+@@ -1963,6 +1965,23 @@ ocean_gpu_surface_wait(SweetSurface *s, uint32_t milliseconds)
+ 	return true;
+ }
+ 
++bool
++ocean_gpu_surface_gpu_drawn(SweetSurface *s)
++{
++	return __atomic_load_n(&s->oceanDrawn, __ATOMIC_ACQUIRE) && *sweet_surface_seed(s) == s->oceanDrawnSeed;
++}
++
++/* the pixels' kernel address (the vsync copy's mapping), for the GPU copy self-test (ocean_gpudev.c, patch 2092) */
++extern "C" uintptr_t ocean_gpu_surface_kva(void *ref);
++
++uintptr_t
++ocean_gpu_surface_kva(void *ref)
++{
++	SweetSurface *s = (SweetSurface *)ref;
++	uintptr_t va = s->kernelAddress();
++	return va != 0 ? va + s->offset : 0;
++}
++
+ /* for the kernel self-test (ocean_gpudev.c): the wait the swap path does, 0 done, ETIMEDOUT busy */
+ int
+ ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds)
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 5aa7ee2..1b7805b 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -50,8 +50,10 @@ public:
+ 	uint32_t                  drawn;        /* topaz GPU: last submission naming this surface (RedwoodGPU.cpp) */
+ 	uint32_t                  oceanSeq;     /* ocean /dev/oceangpu: last SUBMIT2 that used it (0: none pending) */
+ 	uint32_t                  oceanWriteSeq; /* ocean: last SUBMIT2 that wrote it, CPU caches not yet invalidated */
++	uint32_t                  oceanDrawnSeed; /* ocean: the lock seed when a SUBMIT2 last wrote it (patch 2092) */
++	bool                      oceanDrawn;   /* ocean: a SUBMIT2 wrote it (the GPU copy needs oceanDrawnSeed unchanged) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; oceanDrawnSeed = 0; oceanDrawn = false; gpuPool = false; poolSize = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -84,6 +86,13 @@ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t
+  */
+ bool ocean_gpu_surface_wait(SweetSurface *surface, uint32_t milliseconds);
+ 
++/*
++ * ocean (patch 2092): true when the GPU (a SUBMIT2 listing it as written)
++ * drew the surface last: no write lock / unlock (seed change) since. The
++ * display then has the GPU copy it into the framebuffer.
++ */
++bool ocean_gpu_surface_gpu_drawn(SweetSurface *surface);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 

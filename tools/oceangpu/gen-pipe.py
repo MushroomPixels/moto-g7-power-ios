@@ -577,7 +577,8 @@ def build(db, p, vs, fs):
         sys.exit(f'{fs.fn}: only IJ_PERSP_PIXEL is handled so far')
     s.r('SP_FS_CTRL_REG0', 0xe5c0, F('SP_FS_CTRL_REG0', VARYING=lk['total_in'] > 0, BUFFER=True,
                                      THREADSIZE='TWO_QUADS', HALFREGFOOTPRINT=fs.max_half_reg + 1,
-                                     FULLREGFOOTPRINT=fs.max_reg + 1, BRANCHSTACK=0, PIXLODENABLE=False,
+                                     FULLREGFOOTPRINT=fs.max_reg + 1, BRANCHSTACK=0,
+                                     PIXLODENABLE=bool(fs.j['hw'].get('need_pixlod')),
                                      _raw=0x40002))
     s.r('HLSQ_UPDATE_CNTL', 0xe78a, 0x020fffff)
     s.r('VPC_GS_SIV_CNTL', 0xe298, 0x0000ffff)

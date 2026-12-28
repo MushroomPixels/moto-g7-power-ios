@@ -242,7 +242,10 @@ GPU's first-mismatch pixel compared with it.
    reference is 0 or 1); fwidth scale, fine/coarse and dx/dy swaps in the reference do not change them.
    Fix: air2ir3 gathers info on a clone and copies the two quad-helper bits (code is bit-identical; only
    the flag changes: 1071 of the 1419 compiled functions, every fragment function that samples with
-   implicit LOD or takes a derivative, now have NEED_PIXLOD).
+   implicit LOD or takes a derivative, now have NEED_PIXLOD). gen-pipe.py (M7, and so check.sh's M8
+   stream check) takes PIXLODENABLE from the reflection's `need_pixlod` too: after rebuilding air2ir3,
+   re-run `tools/oceangpu/build-m7.sh` (or `tools/oceangpu/build.sh`) so `build/oceangpu/m7/sh/*.json`
+   carry it; the `.bin` files do not change. M7's `tex` stream gains PIXLODENABLE (0x50826 → 0x150826).
 3. **Two `[[color(n)]]` inputs** (6 tests, exact 0–40). air2ir3 kept the slot of the *last* render-target
    argument in `fb_fetch_tex` (29 for `color(0), color(1)`), and the emitter sized the indirect texture
    table with it: slot 30 (`color(0)`) lay past the table, in the sampler words. Fix: air2ir3 keeps the

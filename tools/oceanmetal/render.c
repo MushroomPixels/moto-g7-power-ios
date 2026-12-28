@@ -139,6 +139,17 @@ out:
 	return ok;
 }
 
+int
+om_code_heap(id dev, const struct osc_file *f, const struct osc_entry *e, id *buf, uint32_t *off)
+{
+	uint32_t chunk;
+	if (heap_code(dev, f, e, &chunk, off) != 0) {
+		return -1;
+	}
+	*buf = g_heap[chunk];
+	return 0;
+}
+
 /* ------------------------------------------------------------ pipeline */
 
 struct m8_pipe {
@@ -367,6 +378,13 @@ dev_newSamplerStateWithDescriptor(id self, SEL _cmd, id d)
 	return o;
 }
 
+const struct oa5_sampler *
+om_sampler_state(id s)
+{
+	struct m8_samp *S = SAMP(s);
+	return S ? &S->s : NULL;
+}
+
 static id samp_label(id self, SEL _cmd) { NOTE(self, _cmd); struct m8_samp *S = SAMP(self); return S ? S->label : NULL; }
 
 static id samp_device(id self, SEL _cmd) { NOTE(self, _cmd); return g_device_any; }
@@ -394,7 +412,7 @@ samp_forward(id self, SEL _cmd, SEL sel)
 
 /* ------------------------------------------------------------ encoder state */
 
-#define ARENA_SIZE      (64u << 10)
+#define ARENA_SIZE      OM_ARENA_SIZE
 #define DRAW_MAXDW      (24u << 10)
 #define DRAW_MAXRELOCS  1024u
 
@@ -474,6 +492,9 @@ arena_put(id b)
 		objc_release(b);
 	}
 }
+
+id om_arena_get(id dev) { return arena_get(dev); }
+void om_arena_put(id b) { arena_put(b); }
 
 static struct m8_enc *
 enc_state(id enc)

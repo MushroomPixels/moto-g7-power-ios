@@ -64,6 +64,17 @@ void om_m8_enc_free(void *st);
 void om_m8_draw_primitives(id enc, void *pipe, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst,
                            uint64_t base_inst);
 
+/* render.c, for compute.c (M11): the shared shader code heap (the chunk buffer
+ * holding cache entry E's code and the offset; -1 if full), the set*Bytes
+ * arena pool (64 KB write-combined buffers, +1 from get, put takes it back),
+ * and the emitter state of an OceanMTLSamplerState (NULL: not one) */
+struct oa5_sampler;
+#define OM_ARENA_SIZE (64u << 10)
+int om_code_heap(id dev, const struct osc_file *f, const struct osc_entry *e, id *buf, uint32_t *off);
+id om_arena_get(id dev);
+void om_arena_put(id b);
+const struct oa5_sampler *om_sampler_state(id s);
+
 /* ---- shared helpers (render.c, library.c) */
 id om_nserror(const char *what, const char *detail);
 id om_nsstring(const char *s);

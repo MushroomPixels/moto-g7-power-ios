@@ -14,6 +14,10 @@
 # - the M8 path's stream for mtl-probe's M8 test equals gen-pipe.py's M7
 #   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
 #   and build/oceangpu/m7/sh);
+# - the M11 compute emitter's streams equal a transcription of Mesa's
+#   fd5_launch_grid for the M11 probe's dispatches and two CoreAnimation
+#   kernels, compute_regs.h is what gen-a5xx-regs.py makes (m11-check.py;
+#   needs build/mesa and the bundle's shader cache, from mkcache-m11.sh);
 # - the M10 scheduler / IB ring (m10core.c) keep their ordering rules, and the
 #   OGPU_SUBMIT2 resource lists and commitAndWaitUntilSubmitted's early-return
 #   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
@@ -72,6 +76,11 @@ python3 -I "$here/pm4-check.py" ${OM_RE_ROOT:+"$re_root/build/mesa"} || fail=1
 
 echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
 python3 -I "$here/m8-check.py" ${OM_RE_ROOT:+--build "$re_root/build"} || fail=1
+
+echo "== M11 compute emitter (compute_emit.c) against a transcription of Mesa's fd5_launch_grid"
+m11cache=$out/OceanMetal.bundle/ocean-shaders.cache
+[ -f "$m11cache" ] || m11cache=$re_root/build/metalsh/ocean-shaders.cache
+OM_SHADER_CACHE=$m11cache python3 -I "$here/m11-check.py" --build "$re_root/build" || fail=1
 
 echo "== M10 command buffer scheduler, SUBMIT2 lists and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT"
 m10tmp=$(mktemp -d)

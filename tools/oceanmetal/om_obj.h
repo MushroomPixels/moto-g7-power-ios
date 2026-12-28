@@ -6,6 +6,7 @@
  *   blit.c     blit command encoder (CPU copies run in order, see cmdbuf.c)
  *   surface.c  IOSurface textures, texture views, image upload paths,
  *              depth-stencil state, device queries CoreAnimation needs
+ *   compute.c  compute pipelines and the compute command encoder (M11)
  * SPDX-License-Identifier: MIT
  */
 #ifndef OM_OBJ_H
@@ -103,7 +104,7 @@ void logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2
 
 /* ------------------------------------------------------------ classes */
 
-enum { K_QUEUE, K_CB, K_RENC, K_BUF, K_TEX, K_PIPE, K_BLIT, K_DSS, K_N };
+enum { K_QUEUE, K_CB, K_RENC, K_BUF, K_TEX, K_PIPE, K_BLIT, K_DSS, K_CENC, K_CPIPE, K_N };
 extern Class g_cls[K_N];
 extern long g_ivoff[K_N];
 extern id g_device;             /* the one OceanMTLDevice (not retained) */
@@ -325,6 +326,7 @@ extern struct om_enc_hot om_enc_hot;
 
 int om_cmdbuf_init(Class dev);
 int om_blit_init(Class dev);
+int om_compute_init(Class dev);       /* compute.c (M11) */
 int om_surface_init(Class dev);
 
 #endif

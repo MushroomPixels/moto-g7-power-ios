@@ -62,6 +62,7 @@ static const char *const k_name[K_N] = {
 	"OceanMTLCommandQueue", "OceanMTLCommandBuffer", "OceanMTLRenderCommandEncoder",
 	"OceanMTLBuffer", "OceanMTLTexture", "OceanMTLRenderPipelineState",
 	"OceanMTLBlitCommandEncoder", "OceanMTLDepthStencilState",
+	"OceanMTLComputeCommandEncoder", "OceanMTLComputePipelineState",       /* compute.c */
 };
 Class g_cls[K_N];
 long g_ivoff[K_N];
@@ -997,6 +998,9 @@ label_slot(id self)
 	if (k == g_cls[K_BLIT] || k == g_cls[K_DSS]) {  /* blit.c / surface.c: the label is the first member */
 		return ST(self, k == g_cls[K_BLIT] ? K_BLIT : K_DSS);
 	}
+	if (k == g_cls[K_CENC] || k == g_cls[K_CPIPE]) {        /* compute.c: the label is the first member */
+		return ST(self, k == g_cls[K_CENC] ? K_CENC : K_CPIPE);
+	}
 	return NULL;
 }
 
@@ -1151,6 +1155,7 @@ om_objects_init(Class dev)
 	 * its encoder methods win over surface.c's om_enc_hot fallbacks */
 	ok &= om_cmdbuf_init(dev);
 	ok &= om_blit_init(dev);
+	ok &= om_compute_init(dev);     /* M11: compute pipelines and encoder (compute.c) */
 	ok &= om_surface_init(dev);
 	return ok;
 }

@@ -365,6 +365,9 @@ Still missing for the fallback to run:
 - driver params for the grid/group ids;
 - a CCU flush between the render pass and the dispatch.
 
+(Update: compute dispatches, images and the CS driver params now exist, docs/metal-m11.md; what is missing is
+the tile dispatch inside a render pass, so these entries are still refused there.)
+
 Until then the device should keep reporting no tile-shader support (Apple GPU family < 4, or
 `CA_DISABLE_TILE_SHADERS`), so CA takes its non-tile downsample path (`downsample_blur_*`, which is
 cached).

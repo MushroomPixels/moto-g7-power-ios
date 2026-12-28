@@ -79,6 +79,9 @@ enum osc_entry_flags {
    OSC_F_FB_FETCH = 1u << 18,          /* reads [[color(n)]]: render target n as texture 30-n */
    OSC_F_USES_RASTER_ORDER = 1u << 19, /* a texture argument has a raster order group */
    OSC_F_TILE_FALLBACK = 1u << 20,     /* tile shader compiled with air2ir3 -tile-fallback (imageblock = RT texture) */
+   OSC_F_FB_UNREAD = 1u << 21,         /* FB_FETCH, but the code never samples a [[color(n)]] slot (no t#30-n,
+                                        * every sam.s2en index a known other immediate; mkcache.py fb_reads):
+                                        * no framebuffer-fetch barrier (oa5_fs_reads_fb) */
 };
 
 /* indices into osc_entry.arr[] */

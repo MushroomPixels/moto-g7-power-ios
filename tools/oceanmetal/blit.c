@@ -1,19 +1,28 @@
 /*
  * OceanMetal blit command encoder (docs/metal-ca-compositing.md checklist
  * item 6): texture <-> texture, buffer <-> buffer, buffer <-> texture
- * copies, generateMipmapsForTexture: and fillBuffer:range:value: on the CPU
- * view of the resources (their mapped GPU memory, or the shadow). Each
- * operation is a command buffer step (cmdbuf.c, docs/metal-m10.md): it runs
- * after all GPU work committed or encoded before it has finished and been
- * invalidated / read back, and before the GPU work encoded after it (which
- * sees its result: the destination is marked dirty, cleaned or uploaded).
- * synchronize*, optimizeContents*, fences: nothing to do (that ordering
- * covers them). A GPU blit path (CP_BLIT / a 2D engine pass) can
- * replace any of these later without changing the encoder's interface.
+ * copies, generateMipmapsForTexture: and fillBuffer:range:value:.
+ * Copies go on the GPU's 2D engine (CP_BLIT, om_blit2d.h, Mesa's
+ * fd5_blitter.c) inside the command buffer's GPU stream, in order with its
+ * draws, when the engine can address them (see "the GPU path" below). The
+ * rest, fills and mipmaps work on the CPU view of the resources (their
+ * mapped GPU memory, or the shadow) as a command buffer step (cmdbuf.c,
+ * docs/metal-m10.md): it runs after all GPU work committed or encoded before
+ * it has finished and been invalidated / read back, and before the GPU work
+ * encoded after it (which sees its result: the destination is marked dirty,
+ * cleaned or uploaded); the GPU drains for it (boot 115: one reason the GPU
+ * window was 14-24 ms). synchronize*, optimizeContents*, fences: nothing to
+ * do (that ordering, and the stream's order, covers them).
  *
  * SPDX-License-Identifier: MIT
  */
 #include "om_obj.h"
+#include "om_blit2d.h"
+#include "ocean_a5xx_emit.h"
+
+uint64_t om_gpu_scratch(void);  /* objects.c (m8.h) */
+static int blit_cpu_only(void);
+static uint32_t g_nlog_gpu, g_nlog_cpu;
 
 struct om_blit {
 	id label;               /* first member (label_slot) */
@@ -108,13 +117,318 @@ record(id self, struct om_step *st, const char *what)
 		cb_fail(c, "out of memory recording a blit");
 		return;
 	}
-	(void)cb_add_step(c, st);
+	if (cb_add_step(c, st)) {
+		OM_PERF_ADD(blit_cpu, 1);
+		if (!blit_cpu_only() && __atomic_fetch_add(&g_nlog_cpu, 1, __ATOMIC_RELAXED) < 4) {
+			om_log("blit: on the CPU (a step between GPU ranges: the GPU drains first; the first 4 logged): ", what);
+		}
+	}
 }
 
 static void
 bad(const char *what)
 {
 	om_log("blit: bad arguments, nothing copied: ", what);
+}
+
+/* ------------------------------------------------------------ the GPU path (om_blit2d.h) */
+
+/*
+ * A copy the 2D engine can do goes into the command buffer's stream: restore
+ * (also the texture cache invalidate the 2D source read goes through), the 2D
+ * setup, the CP_BLITs, the CCU flushes; the source is listed as read and the
+ * destination as written (cb_use), so the GPU ranges' sync covers both as for
+ * a draw (CPU changes cleaned / uploaded before, the destination invalidated /
+ * read back after). It stays in the GPU range: nothing drains, no CPU copy.
+ * The CPU path (a step) stays for what the engine cannot address: odd texel
+ * sizes (3, 6, 12 bytes), a pitch or base not a multiple of 64, a repacked
+ * IOSurface plane, coordinates past 16383, overlapping copies in one buffer,
+ * no room left in the stream, no GPU; and for fillBuffer: and mipmaps.
+ * OCEANMETAL_BLIT_CPU=1 sends every copy to the CPU path (as before).
+ */
+static int g_blit_cpu = -1;
+static uint32_t g_restore_dw;
+
+static int
+blit_cpu_only(void)
+{
+	int v = __atomic_load_n(&g_blit_cpu, __ATOMIC_RELAXED);
+	if (v < 0) {
+		const char *e = getenv("OCEANMETAL_BLIT_CPU");
+		v = e && e[0] == '1' && e[1] == 0;
+		__atomic_store_n(&g_blit_cpu, v, __ATOMIC_RELAXED);
+		if (v) {
+			om_log("OCEANMETAL_BLIT_CPU=1: every blit copy on the CPU (a step between GPU ranges)", NULL);
+		}
+	}
+	return v;
+}
+
+/* the 2D surface of (LEVEL, IMAGE) of texture R, *K 2D texels a texel; 0 if the engine cannot use it */
+static int
+tex_surf(struct om_res *r, uint32_t level, uint32_t image, uint32_t *fmt, uint32_t *k, struct om_b2d_surf *s)
+{
+	if (r == NULL || !r->is_tex || r->gpitch || level >= r->levels || image >= om_images(r, level) ||
+	    !om_b2d_fmt(om_bpp(r), fmt, k) || !res_gpu(r) || !r->ga || res_stale(r)) {
+		return 0;
+	}
+	uint64_t pitch = r->level_pitch[level], rows = r->level_rows[level];
+	s->ga = r->ga + r->level_off[level] + (uint64_t)image * rows * pitch;
+	s->pitch = (uint32_t)pitch;
+	s->w = om_lvl(r->w, level) * *k;
+	s->h = om_lvl(r->ht, level);
+	s->array_pitch = (uint32_t)(rows * pitch);
+	return 1;
+}
+
+/* the stream of C ready for a GPU copy of BODY dwords (restore and 2D setup emitted), *SCRATCH the
+ * flush timestamps' memory; 0: take the CPU path */
+static int
+gpu_begin(struct om_cb *c, uint64_t body, uint64_t *scratch)
+{
+	if (blit_cpu_only() || c->bad || g_fd < 0 || !om_gpu_open(0)) {
+		return 0;
+	}
+	*scratch = om_gpu_scratch();
+	if (*scratch == 0) {
+		return 0;
+	}
+	if (g_restore_dw == 0) {
+		uint32_t tmp[512];
+		struct oa5_ring r;
+		oa5_ring_init(&r, tmp, 512, NULL, 0);
+		oa5_emit_restore(&r);
+		if (r.error) {
+			return 0;
+		}
+		g_restore_dw = r.n;
+	}
+	/* the gputime.c pass timestamps around it (two CP_EVENT_WRITEs) */
+	uint64_t need = g_restore_dw + OM_B2D_BEGIN_DW + body + OM_B2D_END_DW + 10u;
+	if (need > 0x40000000ull || !cb_stream_room(c, (uint32_t)need) || c->s.overflow) {
+		return 0;       /* more than a stream chunk holds: the CPU path */
+	}
+	om_gt_pass_begin(c, 0, 0);      /* GPU time of the copy (no render target pixels) */
+	struct oa5_ring r;
+	oa5_ring_init(&r, c->s.dw + c->s.n, c->s.cap - c->s.n, NULL, 0);
+	oa5_emit_restore(&r);
+	if (r.error) {
+		return 0;
+	}
+	c->s.n += r.n;
+	om_b2d_begin(&c->s);
+	return 1;
+}
+
+static void
+gpu_end(struct om_cb *c, uint64_t scratch, const char *what)
+{
+	om_b2d_end(&c->s, scratch);
+	om_gt_pass_end(c);
+	OM_PERF_ADD(blit_gpu, 1);
+	if (__atomic_fetch_add(&g_nlog_gpu, 1, __ATOMIC_RELAXED) == 0) {
+		om_log("blit: copies run on the GPU's 2D engine (CP_BLIT) inside the command buffer's stream; first: ", what);
+	}
+}
+
+/* src / dst listed with the command buffer (read / written); 0 when the list is full */
+static int
+gpu_use(struct om_cb *c, id src, struct om_res *s, id dst, struct om_res *d)
+{
+	return cb_use(c, src, s, 0) && cb_use(c, dst, d, 1);
+}
+
+/* texture -> texture region (copy_tex_region's arguments): EMIT 0 only checks; 1 when the 2D engine
+ * does (or did) all of it */
+static int
+gpu_tex_region(struct om_cb *c, int emit, struct om_res *s, uint32_t ssl, uint32_t slv, struct mtl_origin so,
+    struct mtl_size sz, struct om_res *d, uint32_t dsl, uint32_t dlv, struct mtl_origin dor)
+{
+	if (s == NULL || d == NULL || om_bpp(s) != om_bpp(d) || sz.w == 0 || sz.h == 0) {
+		return 0;
+	}
+	uint64_t nz = sz.d ? sz.d : 1;
+	for (uint64_t z = 0; z < nz; z++) {
+		uint32_t si = (uint32_t)(s->type == MTL_TEX_3D ? so.z + z : ssl), di = (uint32_t)(d->type == MTL_TEX_3D ? dor.z + z : dsl);
+		struct om_b2d_surf ss, ds;
+		uint32_t fmt, k, fmt2, k2;
+		if (!tex_surf(s, slv, si, &fmt, &k, &ss) || !tex_surf(d, dlv, di, &fmt2, &k2, &ds) || fmt != fmt2 || k != k2 ||
+		    !om_b2d_surf_ok(&ss, so.x * k, so.y, sz.w * k, sz.h) || !om_b2d_surf_ok(&ds, dor.x * k, dor.y, sz.w * k, sz.h)) {
+			return 0;
+		}
+		if (emit && om_b2d_rect(&c->s, fmt, &ss, (uint32_t)(so.x * k), (uint32_t)so.y, &ds, (uint32_t)(dor.x * k),
+		        (uint32_t)dor.y, (uint32_t)(sz.w * k), (uint32_t)sz.h) != 0) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+gpu_copy_tex(id self, id src, id dst, const uint64_t *a)
+{
+	struct om_cb *c = blit_cb(self);
+	struct om_res *s = ST(src, K_TEX), *d = ST(dst, K_TEX);
+	struct mtl_origin so = { a[2], a[3], a[4] }, dor = { a[10], a[11], a[12] };
+	struct mtl_size sz = { a[5], a[6], a[7] };
+	uint64_t nz = sz.d ? sz.d : 1;
+	if (c == NULL || nz > 64 || !gpu_tex_region(c, 0, s, (uint32_t)a[0], (uint32_t)a[1], so, sz, d, (uint32_t)a[8],
+	        (uint32_t)a[9], dor)) {
+		return 0;
+	}
+	uint64_t scratch;
+	if (!gpu_use(c, src, s, dst, d) || !gpu_begin(c, nz * OM_B2D_RECT_DW, &scratch)) {
+		return 0;
+	}
+	(void)gpu_tex_region(c, 1, s, (uint32_t)a[0], (uint32_t)a[1], so, sz, d, (uint32_t)a[8], (uint32_t)a[9], dor);
+	gpu_end(c, scratch, "copyFromTexture:...toTexture:");
+	return 1;
+}
+
+/* copyFromTexture:toTexture: / ...sliceCount:levelCount: (run_copy_tex_all's arguments): EMIT 0
+ * checks and counts *NRECT */
+static int
+gpu_tex_all(struct om_cb *c, int emit, struct om_res *s, struct om_res *d, const uint64_t *a, uint64_t *nrect)
+{
+	uint64_t nl = a[5];
+	if (nl == ~0ull) {
+		nl = s->levels < d->levels ? s->levels : d->levels;
+	}
+	*nrect = 0;
+	for (uint64_t l = 0; l < nl; l++) {
+		uint32_t sl = (uint32_t)(a[1] + l), dl = (uint32_t)(a[3] + l);
+		if (sl >= s->levels || dl >= d->levels) {
+			return 0;
+		}
+		uint64_t ns = a[4];
+		if (ns == ~0ull) {
+			ns = om_images(s, sl) < om_images(d, dl) ? om_images(s, sl) : om_images(d, dl);
+		}
+		struct mtl_origin o = { 0, 0, 0 };
+		struct mtl_size sz = { om_lvl(s->w, sl), om_lvl(s->ht, sl), 1 };
+		if (s->type == MTL_TEX_3D) {
+			sz.d = om_lvl(s->depth, sl);
+			ns = 1;
+		}
+		for (uint64_t i = 0; i < ns; i++) {
+			if (!gpu_tex_region(c, emit, s, (uint32_t)(a[0] + i), sl, o, sz, d, (uint32_t)(a[2] + i), dl, o)) {
+				return 0;
+			}
+			*nrect += sz.d ? sz.d : 1;
+		}
+	}
+	return *nrect != 0;
+}
+
+static int
+gpu_copy_tex_all(id self, id src, id dst, const uint64_t *a)
+{
+	struct om_cb *c = blit_cb(self);
+	struct om_res *s = ST(src, K_TEX), *d = ST(dst, K_TEX);
+	uint64_t nrect = 0, scratch;
+	if (c == NULL || s == NULL || d == NULL || !gpu_tex_all(c, 0, s, d, a, &nrect) || nrect > 256 ||
+	    !gpu_use(c, src, s, dst, d) || !gpu_begin(c, nrect * OM_B2D_RECT_DW, &scratch)) {
+		return 0;
+	}
+	(void)gpu_tex_all(c, 1, s, d, a, &nrect);
+	gpu_end(c, scratch, "copyFromTexture:toTexture:");
+	return 1;
+}
+
+/* buffer -> buffer: rows of a 4096-byte pitch when both ends are 64-byte aligned (one rectangle for
+ * up to 64 MB) and one-row copies for the rest (emit_blit_buffer); *DW the stream it needs */
+#define BUF_PITCH 4096u
+static int
+gpu_buf_plan(uint64_t src, uint64_t dst, uint64_t n, uint64_t *rows, uint64_t *rest, uint64_t *dw)
+{
+	*rows = (src & 63u) == 0 && (dst & 63u) == 0 ? n / BUF_PITCH : 0;
+	if (*rows >= OM_B2D_MAX_COORD) {
+		*rows = OM_B2D_MAX_COORD - 1u;
+	}
+	*rest = n - *rows * BUF_PITCH;
+	uint64_t nrow1 = om_b2d_buffer_rows(*rest);
+	*dw = (*rows ? OM_B2D_RECT_DW : 0) + nrow1 * OM_B2D_BUFROW_DW;
+	return nrow1 <= 64;     /* an unaligned copy of more than 1 MB: the CPU */
+}
+
+static int
+gpu_copy_buf(id self, id src, id dst, uint64_t so, uint64_t dof, uint64_t n)
+{
+	struct om_cb *c = blit_cb(self);
+	struct om_res *s = ST(src, K_BUF), *d = ST(dst, K_BUF);
+	if (c == NULL || s == NULL || d == NULL || n == 0 || so > s->len || n > s->len - so || dof > d->len ||
+	    n > d->len - dof || (om_root(s) == om_root(d) && so < dof + n && dof < so + n) || !res_gpu(s) || !res_gpu(d) ||
+	    !s->ga || !d->ga || res_stale(s) || res_stale(d)) {
+		return 0;
+	}
+	uint64_t sa = s->ga + so, da = d->ga + dof, rows, rest, dw, scratch;
+	if (!gpu_buf_plan(sa, da, n, &rows, &rest, &dw) || !gpu_use(c, src, s, dst, d) || !gpu_begin(c, dw, &scratch)) {
+		return 0;
+	}
+	if (rows) {
+		struct om_b2d_surf ss = { sa, BUF_PITCH, BUF_PITCH / 4u, (uint32_t)rows, BUF_PITCH * (uint32_t)rows };
+		struct om_b2d_surf ds = { da, BUF_PITCH, BUF_PITCH / 4u, (uint32_t)rows, BUF_PITCH * (uint32_t)rows };
+		(void)om_b2d_rect(&c->s, OM_B2D_RB5_R8G8B8A8_UNORM, &ss, 0, 0, &ds, 0, 0, BUF_PITCH / 4u, (uint32_t)rows);
+	}
+	if (rest) {
+		(void)om_b2d_buffer(&c->s, sa + rows * BUF_PITCH, da + rows * BUF_PITCH, rest);
+	}
+	gpu_end(c, scratch, "copyFromBuffer:...toBuffer:");
+	return 1;
+}
+
+/* buffer <-> texture (run_buf_tex's arguments a[0..11]) */
+static int
+gpu_buf_tex(id self, id bobj, id tobj, const uint64_t *a)
+{
+	struct om_cb *c = blit_cb(self);
+	int to_tex = a[11] != 0;
+	struct om_res *b = ST(bobj, K_BUF), *t = ST(tobj, K_TEX);
+	uint64_t boff = a[0], bpr = a[1], bpi = a[2], w = a[3], h = a[4], nz = a[5] ? a[5] : 1;
+	uint32_t slice = (uint32_t)a[6], level = (uint32_t)a[7];
+	uint64_t ox = a[8], oy = a[9], oz = a[10];
+	if (c == NULL || b == NULL || t == NULL || w == 0 || h == 0 || nz > 64 || !res_gpu(b) || !b->ga || res_stale(b)) {
+		return 0;
+	}
+	uint64_t row = w * om_bpp(t);
+	bpr = bpr ? bpr : row;
+	bpi = bpi ? bpi : bpr * h;
+	if (bpr < row || boff > b->len || (nz - 1) * bpi + (h - 1) * bpr + row > b->len - boff || bpr > 0xffffffffull ||
+	    bpi > 0xffffffffull) {
+		return 0;
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		uint64_t scratch = 0;
+		if (pass == 1 && (!gpu_use(c, to_tex ? bobj : tobj, to_tex ? b : t, to_tex ? tobj : bobj, to_tex ? t : b) ||
+		        !gpu_begin(c, nz * OM_B2D_RECT_DW, &scratch))) {
+			return 0;
+		}
+		for (uint64_t z = 0; z < nz; z++) {
+			uint32_t img = (uint32_t)(t->type == MTL_TEX_3D ? oz + z : slice), fmt, k;
+			struct om_b2d_surf ts, bs;
+			if (!tex_surf(t, level, img, &fmt, &k, &ts)) {
+				return 0;
+			}
+			bs.ga = b->ga + boff + z * bpi;
+			bs.pitch = (uint32_t)bpr;
+			bs.w = (uint32_t)(w * k);
+			bs.h = (uint32_t)h;
+			bs.array_pitch = (uint32_t)bpi;
+			if (!om_b2d_surf_ok(&ts, ox * k, oy, w * k, h) || !om_b2d_surf_ok(&bs, 0, 0, w * k, h)) {
+				return 0;
+			}
+			if (pass == 1) {
+				(void)(to_tex ? om_b2d_rect(&c->s, fmt, &bs, 0, 0, &ts, (uint32_t)(ox * k), (uint32_t)oy, (uint32_t)(w * k),
+						    (uint32_t)h)
+					      : om_b2d_rect(&c->s, fmt, &ts, (uint32_t)(ox * k), (uint32_t)oy, &bs, 0, 0, (uint32_t)(w * k),
+						    (uint32_t)h));
+			}
+		}
+		if (pass == 1) {
+			gpu_end(c, scratch, to_tex ? "copyFromBuffer:...toTexture:" : "copyFromTexture:...toBuffer:");
+		}
+	}
+	return 1;
 }
 
 /* ------------------------------------------------------------ texture -> texture */
@@ -159,9 +473,12 @@ blit_copy_tex(id self, SEL _cmd, id src, uint64_t ssl, uint64_t slv, struct mtl_
     uint64_t dsl, uint64_t dlv, struct mtl_origin dor)
 {
 	NOTE(self, _cmd);
+	uint64_t v[13] = { ssl, slv, so.x, so.y, so.z, sz.w, sz.h, sz.d, dsl, dlv, dor.x, dor.y, dor.z };
+	if (gpu_copy_tex(self, src, dst, v)) {
+		return;
+	}
 	struct om_step *st = new_step(run_copy_tex, src, dst);
 	if (st) {
-		uint64_t v[13] = { ssl, slv, so.x, so.y, so.z, sz.w, sz.h, sz.d, dsl, dlv, dor.x, dor.y, dor.z };
 		for (int i = 0; i < 13; i++) {
 			st->a[i] = v[i];
 		}
@@ -207,6 +524,10 @@ static void
 blit_copy_tex_all(id self, SEL _cmd, id src, id dst)
 {
 	NOTE(self, _cmd);
+	uint64_t v[6] = { 0, 0, 0, 0, ~0ull, ~0ull };
+	if (gpu_copy_tex_all(self, src, dst, v)) {
+		return;
+	}
 	struct om_step *st = new_step(run_copy_tex_all, src, dst);
 	if (st) {
 		st->a[4] = st->a[5] = ~0ull;
@@ -219,6 +540,10 @@ blit_copy_tex_levels(id self, SEL _cmd, id src, uint64_t ssl, uint64_t slv, id d
     uint64_t nslices, uint64_t nlevels)
 {
 	NOTE(self, _cmd);
+	uint64_t v[6] = { ssl, slv, dsl, dlv, nslices, nlevels };
+	if (gpu_copy_tex_all(self, src, dst, v)) {
+		return;
+	}
 	struct om_step *st = new_step(run_copy_tex_all, src, dst);
 	if (st) {
 		st->a[0] = ssl;
@@ -257,6 +582,9 @@ static void
 blit_copy_buf(id self, SEL _cmd, id src, uint64_t so, id dst, uint64_t dof, uint64_t n)
 {
 	NOTE(self, _cmd);
+	if (gpu_copy_buf(self, src, dst, so, dof, n)) {
+		return;
+	}
 	struct om_step *st = new_step(run_copy_buf, src, dst);
 	if (st) {
 		st->a[0] = so;
@@ -343,9 +671,12 @@ blit_buf_to_tex(id self, SEL _cmd, id buf, uint64_t boff, uint64_t bpr, uint64_t
     uint64_t slice, uint64_t level, struct mtl_origin o)
 {
 	NOTE(self, _cmd);
+	uint64_t v[12] = { boff, bpr, bpi, sz.w, sz.h, sz.d, slice, level, o.x, o.y, o.z, 1 };
+	if (gpu_buf_tex(self, buf, tex, v)) {
+		return;
+	}
 	struct om_step *st = new_step(run_buf_tex, buf, tex);
 	if (st) {
-		uint64_t v[12] = { boff, bpr, bpi, sz.w, sz.h, sz.d, slice, level, o.x, o.y, o.z, 1 };
 		for (int i = 0; i < 12; i++) {
 			st->a[i] = v[i];
 		}
@@ -358,9 +689,12 @@ blit_tex_to_buf(id self, SEL _cmd, id tex, uint64_t slice, uint64_t level, struc
     id buf, uint64_t boff, uint64_t bpr, uint64_t bpi)
 {
 	NOTE(self, _cmd);
+	uint64_t v[12] = { boff, bpr, bpi, sz.w, sz.h, sz.d, slice, level, o.x, o.y, o.z, 0 };
+	if (gpu_buf_tex(self, buf, tex, v)) {
+		return;
+	}
 	struct om_step *st = new_step(run_buf_tex, tex, buf);
 	if (st) {
-		uint64_t v[12] = { boff, bpr, bpi, sz.w, sz.h, sz.d, slice, level, o.x, o.y, o.z, 0 };
 		for (int i = 0; i < 12; i++) {
 			st->a[i] = v[i];
 		}

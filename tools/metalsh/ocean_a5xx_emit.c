@@ -1804,6 +1804,16 @@ emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const stru
    reg1(r, REG5_VFD_CONTROL_0, F5_VFD_CONTROL_0_VTXCNT(j));
 }
 
+bool
+oa5_fs_reads_fb(const struct osc_entry *e)
+{
+   if (e == NULL || !(e->flags & OSC_F_FB_FETCH) || (e->flags & OSC_F_FB_UNREAD))
+      return false;
+   /* a cache from before mkcache.py's fb_reads: the [[color(n)]] slots (23..30) are reached
+    * through the texture table (sam.s2en) or a plain t#23..30; neither in the code: never read */
+   return (e->flags & OSC_F_USES_INDIRECT_TEX) || (e->tex_mask >> 23) != 0;
+}
+
 void
 oa5_emit_fb_read_barrier(struct oa5_ring *r, struct oa5_addr scratch8)
 {

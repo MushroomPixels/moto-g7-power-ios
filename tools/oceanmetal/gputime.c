@@ -1,6 +1,7 @@
 /*
- * GPU-side render pass timing (OCEANMETAL_GPU_TIME=1, off by default: the
- * command streams are then unchanged). docs/metal-ca-gpu-cost.md section 2.
+ * GPU-side render pass timing (on by default: the frames / frames2 lines'
+ * real GPU execution time; OCEANMETAL_GPU_TIME=0 turns it off, and the
+ * command streams are then unchanged). GPU blits (blit.c) are timed as passes. docs/metal-ca-gpu-cost.md section 2.
  *
  * The frame line's "GPU" time is host time from the first submit to
  * retirement: it includes the submit ioctl's IOSurface cache maintenance, the
@@ -41,7 +42,7 @@ om_gt_enabled(void)
 {
 	if (g_gt_on < 0) {
 		const char *e = getenv("OCEANMETAL_GPU_TIME");
-		g_gt_on = e && e[0] == '1';
+		g_gt_on = !(e && e[0] == '0');  /* on unless OCEANMETAL_GPU_TIME=0 (the frames2 line's GPU exec) */
 	}
 	return g_gt_on;
 }

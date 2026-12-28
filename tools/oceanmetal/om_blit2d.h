@@ -1,0 +1,200 @@
+/*
+ * The A5xx 2D engine (CP_BLIT) for blit.c's copies, so that they stay in the
+ * command buffer's GPU stream instead of draining the GPU for a CPU copy
+ * between two GPU ranges (docs/60fps-plan.md item 5). The packets follow
+ * Mesa's freedreno fd5_blitter.c (MIT): emit_setup, emit_blit (textures)
+ * and emit_blit_buffer (buffers: one-row R8 surfaces, at most 16 KB - 64 a
+ * row, the address aligned down to 64 bytes and the difference in x), as
+ * the kernel's display copy does (xnu patch 2092 od_fbc_emit: the same
+ * registers, highest bank bit 14). Register offsets and fields are a5xx.xml's
+ * (b2d-check.py compares the OM_B2D_* offsets below with Mesa's a5xx.xml).
+ *
+ * Every copy is a bit copy: the surfaces get an 8-bit UNORM format of the
+ * texel size (R8, R8G8, R8G8B8A8; 8 and 16-byte texels as two or four
+ * R8G8B8A8 texels, x scaled), ROP_COPY with the UNORM8 internal format, so
+ * nothing is converted (BGRA stays BGRA, half floats keep their bits).
+ * What the caller does around a copy (blit.c): the restore (oa5_emit_restore,
+ * which also invalidates the texture cache the 2D engine reads through),
+ * then om_b2d_begin, one or more om_b2d_rect / om_b2d_buffer, om_b2d_end
+ * (the CCU flushes: the destination is in memory before anything after it).
+ *
+ * Header only, freestanding (om_pm4.h primitives); hlist-host's sibling
+ * blit2d-host.c checks the streams.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef OM_BLIT2D_H
+#define OM_BLIT2D_H
+
+/* registers (a5xx.xml) */
+#define OM_B2D_REG_RB_CCU_CNTL          0x0cc7u
+#define OM_B2D_REG_RB_MODE_CNTL         0x0cc6u
+#define OM_B2D_REG_SP_MODE_CNTL         0x0ec2u
+#define OM_B2D_REG_TPL1_MODE_CNTL       0x0f02u
+#define OM_B2D_REG_HLSQ_MODE_CNTL       0x0e06u
+#define OM_B2D_REG_RB_RENDER_CNTL       0xe141u
+#define OM_B2D_REG_RB_CNTL              0xe140u
+#define OM_B2D_REG_GRAS_CL_CNTL         0xe000u
+#define OM_B2D_REG_RB_2D_BLIT_CNTL      0x2100u
+#define OM_B2D_REG_GRAS_2D_BLIT_CNTL    0x2180u
+#define OM_B2D_REG_UNKNOWN_2184         0x2184u
+#define OM_B2D_REG_RB_2D_SRC_INFO       0x2107u
+#define OM_B2D_REG_GRAS_2D_SRC_INFO     0x2181u
+#define OM_B2D_REG_RB_2D_DST_INFO       0x2110u
+#define OM_B2D_REG_GRAS_2D_DST_INFO     0x2182u
+#define OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO 0x2000u
+#define OM_B2D_REG_SP_A2D_OUTPUT_INFO   0x2040u
+
+/* packets and enums (adreno_pm4.xml, a5xx.xml, adreno_common.xml) */
+#define OM_B2D_CP_BLIT          0x2cu
+#define OM_B2D_BLIT2D           5u      /* CP_SET_RENDER_MODE */
+#define OM_B2D_END2D            8u
+#define OM_B2D_BLIT_OP_SCALE    3u
+#define OM_B2D_RB5_R8_UNORM     0x03u
+#define OM_B2D_RB5_R8G8_UNORM   0x0fu
+#define OM_B2D_RB5_R8G8B8A8_UNORM 0x30u
+/* RB_2D_BLIT_CNTL / GRAS_2D_BLIT_CNTL: ROP_COPY (12) << 23, IFMT R2D_UNORM8 (0) << 28, UNK31 */
+#define OM_B2D_BLIT_CNTL        (12u << 23 | 0u << 28 | 1u << 31)
+
+/* the 2D engine's coordinate range (CP_BLIT X / Y: 14 bits) and the widest buffer row */
+#define OM_B2D_MAX_COORD        16384u
+#define OM_B2D_BUF_ROW          (0x4000u - 0x40u)
+
+struct om_b2d_surf {
+	uint64_t ga;            /* first byte of the image (64-byte aligned) */
+	uint32_t pitch;         /* bytes, multiple of 64 */
+	uint32_t w, h;          /* the image in its own texels (TPL1_A2D_SRC_TEXTURE_SIZE of a source) */
+	uint32_t array_pitch;   /* bytes (RB_2D_*_SIZE ARRAY_PITCH, as Mesa: the layer stride) */
+};
+
+/* a texel of BPP bytes as the 2D engine copies it: *FMT, and *K 2D texels per texel; 0: no bit-copy
+ * format (3, 6, 12 ... byte texels: the CPU copies those) */
+static inline int
+om_b2d_fmt(uint32_t bpp, uint32_t *fmt, uint32_t *k)
+{
+	switch (bpp) {
+	case 1: *fmt = OM_B2D_RB5_R8_UNORM; *k = 1; return 1;
+	case 2: *fmt = OM_B2D_RB5_R8G8_UNORM; *k = 1; return 1;
+	case 4: *fmt = OM_B2D_RB5_R8G8B8A8_UNORM; *k = 1; return 1;
+	case 8: *fmt = OM_B2D_RB5_R8G8B8A8_UNORM; *k = 2; return 1;
+	case 16: *fmt = OM_B2D_RB5_R8G8B8A8_UNORM; *k = 4; return 1;
+	default: return 0;
+	}
+}
+
+/* a5xx_2d_surf_info: COLOR_FORMAT, TILE5_LINEAR (0) << 8, WZYX (0) << 10 */
+static inline uint32_t om_b2d_info(uint32_t fmt) { return fmt & 0xffu; }
+/* RB_2D_*_SIZE: PITCH >> 6 in 0..15, ARRAY_PITCH >> 6 in 16..31 (Mesa's macros truncate the same way) */
+static inline uint32_t om_b2d_size(uint32_t pitch, uint32_t array_pitch)
+{
+	return (pitch >> 6 & 0xffffu) | ((array_pitch >> 6) << 16 & 0xffff0000u);
+}
+
+/* fd5_emit_sysmem_prep, what a 2D blit needs of it (the kernel's od_fbc_emit), then fd5_blitter.c
+ * emit_setup for a UNORM8 copy, highest bank bit 14 (as the restore's RB_MODE_CNTL 0x42) */
+static inline void
+om_b2d_begin(struct om_pm4 *s)
+{
+	P7(s, OM_CP_SKIP_IB2_ENABLE_GLOBAL, 0);
+	P7(s, OM_CP_EVENT_WRITE, OM_PC_CCU_INVALIDATE_COLOR);
+	OM_WFI(s);
+	R(s, OM_B2D_REG_RB_CCU_CNTL, 0x04000000u);      /* sysmem: fd5_gmem.c */
+	R(s, OM_B2D_REG_RB_RENDER_CNTL, 0x00000008u);
+	R(s, OM_B2D_REG_RB_2D_BLIT_CNTL, OM_B2D_BLIT_CNTL);
+	R(s, OM_B2D_REG_GRAS_2D_BLIT_CNTL, OM_B2D_BLIT_CNTL);
+	R(s, OM_B2D_REG_UNKNOWN_2184, 0x00000009u);
+	R(s, OM_B2D_REG_RB_CNTL, 1u << 17);             /* BYPASS */
+	R(s, OM_B2D_REG_RB_MODE_CNTL, 1u << 1);         /* HIGHESTBANKBIT 14 - 13 */
+	R(s, OM_B2D_REG_SP_MODE_CNTL, 0x4u | 0x8u);     /* CONSTANT_DEMOTION_ENABLE | 0x8 */
+	R(s, OM_B2D_REG_TPL1_MODE_CNTL, 0x00000244u | 1u << 7);
+	R(s, OM_B2D_REG_HLSQ_MODE_CNTL, 0x00000002u);
+	R(s, OM_B2D_REG_GRAS_CL_CNTL, 0x00000181u);
+}
+
+/* source / destination registers of one blit (emit_blit / emit_blit_buffer): FMT both sides */
+static inline void
+om_b2d_surfaces(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, const struct om_b2d_surf *dst)
+{
+	P7(s, OM_CP_SET_RENDER_MODE, OM_B2D_BLIT2D);
+	R(s, OM_B2D_REG_RB_2D_SRC_INFO, om_b2d_info(fmt), OM_LO(src->ga), OM_HI(src->ga),
+	    om_b2d_size(src->pitch, src->array_pitch), 0u, 0u, 0u, 0u, 0u);
+	R(s, OM_B2D_REG_GRAS_2D_SRC_INFO, om_b2d_info(fmt));
+	R(s, OM_B2D_REG_RB_2D_DST_INFO, om_b2d_info(fmt), OM_LO(dst->ga), OM_HI(dst->ga),
+	    om_b2d_size(dst->pitch, dst->array_pitch), 0u, 0u, 0u, 0u, 0u);
+	R(s, OM_B2D_REG_GRAS_2D_DST_INFO, om_b2d_info(fmt));
+	R(s, OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO, om_b2d_info(fmt), (src->w & 0x7fffu) | (src->h & 0x7fffu) << 15,
+	    OM_LO(src->ga), OM_HI(src->ga), (src->pitch >> 6 & 0x7fffu) << 9);
+	R(s, OM_B2D_REG_SP_A2D_OUTPUT_INFO, (fmt & 0xffu) << 3);     /* OUTPUT_IFMT_2D_FLOAT, no half precision */
+}
+
+static inline void
+om_b2d_cp_blit(struct om_pm4 *s, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h)
+{
+	P7(s, OM_B2D_CP_BLIT, OM_B2D_BLIT_OP_SCALE, sx | sy << 16, (sx + w - 1u) | (sy + h - 1u) << 16, dx | dy << 16,
+	    (dx + w - 1u) | (dy + h - 1u) << 16);
+	P7(s, OM_CP_SET_RENDER_MODE, OM_B2D_END2D);
+}
+
+/* is the W x H rectangle at (X, Y) of surface S (in 2D texels) something the engine can address */
+static inline int
+om_b2d_surf_ok(const struct om_b2d_surf *s, uint64_t x, uint64_t y, uint64_t w, uint64_t h)
+{
+	return s->ga && (s->ga & 63u) == 0 && s->pitch && (s->pitch & 63u) == 0 && (s->pitch >> 6) <= 0xffffu &&
+	    w && h && x + w <= OM_B2D_MAX_COORD && y + h <= OM_B2D_MAX_COORD && x + w <= s->w && y + h <= s->h &&
+	    s->w < 0x8000u && s->h < 0x8000u;
+}
+
+/* a texture rectangle: W x H 2D texels from (SX, SY) of SRC to (DX, DY) of DST, FMT both;
+ * -1 (nothing emitted) when the engine cannot address it */
+static inline int
+om_b2d_rect(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, uint32_t sx, uint32_t sy,
+            const struct om_b2d_surf *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h)
+{
+	if (!om_b2d_surf_ok(src, sx, sy, w, h) || !om_b2d_surf_ok(dst, dx, dy, w, h)) {
+		return -1;
+	}
+	om_b2d_surfaces(s, fmt, src, dst);
+	om_b2d_cp_blit(s, sx, sy, dx, dy, w, h);
+	return 0;
+}
+
+/* dwords one om_b2d_rect emits */
+#define OM_B2D_RECT_DW  (2u + 10u + 2u + 10u + 2u + 6u + 2u + 6u + 2u)
+#define OM_B2D_BEGIN_DW (2u + 2u + 1u + 11u * 2u)
+#define OM_B2D_END_DW   (2u + 5u + 5u + 1u)
+
+/* N bytes from buffer address SRC to DST (emit_blit_buffer): rows of at most OM_B2D_BUF_ROW bytes,
+ * each a one-row R8 surface at the address aligned down to 64 and the remainder as x; returns the
+ * rows emitted */
+static inline uint32_t
+om_b2d_buffer(struct om_pm4 *s, uint64_t src, uint64_t dst, uint64_t n)
+{
+	uint32_t rows = 0;
+	uint32_t sshift = (uint32_t)(src & 0x3fu), dshift = (uint32_t)(dst & 0x3fu);
+	for (uint64_t off = 0; off < n; off += OM_B2D_BUF_ROW, rows++) {
+		uint64_t soff = (src + off) & ~0x3full, doff = (dst + off) & ~0x3full;
+		uint32_t w = (uint32_t)(n - off < OM_B2D_BUF_ROW ? n - off : OM_B2D_BUF_ROW);
+		uint32_t p = (w + 63u) & ~63u;
+		struct om_b2d_surf ss = { soff, p, sshift + w, 1, 128 }, ds = { doff, p, dshift + w, 1, 128 };
+		om_b2d_surfaces(s, OM_B2D_RB5_R8_UNORM, &ss, &ds);
+		om_b2d_cp_blit(s, sshift, 0, dshift, 0, w, 1);
+		OM_WFI(s);
+	}
+	return rows;
+}
+
+/* rows om_b2d_buffer emits for N bytes, and its dwords */
+static inline uint64_t om_b2d_buffer_rows(uint64_t n) { return (n + OM_B2D_BUF_ROW - 1u) / OM_B2D_BUF_ROW; }
+#define OM_B2D_BUFROW_DW (OM_B2D_RECT_DW + 1u)
+
+/* fd5_emit_sysmem_fini's flushes (the kernel's od_fbc_emit end): the destination reaches memory, and
+ * the work after it waits for that. SCRATCH: 16 bytes for the flush timestamps (never address 0). */
+static inline void
+om_b2d_end(struct om_pm4 *s, uint64_t scratch)
+{
+	P7(s, OM_CP_SKIP_IB2_ENABLE_GLOBAL, 0);
+	P7(s, OM_CP_EVENT_WRITE, 1u << 30 | OM_PC_CCU_FLUSH_COLOR_TS, OM_LO(scratch), OM_HI(scratch), 0u);
+	P7(s, OM_CP_EVENT_WRITE, 1u << 30 | OM_PC_CCU_FLUSH_DEPTH_TS, OM_LO(scratch + 8u), OM_HI(scratch + 8u), 0u);
+	OM_WFI(s);
+}
+
+#endif

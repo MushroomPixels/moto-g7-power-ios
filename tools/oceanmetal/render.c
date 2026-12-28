@@ -50,6 +50,8 @@
 #include "om_objc.h"
 #include "m8core.h"
 #include "m10core.h"    /* om_place_draw: a draw's place in the growable stream */
+#include "omlife.h"     /* om_wait_retire: recycling arenas under handle pressure */
+uint64_t om_now_ms(void);      /* cmdbuf.c */
 
 #define NOTE(self, cmd) om_note(ORIG_IMPL, (self), (cmd), NULL, NULL)
 
@@ -507,33 +509,63 @@ struct m8_enc {
  * pool overflowed). Bytes handed out are never written again: an arena
  * restarts at 0 only when nothing but the pool holds it.
  */
-#define ARENA_POOL 8
+#define ARENA_POOL 32
 static os_unfair_lock g_arena_lock;
 static id g_arena_pool[ARENA_POOL];
 static uint32_t g_narena;
+static uint32_t g_arena_waits;
 
+/* a pooled arena nothing but the pool holds, or NULL */
 static id
-arena_get(id dev)
+arena_pooled(void)
 {
 	static SEL rc;
 	if (rc == NULL) {
 		rc = S_("retainCount");
 	}
+	id b = NULL;
 	os_unfair_lock_lock(&g_arena_lock);
-	for (uint32_t i = 0; i < g_narena; i++) {
-		id b = g_arena_pool[i];
-		if (((uint64_t (*)(id, SEL))objc_msgSend)(b, rc) == 1) {
+	for (uint32_t i = 0; i < g_narena && b == NULL; i++) {
+		if (((uint64_t (*)(id, SEL))objc_msgSend)(g_arena_pool[i], rc) == 1) {
+			b = g_arena_pool[i];
 			g_arena_pool[i] = g_arena_pool[--g_narena];
-			os_unfair_lock_unlock(&g_arena_lock);
-			return b;
 		}
 	}
 	os_unfair_lock_unlock(&g_arena_lock);
+	return b;
+}
+
+/* An arena: a pooled one that is free, else a new buffer. When no buffer can be made (the
+ * kernel's 256 handles or its memory used up even after objects.c's relief: boot 119, "no memory
+ * for the texture table", and the frame failed), recycle instead: wait for in-flight command
+ * buffers to retire until one of the pool's arenas is free again (at most 2 s), so a frame does
+ * not fail for its border colours, texture tables or set*Bytes data. */
+static id
+arena_get(id dev)
+{
+	id b = arena_pooled();
+	if (b) {
+		return b;
+	}
 	OM_PERF_ADD(arena_new, 1);
 	/* write-combined: the CPU only writes it (and the emitter reads a few constants back) */
-	id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"), ARENA_SIZE, 1);
+	b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"), ARENA_SIZE, 1);
 	if (b) {
 		(void)m_id_id(b, "setLabel:", OCEAN_CFSTR("com.ocean.metal.bytes-arena"));
+		return b;
+	}
+	uint64_t t0 = om_now_ms();
+	while (b == NULL && om_now_ms() - t0 < 2000) {
+		uint32_t n = om_wait_retire(50);
+		b = arena_pooled();
+		if (b == NULL && n == 0) {
+			(void)usleep(1000);     /* nothing in flight retired: the pool's arenas are held elsewhere */
+		}
+	}
+	uint32_t k = g_arena_waits++;
+	if (k < 8 || (k & 63) == 0) {
+		logm("arena: no new buffer (GPU handles / memory used up): ",
+		    b ? "recycled a pooled arena after in-flight work retired" : "none came free within 2 s", NULL);
 	}
 	return b;
 }
@@ -1089,7 +1121,8 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 	put_s(&l, p->fs.e ? osc_str(p->fs.f, p->fs.e->name) : "?");
 	put_s(&l, " (entry ");
 	put_u(&l, p->fs.e ? (uint64_t)(p->fs.e - p->fs.f->entries) : 0);
-	put_s(&l, p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH) ? ", fb fetch" : "");
+	put_s(&l, om_m8_fb_barrier(p) ? ", fb fetch (barrier)"
+		  : p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH) ? ", [[color(0)]] never read (no barrier)" : "");
 	put_s(&l, P->has_fb ? ", generic fallback" : "");
 	put_s(&l, ") prim ");
 	put_u(&l, d->primitive);
@@ -1398,6 +1431,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	om_cb_stream_done(cb, start + r.n);
 	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
 		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
+	}
+	if (om_m8_fb_barrier(&p)) {
+		OM_PERF_ADD(fb_barriers, 1);    /* this draw drains the GPU first (the frames2 line) */
 	}
 	st->cont_end = start + r.n;
 	st->cont_steps = nsteps;

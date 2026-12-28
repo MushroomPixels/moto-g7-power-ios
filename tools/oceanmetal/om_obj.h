@@ -16,6 +16,7 @@
 #include "oceangpu.h"
 #include "om_pm4.h"
 #include "m10core.h"
+#include "om_hlist.h"
 
 /* Metal enums (MTLPixelFormat, MTLTextureType, ...) */
 #define MTL_PF_A8UNORM          1
@@ -274,7 +275,6 @@ struct om_queue {
  * (om_reslist_split) */
 #define CB_MAXTARGETS 512
 #define CB_MAXCHUNKS 64     /* stream chunks per command buffer (cb_stream_chain) */
-#define CB_MAXBLOCKS 16
 #define CB_INLINE_SEGS 3
 
 /* A command buffer is a list of steps run in order: GPU work (a range of the
@@ -308,8 +308,7 @@ struct om_cb {
 	id target_objs[CB_MAXTARGETS];  /* retained */
 	uint8_t target_written[CB_MAXTARGETS];  /* GPU writes it: read back after GPU work */
 	uint32_t ntargets;
-	void *done[CB_MAXBLOCKS], *sched[CB_MAXBLOCKS];
-	uint32_t ndone, nsched;
+	struct om_hlist done, sched;    /* completed / scheduled handlers (copied blocks), any number, in order */
 	id label;
 	uint32_t seq, rbbm, nsubmit;
 	uint32_t nsubmit2;      /* of the nsubmit: OGPU_SUBMIT2 (kernel cache maintenance + surface fence) */
@@ -330,6 +329,7 @@ struct om_cb {
 	int prepared;           /* first GPU range of this commit: IOSurfaces re-read */
 	const char *why;        /* the failure reason (job.failed) */
 	int bad_fail;           /* enum om_fail of an encode-time failure (bad), 0: Internal */
+	char bad_why[128];      /* the first encode-time failure's reason (cb_fail), for the commit line and -error */
 	int fail;               /* enum om_fail the command buffer ended with (-error's code) */
 	struct om_seg seg_inline[CB_INLINE_SEGS];       /* job.seg when it fits (build_segs) */
 	/* the stream's memory (cb_stream): an OGPU_ALLOC mapped write-combined (DW_H, its GPU address and
@@ -357,6 +357,8 @@ struct om_cb {
 	int gt_open, gt_lost;
 	uint64_t gt_px, gt_exec;
 	struct om_gt_pass gt_pass[OM_GT_PASSES];
+	/* the frames2 line (cmdbuf.c): this command buffer's post-GPU sync and CPU steps (ticks) */
+	uint64_t t_post, t_steps;
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);

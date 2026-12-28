@@ -118,6 +118,14 @@ python3 -I "$here/pm4-check.py" ${OM_RE_ROOT:+"$re_root/build/mesa"} || fail=1
 echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
 python3 -I "$here/m8-check.py" ${OM_RE_ROOT:+--build "$re_root/build"} || fail=1
 
+echo "== framebuffer-fetch barrier only for an FS that reads the render target (mkcache.py fb_reads, OSC_F_FB_UNREAD)"
+python3 -I - "$here/../metalsh" <<'PYEOF' || fail=1
+import sys
+sys.path.insert(0, sys.argv[1])
+import mkcache
+sys.exit(0 if mkcache.fb_reads_self_test() else 1)
+PYEOF
+
 echo "== M11 compute emitter (compute_emit.c) against a transcription of Mesa's fd5_launch_grid"
 m11cache=$out/OceanMetal.bundle/ocean-shaders.cache
 [ -f "$m11cache" ] || m11cache=$re_root/build/metalsh/ocean-shaders.cache
@@ -208,6 +216,27 @@ else
 	fail=1
 fi
 rm -rf "$evtmp"
+
+echo "== command buffer handler lists (om_hlist.h, hlist-host.c): any number of scheduled / completed handlers, in order"
+hltmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/hlist-host.c" -o "$hltmp/hlist-host"; then
+	"$hltmp/hlist-host" || fail=1
+else
+	echo "  hlist-host did not build"
+	fail=1
+fi
+rm -rf "$hltmp"
+
+echo "== blit copies on the 2D engine (om_blit2d.h, blit2d-host.c; offsets against a5xx.xml, b2d-check.py)"
+b2tmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/blit2d-host.c" -o "$b2tmp/blit2d-host"; then
+	"$b2tmp/blit2d-host" || fail=1
+else
+	echo "  blit2d-host did not build"
+	fail=1
+fi
+rm -rf "$b2tmp"
+python3 -I "$here/b2d-check.py" "$re_root/build/mesa" || fail=1
 
 echo "== crash guard decision (om_guard.c og_decide, guard-host.c)"
 gtmp=$(mktemp -d)

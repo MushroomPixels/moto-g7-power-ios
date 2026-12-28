@@ -191,6 +191,7 @@ void dispatch_resume(void *obj);
 typedef struct _opaque_pthread_t *pthread_t;
 int pthread_create(pthread_t *thread, const void *attr, void *(*start)(void *), void *arg);
 int pthread_detach(pthread_t thread);
+pthread_t pthread_self(void);
 int *__error(void);
 /* mach time (libsystem_kernel) */
 struct mach_timebase_info {

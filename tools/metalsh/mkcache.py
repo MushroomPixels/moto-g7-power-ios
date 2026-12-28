@@ -124,7 +124,7 @@ EF = dict(DOUBLE_THREADSIZE=1 << 0, NEED_PIXLOD=1 << 1, NEED_FULL_QUAD=1 << 2, H
           NEED_DRIVER_PARAMS=1 << 8, HAS_BRANCH=1 << 9, USES_LDC=1 << 10, USES_GLOBAL_MEM=1 << 11,
           USES_PRIVATE_MEM=1 << 12, USES_INDIRECT_TEX=1 << 13, WRITES_PSIZE=1 << 14, WRITES_DEPTH=1 << 15,
           USES_IMAGE=1 << 16, USES_SHARED=1 << 17, FB_FETCH=1 << 18, USES_RASTER_ORDER=1 << 19,
-          TILE_FALLBACK=1 << 20)
+          TILE_FALLBACK=1 << 20, FB_UNREAD=1 << 21)
 
 # binding kinds
 BK = {k: i for i, k in enumerate([
@@ -272,6 +272,58 @@ def asm_facts(asm):
     return f
 
 
+ASM_MOVI = re.compile(r'^\s*(?:\([^)]*\)\s*)*mov\.[us]\d+[us]\d+\s+(h?r\d+\.[xyzw]),\s*(-?\d+|0x[0-9a-f]+)\s*$')
+ASM_DST = re.compile(r'^\s*(?:\([^)]*\)\s*)*[a-z][\w.]*\s+(?:\([^)]*\)\s*)*(h?r\d+\.[xyzw])')
+
+
+def fb_reads(asm, slots):
+    """Can the code sample a [[color(n)]] slot (SLOTS: hw texture slots 30 - n)? True for a
+    plain t#<slot>, and for a sam.s2en / .bindless whose index register is not a known
+    immediate or is one of SLOTS (air2ir3 reads [[color(0)]] as `mov.u16u16 hr0.x, 30` +
+    `isam.s2en ... hr0.x`). False sets FB_UNREAD: the specialised CoreAnimation shaders
+    declare [[color(0)]] and many never read it, and the driver drains the GPU before every
+    draw whose FS reads it (oa5_fs_reads_fb). Straight-line tracking of mov immediates;
+    any branch makes an unknown index (True)."""
+    known = {}
+    for ln in asm.splitlines():
+        if not ln.strip() or ln.startswith(';'):
+            continue
+        if any(int(m[1]) in slots for m in ASM_TEX.finditer(ln)):
+            return True
+        if ASM_BRANCH.match(ln):
+            known = {}
+            continue
+        body = re.sub(r'^\s*(?:\([^)]*\)\s*)*', '', ln)
+        op = body.split(None, 1)[0] if body else ''
+        if '.s2en' in op or '.bindless' in op:
+            v = known.get(body.rstrip().split(',')[-1].strip())
+            if v is None or (v & 0xff) in slots:
+                return True
+        m = ASM_MOVI.match(ln)
+        if m:
+            known[m[1]] = int(m[2], 0)
+            continue
+        m = ASM_DST.match(ln)
+        if m:
+            known.pop(m[1], None)
+    return False
+
+
+def fb_reads_self_test():
+    """tools/oceanmetal/check.sh: the air2ir3 forms of boot 115's shaders"""
+    image_layer = 'bary.f r0.x, 0, r0.x\nsam (f16)(xyzw)hr0.x, r0.x, s#0, t#3\nend\n'
+    fetch = ('mov.u16u16 hr0.x, 30\nbary.f r0.z, 0, r0.x\n'
+             'isam.s2en.uniform.1d (f32)(xyzw)r1.z, r1.x, hr0.x\nend\n')
+    other = 'mov.u16u16 hr0.x, 2\nisam.s2en.uniform.1d (f32)(xyzw)r1.z, r1.x, hr0.x\nend\n'
+    clobbered = 'mov.u16u16 hr0.x, 2\nadd.u hr0.x, hr0.x, hr1.x\nisam.s2en.uniform.1d (f32)(xyzw)r1.z, r1.x, hr0.x\n'
+    cases = [(image_layer, False), (fetch, True), (other, False), (clobbered, True),
+             ('sam (f32)(xyzw)r0.x, r0.x, s#0, t#30\n', True)]
+    bad = [i for i, (a, want) in enumerate(cases) if fb_reads(a, {30}) != want]
+    print(f"mkcache.py fb_reads: {len(cases) - len(bad)} of {len(cases)} forms as expected"
+          f"{'' if not bad else ': WRONG ' + str(bad)}")
+    return not bad
+
+
 def binding_record(x, strings):
     """one Metal-side argument/output of the reflection JSON -> BIND_FMT tuple"""
     flags = 0
@@ -376,6 +428,11 @@ def build_entry(r, strings, data):
         flags |= EF['USES_SHARED']
     if hw['fb_fetch_tex'] >= 0:
         flags |= EF['FB_FETCH']
+        slots = {hw['fb_fetch_tex']} | {x['fb_fetch_texture'] for x in b
+                                        if x.get('kind') == 'air.render_target' and 'arg' in x
+                                        and 'fb_fetch_texture' in x}
+        if not fb_reads(r['asm'], slots):
+            flags |= EF['FB_UNREAD']
     if any(x.get('imageblock_fallback') for x in b):
         flags |= EF['TILE_FALLBACK']
     hwin = [x for x in b if 'hw_input' in x]

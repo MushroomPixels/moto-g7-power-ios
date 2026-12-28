@@ -147,6 +147,11 @@ int om_life_import(void *surf, uint32_t *handle, uint64_t *gpu_addr, uint64_t *s
 void om_life_unimport(void *surf, uint32_t handle, uint32_t gen);
 int om_life_holds(void *surf);                  /* 1: the import cache retains SURF (surface.c's leak diagnostic) */
 uint32_t om_life_reclaim(void);                 /* objects.c gpu_alloc under pressure: idle imports freed */
+uint32_t om_life_handles(uint32_t *peak);       /* this process' OGPU handles now (and the peak) */
+/* out of handles / memory, no lock held: round 0 frees idle imports and the pools, round 1 waits
+ * (bounded) for in-flight command buffers to retire; what went (0: do not retry) */
+uint32_t om_life_relief(int round);
+uint32_t om_wait_retire(uint32_t ms);           /* cmdbuf.c: command buffers retired within MS (not on its thread) */
 void om_life_note(uint32_t handle, int kind, uint64_t bytes);  /* objects.c gpu_alloc, the imports */
 void om_life_note_free(uint32_t handle);                       /* objects.c gpu_free */
 void om_life_commit(struct om_cb *c, uint32_t queued);         /* cmdbuf.c cb_commit, before Committed */

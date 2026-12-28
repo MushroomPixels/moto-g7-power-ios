@@ -1,0 +1,143 @@
+/*
+ * Host check of om_blit2d.h, blit.c's GPU copies on the A5xx 2D engine:
+ *   - every packet header is a well-formed PM4 type 4 / 7 (counts, parities) and the
+ *     stream holds exactly what the OM_B2D_*_DW sizes say (blit.c reserves with them);
+ *   - a texture rectangle writes the source / destination surfaces as Mesa's
+ *     fd5_blitter.c emit_blit does (format, address, pitch >> 6, array pitch, the
+ *     TPL1_A2D source size and pitch, SP_A2D_OUTPUT_INFO) and the CP_BLIT corners;
+ *   - buffer copies split as emit_blit_buffer: rows of at most 16 KB - 64, the
+ *     addresses aligned down to 64 with the difference as x, every byte once;
+ *   - texel sizes map to bit-copy formats (8 / 16 bytes as 2 / 4 RGBA8 texels), others
+ *     and unaddressable surfaces (unaligned base or pitch, past 16383) are refused.
+ * b2d-check.py compares the register offsets with Mesa's a5xx.xml.
+ *   cc -O1 -Wall -Wextra -Werror -I tools/oceanmetal tools/oceanmetal/blit2d-host.c
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "om_pm4.h"
+#include "om_blit2d.h"
+
+static int g_bad;
+
+static void
+check(int ok, const char *what)
+{
+	if (!ok) {
+		printf("  WRONG: %s\n", what);
+		g_bad = 1;
+	}
+}
+
+/* register values the stream wrote (type 4), and its CP_BLITs (type 7) */
+static uint32_t g_reg[0x10000];
+static uint32_t g_blit[64][5], g_nblit;
+
+static int
+walk(const uint32_t *dw, uint32_t n, uint32_t *bad_hdr)
+{
+	uint32_t i = 0;
+	*bad_hdr = 0;
+	while (i < n) {
+		uint32_t h = dw[i++];
+		if ((h >> 28) == 4) {
+			uint32_t cnt = h & 0x7f, reg = (h >> 8) & 0x3ffff;
+			if (((h >> 7) & 1) != om_parity(cnt) || ((h >> 27) & 1) != om_parity(reg) || i + cnt > n) {
+				(*bad_hdr)++;
+				return -1;
+			}
+			for (uint32_t k = 0; k < cnt; k++) {
+				g_reg[(reg + k) & 0xffff] = dw[i + k];
+			}
+			i += cnt;
+		} else if ((h >> 28) == 7) {
+			uint32_t cnt = h & 0x3fff, op = (h >> 16) & 0x7f;
+			if (((h >> 15) & 1) != om_parity(cnt) || ((h >> 23) & 1) != om_parity(op) || i + cnt > n) {
+				(*bad_hdr)++;
+				return -1;
+			}
+			if (op == OM_B2D_CP_BLIT && cnt == 5 && g_nblit < 64) {
+				memcpy(g_blit[g_nblit++], dw + i, 20);
+			}
+			i += cnt;
+		} else {
+			(*bad_hdr)++;
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int
+main(void)
+{
+	static uint32_t dw[1 << 16];
+	struct om_pm4 s = { dw, 0, 1 << 16, 0 };
+	uint32_t bad;
+
+	/* begin / end sizes */
+	om_b2d_begin(&s);
+	check(s.n == OM_B2D_BEGIN_DW, "om_b2d_begin's size is OM_B2D_BEGIN_DW");
+	check(walk(dw, s.n, &bad) == 0, "om_b2d_begin: packet headers");
+	check(g_reg[OM_B2D_REG_RB_2D_BLIT_CNTL] == 0x86000000u && g_reg[OM_B2D_REG_GRAS_2D_BLIT_CNTL] == 0x86000000u,
+	    "BLIT_CNTL: ROP_COPY, R2D_UNORM8, UNK31 (0x86000000 as the kernel's display copy)");
+	check(g_reg[OM_B2D_REG_UNKNOWN_2184] == 9 && g_reg[OM_B2D_REG_RB_CNTL] == 1u << 17 && g_reg[OM_B2D_REG_RB_CCU_CNTL] == 0x04000000u,
+	    "emit_setup's UNKNOWN_2184, RB_CNTL BYPASS, sysmem RB_CCU_CNTL");
+	s.n = 0;
+	om_b2d_end(&s, 0x1000);
+	check(s.n == OM_B2D_END_DW, "om_b2d_end's size is OM_B2D_END_DW");
+	check(dw[4] == 0x1000 && dw[3] == (1u << 30 | OM_PC_CCU_FLUSH_COLOR_TS), "the colour flush timestamp goes to the scratch");
+
+	/* a BGRA8 texture rectangle: (10, 20) 100 x 50 of a 720 x 1520 surface to (0, 4) of a 256 x 64 one */
+	uint32_t fmt, k;
+	check(om_b2d_fmt(4, &fmt, &k) && fmt == OM_B2D_RB5_R8G8B8A8_UNORM && k == 1, "4-byte texels: R8G8B8A8");
+	struct om_b2d_surf src = { 0x100000000ull, 3072, 720, 1520, 3072 * 1520 }, dst = { 0x2000040ull, 1024, 256, 64, 65536 };
+	s.n = 0;
+	g_nblit = 0;
+	check(om_b2d_rect(&s, fmt, &src, 10, 20, &dst, 0, 4, 100, 50) == 0, "rect accepted");
+	check(s.n == OM_B2D_RECT_DW, "om_b2d_rect's size is OM_B2D_RECT_DW");
+	check(walk(dw, s.n, &bad) == 0 && g_nblit == 1, "rect: headers, one CP_BLIT");
+	check(g_reg[OM_B2D_REG_RB_2D_SRC_INFO] == 0x30 && g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 1] == 0 &&
+	    g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 2] == 1 && g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 3] == ((3072u >> 6) | ((3072u * 1520u >> 6) & 0xffffu) << 16),
+	    "RB_2D_SRC: format, 64-bit address, PITCH / ARRAY_PITCH >> 6 (truncated as Mesa's macro)");
+	check(g_reg[OM_B2D_REG_RB_2D_DST_INFO + 1] == 0x2000040u && g_reg[OM_B2D_REG_RB_2D_DST_INFO + 3] == (16u | 1024u << 16),
+	    "RB_2D_DST: address, pitch, array pitch");
+	check(g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 1] == (720u | 1520u << 15) &&
+	    g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 4] == (3072u >> 6) << 9, "TPL1_A2D source size and pitch");
+	check(g_reg[OM_B2D_REG_SP_A2D_OUTPUT_INFO] == 0x30u << 3, "SP_A2D_OUTPUT_INFO: 2D float, R8G8B8A8");
+	check(g_blit[0][0] == OM_B2D_BLIT_OP_SCALE && g_blit[0][1] == (10u | 20u << 16) && g_blit[0][2] == (109u | 69u << 16) &&
+	    g_blit[0][3] == (0u | 4u << 16) && g_blit[0][4] == (99u | 53u << 16), "CP_BLIT corners (inclusive)");
+
+	/* refusals */
+	struct om_b2d_surf odd = src;
+	odd.ga += 4;
+	check(om_b2d_rect(&s, fmt, &odd, 0, 0, &dst, 0, 0, 8, 8) != 0, "an unaligned base is refused");
+	odd = src;
+	odd.pitch = 3000;
+	check(om_b2d_rect(&s, fmt, &odd, 0, 0, &dst, 0, 0, 8, 8) != 0, "a pitch not a multiple of 64 is refused");
+	check(om_b2d_rect(&s, fmt, &src, 700, 0, &dst, 0, 0, 30, 8) != 0, "a rectangle past the source is refused");
+	check(!om_b2d_fmt(3, &fmt, &k) && !om_b2d_fmt(12, &fmt, &k), "3- and 12-byte texels go to the CPU");
+	check(om_b2d_fmt(8, &fmt, &k) && fmt == OM_B2D_RB5_R8G8B8A8_UNORM && k == 2 && om_b2d_fmt(16, &fmt, &k) && k == 4 &&
+	    om_b2d_fmt(2, &fmt, &k) && fmt == OM_B2D_RB5_R8G8_UNORM && om_b2d_fmt(1, &fmt, &k) && fmt == OM_B2D_RB5_R8_UNORM,
+	    "1, 2, 8, 16-byte texels: R8, R8G8, 2 and 4 R8G8B8A8");
+
+	/* buffers: an unaligned 40000-byte copy */
+	uint64_t sa = 0x10000013ull, da = 0x20000025ull, n = 40000;
+	s.n = 0;
+	g_nblit = 0;
+	uint32_t rows = om_b2d_buffer(&s, sa, da, n);
+	check(rows == om_b2d_buffer_rows(n) && rows == 3, "40000 bytes: 3 rows of at most 16320");
+	check(s.n == rows * OM_B2D_BUFROW_DW, "om_b2d_buffer's size is rows x OM_B2D_BUFROW_DW");
+	check(walk(dw, s.n, &bad) == 0 && g_nblit == rows, "buffer: headers, one CP_BLIT a row");
+	uint64_t covered = 0;
+	for (uint32_t r = 0; r < g_nblit; r++) {
+		uint32_t x1 = g_blit[r][1] & 0x3fff, x2 = g_blit[r][2] & 0x3fff, dx1 = g_blit[r][3] & 0x3fff;
+		check(x1 == (sa & 63) && dx1 == (da & 63) && x2 < OM_B2D_MAX_COORD, "buffer rows: x is the address's low 6 bits");
+		covered += x2 - x1 + 1;
+	}
+	check(covered == n, "buffer rows cover every byte once");
+	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals: %s\n",
+	    g_bad ? "FAILED" : "ok");
+	return g_bad;
+}

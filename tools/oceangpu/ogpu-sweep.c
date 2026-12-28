@@ -85,6 +85,7 @@ sys6(long n, long a, long b, long c, long d, long e, long f)
 #define MAX_HANGS    8
 
 static int out = 1;
+static int out_console;	/* --console: open /dev/console per line (an early descriptor can lose writes) */
 
 /* line buffer: one write per line keeps lines whole on the console */
 static char lb[512];
@@ -93,7 +94,13 @@ static unsigned ln;
 static void
 flush(void)
 {
-	if (ln && out >= 0) {
+	if (ln && out_console) {
+		long c = sys3(SYS_open, (long)"/dev/console", O_WRONLY, 0);
+		if (c >= 0) {
+			(void)sys3(SYS_write, c, (long)lb, (long)ln);
+			(void)sys3(SYS_close, c, 0, 0);
+		}
+	} else if (ln && out >= 0) {
 		(void)sys3(SYS_write, out, (long)lb, (long)ln);
 	}
 	ln = 0;
@@ -551,6 +558,10 @@ main(int argc, char **argv)
 		} else if (streq(argv[i], "--console")) {
 			long c = sys3(SYS_open, (long)"/dev/console", O_WRONLY, 0);
 			out = c >= 0 ? (int)c : 1;
+			out_console = c >= 0;
+			if (c >= 0) {
+				(void)sys3(SYS_close, c, 0, 0);
+			}
 		} else if (argv[i][0] != '-') {
 			path = argv[i];
 		} else {

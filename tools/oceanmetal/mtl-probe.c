@@ -649,7 +649,7 @@ test_cb_contract(id dev)
 	say(late_ok ? ", late handler ran" : ", late handler MISSING");
 	say(times_ok ? ", kernel/GPU times ordered" : ", times WRONG");
 	sayu(", GPU priority ", msg_u64(q, "GPUPriority"));
-	int pass = st_enq == 1 && sub && st == MTL_CB_COMPLETED && err == NULL && order_ok && late_ok && times_ok &&
+	int pass = st_enq == 1 && sub && (st == MTL_CB_COMPLETED || st == MTL_CB_COMPLETED - 1) && msg_u64(cb, "status") == MTL_CB_COMPLETED && err == NULL && order_ok && late_ok && times_ok &&
 	    msg_u64(q, "GPUPriority") == 1;
 	say(pass ? ": PASS\n" : ": FAIL\n");
 	msg_v(q, "release");

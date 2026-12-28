@@ -1207,6 +1207,18 @@ int mtl_probe_surf(id dev, void (*say)(const char *));
 extern int g_ca_timing;         /* mtl-probe-ca.c */
 int main(int argc, char **argv);
 
+/* the test's own autorelease pool: drained right after it, with a line, so an object a test left
+ * over-released crashes here (boots 100-103: in main's final pool pop, after the CA frame test) and
+ * the last "objects released" line names the test before it */
+static void
+test_pool_pop(void *pool, const char *name)
+{
+	objc_autoreleasePoolPop(pool);
+	say("mtl-probe: ");
+	say(name);
+	say(": test objects released\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1273,7 +1285,7 @@ main(int argc, char **argv)
 	exercise(dev);
 	int ok = 1;
 	if (m6_run) {
-		ok = m6(dev, gpu_wait);
+		{ void *tp = objc_autoreleasePoolPush(); ok = m6(dev, gpu_wait); test_pool_pop(tp, "M6"); }
 	}
 	if (m8_run) {
 		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {
@@ -1283,7 +1295,7 @@ main(int argc, char **argv)
 			say("mtl-probe: M8: no /dev/oceangpu: FAIL\n");
 			ok = 0;
 		} else {
-			ok &= mtl_probe_m8(dev, say);
+			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_m8(dev, say); test_pool_pop(tp, "M8"); }
 		}
 	}
 	if (m11_run) {
@@ -1295,10 +1307,10 @@ main(int argc, char **argv)
 			say("mtl-probe: M11: no /dev/oceangpu: FAIL\n");
 			ok = 0;
 		} else {
-			ok &= mtl_probe_m11(dev, say);
-			ok &= mtl_probe_tile(dev, say);     /* mtl-probe-tile.c */
+			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_m11(dev, say); test_pool_pop(tp, "M11"); }
+			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_tile(dev, say);     /* mtl-probe-tile.c */ test_pool_pop(tp, "tile"); }
 			if (surf_run) {
-				ok &= mtl_probe_surf(dev, say); /* mtl-probe-surf.c: needs the M11 library */
+				{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_surf(dev, say); /* mtl-probe-surf.c: needs the M11 library */ test_pool_pop(tp, "SURF"); }
 			}
 		}
 	}
@@ -1306,7 +1318,7 @@ main(int argc, char **argv)
 		int own = msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"));
 		int gpu = own && ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
 		    m6_run || m8_run || m11_run ? 0 : gpu_wait);
-		ok &= mtl_probe_drawable(dev, gpu, say);
+		{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_drawable(dev, gpu, say); test_pool_pop(tp, "drawable"); }
 	}
 	if (ca_run) {
 		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {
@@ -1317,7 +1329,7 @@ main(int argc, char **argv)
 			say("mtl-probe: CA frame: no /dev/oceangpu: FAIL\n");
 			ok = 0;
 		} else {
-			ok &= mtl_probe_ca(dev, say);   /* mtl-probe-ca.c: boot 94's first frame */
+			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_ca(dev, say);   /* mtl-probe-ca.c: boot 94's first frame */ test_pool_pop(tp, "CA frame"); }
 		}
 	}
 	if (robust_run) {

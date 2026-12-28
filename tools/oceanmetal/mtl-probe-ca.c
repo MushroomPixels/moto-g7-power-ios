@@ -423,7 +423,7 @@ int setenv(const char *name, const char *value, int overwrite);
 #define PF_UCHAR3 51            /* MTLDataTypeUChar3 */
 #define VF_FLOAT4 31            /* MTLVertexFormatFloat4 */
 #define VF_FLOAT2 29
-#define VF_HALF4 28
+#define VF_HALF4 27             /* MTLVertexFormatHalf4 (28 is Float: boot 103 drew colour x ~0) */
 #define BF_ONE 1
 #define BF_ONE_MINUS_SRC_ALPHA 5
 #define IDX_UINT16 0
@@ -699,6 +699,24 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 	sayx(" frames; pixels ", icon0);
 	sayx(" ", wall);
 	say(pic && st_all == CB_COMPLETED ? ": ok\n" : ": WRONG\n");
+	if (!pic) {
+		/* which part: the source texels (CPU upload / readback), the expected values, and where
+		 * the output equals the clear colour (nothing drawn, or a transparent / black source) */
+		uint32_t src[2] = { 0, 0 };
+		struct region rg = { 0, 0, 0, 1, 1, 1 };
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(sc->icon[1],
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &src[0], 4, rg, 0);
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(sc->wall,
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &src[1], 4, rg, 0);
+		sayx("mtl-probe: CA frame timing: icon texel (CPU readback) ", src[0]);
+		sayx(" want ", 0xff20e080u);
+		sayx(", wallpaper texel ", src[1]);
+		sayx(" want ", 0xff604020u);
+		sayx("; output icon ", icon0);
+		sayx(" wallpaper ", wall);
+		say(icon0 == 0xff000000u && wall == 0xff000000u ? ": output is the clear colour (no draw landed, or the "
+		    "FS output was black / transparent)\n" : "\n");
+	}
 	msg_v(tex, "release");
 	CFRelease(s);
 	return result(what, pic && st_all == CB_COMPLETED);

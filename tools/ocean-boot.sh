@@ -6,9 +6,11 @@
 #   fastboot   -> fastboot boot IMAGE
 #   Android    -> adb reboot bootloader, then the above
 #   XNU (with patch 2019 and the USB live log) -> "fastboot" to UDP
-#                 192.168.7.2:5141: the kernel drops PS_HOLD; the phone comes
-#                 back in Android (the restart reason does not survive), then
-#                 the above
+#                 192.168.7.2:5141: the kernel syncs, stops processes,
+#                 unmounts (patch 2106; power cut after oceanrebootwait=15 s
+#                 at the latest) and drops PS_HOLD; the phone comes back in
+#                 Android (the restart reason does not survive), then the
+#                 above. "sync" to the same port only syncs the file systems.
 # Anything else (hung, no USB log): hold Power + Volume Down.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)

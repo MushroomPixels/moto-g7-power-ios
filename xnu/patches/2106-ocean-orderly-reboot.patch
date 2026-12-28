@@ -1,0 +1,665 @@
+ocean: reboot: orderly reboot into fastboot (sync, unmount, eMMC flush), "sync" command
+
+The "fastboot" datagram (UDP 5141) dropped PS_HOLD at once, so the
+journaled HFS+ root was power-cut on every reboot: each boot replayed the
+journal and removed the last boot's open-unlinked files, and whatever was
+still in HFS's in-memory journal transaction was lost. HFS group-commits
+small transactions and on internal media nothing flushes them except
+F_FULLFSYNC, sync() or an unmount (hfs_syncer runs for ejectable media
+only, and a plain fsync does not commit the catalog record on a journaled
+volume), so a reboot minutes after a write could lose it.
+
+bsd/dev/ocean_reboot.c (new): "fastboot" now queues the reboot for a
+kernel thread of its own and the USB thread goes on streaming. The thread
+syncs every read-write mount with MNT_WAIT, waits for the eMMC driver to
+be idle and flushes the card's cache, then calls
+reboot_kernel(RB_AUTOBOOT): processes get SIGTERM/SIGKILL, sync,
+vfs_unmountall (forced), buffer cache drained. Its last step,
+PE_halt_restart, is ocean_halt_restart(): eMMC idle and flushed, restart
+reason bootloader, PS_HOLD off. A thread call cuts the power anyway
+oceanrebootwait seconds after the request (boot-arg, default 15, at most
+120; 0 = the old immediate cut). Each step is logged ("OCEAN: reboot:
+...", "OCEAN: reboot: N ms: unmount done, M file systems still mounted",
+reported from kern_shutdown.c before if_down_all() ends the USB log).
+The hook also makes reboot(2) reboot into fastboot instead of spinning in
+halt_all_cpus(). Panics are unchanged (immediate, ocean_panic_reboot()).
+"sync" to UDP 5141 only syncs and flushes; both commands answer
+"OK queued" (or "ERR ...") to the sender's port. Boot-arg oceansync=SECONDS
+syncs that often as well (default off).
+
+ocean_emmc.c: writes were already synchronous (PIO, transfer complete
+after DAT0 busy), and DKIOCSYNCHRONIZE returned 0 without a flush. The
+driver now reads EXT_CSD (CMD8) at start and logs CACHE_SIZE/CACHE_CTRL;
+with the write cache on, DKIOCSYNCHRONIZE and ocean_emmc_quiesce() flush
+it (CMD6 FLUSH_CACHE, then CMD13 until tran). The first DKIOCSYNCHRONIZE
+of a boot is logged, so the log shows F_FULLFSYNC reaching the driver.
+
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 47abd8d..0fc9c06 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/ocean_emmc.c			standard
++bsd/dev/ocean_reboot.c			standard
+ bsd/dev/ocean_gpu.c			standard
+ bsd/dev/ocean_gpudev.c			standard
+ bsd/dev/redwood_sta.c		standard
+diff --git a/bsd/dev/ocean_emmc.c b/bsd/dev/ocean_emmc.c
+index 92ccf21..1130cdb 100644
+--- a/bsd/dev/ocean_emmc.c
++++ b/bsd/dev/ocean_emmc.c
+@@ -26,6 +26,14 @@
+  * back to 1-bit at base/16. Data moves by PIO, CMD18 (auto CMD12) up to
+  * 64 KiB a command, no DMA and no interrupts. None of these commands writes
+  * card data.
++ *
++ * Durability: every write is synchronous (PIO; the transfer-complete
++ * interrupt comes after the card releases DAT0 busy), so a write is with the
++ * card when oe_strategy returns. The card's volatile write cache (EXT_CSD
++ * CACHE_CTRL, read once with CMD8 and reported at start) is the only other
++ * place data can wait: when it is on, DKIOCSYNCHRONIZE (F_FULLFSYNC, HFS's
++ * journal flushes) and ocean_emmc_quiesce() (orderly reboot, "sync"
++ * datagram, bsd/dev/ocean_reboot.c) flush it with CMD6 FLUSH_CACHE.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -110,6 +118,8 @@ static struct {
+ 	bool        wide;           /* 8-bit bus, High Speed timing */
+ 	int         bmajor, cmajor;
+ 	dev_t       bdev;
++	bool        cache_on;       /* EXT_CSD CACHE_CTRL bit 0 with a cache present */
++	uint32_t    cache_size;       /* EXT_CSD CACHE_SIZE (raw) */
+ 	uint8_t     sec[OE_SECTOR];
+ } oe;
+ 
+@@ -395,16 +405,16 @@ emmc_init_card(void)
+ 	return r == 0xffffffff ? -5 : 0;
+ }
+ 
+-/* PIO CMD17 of one 512-byte sector (absolute LBA) into dst. */
++/* PIO single-block read (CMD17 of an absolute LBA, CMD8 EXT_CSD) into dst. */
+ static int
+-emmc_read_sector(uint32_t lba, void *dst)
++emmc_read_one(uint32_t cmd, uint32_t lba, void *dst)
+ {
+ 	for (int attempt = 0; attempt < 3; attempt++) {
+ 		uint32_t st;
+ 		prep();
+ 		wr(R_BLKSIZE, (1u << 16) | OE_SECTOR);
+ 		wr(R_ARG, lba);
+-		wr(R_XFER_CMD, (uint32_t)((17u << 8) | 0x3a) << 16 | 0x12);
++		wr(R_XFER_CMD, (uint32_t)((cmd << 8) | 0x3a) << 16 | 0x12);
+ 		if (wait_int(INT_CMD_DONE, &st) == 0) {
+ 			wr(R_INTSTAT, INT_CMD_DONE);
+ 			if (wait_int_us(INT_BUF_RD, &st, 1000000) == 0) {
+@@ -419,15 +429,21 @@ emmc_read_sector(uint32_t lba, void *dst)
+ 				}
+ 			}
+ 		}
+-		printf("OCEAN EMMC: read lba %u failed (int %#x), retry %d\n", lba, st, attempt);
++		printf("OCEAN EMMC: CMD%u lba %u failed (int %#x), retry %d\n", cmd, lba, st, attempt);
+ 		if (attempt == 0) {
+-			dump_regs("CMD17", lba);
++			dump_regs(cmd == 8 ? "CMD8" : "CMD17", lba);
+ 		}
+ 		(void)emmc_stop();
+ 	}
+ 	return EIO;
+ }
+ 
++static int
++emmc_read_sector(uint32_t lba, void *dst)
++{
++	return emmc_read_one(17, lba, dst);
++}
++
+ /* PIO CMD18 of n sectors (n <= OE_MAX_BLOCKS) into dst (4-byte aligned), auto CMD12. */
+ static int
+ emmc_read_blocks(uint32_t lba, uint32_t n, void *dst)
+@@ -572,6 +588,102 @@ emmc_go_wide(void)
+ 	set_clock(8);
+ }
+ 
++/*
++ * The card's volatile write cache (JEDEC EXT_CSD: CACHE_SIZE [252:249],
++ * 0 = no cache; CACHE_CTRL [33] bit 0 = on; FLUSH_CACHE [32] write 1 = flush, R1b).
++ * The cache is off after power-up unless a host turns it on (this
++ * driver never does; LK/ABL might). Reported once so the log shows it.
++ */
++static void
++emmc_probe_cache(void)
++{
++	if (emmc_read_one(8, 0, oe.sec)) {
++		printf("OCEAN EMMC: EXT_CSD not readable, assuming the write cache is off\n");
++		return;
++	}
++	oe.cache_size = oe.sec[249] | oe.sec[250] << 8 | oe.sec[251] << 16 | (uint32_t)oe.sec[252] << 24;
++	oe.cache_on = oe.cache_size != 0 && (oe.sec[33] & 1);
++	printf("OCEAN EMMC: EXT_CSD rev %u, CACHE_SIZE %u, CACHE_CTRL %#x: write cache %s\n",
++	    oe.sec[192], oe.cache_size, oe.sec[33],
++	    oe.cache_on ? "ON (flushed by DKIOCSYNCHRONIZE and before reboots)" :
++	    "off (a write is on the medium when its transfer completes)");
++}
++
++/*
++ * Caller holds ocean_emmc_lock. With the cache on: CMD6 FLUSH_CACHE, then
++ * CMD13 until the card leaves prg (up to 5 s). Always ends with the card in
++ * tran, i.e. nothing of an earlier transfer is still being programmed.
++ */
++static int
++emmc_flush_locked(uint64_t *us)
++{
++	uint64_t t0 = mach_absolute_time();
++	uint32_t st, r = 0;
++	int error = 0;
++	if (oe.cache_on &&
++	    emmc_cmd(6, (3u << 24) | (32u << 16) | (1u << 8), 0x1b, &st) == 0xffffffff) {
++		error = EIO;
++	}
++	uint64_t end = deadline_us(5000000);
++	while (!error) {
++		r = emmc_cmd(13, OE_RCA << 16, 0x1a, &st);
++		if (r == 0xffffffff || (oe.cache_on && (r & (1u << 7)))) {   /* no answer, SWITCH_ERROR */
++			error = EIO;
++		} else if (((r >> 9) & 0xf) == 4) {                /* tran */
++			break;
++		} else if (EXPIRED(end)) {
++			error = ETIMEDOUT;
++		} else {
++			delay(1000);
++		}
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	*us = ns / 1000;
++	if (error) {
++		printf("OCEAN EMMC: %s failed (%d, status %#x)\n", oe.cache_on ? "cache flush" : "idle check", error, r);
++	}
++	return error;
++}
++
++extern uint64_t ocean_emmc_stat[5];
++extern uint64_t ocean_emmc_syncs;
++uint64_t ocean_emmc_syncs;       /* DKIOCSYNCHRONIZE requests (F_FULLFSYNC, journal flushes) */
++
++/*
++ * For bsd/dev/ocean_reboot.c: wait up to wait_ms for the transfer in
++ * progress (if any) to end, then flush the card's cache. hold != 0 keeps
++ * ocean_emmc_lock, so no transfer starts before the power is cut.
++ * 0, EBUSY (the driver stayed busy), EIO/ETIMEDOUT (flush), ENXIO (no disk).
++ */
++int ocean_emmc_quiesce(uint32_t wait_ms, int hold);
++
++int
++ocean_emmc_quiesce(uint32_t wait_ms, int hold)
++{
++	if (!oe.ready) {
++		return ENXIO;
++	}
++	uint64_t end = deadline_us((uint64_t)wait_ms * 1000);
++	while (!lck_mtx_try_lock(&ocean_emmc_lock)) {
++		if (EXPIRED(end)) {
++			printf("OCEAN EMMC: still busy after %u ms, not flushed\n", wait_ms);
++			return EBUSY;
++		}
++		delay(1000);
++	}
++	uint64_t us;
++	int error = emmc_flush_locked(&us);
++	if (!hold) {
++		lck_mtx_unlock(&ocean_emmc_lock);
++	}
++	printf("OCEAN EMMC: %s in %llu us (%llu writes, %llu MB written, %llu DKIOCSYNCHRONIZE this boot)%s\n",
++	    oe.cache_on ? "write cache flushed" : "idle, write cache off, nothing to flush", us,
++	    ocean_emmc_stat[2], ocean_emmc_stat[3] >> 20, ocean_emmc_syncs,
++	    error ? ": FAILED" : "");
++	return error;
++}
++
+ /* Strategy-level: stop the transfer; if the card still is not in tran, start it over. */
+ static void
+ emmc_recover(void)
+@@ -723,7 +835,6 @@ oe_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
+ 	return 0;
+ }
+ 
+-extern uint64_t ocean_emmc_stat[5];
+ uint64_t ocean_emmc_stat[5];     /* reads, read bytes, writes, written bytes, busy abs time */
+ 
+ static void
+@@ -836,8 +947,26 @@ oe_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = oe.writable;
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+-	case DKIOCSYNCHRONIZECACHE:
+-		return 0;
++	case DKIOCSYNCHRONIZECACHE: {
++		/*
++		 * Writes are synchronous: only the card's cache can hold data
++		 * (emmc_probe_cache). The first request is logged, so a boot log
++		 * shows that F_FULLFSYNC / journal flushes reach the driver.
++		 */
++		uint64_t n = os_atomic_inc_orig(&ocean_emmc_syncs, relaxed);
++		if (n == 0) {
++			printf("OCEAN EMMC: first DKIOCSYNCHRONIZE (%s)\n",
++			    oe.cache_on ? "flushing the write cache" : "write cache off, nothing to flush");
++		}
++		if (!oe.cache_on || !oe.writable) {
++			return 0;
++		}
++		uint64_t us;
++		lck_mtx_lock(&ocean_emmc_lock);
++		int error = emmc_flush_locked(&us);
++		lck_mtx_unlock(&ocean_emmc_lock);
++		return error;
++	}
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+ 		*o = 128 * 1024 / oe.secsize;
+ 		return 0;
+@@ -920,8 +1049,10 @@ extern void sweet_sample_start(void);    /* bsd/dev/sweet_sample.c */
+  * reason in IMEM (DT qcom,msm-imem-restart_reason, 0x0860065c) set to
+  * 0x77665500 ("bootloader", as Linux msm-poweroff writes it), then PS_HOLD
+  * (0x004ab000) dropped. Mapped up front so a panic can use it.
+- * Triggers: "fastboot" to UDP 5141 (sweet_usb.c), and with boot-arg
+- * oceanpanicfb=SECONDS a panic, that many seconds after it is drawn.
++ * This is the immediate power cut, nothing is synced. Callers: a panic (with
++ * boot-arg oceanpanicfb=SECONDS, that many seconds after it is drawn), and
++ * bsd/dev/ocean_reboot.c at the end of an orderly reboot ("fastboot" to UDP
++ * 5141, reboot(2)) or when that misses its deadline.
+  */
+ #define OCEAN_IMEM_PA           0x08600000u
+ #define OCEAN_RESTART_REASON    0x65cu
+@@ -972,6 +1103,8 @@ ocean_reboot_setup(void)
+ 	printf("OCEAN: reboot-to-fastboot ready (restart reason was %#x)%s\n",
+ 	    ocean_imem ? ocean_imem[OCEAN_RESTART_REASON / 4] : 0,
+ 	    ocean_panic_fb_secs ? ", panics reboot into fastboot" : "");
++	extern void ocean_reboot_start(void);    /* bsd/dev/ocean_reboot.c */
++	ocean_reboot_start();
+ }
+ extern void sweet_usb_probe(void);       /* bsd/dev/sweet_usb.c */
+ 
+@@ -1000,6 +1133,7 @@ ocean_emmc_init(void)
+ 	int error = emmc_init_card() ? EIO : 0;
+ 	if (!error) {
+ 		emmc_go_wide();
++		emmc_probe_cache();
+ 		error = find_partition(want);
+ 	}
+ 	if (!error) {
+diff --git a/bsd/dev/ocean_reboot.c b/bsd/dev/ocean_reboot.c
+new file mode 100644
+index 0000000..fd108ac
+--- /dev/null
++++ b/bsd/dev/ocean_reboot.c
+@@ -0,0 +1,306 @@
++/*
++ * ocean (Moto G7 Power): orderly reboot into fastboot, and file system syncs
++ * on request.
++ *
++ * The development loop reboots the phone with a "fastboot" datagram to UDP
++ * 5141 (bsd/dev/sweet_usb.c). That used to drop PS_HOLD at once
++ * (ocean_reboot_bootloader(), bsd/dev/ocean_emmc.c): the journaled HFS+
++ * root lost every change still in HFS's in-memory journal transaction (group
++ * commit: nothing flushes it on internal media until fsync(F_FULLFSYNC),
++ * sync() or an unmount), and every boot replayed the journal and removed
++ * the open-unlinked files of the last one.
++ *
++ * Now the request only queues work for a kernel thread of its own (the USB
++ * thread goes on streaming the log) which
++ *   1. syncs every read-write mount with MNT_WAIT (journal committed),
++ *   2. waits for the eMMC driver to be idle and flushes the card's write
++ *      cache (ocean_emmc_quiesce),
++ *   3. calls reboot_kernel(RB_AUTOBOOT): processes are sent SIGTERM/SIGKILL,
++ *      sync, vfs_unmountall (forced; clean HFS volume header, journal
++ *      emptied), the buffer cache drained, and then host_reboot ->
++ *      PEHaltRestart -> PE_halt_restart, which on ocean is
++ *      ocean_halt_restart(): eMMC idle and flushed, restart reason
++ *      "bootloader", PS_HOLD off.
++ * A thread call cuts the power anyway oceanrebootwait seconds (boot-arg,
++ * default 15; 0 = the old immediate cut) after the request, so the loop
++ * never hangs on a stuck process or unmount. Each step is logged
++ * ("OCEAN: reboot: ...").
++ *
++ * The same hook makes reboot(2) (launchd, `reboot`) reboot the phone into
++ * fastboot after Apple's normal shutdown; before, halt_all_cpus() spun
++ * forever. A halt reboots too: PS_HOLD off without the PMIC configured for
++ * shutdown resets the phone. Panics are unchanged (ocean_panic_reboot(),
++ * immediate, no sync: the kernel is not trusted then).
++ *
++ * "sync" to UDP 5141 runs steps 1 and 2 only. Boot-arg oceansync=SECONDS
++ * runs them every SECONDS as well (default 0, off), so a panic or a power
++ * cut loses at most that much.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/mount.h>
++#include <sys/proc.h>
++#include <sys/vnode.h>
++#include <sys/reboot.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOPlatformExpert.h>
++
++extern void ocean_reboot_bootloader(void);              /* ocean_emmc.c: restart reason + PS_HOLD, now */
++extern int ocean_emmc_quiesce(uint32_t wait_ms, int hold);  /* ocean_emmc.c */
++
++void ocean_reboot_start(void);
++int ocean_reboot_request(uint32_t what);
++void ocean_shutdown_unmounted(void);
++
++#define OR_SYNC         1u
++#define OR_REBOOT       2u
++
++static LCK_GRP_DECLARE(ocean_reboot_grp, "ocean_reboot");
++static LCK_MTX_DECLARE(ocean_reboot_lock, &ocean_reboot_grp);
++static uint32_t or_pending;             /* OR_* bits, under ocean_reboot_lock */
++static volatile uint32_t or_rebooting;  /* set once by the first reboot request */
++static uint64_t or_t0;                  /* mach_absolute_time() of that request */
++static const char *volatile or_step = "queued";
++static uint32_t or_wait_s = 15;         /* boot-arg oceanrebootwait */
++static uint32_t or_sync_s;              /* boot-arg oceansync */
++static thread_call_t or_deadline;
++static bool or_ready;
++
++static uint64_t
++ms_since(uint64_t t)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++struct or_sync_args {
++	const char *who;
++	bool        verbose;
++	int         mounts;
++	int         errors;
++};
++
++static int
++or_sync_cb(mount_t mp, void *arg)
++{
++	struct or_sync_args *a = arg;
++	if (vfs_isrdonly(mp)) {
++		return VFS_RETURNED;
++	}
++	uint64_t t = mach_absolute_time();
++	int error = VFS_SYNC(mp, MNT_WAIT, vfs_context_kernel());
++	a->mounts++;
++	if (error) {
++		a->errors++;
++	}
++	if (a->verbose || error) {
++		struct vfsstatfs *sf = vfs_statfs(mp);
++		printf("OCEAN: %s: synced %s (%s) in %llu ms%s\n", a->who, sf->f_mntonname,
++		    sf->f_fstypename, ms_since(t), error ? ": error" : "");
++	}
++	return VFS_RETURNED;
++}
++
++/* Steps 1 and 2: every read-write mount synced (MNT_WAIT), the eMMC flushed. */
++static void
++or_sync_all(const char *who, bool verbose)
++{
++	uint64_t t = mach_absolute_time();
++	struct or_sync_args a = { .who = who, .verbose = verbose };
++	vfs_iterate(LK_NOWAIT, or_sync_cb, &a);
++	uint64_t ms = ms_since(t);
++	if (verbose || a.errors || ms >= 1000) {
++		printf("OCEAN: %s: sync done in %llu ms (%d read-write mounts%s)\n", who, ms, a.mounts,
++		    a.errors ? ", with errors" : "");
++	}
++	(void)ocean_emmc_quiesce(2000, 0);
++}
++
++static int
++or_count_cb(__unused mount_t mp, void *arg)
++{
++	(*(int *)arg)++;
++	return VFS_RETURNED;
++}
++
++/* The last resort: oceanrebootwait seconds after the request, whatever is still running. */
++static void
++or_deadline_fired(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	printf("OCEAN: reboot: %u s deadline passed during \"%s\", cutting power\n", or_wait_s, or_step);
++	delay(300 * 1000);      /* the USB log thread sends that line */
++	(void)ocean_emmc_quiesce(500, 1);
++	ocean_reboot_bootloader();
++}
++
++/* PE_halt_restart: the end of reboot_kernel() (ours or reboot(2)'s). */
++static int
++ocean_halt_restart(unsigned int type)
++{
++	if (panic_active() || (type != kPEHaltCPU && type != kPERestartCPU)) {
++		return -1;      /* as with no hook: the panic path stays ocean_panic_reboot()'s */
++	}
++	or_step = "power off";
++	(void)ocean_emmc_quiesce(1000, 1);
++	if (or_rebooting) {
++		printf("OCEAN: reboot: %llu ms: PS_HOLD off, into fastboot\n", ms_since(or_t0));
++	} else {
++		printf("OCEAN: reboot: %s by reboot(2): PS_HOLD off, into fastboot\n",
++		    type == kPEHaltCPU ? "halt (no power-off on ocean: reboot)" : "restart");
++	}
++	ocean_reboot_bootloader();
++	return 0;
++}
++
++/*
++ * Called by reboot_kernel() (bsd/kern/kern_shutdown.c) after the unmount and
++ * before if_down_all(), which ends the USB log: report, give it time to go out.
++ */
++void
++ocean_shutdown_unmounted(void)
++{
++	int left = 0;
++	vfs_iterate(0, or_count_cb, &left);
++	or_step = "network down, halt";
++	if (or_rebooting) {
++		printf("OCEAN: reboot: %llu ms: unmount done, %d file system%s still mounted\n",
++		    ms_since(or_t0), left, left == 1 ? "" : "s");
++	} else {
++		printf("OCEAN: shutdown: unmount done, %d file system%s still mounted\n", left, left == 1 ? "" : "s");
++	}
++	delay(300 * 1000);
++}
++
++static void __dead2
++or_reboot(void)
++{
++	printf("OCEAN: reboot: into fastboot: sync, eMMC flush, reboot_kernel (processes, unmount); "
++	    "power cut after %u s at the latest\n", or_wait_s);
++	or_step = "sync";
++	or_sync_all("reboot", true);
++	or_step = "reboot_kernel";
++	printf("OCEAN: reboot: %llu ms: reboot_kernel: stopping processes, unmounting\n", ms_since(or_t0));
++	int error = reboot_kernel(RB_AUTOBOOT, NULL);
++	/* only if another shutdown is already in progress (EBUSY) */
++	or_step = "reboot_kernel returned";
++	printf("OCEAN: reboot: %llu ms: reboot_kernel returned %d, cutting power\n", ms_since(or_t0), error);
++	delay(300 * 1000);
++	(void)ocean_emmc_quiesce(1000, 1);
++	ocean_reboot_bootloader();
++	for (;;) {
++		;
++	}
++}
++
++static void
++or_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		bool periodic = false;
++		lck_mtx_lock(&ocean_reboot_lock);
++		while (or_pending == 0) {
++			if (or_sync_s) {
++				struct timespec ts = { .tv_sec = or_sync_s, .tv_nsec = 0 };
++				if (msleep(&or_pending, &ocean_reboot_lock, PRIBIO, "ocean_sync", &ts) == EWOULDBLOCK &&
++				    or_pending == 0) {
++					periodic = true;
++					break;
++				}
++			} else {
++				(void)msleep(&or_pending, &ocean_reboot_lock, PRIBIO, "ocean_sync", NULL);
++			}
++		}
++		uint32_t what = or_pending;
++		or_pending = 0;
++		lck_mtx_unlock(&ocean_reboot_lock);
++
++		if (what & OR_REBOOT) {
++			or_reboot();
++		}
++		if (what & OR_SYNC) {
++			printf("OCEAN: sync: requested\n");
++			or_sync_all("sync", true);
++		} else if (periodic) {
++			or_sync_all("periodic sync", false);
++		}
++	}
++}
++
++/*
++ * From the USB command port (sweet_usb.c): queue a sync or a reboot and
++ * return at once. 0, EALREADY (a reboot is already under way), ENXIO (not
++ * started: a reboot then cuts the power at once, as before).
++ */
++int
++ocean_reboot_request(uint32_t what)
++{
++	if (what & OR_REBOOT) {
++		if (!OSCompareAndSwap(0, 1, &or_rebooting)) {
++			return EALREADY;
++		}
++		or_t0 = mach_absolute_time();
++		if (!or_ready || or_wait_s == 0) {
++			printf("OCEAN: reboot: immediate (%s): PS_HOLD off, nothing synced\n",
++			    or_ready ? "oceanrebootwait=0" : "no reboot thread");
++			delay(300 * 1000);
++			ocean_reboot_bootloader();
++			return ENXIO;   /* PS_HOLD/IMEM not mapped */
++		}
++		uint64_t span;
++		nanoseconds_to_absolutetime((uint64_t)or_wait_s * NSEC_PER_SEC, &span);
++		thread_call_enter_delayed(or_deadline, or_t0 + span);
++	} else if (!or_ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&ocean_reboot_lock);
++	or_pending |= what;
++	wakeup(&or_pending);
++	lck_mtx_unlock(&ocean_reboot_lock);
++	return 0;
++}
++
++/* From ocean_reboot_setup() (ocean_emmc.c), once PS_HOLD and IMEM are mapped. */
++void
++ocean_reboot_start(void)
++{
++	thread_t thread;
++
++	if (or_ready) {
++		return;
++	}
++	(void)PE_parse_boot_argn("oceanrebootwait", &or_wait_s, sizeof(or_wait_s));
++	if (or_wait_s > 120) {
++		or_wait_s = 120;
++	}
++	(void)PE_parse_boot_argn("oceansync", &or_sync_s, sizeof(or_sync_s));
++	or_deadline = thread_call_allocate_with_priority(or_deadline_fired, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
++	if (or_deadline == NULL ||
++	    kernel_thread_start(or_thread, NULL, &thread) != KERN_SUCCESS) {
++		printf("OCEAN: reboot: no thread, reboots stay immediate\n");
++		return;
++	}
++	thread_deallocate(thread);
++	if (PE_halt_restart == NULL) {
++		PE_halt_restart = ocean_halt_restart;
++	}
++	or_ready = true;
++	if (or_sync_s) {
++		printf("OCEAN: reboot: orderly (sync, unmount; power cut after %u s at the latest), "
++		    "\"sync\" on UDP 5141, sync every %u s (oceansync)\n", or_wait_s, or_sync_s);
++	} else {
++		printf("OCEAN: reboot: orderly (sync, unmount; power cut after %u s at the latest), "
++		    "\"sync\" on UDP 5141\n", or_wait_s);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 45058b6..fd54f38 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -13,6 +13,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -1020,11 +1021,26 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 					}
+ 					continue;       /* (the log stream carries on unchanged) */
+ 				}
+-				if (got >= 8 && memcmp(req, "fastboot", 8) == 0) {
+-					extern void ocean_reboot_bootloader(void);
+-					printf("SWEET USB: reboot into fastboot requested\n");
+-					ud_sleep_ms(300);       /* let that line go out */
+-					ocean_reboot_bootloader();
++				/*
++				 * "fastboot": orderly reboot into fastboot, "sync": sync
++				 * the file systems only. Both are queued for the reboot
++				 * thread (bsd/dev/ocean_reboot.c), which logs each step;
++				 * this thread goes on streaming. "OK queued" / "ERR why"
++				 * goes back to the request's port.
++				 */
++				if ((got >= 8 && memcmp(req, "fastboot", 8) == 0) ||
++				    (got >= 4 && memcmp(req, "sync", 4) == 0)) {
++					extern int ocean_reboot_request(uint32_t what);
++					bool fb = req[0] == 'f';
++					printf("SWEET USB: %s requested\n", fb ? "reboot into fastboot" : "file system sync");
++					int error = ocean_reboot_request(fb ? 2u : 1u);
++					char ans[32];
++					strlcpy(ans, error == 0 ? "OK queued" :
++					    error == EALREADY ? "ERR reboot under way" : "ERR not ready", sizeof(ans));
++					if (from.sin_family == AF_INET && from.sin_port != 0) {
++						ud_shot_put(go, &from, (uint8_t *)ans, strlen(ans));
++					}
++					continue;       /* (the log stream carries on unchanged) */
+ 				}
+ 				streaming = true;
+ 				pos = 0;
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..beb6ebe 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -307,6 +307,13 @@ reboot_kernel(int howto, char *message)
+ 		}
+ 		halt_log_enter("bufferclean", 0, mach_absolute_time() - startTime);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
++	{
++		/* ocean: report the unmount while the USB live log still works (bsd/dev/ocean_reboot.c) */
++		extern void ocean_shutdown_unmounted(void);
++		ocean_shutdown_unmounted();
++	}
++#endif
+ #if NETWORKING
+ 	/*
+ 	 * Can't just use an splnet() here to disable the network

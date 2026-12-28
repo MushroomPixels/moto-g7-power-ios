@@ -54,6 +54,12 @@ GOLD_HZ = 1800000000
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
 
+# /chosen display-scale (docs/display-scaling.md). OCEAN_DISPLAY_SCALE=3 restores the
+# iPhone X value (240x506 points on the 720x1520 panel).
+DISPLAY_SCALE = int(os.environ.get('OCEAN_DISPLAY_SCALE', '2'))
+if DISPLAY_SCALE not in (1, 2, 3):
+    sys.exit('OCEAN_DISPLAY_SCALE must be 1, 2 or 3')
+
 # Qualcomm firmware from the phone (see build()); not in git.
 FIRMWARE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'firmware')
 FIRMWARE_FILES = ('a506_zap.mdt', 'a506_zap.b00', 'a506_zap.b01', 'a506_zap.b02', 'a530_pm4.fw', 'a530_pfp.fw')
@@ -117,7 +123,10 @@ def build(seed=None):
         ('system-firmware-version', cstr('ocean-shim')),
         ('boot-manifest-hash', BOOT_MANIFEST_HASH),
         ('crypto-hash-method', cstr('sha2-384')),
-        ('display-scale', u32(3)),       # presented as the iPhone X panel, 1125x2436 @3x
+        # UI scale: MobileGestalt's main-screen-scale (CoreAnimation's display scale, UIScreen
+        # scale). 2: the 720x1520 panel (sweetfb_native=1) is 360x760 points, 1:1 pixels
+        # (docs/display-scaling.md; MobileGestalt caches the value, see there)
+        ('display-scale', u32(DISPLAY_SCALE)),
         ('unique-chip-id', u64(OCEAN_ECID)),
         ('chip-id', u32(0x8015)),        # A11, as the iPhone X userland expects
         ('certificate-production-status', u32(0)),

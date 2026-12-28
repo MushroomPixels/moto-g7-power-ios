@@ -80,6 +80,9 @@ also need no Metal device for the default poster (§4).
 - Result: no provider, the red Fallback bar. The RTC, the date and the poster are not involved.
 
 ### 1.4 Fix
+> Superseded for the class: docs/display-scaling.md (@2x, `_UIStatusBarVisualProvider_Split1125`,
+> boot 96 used LegacyPhone, whose centred clock sits under the notch).
+
 - **Override (recommended, root-only change, no code):** write
   `/private/var/mobile/Library/Preferences/com.apple.UIKit.plist` (owner mobile, 0600, binary or
   XML plist) with `UIStatusBarVisualProviderClassName = _UIStatusBarVisualProvider_LegacyPhone`.

@@ -4,7 +4,7 @@
     sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN]
                                                [--oceanmetal=DIR] [--devpayload=BIN]
                                                [--devpayload-ext=NAME]... [--remove-job=LABEL]...
-                                               [--ogpu-only]
+                                               [--mg-cache-reset] [--ogpu-only]
 
 Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
 -o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
@@ -57,8 +57,16 @@ notes); this is an independent implementation of them:
                   Boots without a payload then have no NAME bundle (driver off)
   --remove-job=LABEL optional, repeatable: drop the launchd job LABEL (e.g.
                   com.ocean.mtl-probe once the payload runs the probe instead)
-  --ogpu-only     with --ogpu-test, --oceanmetal, --devpayload, --devpayload-ext
-                  and/or --remove-job: do only those, change nothing else
+  --mg-cache-reset optional, one-time: MobileGestalt's answer cache
+                  (/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.
+                  mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist)
+                  moved to /private/var/ocean/orig/com.apple.MobileGestalt.plist.<n>.
+                  It holds main-screen-scale; without it libMobileGestalt computes
+                  the answers again from the device tree (/chosen display-scale,
+                  docs/display-scaling.md) and writes a new cache
+  --ogpu-only     with --ogpu-test, --oceanmetal, --devpayload, --devpayload-ext,
+                  --remove-job and/or --mg-cache-reset: do only those, change
+                  nothing else
 
 The image contains Apple's software: keep it in build/, never publish it.
 """
@@ -349,6 +357,29 @@ def devpayload_ext(root, name):
         os.lchown(link, 0, 0)
 
 
+MG_CACHE = ('private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/'
+            'Library/Caches/com.apple.MobileGestalt.plist')
+
+
+def mg_cache_reset(root):
+    """Move MobileGestalt's answer cache aside (docs/display-scaling.md)."""
+    cache = os.path.join(root, MG_CACHE)
+    if not os.path.lexists(cache):
+        log('mg-cache-reset: no', '/' + MG_CACHE, '(nothing to move)')
+        return
+    if os.path.islink(cache) or not os.path.isfile(cache):
+        sys.exit(f'--mg-cache-reset: {cache} is not a regular file')
+    make_dir(root, 'private/var/ocean')
+    make_dir(root, 'private/var/ocean/orig')
+    n = 0
+    while os.path.lexists(os.path.join(root, f'private/var/ocean/orig/com.apple.MobileGestalt.plist.{n}')):
+        n += 1
+    aside = f'private/var/ocean/orig/com.apple.MobileGestalt.plist.{n}'
+    log('mg-cache-reset:', '/' + MG_CACHE, 'moved to', '/' + aside)
+    if not DRY:
+        shutil.move(cache, os.path.join(root, aside))
+
+
 def remove_job(root, label):
     def change(plist):
         jobs = plist['LaunchDaemons']
@@ -367,9 +398,10 @@ def main():
     dev = opt('--devpayload')
     dev_ext = opt('--devpayload-ext')
     drop = opt('--remove-job')
+    mg_reset = '--mg-cache-reset' in sys.argv
     only = '--ogpu-only' in sys.argv
     valued = ('--ogpu-test=', '--oceanmetal=', '--devpayload=', '--devpayload-ext=', '--remove-job=')
-    args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only')
+    args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only', '--mg-cache-reset')
             and not a.startswith(valued)]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
@@ -387,10 +419,12 @@ def main():
             devpayload_ext(root, name)
         for label in drop:
             remove_job(root, label)
+        if mg_reset:
+            mg_cache_reset(root)
     if only:
-        if not (ogpu or metal or dev or dev_ext or drop):
+        if not (ogpu or metal or dev or dev_ext or drop or mg_reset):
             sys.exit('--ogpu-only needs --ogpu-test, --oceanmetal, --devpayload, '
-                     '--devpayload-ext and/or --remove-job')
+                     '--devpayload-ext, --remove-job and/or --mg-cache-reset')
         extras()
         return
     launch_daemons(root)

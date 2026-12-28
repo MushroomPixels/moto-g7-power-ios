@@ -576,4 +576,6 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   - the normal status bar (carrier, time, battery) replaces the red rdar:45025538 fallback bar;
   - shader sweep 435 PASS / 24 FAIL / 0 HANG; mtl-probe M6, M8, M9, M11 PASS;
   - duetexpertd runs and CollectionsPoster starts once, but no poster surfaces: wallpaper still black;
-  - UI still oversized (720 px panel at @3x = 240 pt): docs/display-scaling.md in progress.
+  - UI still oversized (720 px panel at @3x = 240 pt). docs/display-scaling.md: ADT display-scale 2
+    (360x760 pt, 1:1), MobileGestalt cache moved aside once (root change, awaiting OK), status bar
+    override `_UIStatusBarVisualProvider_Split1125` (payload `--uikit-prefs`).

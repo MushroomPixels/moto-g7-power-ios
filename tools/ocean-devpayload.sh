@@ -40,6 +40,13 @@
 #                       "watch backboardd 900 4"
 #                       (4 more starts in 15 min: injection removed). Put it before --oceanmetal so the
 #                       restart happens early in the boot (before SpringBoard is up).
+#   --uikit-prefs[=CLASS] status bar for the 720x1520 notched panel (docs/display-scaling.md):
+#                       prefs/com.apple.UIKit.plist with UIStatusBarVisualProviderClassName = CLASS
+#                       (default _UIStatusBarVisualProvider_Split1125) and
+#                       UIPreferredContentSizeCategoryName = UICTContentSizeCategoryM (the value
+#                       the root had before boot 96 replaced the file), build/oceandev/ocean-putfile
+#                       ($OCEANDEV_DIR) -> bin/, and the line "wait bin/ocean-putfile ... 501 501 600"
+#                       that installs it as mobile's /private/var/mobile/Library/Preferences/com.apple.UIKit.plist
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
 # Then: tools/mkboot-xnu.sh --devpayload=OUT.img KERNEL [BOOT.img] [boot-args]
 # SPDX-License-Identifier: MIT
@@ -50,6 +57,7 @@ usage() { sed -n '2,/^# SPDX/p' "$0" | sed 's/^# \{0,1\}//; /^SPDX/d' >&2; exit 
 conf=()
 size=()
 items=()
+gens=()
 out=
 have_bundle=0
 have_caenv=0
@@ -124,6 +132,21 @@ while [ $# -gt 0 ]; do
 		items+=("$d/ca-swap:bin/ca-swap")
 		conf+=("run bin/ca-swap --gate --delay=180")
 		shift ;;
+	--uikit-prefs|--uikit-prefs=*)
+		cls=_UIStatusBarVisualProvider_Split1125
+		[ "$1" = --uikit-prefs ] || cls=${1#--uikit-prefs=}
+		[[ $cls =~ ^_UIStatusBarVisualProvider_[A-Za-z0-9_]+$ ]] || { echo "ocean-devpayload: bad class '$cls'" >&2; exit 1; }
+		putfile=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-putfile
+		[ -f "$putfile" ] || { echo "ocean-devpayload: $putfile missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+		gen=$(mktemp -d)
+		gens+=("$gen")
+		python3 -I -c 'import plistlib, sys
+plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
+               "UIPreferredContentSizeCategoryName": "UICTContentSizeCategoryM"},
+              open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' "$gen/com.apple.UIKit.plist" "$cls"
+		items+=("$putfile:bin/ocean-putfile" "$gen/com.apple.UIKit.plist:prefs/com.apple.UIKit.plist")
+		conf+=("wait bin/ocean-putfile /private/var/ocean/dev/prefs/com.apple.UIKit.plist /private/var/mobile/Library/Preferences/com.apple.UIKit.plist 501 501 600")
+		shift ;;
 	--size) size=(--size "$2"); shift 2 ;;
 	-h|--help) usage ;;
 	-*) echo "ocean-devpayload: unknown option $1" >&2; usage ;;
@@ -138,7 +161,7 @@ if [ ${#m9conf[@]} -gt 0 ]; then
 fi
 
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf "$stage" "${gens[@]}"' EXIT
 for it in "${items[@]}"; do
 	src=${it%%:*}
 	if [ "$src" != "$it" ]; then

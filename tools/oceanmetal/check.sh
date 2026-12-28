@@ -18,6 +18,7 @@
 #   fd5_launch_grid for the M11 probe's dispatches and two CoreAnimation
 #   kernels, compute_regs.h is what gen-a5xx-regs.py makes (m11-check.py;
 #   needs build/mesa and the bundle's shader cache, from mkcache-m11.sh);
+# - evcore.c (events.c's waiters and held commits) against ev-host.c;
 # - the M10 scheduler / IB ring (m10core.c) keep their ordering rules, and the
 #   OGPU_SUBMIT2 resource lists and commitAndWaitUntilSubmitted's early-return
 #   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
@@ -96,6 +97,16 @@ else
 	fail=1
 fi
 rm -rf "$m10tmp"
+
+echo "== events (evcore.c): waiters and held commits of encodeWaitForEvent: (docs/metal-cametallayer.md)"
+evtmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/ev-host.c" "$here/evcore.c" -o "$evtmp/ev-host"; then
+	"$evtmp/ev-host" || fail=1
+else
+	echo "  ev-host did not build"
+	fail=1
+fi
+rm -rf "$evtmp"
 
 echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
 root=$(cd "$here/../.." && pwd)

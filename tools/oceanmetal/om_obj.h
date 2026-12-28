@@ -322,6 +322,16 @@ struct om_enc_hot {
 };
 extern struct om_enc_hot om_enc_hot;
 
+/* ------------------------------------------------------------ events, drawables (events.c, drawable.c) */
+
+/* docs/metal-cametallayer.md: MTLEvent / MTLSharedEvent signalled and waited for on the CPU, and
+ * presentDrawable: run when the command buffer completed. cmdbuf.c calls these hooks. */
+int om_events_init(Class dev, Class cb);
+int om_ev_commit_hook(id self, struct om_cb *c);        /* 1: commit held (encodeWaitForEvent:) */
+void om_ev_cb_done(struct om_cb *c, dispatch_queue_t dq);       /* Completed/Error: signals, presents on DQ */
+void om_ev_cb_dealloc(struct om_cb *c);
+void om_cb_commit_now(id self);         /* cmdbuf.c: the rest of a held -commit (GPU submit) */
+
 /* ------------------------------------------------------------ init */
 
 int om_cmdbuf_init(Class dev);

@@ -507,6 +507,7 @@ cb_finish(struct om_cb *c, int ok, int async)
 		}
 	}
 	log_commit(c, ok, async);
+	om_ev_cb_done(c, completion_queue(c));  /* events.c: encodeSignalEvent:, presentDrawable: */
 	if (c->group) {
 		dispatch_group_leave(c->group);
 	}
@@ -993,7 +994,17 @@ cb_commit(id self, SEL _cmd)
 		dispatch_group_enter(c->sgroup);
 	}
 	cb_status_set(c, CB_COMMITTED);
-	if (!commit_async(self, c)) {
+	if (om_ev_commit_hook(self, c)) {
+		return;         /* events.c: held until its encodeWaitForEvent: values, then om_cb_commit_now */
+	}
+	om_cb_commit_now(self);
+}
+
+void
+om_cb_commit_now(id self)
+{
+	struct om_cb *c = ST(self, K_CB);
+	if (c && !commit_async(self, c)) {
 		commit_sync(c);
 	}
 }
@@ -1099,8 +1110,6 @@ static uint64_t cb_zero(id self, SEL _cmd) { NOTE(self, _cmd); return 0; }
 static id cb_nil(id self, SEL _cmd) { NOTE(self, _cmd); return NULL; }
 static void cb_nop(id self, SEL _cmd) { NOTE(self, _cmd); }
 static void cb_nop_id(id self, SEL _cmd, id a) { (void)a; NOTE(self, _cmd); }
-static void cb_nop_id_d(id self, SEL _cmd, id a, double t) { (void)a; (void)t; NOTE(self, _cmd); }
-static void cb_nop_id_q(id self, SEL _cmd, id a, uint64_t v) { (void)a; (void)v; NOTE(self, _cmd); }
 static uint64_t cb_protectionOptions(id self, SEL _cmd) { NOTE(self, _cmd); struct om_cb *c = ST(self, K_CB); return c ? c->protection : 0; }
 static void cb_setProtectionOptions(id self, SEL _cmd, uint64_t v) { NOTE(self, _cmd); struct om_cb *c = ST(self, K_CB); if (c) { c->protection = v; } }
 
@@ -1118,6 +1127,7 @@ cb_dealloc(id self, SEL _cmd)
 	(void)_cmd;
 	struct om_cb *c = ST(self, K_CB);
 	if (c) {
+		om_ev_cb_dealloc(c);
 		for (uint32_t i = 0; i < c->ndone; i++) {
 			_Block_release(c->done[i]);
 		}
@@ -1198,16 +1208,12 @@ om_cmdbuf_init(Class dev)
 	ok &= om_add(c, "GPUEndTime", (void *)cb_GPUEndTime, "d16@0:8");
 	ok &= om_add(c, "pushDebugGroup:", (void *)cb_nop_id, "v24@0:8@16");
 	ok &= om_add(c, "popDebugGroup", (void *)cb_nop, "v16@0:8");
-	ok &= om_add(c, "presentDrawable:", (void *)cb_nop_id, "v24@0:8@16");
-	ok &= om_add(c, "presentDrawable:atTime:", (void *)cb_nop_id_d, "v32@0:8@16d24");
-	ok &= om_add(c, "presentDrawable:afterMinimumDuration:", (void *)cb_nop_id_d, "v32@0:8@16d24");
-	ok &= om_add(c, "encodeSignalEvent:value:", (void *)cb_nop_id_q, "v32@0:8@16Q24");
-	ok &= om_add(c, "encodeWaitForEvent:value:", (void *)cb_nop_id_q, "v32@0:8@16Q24");
 	ok &= om_add(c, "dealloc", (void *)cb_dealloc, "v16@0:8");
 	om_adopt(c, "MTLCommandBuffer");
 
 	ok &= om_add(dev, "newCommandQueue", (void *)dev_newCommandQueue, "@16@0:8");
 	ok &= om_add(dev, "newCommandQueueWithMaxCommandBufferCount:", (void *)dev_newCommandQueueWithMax, "@24@0:8Q16");
 	ok &= om_add(dev, "newCommandQueueWithDescriptor:", (void *)dev_newCommandQueueWithDescriptor, "@24@0:8@16");
+	ok &= om_events_init(dev, c);   /* events.c, drawable.c: events and presentDrawable: on this class */
 	return ok;
 }

@@ -245,8 +245,9 @@ ring 1024 KB mapped, resources mapped into the process`.
   GPU blits or compute will need cached buffers listed as written.
 - One device-wide order: independent queues cannot overtake each other. CPU blits stall the queue until
   the GPU drained; a GPU blit path would remove most of those stalls.
-- `MTLSharedEvent` / `MTLFence` / `encodeSignalEvent:` are still no-ops; `presentDrawable:` is not
-  implemented.
+- `MTLFence` is still a no-op. `MTLEvent` / `MTLSharedEvent` (signal at completion, CPU-side waits
+  that hold the commit) and `presentDrawable:` (present at completion) are in events.c / drawable.c,
+  see docs/metal-cametallayer.md.
 - Waiters (and the completion thread) depend on the kernel ending every submit: a GPU that hangs is
   only noticed when the kernel reports `ABORTED` (its per-submit timeout, 2 s here).
 - Scheduled handlers on a concurrent completion queue may overtake the completed handlers (Metal does not

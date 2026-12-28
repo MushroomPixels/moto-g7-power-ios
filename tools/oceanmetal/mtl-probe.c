@@ -2,7 +2,7 @@
  * mtl-probe: test client for OceanMetal.bundle (milestones M6, M8, M9, M10, M11).
  *
  *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--no-m11]
- *             [--gpu-wait=SECONDS]
+ *             [--no-drawable] [--gpu-wait=SECONDS]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -55,7 +55,11 @@
  *    kernels (m11-kernels.ll) write buffers and textures, compared on the CPU;
  *    CoreAnimation's 3 kernels make pipelines, its tile shader is refused.
  *    "mtl-probe: M11 PASS" or "M11 FAIL".
- *    The exit status follows M6, M8, M9, M10 and M11.
+ * 9. Drawable (unless --no-drawable; mtl-probe-drawable.c, docs/metal-cametallayer.md):
+ *    MTLSharedEvent / MTLEvent signals, waits and listeners on the CPU, and
+ *    presentDrawable: with a fake drawable and with a CAMetalLayer created in
+ *    process (no window server). "mtl-probe: drawable PASS" or "drawable FAIL".
+ *    The exit status follows M6, M8, M9, M10, M11 and the drawable test.
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -1001,12 +1005,13 @@ m6(id dev, unsigned gpu_wait)
 int mtl_probe_m8(id dev, void (*say)(const char *));
 int mtl_probe_m11(id dev, void (*say)(const char *));
 int mtl_probe_tile(id dev, void (*say)(const char *));
+int mtl_probe_drawable(id dev, int gpu, void (*say)(const char *));
 int main(int argc, char **argv);
 
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1;
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1;
 	unsigned delay = 0, gpu_wait = 600;
 	for (int i = 1; i < argc; i++) {
 		if (streq(argv[i], "--no-direct")) {
@@ -1021,6 +1026,8 @@ main(int argc, char **argv)
 			g_m10 = 0;
 		} else if (streq(argv[i], "--no-m11")) {
 			m11_run = 0;
+		} else if (streq(argv[i], "--no-drawable")) {
+			drawable_run = 0;
 		} else if (prefix(argv[i], "--gpu-wait=")) {
 			gpu_wait = 0;
 			for (const char *p = argv[i] + 11; *p >= '0' && *p <= '9'; p++) {
@@ -1082,6 +1089,12 @@ main(int argc, char **argv)
 			ok &= mtl_probe_m11(dev, say);
 			ok &= mtl_probe_tile(dev, say);     /* mtl-probe-tile.c */
 		}
+	}
+	if (drawable_run) {
+		int own = msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"));
+		int gpu = own && ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
+		    m6_run || m8_run || m11_run ? 0 : gpu_wait);
+		ok &= mtl_probe_drawable(dev, gpu, say);
 	}
 	objc_autoreleasePoolPop(pool);
 	return ok ? 0 : 1;

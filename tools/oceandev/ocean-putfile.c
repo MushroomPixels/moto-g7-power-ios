@@ -9,7 +9,14 @@
  *   wait bin/ocean-putfile prefs/com.apple.UIKit.plist
  *        /private/var/mobile/Library/Preferences/com.apple.UIKit.plist 501 501 600
  * Refuses a DST outside /private/var/mobile/Library/Preferences/ so a payload
- * can't use it to change system files. Freestanding like ocean-devload.
+ * can't use it to change system files.
+ *
+ *   ocean-putfile --move-mg-cache
+ *
+ * moves MobileGestalt's answer cache aside (never deletes it) to
+ * /private/var/ocean/orig/com.apple.MobileGestalt.plist.N so iOS rebuilds it from
+ * the device tree on the next boot (docs/display-scaling.md: the @2x scale).
+ * That one path only. Freestanding like ocean-devload.
  * SPDX-License-Identifier: MIT
  */
 typedef unsigned long size_t;
@@ -27,6 +34,8 @@ int fchmod(int fd, mode_t mode);
 int fsync(int fd);
 int rename(const char *from, const char *to);
 int unlink(const char *path);
+int mkdir(const char *path, mode_t mode);
+int access(const char *path, int mode);
 int *__error(void);
 
 #define O_RDONLY 0x0000
@@ -83,9 +92,56 @@ num(const char *s, unsigned base, int *ok)
 	return v;
 }
 
+static const char MG_CACHE[] =
+    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+    "com.apple.MobileGestalt.plist";
+
+static int
+move_mg_cache(void)
+{
+	if (access(MG_CACHE, 0) != 0) {
+		say("no MobileGestalt cache to move (already rebuilt or moved): ", MG_CACHE);
+		return 0;
+	}
+	(void)mkdir("/private/var/ocean", 0755);
+	(void)mkdir("/private/var/ocean/orig", 0755);
+	char to[96] = "/private/var/ocean/orig/com.apple.MobileGestalt.plist.";
+	size_t b = slen(to);
+	for (int n = 0; n < 100; n++) {
+		size_t k = b;
+		if (n >= 10) {
+			to[k++] = (char)('0' + n / 10);
+		}
+		to[k++] = (char)('0' + n % 10);
+		to[k] = 0;
+		if (access(to, 0) == 0) {
+			continue;
+		}
+		if (rename(MG_CACHE, to) != 0) {
+			say("rename failed for ", MG_CACHE);
+			return 1;
+		}
+		say("moved the MobileGestalt cache aside to ", to);
+		return 0;
+	}
+	say("too many saved MobileGestalt caches in ", "/private/var/ocean/orig");
+	return 1;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] == 'm') {
+		const char *want = "--move-mg-cache";
+		const char *a = argv[1];
+		size_t i = 0;
+		while (want[i] && a[i] == want[i]) {
+			i++;
+		}
+		if (!want[i] && !a[i]) {
+			return move_mg_cache();
+		}
+	}
 	if (argc != 6) {
 		say("usage: ocean-putfile SRC DST UID GID MODE", "");
 		return 2;

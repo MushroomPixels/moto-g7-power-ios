@@ -9,10 +9,11 @@
 //     -> ir3 for gpu id 506 (Mesa freedreno compiler)
 //     -> machine code (.bin) + disassembly + a JSON reflection side file
 //
-//   air2ir3 [-fc ID=VAL]... [-fcdef ID]... [-o OUT.bin] [-r OUT.json] [-nir] [-ll] FUNC.bc
+//   air2ir3 [-fc ID=VAL]... [-fcdef ID]... [-o OUT.bin] [-r OUT.json] [-nir] [-ll] [-tile-fallback] FUNC.bc
 //     -fc ID=VAL  set function constant ID (also marks it defined); others are 0/undefined
 //     -o          raw ir3 machine code      -r  JSON reflection (bindings, regs, consts)
 //     -nir / -ll  dump NIR / the prepared LLVM module
+//     -tile-fallback  experimental: imageblock reads become texel fetches of the render target (texture 30 - rt)
 //
 // Written from observation of AIR as emitted by Apple's metal compiler (see
 // docs/metal-shader-path.md). No Apple code. Supported: single and multi
@@ -160,6 +161,8 @@ struct Ctx {
    std::map<unsigned, int> out_pred; /* output index -> 0/1 after specialisation */
    std::map<std::string, int> varying_slot; /* user(generated) name -> VARn */
    int fb_fetch_tex = -1;
+   bool tile_fallback = false;         /* -tile-fallback: imageblock = render target read as texture */
+   std::map<long, int> imageblock_rt;  /* implicit imageblock member offset -> render target */
    std::string json; /* reflection */
    unsigned max_ubo = 0, max_ssbo = 0;
    bool any_ssbo = false;
@@ -419,6 +422,12 @@ setup_args(Ctx &c, const MDNode *args)
          }
          j += ",\"index\":" + std::to_string(v.binding) + ",\"as\":" + std::to_string(as) +
               (v.space == 2 ? ",\"maps_to\":\"ubo\"" : ",\"maps_to\":\"ssbo\"");
+         if (a.ints.count("air.buffer_size"))
+            j += ",\"buffer_size\":" + std::to_string(a.ints["air.buffer_size"]);
+         if (a.ints.count("air.arg_type_size"))
+            j += ",\"type_size\":" + std::to_string(a.ints["air.arg_type_size"]);
+         if (a.flags.count("air.read_write"))
+            j += ",\"access\":\"read_write\"";
       } else if (a.kind == "air.texture" && (a.flags.count("air.write") || a.flags.count("air.read_write"))) {
          /* writable textures become ir3 images (own binding namespace) */
          v.k = Val::TEX;
@@ -433,6 +442,8 @@ setup_args(Ctx &c, const MDNode *args)
          BITSET_SET(b->shader->info.textures_used, v.binding);
          b->shader->info.num_textures = std::max<unsigned>(b->shader->info.num_textures, v.binding + 1);
          j += ",\"index\":" + std::to_string(v.binding);
+         if (a.ints.count("air.raster_order_group"))
+            j += ",\"raster_order_group\":" + std::to_string(a.ints["air.raster_order_group"]);
       } else if (a.kind == "air.sampler") {
          v.k = Val::SMP;
          v.binding = a.ints["air.location_index"];
@@ -459,6 +470,10 @@ setup_args(Ctx &c, const MDNode *args)
          v.k = Val::DEF;
          v.d = to_bits(b, fit_comps(b, nir_load_var(b, var), ncomp(t)), t);
          j += ",\"varying\":\"" + user + "\",\"slot\":\"VAR" + std::to_string(idx) + "\"";
+         j += std::string(",\"interp\":\"") +
+              (a.flags.count("air.flat") ? "flat" : a.flags.count("air.no_perspective") ? "no_perspective" : "perspective") +
+              "\",\"sampling\":\"" +
+              (a.flags.count("air.centroid") ? "centroid" : a.flags.count("air.sample") ? "sample" : "center") + "\"";
       } else if (a.kind == "air.position" && c.stage == MESA_SHADER_FRAGMENT) {
          v.k = Val::DEF;
          v.d = to_bits(b, nir_load_frag_coord(b), t);
@@ -494,6 +509,32 @@ setup_args(Ctx &c, const MDNode *args)
          v.k = Val::DEF;
          v.d = to_bits(b, fit_comps(b, &tex->def, ncomp(t)), t);
          j += ",\"fb_fetch_texture\":" + std::to_string(c.fb_fetch_tex);
+      } else if (a.kind == "air.imageblock" && c.tile_fallback) {
+         /* Experimental fallback for tile shaders on a GPU without tile memory:
+          * the implicit imageblock of a tile dispatch covering the whole render
+          * target is the render target itself, read as texture 30 - rt (as for
+          * framebuffer fetch). thread_position_in_threadgroup must then equal
+          * the position in the grid (one "tile" = the whole target). */
+         const MDNode *n = cast<MDNode>(args->getOperand(ai));
+         for (unsigned k = 0; k + 1 < n->getNumOperands(); k++) {
+            auto *ms = dyn_cast<MDString>(n->getOperand(k));
+            if (!ms || ms->getString() != "air.struct_type_info")
+               continue;
+            auto *st = cast<MDNode>(n->getOperand(k + 1));
+            /* groups of (i32 offset, i32 size, i32 ?, type, name, !"air.render_target", i32 rt) */
+            for (unsigned m = 5; m + 1 < st->getNumOperands(); m++) {
+               auto *tag = dyn_cast<MDString>(st->getOperand(m));
+               if (!tag || tag->getString() != "air.render_target")
+                  continue;
+               long off = cast<ConstantInt>(cast<ConstantAsMetadata>(st->getOperand(m - 5))->getValue())->getSExtValue();
+               long rt = cast<ConstantInt>(cast<ConstantAsMetadata>(st->getOperand(m + 1))->getValue())->getSExtValue();
+               c.imageblock_rt[off] = (int)rt;
+            }
+         }
+         if (c.imageblock_rt.empty())
+            unsupported("imageblock without render-target members");
+         v.k = Val::NONE;
+         j += ",\"imageblock_fallback\":true";
       } else if (a.kind == "air.vertex_id") {
          v.k = Val::DEF;
          v.d = to_bits(b, nir_load_vertex_id(b), t);
@@ -1054,6 +1095,32 @@ air_call(Ctx &c, const CallInst *ci)
    }
    if (base.find("texture") != std::string::npos) {
       c.vals[ci] = tex_call(c, ci, base);
+      return;
+   }
+   if (base == "load.implicit_imageblock" && c.tile_fallback) {
+      /* (i32 member offset, ushort2 coord, i32 ?, i16 ?) -> txf of the render target */
+      nir_builder *b = &c.b;
+      auto *offc = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+      if (!offc || !c.imageblock_rt.count(offc->getSExtValue()))
+         unsupported("imageblock member");
+      int texi = 30 - c.imageblock_rt[offc->getSExtValue()];
+      c.fb_fetch_tex = texi;
+      BITSET_SET(b->shader->info.textures_used, texi);
+      b->shader->info.num_textures = std::max<unsigned>(b->shader->info.num_textures, texi + 1);
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = texi;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_u2u32(b, a(1)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      nir_def *res = fit_comps(b, &tex->def, ncomp(rt));
+      if (bits(rt->getScalarType()) != 32)
+         res = nir_f2fN(b, res, bits(rt->getScalarType()));
+      set(c, ci, res);
       return;
    }
    if (base == "convert") {
@@ -1709,6 +1776,8 @@ main(int argc, char **argv)
          dump_nir = true;
       else if (a == "-ll")
          dump_ll = true;
+      else if (a == "-tile-fallback")
+         c.tile_fallback = true;
       else if (a == "-fc" && i + 1 < argc) {
          std::string kv = argv[++i];
          auto eq = kv.find('=');
@@ -1790,16 +1859,18 @@ main(int argc, char **argv)
       /* what a command-stream builder needs besides the code: register
        * assignment of inputs/outputs and which UBO ranges ir3 pushed into
        * the const file (the driver uploads those before the draw) */
-      char buf[256];
+      char buf[1024];
       for (unsigned i = 0; i < v->inputs_count; i++) {
-         snprintf(buf, sizeof buf, "{\"hw_input\":%u,\"slot\":%u,\"regid\":%u,\"compmask\":%u,\"inloc\":%u,\"sysval\":%d}",
+         snprintf(buf, sizeof buf, "{\"hw_input\":%u,\"slot\":%u,\"regid\":%u,\"compmask\":%u,\"inloc\":%u,\"sysval\":%d,"
+                  "\"bary\":%d,\"flat\":%d,\"rasterflat\":%d,\"half\":%d}",
                   i, v->inputs[i].slot, v->inputs[i].regid, v->inputs[i].compmask, v->inputs[i].inloc,
-                  (int)v->inputs[i].sysval);
+                  (int)v->inputs[i].sysval, (int)v->inputs[i].bary, (int)v->inputs[i].flat,
+                  (int)v->inputs[i].rasterflat, (int)v->inputs[i].half);
          jadd(c, buf);
       }
       for (unsigned i = 0; i < v->outputs_count; i++) {
-         snprintf(buf, sizeof buf, "{\"hw_output\":%u,\"slot\":%u,\"regid\":%u}", i, v->outputs[i].slot,
-                  v->outputs[i].regid);
+         snprintf(buf, sizeof buf, "{\"hw_output\":%u,\"slot\":%u,\"regid\":%u,\"half\":%d}", i,
+                  v->outputs[i].slot, v->outputs[i].regid, (int)v->outputs[i].half);
          jadd(c, buf);
       }
       const struct ir3_const_state *cs = ir3_const_state(v);
@@ -1818,10 +1889,37 @@ main(int argc, char **argv)
          }
          jadd(c, im + "]}");
       }
+      /* const file layout ir3 chose (driver params, UBO pointers, ...),
+       * besides the pushed UBO ranges and immediates above */
+      for (unsigned t = 0; t < IR3_CONST_ALLOC_MAX; t++) {
+         const struct ir3_const_allocation *a = &cs->allocs.consts[t];
+         if (!a->size_vec4)
+            continue;
+         snprintf(buf, sizeof buf, "{\"const_alloc\":%u,\"offset_vec4\":%u,\"size_vec4\":%u}", t, a->offset_vec4,
+                  a->size_vec4);
+         jadd(c, buf);
+      }
+      /* everything else a command-stream builder needs (ir3_shader_variant) */
+      std::string hw;
+      snprintf(buf, sizeof buf,
+               "{\"instrs\":%u,\"instrlen\":%u,\"max_half_reg\":%d,\"branchstack\":%u,\"double_threadsize\":%d,"
+               "\"need_pixlod\":%d,\"need_full_quad\":%d,\"has_kill\":%d,\"no_earlyz\":%d,\"has_ssbo\":%d,",
+               v->info.instrs_count, v->instrlen, v->info.max_half_reg, v->branchstack,
+               (int)v->info.double_threadsize, (int)v->need_pixlod, (int)v->need_full_quad, (int)v->has_kill,
+               (int)v->no_earlyz, (int)v->has_ssbo);
+      hw += buf;
+      snprintf(buf, sizeof buf,
+               "\"pvtmem_size\":%u,\"shared_size\":%u,\"total_in\":%u,\"num_samp\":%d,\"need_driver_params\":%d,"
+               "\"frag_face\":%d,\"fragcoord_compmask\":%u,\"mergedregs\":%d,\"constant_data_size\":%u,"
+               "\"num_ubos\":%u,\"num_driver_params\":%u,\"max_const_offset_vec4\":%u,\"image_num_tex\":%u,\"image_tex_base\":%u,\"fb_fetch_tex\":%d}",
+               v->pvtmem_size, v->shared_size, v->total_in, v->num_samp, (int)v->need_driver_params,
+               (int)v->frag_face, v->fragcoord_compmask, (int)v->mergedregs, v->constant_data_size, cs->num_ubos,
+               cs->num_driver_params, cs->allocs.max_const_offset_vec4, v->image_mapping.num_tex, v->image_mapping.tex_base, c.fb_fetch_tex);
+      hw += buf;
       FILE *f = fopen(out_json.c_str(), "w");
-      fprintf(f, "{\"function\":\"%s\",\"stage\":\"%s\",\"dwords\":%u,\"max_reg\":%d,\"constlen\":%u,\"bindings\":[\n%s\n]}\n",
+      fprintf(f, "{\"function\":\"%s\",\"stage\":\"%s\",\"dwords\":%u,\"max_reg\":%d,\"constlen\":%u,\"hw\":%s,\"bindings\":[\n%s\n]}\n",
               c.fn->getName().str().c_str(), mesa_shader_stage_name(c.stage), v->info.sizedwords,
-              v->info.max_reg, v->constlen, c.json.c_str());
+              v->info.max_reg, v->constlen, hw.c_str(), c.json.c_str());
       fclose(f);
    }
    return 0;

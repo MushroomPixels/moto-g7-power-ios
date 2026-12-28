@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build the ahead-of-time Adreno 506 shader cache (format: docs/metal-shader-cache.md,
+C view: tools/metalsh/ocean_shader_cache.h).
+
+    python3 -I tools/metalsh/mkcache.py [-o OUT.cache] [-j N] [--variants FILE] [--tile-fallback]
+                                        [LIB.metallib | LIBDIR]...
+
+Defaults: QuartzCore's default.metallib (build/metalre-sh/QuartzCore-default.metallib)
+and the 451 pipelinelib metallibs (build/metalre-sh/pl/libs/*.metallib), output
+build/metalsh/ocean-shaders.cache plus a text report next to it (.txt).
+
+Every vertex/fragment/kernel function of every library is extracted (metallib.py),
+its HASH tag checked against SHA-256 of the wrapped bitcode, and compiled with
+build/metalsh/air2ir3 for gpu id 506. Without --variants each function is compiled
+once with no function-constant values (as newFunctionWithName: without
+constantValues). A variants file adds specialisations, one per line:
+
+    <function name> ID=VALUE [ID=VALUE]...        # '#' starts a comment
+
+(applied to every library that has a function of that name). --tile-fallback
+retries functions that fail on an imageblock argument with air2ir3 -tile-fallback
+(imageblock reads become texel fetches of the render target, entry flag
+TILE_FALLBACK). Functions that do not
+compile are listed in the report, not in the cache. The cache holds output of
+Apple's shaders: it stays under build/ and is never committed.
+"""
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import metallib  # noqa: E402
+
+AIR2IR3 = os.path.join(REPO, 'build/metalsh/air2ir3')
+WORK = os.path.join(REPO, 'build/metalsh/cache-work')
+
+# ---------------------------------------------------------------- format constants
+# (keep in sync with ocean_shader_cache.h / docs/metal-shader-cache.md)
+MAGIC = 0x4348534f          # 'OSHC'
+VERSION = 1
+HEADER_FMT = '<IHHII' + 'I' * 15 + '16s'
+HEADER_SIZE = struct.calcsize(HEADER_FMT)
+assert HEADER_SIZE == 92, HEADER_SIZE
+HEADER_PAD = 96
+ALIAS_FMT = '<IIII'         # library, function index, fc_digest low 32 bits (0 = none), entry index
+ALIAS_SIZE = struct.calcsize(ALIAS_FMT)
+LIB_FMT = '<III16sI'        # name, path, function count, uuid, flags
+LIB_SIZE = struct.calcsize(LIB_FMT)
+assert LIB_SIZE == 32
+ENTRY_FMT = ('<32sQ'        # func_hash, fc_digest
+             'IIII'         # name, library, function index in library, flags
+             'BBBB'         # stage, metal function type, fb_fetch_tex (0xff none), branchstack_hw
+             'bbHHH'        # max_reg, max_half_reg, constlen (vec4), instrlen (16-instr units), total_in
+             'IIII'         # code_off, code_dwords, instrs_count, constant_data_size
+             'II'           # pvtmem_size, shared_size
+             'BBBB'         # num_samp, fragcoord_compmask, num_ubos, num_driver_params
+             'IIIIII'       # tex_mask, samp_mask, image_mask, ssbo_mask, ldc_ubo_mask, reserved
+             'HHI'          # imm_base_vec4, imm_count, imm_off
+             + 'IHH' * 8)   # arrays: (off, count, record size)
+ENTRY_SIZE = struct.calcsize(ENTRY_FMT)
+assert ENTRY_SIZE == 192, ENTRY_SIZE
+NARRAYS = 8
+A_FC, A_HWIN, A_HWOUT, A_BIND, A_UBO, A_CALLOC, A_CSAMP = range(7)
+FC_FMT = '<HBBI'            # id, type, flags(bit0 defined), value bits
+HWIN_FMT = '<BBBBBBBB'      # slot, regid, compmask, inloc, flags, pad*3
+HWOUT_FMT = '<BBBB'         # slot, regid, half, pad
+BIND_FMT = '<BBHhBBBBBBIIIII'  # kind, flags, argno, index, varying_slot, interp, sampling, raster_order_group,
+                               # 2 pad, name, type, varying, size, reserved
+UBO_FMT = '<HHIII'          # buffer (Metal index), pad, start, end, const_offset (bytes)
+CALLOC_FMT = '<BBHHH'       # type, pad, offset_vec4, size_vec4, pad
+CSAMP_FMT = '<HHIQ'         # hw sampler index, pad, pad, packed AIR sampler state
+SUB = {A_FC: FC_FMT, A_HWIN: HWIN_FMT, A_HWOUT: HWOUT_FMT, A_BIND: BIND_FMT, A_UBO: UBO_FMT,
+       A_CALLOC: CALLOC_FMT, A_CSAMP: CSAMP_FMT}
+assert [struct.calcsize(SUB[i]) for i in range(7)] == [8, 8, 4, 32, 16, 8, 16]
+
+STAGES = {'MESA_SHADER_VERTEX': 0, 'MESA_SHADER_FRAGMENT': 1, 'MESA_SHADER_COMPUTE': 2}
+FUNC_TYPE = {'vertex': 0, 'fragment': 1, 'kernel': 2}
+
+# entry flags
+EF = dict(DOUBLE_THREADSIZE=1 << 0, NEED_PIXLOD=1 << 1, NEED_FULL_QUAD=1 << 2, HAS_KILL=1 << 3,
+          NO_EARLYZ=1 << 4, HAS_SSBO=1 << 5, FRAG_FACE=1 << 6, MERGEDREGS=1 << 7,
+          NEED_DRIVER_PARAMS=1 << 8, HAS_BRANCH=1 << 9, USES_LDC=1 << 10, USES_GLOBAL_MEM=1 << 11,
+          USES_PRIVATE_MEM=1 << 12, USES_INDIRECT_TEX=1 << 13, WRITES_PSIZE=1 << 14, WRITES_DEPTH=1 << 15,
+          USES_IMAGE=1 << 16, USES_SHARED=1 << 17, FB_FETCH=1 << 18, USES_RASTER_ORDER=1 << 19,
+          TILE_FALLBACK=1 << 20)
+
+# binding kinds
+BK = {k: i for i, k in enumerate([
+    'other', 'buffer_constant', 'buffer_device', 'texture', 'image', 'sampler', 'vertex_input',
+    'fragment_input', 'position_in', 'front_facing', 'point_coord', 'render_target_in', 'vertex_id',
+    'instance_id', 'compute_builtin', 'out_position', 'out_point_size', 'out_varying', 'out_render_target',
+    'out_depth', 'imageblock', 'threadgroup'])}
+BF_UNUSED, BF_OUTPUT, BF_PREDICATED_OFF, BF_READ_WRITE = 1, 2, 4, 8
+HWIN_SYSVAL, HWIN_BARY, HWIN_FLAT, HWIN_RASTERFLAT, HWIN_HALF = 1, 2, 4, 8, 16
+INTERP = {'perspective': 0, 'no_perspective': 1, 'flat': 2}
+SAMPLING = {'center': 0, 'centroid': 1, 'sample': 2}
+FC_TYPES = {'bool': 53, 'char': 45, 'uchar': 49, 'short': 37, 'ushort': 41, 'int': 29, 'uint': 33,
+            'half': 16, 'float': 3}   # MTLDataType numbering
+
+
+def fc_digest(fcs):
+    """FNV-1a 64 over the sorted (u16 id, u16 0, u32 value) records; 0 when there are none."""
+    if not fcs:
+        return 0
+    h = 0xcbf29ce484222325
+    for fid, val in sorted(fcs):
+        for byte in struct.pack('<HHI', fid, 0, val & 0xffffffff):
+            h ^= byte
+            h = (h * 0x100000001b3) & 0xffffffffffffffff
+    return h or 1
+
+
+class Strings:
+    def __init__(self):
+        self.buf = bytearray(b'\0')
+        self.idx = {'': 0}
+
+    def __call__(self, s):
+        if s is None:
+            s = ''
+        if s not in self.idx:
+            self.idx[s] = len(self.buf)
+            self.buf += s.encode() + b'\0'
+        return self.idx[s]
+
+
+# ---------------------------------------------------------------- compile
+TILE_FALLBACK = False
+
+
+def compile_one(job):
+    bc, out, fcs = job
+    job, ok, err = compile_with(job, [])
+    if not ok and TILE_FALLBACK and 'air.imageblock' in err:
+        job, ok, err = compile_with(job, ['-tile-fallback'])
+    return job, ok, err
+
+
+def compile_with(job, extra):
+    bc, out, fcs = job
+    args = [AIR2IR3, '-o', out + '.bin', '-r', out + '.json'] + extra
+    for fid, val in fcs:
+        args += ['-fc', f'{fid}={val}']
+    args.append(bc)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return job, False, 'timeout'
+    open(out + '.asm', 'w').write(p.stdout)
+    if p.returncode:
+        err = (p.stderr.strip().splitlines() or [f'exit {p.returncode}'])[-1]
+        return job, False, err.replace(bc + ': ', '')
+    return job, True, ''
+
+
+ASM_TEX = re.compile(r'\bt#(\d+)')
+ASM_SAMP = re.compile(r'\bs#(\d+)')
+ASM_BRANCH = re.compile(r'^\s*(?:\([^)]*\))*\s*(br|brac|brax|bany|ball|jump|call|ret|shps|getone|predt|predf|prede)\b')
+
+
+def asm_facts(asm):
+    instrs = [ln for ln in asm.splitlines() if ln.strip() and not ln.startswith(';')]
+    f = dict(tex=0, samp=0, ldc=0, flags=0)
+    for ln in instrs:
+        for m in ASM_TEX.finditer(ln):
+            f['tex'] |= 1 << int(m[1])
+        for m in ASM_SAMP.finditer(ln):
+            f['samp'] |= 1 << int(m[1])
+        body = re.sub(r'^\s*(?:\([^)]*\)\s*)*', '', ln)
+        op = body.split(None, 1)[0] if body else ''
+        if ASM_BRANCH.match(ln):
+            f['flags'] |= EF['HAS_BRANCH']
+        if op.startswith('ldc'):
+            f['flags'] |= EF['USES_LDC']
+            m = re.search(r',\s*(\d+)\s*$', body)       # ldc dst, vec4 offset, UBO index (imm)
+            if not m or '.imm' not in op:
+                raise SystemExit(f'unexpected ldc form: {ln.strip()}')
+            f['ldc'] |= 1 << int(m[1])
+        if op.startswith(('ldg', 'stg')) and not op.startswith(('ldgb', 'stgb')):
+            f['flags'] |= EF['USES_GLOBAL_MEM']
+        if op.startswith(('ldp', 'stp')):
+            f['flags'] |= EF['USES_PRIVATE_MEM']
+        if op.startswith(('ldl.', 'stl.', 'ldlw', 'stlw')):
+            f['flags'] |= EF['USES_SHARED']
+        if '.s2en' in op or '.bindless' in op:
+            f['flags'] |= EF['USES_INDIRECT_TEX']
+        if op.startswith(('ldib', 'stib', 'atomic')):
+            f['flags'] |= EF['USES_IMAGE']
+    return f
+
+
+def binding_record(x, strings):
+    """one Metal-side argument/output of the reflection JSON -> BIND_FMT tuple"""
+    flags = 0
+    kind = x.get('kind', '')
+    is_out = 'out' in x
+    if is_out:
+        flags |= BF_OUTPUT
+        k = {'air.position': 'out_position', 'air.point_size': 'out_point_size',
+             'air.vertex_output': 'out_varying', 'air.render_target': 'out_render_target',
+             'air.depth': 'out_depth'}.get(kind, 'other')
+        if x.get('predicated') is False:
+            flags |= BF_PREDICATED_OFF
+        argno = x['out']
+    else:
+        argno = x['arg']
+        if kind == 'air.buffer':
+            k = 'buffer_constant' if x.get('maps_to') == 'ubo' else 'buffer_device'
+            if x.get('as') == 3:
+                k = 'threadgroup'
+        elif kind == 'air.texture':
+            k = 'image' if 'image' in x else 'texture'
+        elif kind == 'air.render_target':
+            k = 'render_target_in'
+        else:
+            k = {'air.sampler': 'sampler', 'air.vertex_input': 'vertex_input', 'air.fragment_input': 'fragment_input',
+                 'air.position': 'position_in', 'air.front_facing': 'front_facing', 'air.point_coord': 'point_coord',
+                 'air.vertex_id': 'vertex_id', 'air.instance_id': 'instance_id', 'air.imageblock': 'imageblock'
+                 }.get(kind, 'compute_builtin' if kind.startswith(('air.thread', 'air.simd', 'air.threadgroup'))
+                       else 'other')
+    if x.get('unused'):
+        flags |= BF_UNUSED
+    if x.get('access') == 'read_write':
+        flags |= BF_READ_WRITE
+    index = -1
+    for key in ('index', 'image', 'attribute', 'rt', 'fb_fetch_texture'):
+        if key in x:
+            index = x[key]
+            break
+    if kind == 'air.render_target' and not is_out:
+        index = 30 - x['fb_fetch_texture'] if 'fb_fetch_texture' in x else -1
+    slot = x.get('slot', '')
+    vslot = int(slot[3:]) if slot.startswith('VAR') else 0xff
+    rog = x.get('raster_order_group', 0xff)
+    size = x.get('buffer_size', x.get('type_size', 0))
+    hw_kind = 0
+    if k == 'out_render_target' or k == 'render_target_in':
+        hw_kind = 0
+    return (BK[k], flags, argno, index, vslot, INTERP.get(x.get('interp', 'perspective'), 0),
+            SAMPLING.get(x.get('sampling', 'center'), 0), rog, hw_kind, 0, strings(x.get('name', '')),
+            strings(x.get('type', '')), strings(x.get('varying', '')), size, 0)
+
+
+def build_entry(r, strings, data):
+    j, hw = r['json'], r['json']['hw']
+    b = j['bindings']
+    flags = 0
+    for name in ('double_threadsize', 'need_pixlod', 'need_full_quad', 'has_kill', 'no_earlyz', 'has_ssbo',
+                 'frag_face', 'mergedregs', 'need_driver_params'):
+        if hw[name]:
+            flags |= EF[name.upper()]
+    facts = asm_facts(r['asm'])
+    flags |= facts['flags']
+    if hw['pvtmem_size']:
+        flags |= EF['USES_PRIVATE_MEM']
+    if hw['shared_size']:
+        flags |= EF['USES_SHARED']
+    if hw['fb_fetch_tex'] >= 0:
+        flags |= EF['FB_FETCH']
+    if any(x.get('imageblock_fallback') for x in b):
+        flags |= EF['TILE_FALLBACK']
+    hwin = [x for x in b if 'hw_input' in x]
+    hwout = [x for x in b if 'hw_output' in x]
+    binds = [x for x in b if 'arg' in x or 'out' in x]
+    if any(x['slot'] == 12 for x in hwout) and j['stage'] == 'MESA_SHADER_VERTEX':   # VARYING_SLOT_PSIZ
+        flags |= EF['WRITES_PSIZE']
+    if any(x['slot'] == 0 for x in hwout) and j['stage'] == 'MESA_SHADER_FRAGMENT':
+        flags |= EF['WRITES_DEPTH']         # FRAG_RESULT_DEPTH = 0
+    if any('raster_order_group' in x for x in binds):
+        flags |= EF['USES_RASTER_ORDER']
+    image_mask = ssbo_mask = 0
+    for x in binds:
+        if 'image' in x:
+            image_mask |= 1 << x['image']
+        if x.get('maps_to') == 'ssbo' and not x.get('unused'):
+            ssbo_mask |= 1 << x['index']
+    arrays = {
+        A_FC: [(fid, FC_TYPES.get(r['fc_types'].get(fid, 'int'), 29), 1, val & 0xffffffff) for fid, val in r['fcs']],
+        A_HWIN: [(x['slot'], x['regid'], x['compmask'], x['inloc'],
+                  (HWIN_SYSVAL if x['sysval'] else 0) | (HWIN_BARY if x.get('bary') else 0) |
+                  (HWIN_FLAT if x.get('flat') else 0) | (HWIN_RASTERFLAT if x.get('rasterflat') else 0) |
+                  (HWIN_HALF if x.get('half') else 0), 0, 0, 0) for x in hwin],
+        A_HWOUT: [(x['slot'], x['regid'], 1 if x.get('half') else 0, 0) for x in hwout],
+        A_BIND: [binding_record(x, strings) for x in binds],
+        A_UBO: [(x['block'], 0, x['start'], x['end'], x['const_offset']) for x in b if 'ubo_push' in x],
+        A_CALLOC: [(x['const_alloc'], 0, x['offset_vec4'], x['size_vec4'], 0) for x in b if 'const_alloc' in x],
+        A_CSAMP: [(x['constexpr_sampler'], 0, 0, int(x['packed_state'], 16)) for x in b if 'constexpr_sampler' in x],
+    }
+    arr_desc = []
+    for i in range(NARRAYS):
+        items = arrays.get(i, [])
+        if not items:
+            arr_desc += [0, 0, 0]
+            continue
+        fmt = SUB[i]
+        data.align(8)
+        off = len(data.buf)
+        for it in items:
+            data.buf += struct.pack(fmt, *it)
+        arr_desc += [off, len(items), struct.calcsize(fmt)]
+    imm = [x for x in b if 'immediates_at_vec4' in x]
+    imm_base, imm_vals = (imm[0]['immediates_at_vec4'], [int(v, 16) for v in imm[0]['values']]) if imm else (0, [])
+    imm_off = 0
+    if imm_vals:
+        data.align(8)
+        imm_off = len(data.buf)
+        data.buf += struct.pack(f'<{len(imm_vals)}I', *imm_vals)
+    data.align(64)
+    code_off = len(data.buf)
+    data.buf += r['bin']
+    if len(r['bin']) != 4 * j['dwords']:
+        raise SystemExit(f'{r["name"]}: .bin size does not match the reflection')
+    bs = hw['branchstack']
+    bs_hw = (min(bs, 64) + 1) & ~1               # ir3_shader_branchstack_hw (gen >= 5)
+    instrlen = hw['instrlen']        # ir3: DIV_ROUND_UP(instrs, 16); the code may carry >= 4 nops past it
+    if instrlen * 32 > j['dwords']:
+        raise SystemExit(f'{r["name"]}: instrlen {instrlen} beyond the code ({j["dwords"]} dwords)')
+    return struct.pack(
+        ENTRY_FMT, r['hash'], fc_digest(r['fcs']), strings(r['name']), r['lib'], r['fidx'], flags,
+        STAGES[j['stage']], FUNC_TYPE[r['type']], hw['fb_fetch_tex'] & 0xff, bs_hw,
+        j['max_reg'], hw['max_half_reg'], j['constlen'], instrlen, hw['total_in'],
+        code_off, j['dwords'], hw['instrs'], hw['constant_data_size'],
+        hw['pvtmem_size'], hw['shared_size'],
+        max(hw['num_samp'], 0) & 0xff, hw['fragcoord_compmask'], hw['num_ubos'], hw['num_driver_params'],
+        facts['tex'] & 0xffffffff, facts['samp'] & 0xffffffff, image_mask, ssbo_mask, facts['ldc'], 0,
+        imm_base, len(imm_vals), imm_off, *arr_desc)
+
+
+class Blob:
+    def __init__(self):
+        self.buf = bytearray()
+
+    def align(self, n):
+        self.buf += bytes(-len(self.buf) % n)
+
+
+def fc_types_of(bc_path):
+    """function-constant id -> AIR type name, from the disassembled module if llvm-dis exists"""
+    try:
+        p = subprocess.run(['llvm-dis', '-o', '-', bc_path], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for m in re.finditer(r'MTL_FC_INIT_(\d+)_\w*",?\s*!"(\w+)"', p.stdout):
+        out[int(m[1])] = m[2]
+    for m in re.finditer(r'!\{ptr addrspace\(2\) @\S+MTL_FC_INIT_\w+, !"(\w+)", !"[^"]*", i32 (\d+)', p.stdout):
+        out[int(m[2])] = m[1]
+    return out
+
+
+def main(argv):
+    global TILE_FALLBACK
+    out = os.path.join(REPO, 'build/metalsh/ocean-shaders.cache')
+    jobs_n = os.cpu_count() or 4
+    variants = []
+    libs = []
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == '-o':
+            out, i = argv[i + 1], i + 2
+        elif a == '-j':
+            jobs_n, i = int(argv[i + 1]), i + 2
+        elif a == '--tile-fallback':
+            TILE_FALLBACK, i = True, i + 1
+        elif a == '--variants':
+            for ln in open(argv[i + 1]):
+                ln = ln.split('#')[0].split()
+                if ln:
+                    variants.append((ln[0], [tuple(int(v, 0) for v in kv.split('=')) for kv in ln[1:]]))
+            i += 2
+        elif a in ('-h', '--help'):
+            print(__doc__)
+            return 0
+        else:
+            libs.append(a)
+            i += 1
+    if not libs:
+        libs = [os.path.join(REPO, 'build/metalre-sh/QuartzCore-default.metallib'),
+                os.path.join(REPO, 'build/metalre-sh/pl/libs')]
+    paths = []
+    for p in libs:
+        if os.path.isdir(p):
+            paths += sorted(os.path.join(p, f) for f in os.listdir(p) if f.endswith('.metallib'))
+        else:
+            paths.append(p)
+    if not os.access(AIR2IR3, os.X_OK):
+        sys.exit(f'{AIR2IR3} missing: run tools/metalsh/build.sh')
+
+    strings = Strings()
+    lib_recs, work = [], []
+    for li, path in enumerate(paths):
+        blob, h = metallib.parse(path)
+        rel = os.path.relpath(path, REPO)
+        libname = os.path.splitext(os.path.basename(path))[0]
+        if os.path.basename(os.path.dirname(path)) == 'libs':
+            libname = 'pipelinelib/' + libname
+        uuid = next((bytes.fromhex(v) for t, v in h['header_ext'] if t == 'UUID'), bytes(16))
+        lib_recs.append((strings(libname), strings(rel), len(h['functions']), uuid, 0))
+        wdir = os.path.join(WORK, re.sub(r'[^A-Za-z0-9_.-]', '_', libname))
+        os.makedirs(wdir, exist_ok=True)
+        for fi, f in enumerate(h['functions']):
+            if f.get('TYPE') not in FUNC_TYPE:
+                continue
+            o, n = f['bitcode_file_offset'], f['bitcode_size']
+            wrapped = blob[o:o + n]
+            fh = bytes.fromhex(f['HASH'])
+            if hashlib.sha256(wrapped).digest() != fh:
+                sys.exit(f'{path}: {f["NAME"]}: HASH tag is not SHA-256 of the bitcode')
+            bc, _ = metallib.raw_bitcode(wrapped)
+            safe = re.sub(r'[^A-Za-z0-9_.-]', '_', f['NAME'])
+            bcp = os.path.join(wdir, safe + '.bc')
+            if not os.path.exists(bcp) or open(bcp, 'rb').read() != bc:
+                open(bcp, 'wb').write(bc)
+            vlist = [[]]
+            vlist += [fcs for name, fcs in variants if name == f['NAME']]
+            for vi, fcs in enumerate(vlist):
+                tag = safe if not fcs else safe + '.' + '_'.join(f'{a}-{b}' for a, b in fcs)
+                work.append(dict(lib=li, libname=libname, fidx=fi, name=f['NAME'], type=f['TYPE'], hash=fh,
+                                 bc=bcp, out=os.path.join(wdir, tag), fcs=sorted(fcs)))
+    print(f'{len(paths)} libraries, {len(work)} compile jobs, {jobs_n} in parallel', file=sys.stderr)
+    with cf.ThreadPoolExecutor(jobs_n) as ex:
+        res = list(ex.map(compile_one, [(w['bc'], w['out'], w['fcs']) for w in work]))
+
+    ok, failed = [], []
+    for w, (_, good, err) in zip(work, res):
+        if not good:
+            failed.append((w, err))
+            continue
+        w['json'] = json.load(open(w['out'] + '.json'))
+        w['bin'] = open(w['out'] + '.bin', 'rb').read()
+        w['asm'] = open(w['out'] + '.asm').read()
+        w['fc_types'] = fc_types_of(w['bc']) if w['fcs'] else {}
+        ok.append(w)
+    # duplicate keys (same bitcode in two libraries): keep the first, the code is identical
+    seen, uniq, dups = {}, [], 0
+    for w in ok:
+        key = (w['hash'], fc_digest(w['fcs']))
+        if key in seen:
+            if seen[key]['bin'] != w['bin']:
+                sys.exit(f'{w["name"]}: same key, different code')
+            dups += 1
+            continue
+        seen[key] = w
+        uniq.append(w)
+    uniq.sort(key=lambda w: (w['hash'], fc_digest(w['fcs'])))
+    index_of = {(w['hash'], fc_digest(w['fcs'])): i for i, w in enumerate(uniq)}
+    aliases = sorted((w['lib'], w['fidx'], fc_digest(w['fcs']) & 0xffffffff,
+                      index_of[(w['hash'], fc_digest(w['fcs']))]) for w in ok)
+    aliases_b = b''.join(struct.pack(ALIAS_FMT, *a) for a in aliases)
+    data = Blob()
+    entries = b''.join(build_entry(w, strings, data) for w in uniq)
+    strings_b = bytes(strings.buf) + bytes(-len(strings.buf) % 8)
+    libs_b = b''.join(struct.pack(LIB_FMT, *r) for r in lib_recs)
+    off = HEADER_PAD
+    libs_off = off
+    off += len(libs_b)
+    aliases_off = off
+    off += len(aliases_b)
+    off += -off % 8
+    entries_off = off
+    off += len(entries)
+    strings_off = off
+    off += len(strings_b)
+    off += -off % 64
+    data_off = off
+    file_size = data_off + len(data.buf)
+    tool = hashlib.sha256(open(AIR2IR3, 'rb').read()).digest()[:16]
+    hdr = struct.pack(HEADER_FMT, MAGIC, VERSION, HEADER_PAD, 506, 0x05000600, len(uniq), ENTRY_SIZE, entries_off,
+                      len(lib_recs), LIB_SIZE, libs_off, len(aliases), ALIAS_SIZE, aliases_off,
+                      strings_off, len(strings_b), data_off, len(data.buf), file_size, 0, tool)
+    img = bytearray(hdr + bytes(HEADER_PAD - len(hdr)))
+    img += libs_b + aliases_b
+    img += bytes(entries_off - len(img))
+    img += entries + strings_b
+    img += bytes(data_off - len(img))
+    img += data.buf
+    assert len(img) == file_size
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    open(out, 'wb').write(img)
+
+    code = sum(len(w['bin']) for w in uniq)
+    with open(out + '.txt', 'w') as rep:
+        rep.write(f'{out}: {len(uniq)} entries ({dups} duplicate keys dropped), {file_size} bytes, '
+                  f'code {code} bytes, {len(failed)} failed\n')
+        for w, err in failed:
+            rep.write(f'FAIL {w["libname"]}:{w["name"]} {" ".join(f"{a}={b}" for a, b in w["fcs"])}: {err}\n')
+        for w in uniq:
+            j = w['json']
+            rep.write(f'{w["hash"].hex()} {fc_digest(w["fcs"]):016x} {w["libname"]}:{w["name"]} '
+                      f'{j["stage"][12:].lower()} dwords={j["dwords"]} constlen={j["constlen"]}\n')
+    print(f'{out}: {len(uniq)} entries, {file_size} bytes (code {code}), {len(failed)} failed, '
+          f'{dups} duplicates', file=sys.stderr)
+    for w, err in failed:
+        print(f'  FAIL {w["libname"]}:{w["name"]}: {err}', file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

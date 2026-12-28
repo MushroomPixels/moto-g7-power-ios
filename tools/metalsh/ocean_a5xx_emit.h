@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * ocean_a5xx_emit.h - Adreno 506 (A5xx) command-stream state emitter for
+ * Metal pipelines built from the AOT shader cache (ocean_shader_cache.h).
+ *
+ * The packet sequences follow Mesa's freedreno a5xx gallium driver (MIT,
+ * src/gallium/drivers/freedreno/a5xx/fd5_emit.c, fd5_program.c, fd5_blend.c,
+ * fd5_texture.c, fd5_format.c, fd5_draw.[ch], fd5_gmem.c sysmem paths, and
+ * ir3_shader.h ir3_link_shaders), as first hand-ported in
+ * tools/oceangpu/gen-pipe.py (M7). Register offsets and bitfields come from
+ * ocean_a5xx_regs.h, generated from Mesa's a5xx.xml by gen-a5xx-regs.py.
+ *
+ * Rendering is sysmem ("bypass"): no GMEM tiling, no binning pass, no depth
+ * or stencil buffer, single sample. Values in the state structs use Metal's
+ * enum numbering (MTLPixelFormat, MTLVertexFormat, MTLBlendFactor, ...), so a
+ * Metal driver can pass its descriptor fields straight through.
+ *
+ * Usage (one render pass, one draw):
+ *   struct oa5_ring r; oa5_ring_init(&r, buf, ndw, relocs, nrel);
+ *   oa5_emit_restore(&r);
+ *   oa5_emit_sysmem_prep(&r, &fb);
+ *   oa5_emit_draw_state(&r, &fb, &pipe, &ds);      // per draw, after any state change
+ *   oa5_emit_draw(&r, &pipe, &draw);
+ *   oa5_emit_sysmem_fini(&r, scratch);
+ *   if (r.error) puts(r.msg);
+ * Every GPU address is written as (iova(bo) + offset) and also recorded in
+ * r.relocs, so the caller may patch the stream later instead.
+ */
+#ifndef OCEAN_A5XX_EMIT_H
+#define OCEAN_A5XX_EMIT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ocean_shader_cache.h"
+
+#define OA5_NO_BO 0xffffffffu
+
+struct oa5_addr {
+   uint32_t bo;             /* caller's buffer id, OA5_NO_BO = null address */
+   uint32_t pad;
+   uint64_t offset;
+};
+
+struct oa5_reloc {
+   uint32_t idx;            /* dword index in the stream */
+   uint32_t bo;
+   uint32_t hi;             /* 1: the dword holds bits 63..32 */
+   uint32_t orv;            /* value ORed in (fields sharing the high dword) */
+   uint64_t offset;
+};
+
+struct oa5_ring {
+   uint32_t *dw;
+   uint32_t n, cap;
+   struct oa5_reloc *relocs;
+   uint32_t nrelocs, reloc_cap;
+   uint64_t (*iova)(void *priv, uint32_t bo); /* NULL: addresses are written as 0 + offset */
+   void *priv;
+   bool markers;            /* CP_SCRATCH[6] progress markers 1..8 as in M5/M7 */
+   int error;               /* first error; the stream is incomplete */
+   char msg[192];
+};
+
+/* CPU-visible GPU memory the emitter fills (descriptor tables) */
+struct oa5_mem {
+   void *cpu;
+   struct oa5_addr gpu;
+   uint32_t size;
+};
+
+struct oa5_surface {
+   uint32_t pixel_format;   /* MTLPixelFormat */
+   uint32_t width, height;
+   uint32_t pitch;          /* bytes, multiple of 64 */
+   uint32_t layer_size;     /* bytes (array pitch) */
+   struct oa5_addr base;
+};
+
+struct oa5_framebuffer {
+   uint32_t width, height;
+   unsigned nr_cbufs;
+   struct oa5_surface cbuf[8];
+};
+
+/* MTLRenderPipelineColorAttachmentDescriptor */
+struct oa5_blend {
+   bool enable;
+   uint8_t rgb_op, alpha_op;            /* MTLBlendOperation */
+   uint8_t src_rgb, dst_rgb, src_alpha, dst_alpha; /* MTLBlendFactor */
+   uint8_t write_mask;                  /* MTLColorWriteMask: R 8, G 4, B 2, A 1 */
+};
+
+struct oa5_vertex_attr {
+   uint32_t format;         /* MTLVertexFormat, 0 = attribute not described */
+   uint32_t offset;
+   uint32_t buffer;         /* Metal buffer index of the layout */
+};
+
+struct oa5_vertex_layout {
+   uint32_t stride;
+   uint32_t step_function;  /* MTLVertexStepFunction: 0 constant, 1 per vertex, 2 per instance */
+   uint32_t step_rate;
+};
+
+struct oa5_shader {
+   const struct osc_file *f;
+   const struct osc_entry *e;
+   struct oa5_addr code;    /* where the caller uploaded osc_code() (64-byte aligned) */
+};
+
+/* deviations from Mesa that tools/oceangpu/gen-pipe.py (M7) makes; only for
+ * reproducing those streams bit for bit */
+enum oa5_compat {
+   OA5_COMPAT_FS_TWO_QUADS = 1,      /* FS thread size TWO_QUADS even for double-threadsize code */
+   OA5_COMPAT_VARMASK_WITH_POS = 2,  /* VPC_VAR_DISABLE also enables the position locations */
+};
+
+struct oa5_pipeline {
+   struct oa5_shader vs, fs;
+   unsigned nr_cbufs;
+   uint32_t color_format[8];          /* MTLPixelFormat per attachment, 0 = none */
+   struct oa5_blend blend[8];
+   struct oa5_vertex_attr attr[31];   /* MTLVertexDescriptor.attributes */
+   struct oa5_vertex_layout layout[31];
+   bool alpha_to_coverage;
+   uint32_t compat;                   /* enum oa5_compat */
+};
+
+struct oa5_buffer {
+   struct oa5_addr gpu;
+   const void *cpu;         /* if set, pushed constant ranges are copied in-band (SS4_DIRECT) */
+   uint32_t size;           /* bytes (for ldc/SSBO bounds and vertex fetch) */
+};
+
+struct oa5_texture {
+   uint32_t pixel_format;   /* MTLPixelFormat */
+   uint32_t texture_type;   /* MTLTextureType: 2 = 2D, 3 = 2DArray */
+   uint32_t width, height, array_length, mip_levels;
+   uint32_t pitch;          /* bytes of level 0 */
+   uint32_t layer_size;     /* bytes */
+   uint32_t swizzle;        /* MTLTextureSwizzleChannels packed r|g<<8|b<<16|a<<24, 0 = identity */
+   struct oa5_addr base;
+};
+
+struct oa5_sampler {
+   uint8_t min_filter, mag_filter;  /* MTLSamplerMinMagFilter: 0 nearest, 1 linear */
+   uint8_t mip_filter;              /* MTLSamplerMipFilter: 0 not mipmapped, 1 nearest, 2 linear */
+   uint8_t s, t, r;                 /* MTLSamplerAddressMode */
+   uint8_t max_anisotropy;          /* 1..16 */
+   uint8_t compare;                 /* MTLCompareFunction, 0 = never (= no compare) */
+   bool unnormalized;               /* !normalizedCoordinates */
+   bool seamless_cube;
+   uint8_t border_color;            /* MTLSamplerBorderColor (only 0 transparent black supported) */
+   float lod_min, lod_max;          /* lodMinClamp, lodMaxClamp */
+};
+
+struct oa5_stage_bindings {
+   struct oa5_buffer buffers[31];               /* setVertexBuffer / setFragmentBuffer / *Bytes */
+   const struct oa5_texture *textures[31];
+   const struct oa5_sampler *samplers[16];
+   const struct oa5_sampler *const_samplers[16]; /* constexpr samplers k (hw s#16+k): AIR bits not decoded */
+   struct oa5_mem tex_table;    /* for shaders using indirect (s2en) texture access, see doc */
+};
+
+struct oa5_draw_state {
+   float vp_translate[3], vp_scale[3];         /* see oa5_viewport_from_metal() */
+   uint32_t scissor[4];                        /* x, y, w, h (MTLScissorRect) */
+   struct oa5_stage_bindings vs, fs;
+   struct oa5_buffer vertex_buffers[31];       /* by Metal buffer index */
+   struct oa5_mem border;                      /* zero-filled, 0x80 bytes per sampler, if any sampler clamps to border */
+   float blend_color[4];
+   uint8_t cull_mode;                          /* MTLCullMode: 0 none, 1 front, 2 back */
+   bool front_cw;                              /* GRAS_SU_CNTL.FRONT_CW (window-space winding) */
+   bool provoking_first;                       /* false: last vertex provokes (as M7) */
+};
+
+struct oa5_draw {
+   uint32_t primitive;      /* MTLPrimitiveType: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip */
+   uint32_t vertex_start, vertex_count, instance_count, base_instance;
+   /* indexed draws */
+   uint32_t index_type;     /* 0 none, 1 = MTLIndexTypeUInt16 + 1, 2 = UInt32 + 1 */
+   struct oa5_addr index_buffer;
+   uint32_t index_buffer_size; /* bytes */
+   int32_t base_vertex;
+};
+
+void oa5_ring_init(struct oa5_ring *r, uint32_t *dw, uint32_t cap, struct oa5_reloc *relocs, uint32_t reloc_cap);
+void oa5_viewport_from_metal(struct oa5_draw_state *ds, double x, double y, double w, double h, double znear,
+                             double zfar);
+
+void oa5_emit_restore(struct oa5_ring *r);
+void oa5_emit_sysmem_prep(struct oa5_ring *r, const struct oa5_framebuffer *fb);
+void oa5_emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                         const struct oa5_draw_state *ds);
+void oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struct oa5_draw *d);
+/* before a draw whose FS reads the render target (framebuffer fetch): make
+ * earlier draws' colour writes visible to the texture unit (fd5_draw.c) */
+void oa5_emit_fb_read_barrier(struct oa5_ring *r);
+void oa5_emit_sysmem_fini(struct oa5_ring *r, struct oa5_addr scratch16);
+
+/* pipeline-creation checks (linkage by varying name, supported features);
+ * 0 or -1 with a message */
+int oa5_check_pipeline(const struct oa5_pipeline *p, char *msg, unsigned msglen);
+
+/* bytes a stage's indirect texture table needs (0: the stage uses direct state) */
+uint32_t oa5_tex_table_size(const struct oa5_shader *s);
+
+#endif

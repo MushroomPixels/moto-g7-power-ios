@@ -1,0 +1,238 @@
+ocean: GPU: /dev/oceangpu allowlist bound to the executable's path and launchd, isolation required for non-root
+
+The allowlist (2086) trusted a code-signing identifier from a platform
+binary, and on this port a platform binary is any signed binary on the
+root filesystem. /private/var is on the root filesystem here (no data
+volume), so user mobile could place a binary signed as
+com.apple.backboardd there and open the GPU. And SWEET AMFI allows every
+DYLD_ variable, so mobile could also run the real backboardd with its own
+DYLD_INSERT_LIBRARIES.
+
+- com.apple.backboardd now also needs its executable to be
+  /usr/libexec/backboardd (vn_getpath of the text vnode), a regular file
+  owned by root and not writable by group or others, and the process to
+  have been spawned by launchd (proc_original_ppid == 1).
+- The test identifiers (mtl-probe, ogpu-test, ogpu-api2, ogpu-pipe) are
+  accepted only with oceangpuallow=3 (bit 1), marked TEST ONLY in the boot
+  and open log lines; before, oceangpuallow=1 accepted them from any
+  platform binary, i.e. from anything mobile could sign and put on the
+  root filesystem.
+- Non-root opens (entitlement, allowlist) need GPU isolation: per-client
+  page tables and CP_PROTECT (2096). oceangpuallow bit 2 (4) lifts that,
+  for bring-up only, and every such open says "NO GPU isolation".
+- The entitlement com.ocean.gpu is unchanged but documented for what it
+  is on this port: SWEET AMFI takes the entitlements of ad-hoc signatures
+  without checking the signer.
+
+Boot log: "/dev/oceangpu isolation: one GPU page table per client,
+CP_PROTECT on; non-root clients allowed as above".
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 29080d4..59056d6 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -52,7 +52,9 @@
+  * Patch 2096 (docs/gpu-security.md): with oceansmmu=1 every client gets its
+  * own GPU page table (ocean_gpu_pt_*, switched by the CPU between submits),
+  * the CP keeps command streams off its own, the RBBM's and the SMMU's
+- * registers (CP_PROTECT).
++ * registers (CP_PROTECT), and the allowlist checks the executable's path and
++ * launchd parentage; non-root clients need both protections (or
++ * oceangpuallow bit 2, test only).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -64,6 +66,8 @@
+ #include <sys/proc.h>
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
++#include <sys/vnode.h>
++#include <sys/stat.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/task.h>
+@@ -861,36 +865,88 @@ od_clone(__unused dev_t dev, int action)
+ }
+ 
+ /*
+- * Who may open /dev/oceangpu (patch 2086, docs/gpu-uapi.md "Access and clients"):
++ * Who may open /dev/oceangpu (patch 2086, hardened in 2096; the threat model
++ * is docs/gpu-security.md section 2):
+  *   1. root (effective uid 0)
+- *   2. the boolean entitlement com.ocean.gpu (SWEET AMFI, bsd/kern/sweet_amfi.c,
+- *      reads the XML entitlements of any signature, ad-hoc ones included)
++ *   2. the boolean entitlement com.ocean.gpu. NOTE: SWEET AMFI
++ *      (bsd/kern/sweet_amfi.c) takes the entitlements of every signature,
++ *      ad-hoc ones included, without checking the signer, so on this port
++ *      the entitlement keeps out only code that cannot sign itself.
+  *   3. boot-arg oceangpuallow=1: a process whose main binary's code-signing
+- *      identifier is in od_allow[], whose signature is still valid (CS_VALID) and
+- *      which is a platform binary. On this port that means signed and on the
+- *      root filesystem (sweet_amfi_vnode_check_signature): an identifier is the
+- *      signer's choice, so it only counts for binaries that only root can put
+- *      there. oceangpuallow=3 also accepts the test clients' identifiers (od_allow[]
+- *      .test) from binaries elsewhere, such as the read-only dev payload.
+- * backboardd (CoreAnimation's compositor, user mobile, Apple-signed, no way to
+- * add an entitlement to it) is the reason for rule 3.
++ *      identifier is an od_allow[] entry, whose signature is still valid
++ *      (CS_VALID), which is a platform binary (on this port: signed and on
++ *      the root filesystem, sweet_amfi_vnode_check_signature) and whose
++ *      executable is the entry's path, a regular file owned by root and not
++ *      writable by group or others. The path matters because /private/var
++ *      is on the root filesystem here (no data volume): user mobile can put
++ *      a binary signed as com.apple.backboardd there, and it would be a
++ *      platform binary. An entry with .launchd also needs the process to
++ *      have been spawned by launchd (original parent pid 1): a user can run
++ *      /usr/libexec/backboardd itself with DYLD_INSERT_LIBRARIES (SWEET AMFI
++ *      allows every DYLD_ variable) but cannot make launchd do that.
++ *   4. TEST ONLY, oceangpuallow=3 (bit 1): the test clients' identifiers
++ *      (od_allow[].test), from any path and also from binaries that are not
++ *      platform binaries (the read-only dev payload). Anyone who can sign a
++ *      binary can claim these identifiers: never on a phone others use.
++ *      Without bit 1 the test identifiers are refused, also on the root
++ *      filesystem.
++ * Rules 2-4 also need GPU isolation (per-client page tables and CP_PROTECT,
++ * patch 2096): without it a client's command buffers can reach every
++ * client's memory and the kernel's. oceangpuallow bit 2 (4) lifts that, for
++ * bring-up only. backboardd (CoreAnimation's compositor, user mobile,
++ * Apple-signed, no way to add an entitlement to it) is the reason for rule 3.
+  */
+-#define OD_ALLOW_ON     1u      /* oceangpuallow bit: the allowlist, platform binaries */
+-#define OD_ALLOW_TEST   2u      /* oceangpuallow bit: test identifiers also when not a platform binary */
++#define OD_ALLOW_ON     1u      /* oceangpuallow bit: the allowlist */
++#define OD_ALLOW_TEST   2u      /* oceangpuallow bit: TEST ONLY, the test identifiers from anywhere */
++#define OD_ALLOW_UNSAFE 4u      /* oceangpuallow bit: BRING-UP ONLY, non-root clients without GPU isolation */
+ static const struct {
+ 	const char *ident;
++	const char *path;       /* the executable, NULL for test clients */
++	bool launchd;           /* spawned by launchd (original ppid 1) */
+ 	bool test;              /* a tools/oceangpu or tools/oceanmetal test client (ld64.lld -adhoc_codesign: file name) */
+ } od_allow[] = {
+-	{ "com.apple.backboardd", false },
+-	{ "mtl-probe", true },
+-	{ "ogpu-test", true },
+-	{ "ogpu-api2", true },
+-	{ "ogpu-pipe", true },
++	{ "com.apple.backboardd", "/usr/libexec/backboardd", true, false },
++	{ "mtl-probe", NULL, false, true },
++	{ "ogpu-test", NULL, false, true },
++	{ "ogpu-api2", NULL, false, true },
++	{ "ogpu-pipe", NULL, false, true },
+ };
+ static uint32_t od_allow_mode;          /* boot-arg oceangpuallow, read in ocean_gpudev_init */
+ static uint32_t od_denied;              /* refused opens; only the first OD_DENY_LOG are logged */
+ #define OD_DENY_LOG     32
+ 
++/* 0 when p's executable is path, a regular file owned by root, not writable by group / others; else why not */
++static int
++od_exec_check(proc_t p, const char *path, char *why, size_t len)
++{
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (vp == NULLVP) {
++		strlcpy(why, "no executable vnode", len);
++		return EPERM;
++	}
++	char got[MAXPATHLEN];
++	int glen = sizeof(got);
++	int err = vn_getpath(vp, got, &glen);
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_mode);
++	int aerr = err == 0 ? vnode_getattr(vp, &va, vfs_context_current()) : err;
++	bool reg = vnode_isreg(vp);
++	vnode_put(vp);
++	if (err != 0 || strcmp(got, path) != 0) {
++		snprintf(why, len, "executable %s, not %s", err == 0 ? got : "(no path)", path);
++		return EPERM;
++	}
++	if (aerr != 0 || !reg || !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) || va.va_uid != 0 ||
++	    (va.va_mode & (S_IWGRP | S_IWOTH)) != 0) {
++		snprintf(why, len, "executable %s is not a root-owned regular file closed to writers (uid %d, mode %o, %d)", path,
++		    aerr == 0 ? (int)va.va_uid : -1, aerr == 0 ? (unsigned)va.va_mode : 0u, aerr);
++		return EPERM;
++	}
++	return 0;
++}
++
+ /* 0 and why in *why, or EPERM and why not */
+ static int
+ od_access(proc_t p, char *why, size_t len)
+@@ -899,8 +955,15 @@ od_access(proc_t p, char *why, size_t len)
+ 		strlcpy(why, "root", len);
+ 		return 0;
+ 	}
++	bool iso = ocean_gpu_iso_on() && ocean_gpu_protect_on();
++	if (!iso && !(od_allow_mode & OD_ALLOW_UNSAFE)) {
++		snprintf(why, len, "not root, and no GPU isolation (oceansmmu=1 and oceangpuiso bits 0 and 2 needed; "
++		    "oceangpuallow bit 2 lifts this, bring-up only)");
++		return EPERM;
++	}
++	const char *unsafe = iso ? "" : "; NO GPU isolation (oceangpuallow&4)";
+ 	if (IOCurrentTaskHasEntitlement(OGPU_ENTITLEMENT)) {
+-		strlcpy(why, "entitlement " OGPU_ENTITLEMENT, len);
++		snprintf(why, len, "entitlement " OGPU_ENTITLEMENT "%s", unsafe);
+ 		return 0;
+ 	}
+ 	const char *id = csproc_get_identity(p);        /* NULL when unsigned */
+@@ -928,13 +991,31 @@ od_access(proc_t p, char *why, size_t len)
+ 		return EPERM;
+ 	}
+ 	bool platform = csproc_get_platform_binary(p) != 0;
+-	if (!platform && !(od_allow[i].test && (od_allow_mode & OD_ALLOW_TEST))) {
+-		snprintf(why, len, "identifier %s in the allowlist but not a platform binary (not on the root filesystem)%s",
+-		    id, od_allow[i].test ? "; oceangpuallow=3 accepts this test client" : "");
++	if (od_allow[i].test) {
++		if (!(od_allow_mode & OD_ALLOW_TEST)) {
++			snprintf(why, len, "identifier %s is a test client: only with oceangpuallow=3 (TEST ONLY)", id);
++			return EPERM;
++		}
++		snprintf(why, len, "allowlist (oceangpuallow=%u): identifier %s, TEST CLIENT (oceangpuallow&2: any binary "
++		    "signed with this identifier gets in)%s%s", od_allow_mode, id, platform ? "" : ", not a platform binary", unsafe);
++		return 0;
++	}
++	if (!platform) {
++		snprintf(why, len, "identifier %s in the allowlist but not a platform binary (not on the root filesystem)", id);
++		return EPERM;
++	}
++	char ewhy[160];
++	if (od_allow[i].path != NULL && od_exec_check(p, od_allow[i].path, ewhy, sizeof(ewhy)) != 0) {
++		snprintf(why, len, "identifier %s in the allowlist, platform binary, but %s", id, ewhy);
++		return EPERM;
++	}
++	if (od_allow[i].launchd && proc_original_ppid(p) != 1) {
++		snprintf(why, len, "identifier %s in the allowlist, platform binary at %s, but not spawned by launchd "
++		    "(original parent pid %d)", id, od_allow[i].path, proc_original_ppid(p));
+ 		return EPERM;
+ 	}
+-	snprintf(why, len, "allowlist (oceangpuallow=%u): identifier %s, %s", od_allow_mode, id,
+-	    platform ? "platform binary" : "test client, NOT a platform binary (oceangpuallow&2)");
++	snprintf(why, len, "allowlist (oceangpuallow=%u): identifier %s, platform binary at %s%s%s", od_allow_mode, id,
++	    od_allow[i].path, od_allow[i].launchd ? ", spawned by launchd" : "", unsafe);
+ 	return 0;
+ }
+ 
+@@ -2289,12 +2370,19 @@ ocean_gpudev_init(void)
+ 	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity for buffers, IOSurface imports in the VA window "
+ 	    "0x10000000-0x3fffffff)" : "physical");
+ 	if (od_allow_mode & OD_ALLOW_ON) {
+-		printf("OCEAN GPU: /dev/oceangpu allowlist on (oceangpuallow=%u): platform binaries signed as com.apple.backboardd, "
+-		    "mtl-probe, ogpu-test, ogpu-api2, ogpu-pipe%s\n", od_allow_mode,
+-		    (od_allow_mode & OD_ALLOW_TEST) ? "; the four test clients also when not platform binaries" : "");
++		printf("OCEAN GPU: /dev/oceangpu allowlist on (oceangpuallow=%u): com.apple.backboardd as the platform binary "
++		    "/usr/libexec/backboardd spawned by launchd%s\n", od_allow_mode,
++		    (od_allow_mode & OD_ALLOW_TEST) ? "; TEST ONLY (oceangpuallow&2): any binary signed as mtl-probe, ogpu-test, "
++		    "ogpu-api2 or ogpu-pipe, from anywhere" : "");
+ 	} else {
+ 		printf("OCEAN GPU: /dev/oceangpu allowlist off (oceangpuallow=0): root and %s only\n", OGPU_ENTITLEMENT);
+ 	}
++	bool iso = ocean_gpu_iso_on() && ocean_gpu_protect_on();
++	printf("OCEAN GPU: /dev/oceangpu isolation: %s, %s; non-root clients %s\n",
++	    ocean_gpu_iso_on() ? "one GPU page table per client" : "NO per-client page tables (one shared table or no SMMU)",
++	    ocean_gpu_protect_on() ? "CP_PROTECT on" : "CP_PROTECT OFF", iso ? "allowed as above" :
++	    (od_allow_mode & OD_ALLOW_UNSAFE) ? "allowed WITHOUT isolation (oceangpuallow&4, bring-up only)" :
++	    "refused (root only until isolation is on)");
+ 	uint32_t stage = 0, smmu = 0, recover = 0;
+ 	(void)PE_parse_boot_argn("oceangpu", &stage, sizeof(stage));
+ 	(void)PE_parse_boot_argn("oceansmmu", &smmu, sizeof(smmu));

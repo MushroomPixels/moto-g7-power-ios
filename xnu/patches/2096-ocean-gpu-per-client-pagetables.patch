@@ -1,0 +1,1437 @@
+ocean: GPU: one GPU page table per /dev/oceangpu client, CP_PROTECT, read-only CP pages
+
+Until now every /dev/oceangpu client shared context bank 0's single
+identity table, which also held the ring and the microcode writable, and
+CP_PROTECT was never set: any client's IB could read and write every other
+client's buffers and imports, rewrite the CP microcode or the ring, and
+write the GPU SMMU's own registers (TTBR0, SCTLR) through PKT4, i.e. reach
+all of RAM. docs/gpu-security.md has the threat model and the design.
+
+Per-client GPU page tables (oceansmmu=1, boot-arg oceangpuiso bit 0):
+- Each open gets its own LPAE table (ocean_gpu_pt_create); its buffers and
+  imports are mapped only there. The kernel's table (og_ptk) keeps the
+  ring, fences, microcode and the kernel's buffers. Lower-level tables are
+  reached through phystokv, so a table is a small struct; a closed client's
+  table is freed by od_reap once its last submit retired and none of its
+  buffers is mapped any more.
+- The CPU switches TTBR0 between submits (og_pt_switch_locked): every queued
+  submit past its fence and the hardware idle (RPTR == WPTR, RBBM_STATUS
+  only HI_BUSY), then TTBR0, TLBIALL + TLBSYNC; the ring invalidates the
+  UCHE (UCHE_CACHE_INVALIDATE_MIN/MAX 0, INVALIDATE 0x12) before the first
+  IB of the new table. The fence page stays writable for clients (the CP
+  writes fences through their table), so a fence alone is not trusted: an
+  IB still busy 100 ms after its fence is treated as a hang (decode,
+  oceanrecover=1 recovery, else hung). CP_SMMU_TABLE_UPDATE in the ring is
+  not used: unverified on this SoC (TZ owns the SMMU globals; mainline
+  does no per-process tables with qcom_iommu).
+- The ring and the PM4/PFP microcode are mapped read-only (AP[2]) in every
+  table (oceangpuiso bit 1).
+- The GPU VA window is now one numbering handed out next-fit, so a range
+  given back is not reused at once.
+- The display's GPU copy (2092) runs with the surface owner's table; its IB
+  slots and the framebuffer are mapped into that one client table only
+  (od_fbc_bind), another client's surface gets EBUSY (CPU copy) until the
+  first table is gone.
+
+CP_PROTECT (oceangpuiso bit 2), set in og_cp_regs, so again after every
+soft reset: the stock A5xx ranges (RBBM 0x04-0xbf, SECVID 0xf400/0xf800,
+CP 0x800-0x847 and 0x880-0x89f, 0xaa0, RB 0xcc0/0xcf0, VPC 0xe68-0xe7f,
+UCHE 0xe80-0xe8f, the SMMU at 0x10000 + 0x8000) plus CP_PROTECT_CNTL
+0x8a0 itself; CP_PROTECT_CNTL = 7. Facts from mainline and kgsl. No stream
+of tools/oceanmetal, tools/oceangpu or ocean_gpudev.c writes any of them
+(decoded). Logged with a read-back check.
+
+oceangpuiso bit 3 with oceanrecover=1 runs a protection self-test: an IB
+writes CP_PROTECT[30] (harmless value), once directly and once after
+CP_SET_PROTECTED_MODE(0); PASS when the register still reads 0.
+
+oceansmmu=3 (next to the fault test) also runs an isolation self-test: an
+IB in client table A writes a page mapped only in table B (expected: SMMU
+translation fault, B's page unchanged) and its own page; then an IB in B
+writes B's page.
+
+oceangpuiso=0 is the old behaviour (one table, CP writable, no
+CP_PROTECT). Default 7.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 2f72b58..22c9520 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -51,6 +51,7 @@
+ #include <mach/vm_param.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <kern/kalloc.h>
+ #include <arm/caches_internal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -672,10 +673,89 @@ og_ring_submit(vm_offset_t ring, uint64_t ring_pa, uint32_t *wptr, const uint32_
+ 
+ static void og_gov_counters(void);      /* GPU DVFS governor (patch 2089), below */
+ 
++/*
++ * CP register protection (patch 2096, docs/gpu-security.md): which GPU
++ * registers a command stream may not touch. Without it (every kernel before
++ * 2096) an IB could rewrite the ring base, the microcode base, the RBBM reset
++ * and interrupt registers, and the GPU SMMU's own context bank (TTBR0, SCTLR:
++ * the SMMU window 0x1c40000 is dword 0x10000 of the GPU register space), i.e.
++ * reach all of RAM. Facts (no code) from mainline a5xx_gpu.c / kgsl
++ * adreno_a5xx.c: CP_PROTECT[0..31] at 0x880, CP_PROTECT_CNTL 0x8a0 = 7
++ * (enable, fault on violation, last span infinite); an entry is TRAP_READ
++ * bit 30 | TRAP_WRITE bit 29 | log2(length) << 24 | (dword << 2) & 0xfffff,
++ * the range aligned to its length (Mesa's a5xx.xml documents the base as
++ * bits 16:0 instead; both Linux drivers, which run on the hardware, use
++ * dword << 2, and so do we). A violation raises CP_INT PROTECT_ERROR with
++ * CP_PROTECT_STATUS 0xb1c: og_check_locked treats it as a hang (decode,
++ * oceanrecover=1 recovery). The ranges: the stock A5xx list plus
++ * CP_PROTECT_CNTL itself (0x8a0, just past the 32 entries). None of the
++ * streams of tools/oceanmetal, tools/oceangpu or ocean_gpudev.c writes any
++ * of them (checked by decoding them: docs/gpu-security.md section 3).
++ * Writes by the CPU (AHB) are not affected; the microcode's privileged
++ * packets in the ring (CP_ME_INIT, CP_SET_SECURE_MODE) are not either.
++ */
++#define OG_PROT(reg, log2n)     ((1u << 30) | (1u << 29) | ((uint32_t)(log2n) << 24) | (((uint32_t)(reg) << 2) & 0xfffffu))
++static const uint32_t og_protect[] = {
++	OG_PROT(0x0004, 2), OG_PROT(0x0008, 3), OG_PROT(0x0010, 4), OG_PROT(0x0020, 5),   /* RBBM 0x04-0x3f */
++	OG_PROT(0x0040, 6), OG_PROT(0x0080, 6),                                             /* RBBM 0x40-0xbf: reset, IRQ */
++	OG_PROT(0xf800, 4), OG_PROT(0xf400, 1),                                             /* SECVID TSB, TRUST_CNTL */
++	OG_PROT(0x0800, 6), OG_PROT(0x0840, 3), OG_PROT(0x0880, 5), OG_PROT(0x0aa0, 0),   /* CP: ring, ucode, PROTECT */
++	OG_PROT(0x0cc0, 0), OG_PROT(0x0cf0, 1),                                             /* RB */
++	OG_PROT(0x0e68, 3), OG_PROT(0x0e70, 4),                                             /* VPC */
++	OG_PROT(0x0e80, 4),                                                                 /* UCHE 0xe80-0xe8f (trap, GMEM range) */
++	OG_PROT(0x10000, 15),                                                               /* the GPU SMMU 0x1c40000.. */
++	OG_PROT(0x08a0, 0),                                                                 /* CP_PROTECT_CNTL */
++};
++#define OG_PROT_N       32u
++#define OG_PROT_TEST    30u     /* an unused entry, written by the protection self-test's IBs */
++static bool og_protect_logged;
++/*
++ * Boot-arg oceangpuiso (patch 2096, docs/gpu-security.md), default 7:
++ *   bit 0  per-client GPU page tables (needs oceansmmu=1), ocean_gpu_pt_*
++ *   bit 1  the CP's own pages (ring, microcode) read-only for the GPU
++ *   bit 2  CP_PROTECT
++ *   bit 3  the protection self-test at boot (needs oceanrecover=1: each of
++ *          its two IBs must fault and be recovered)
++ * oceangpuiso=0 is the behaviour before 2096 (one shared table, no CP_PROTECT).
++ */
++#define OG_ISO_PT       1u
++#define OG_ISO_RO       2u
++#define OG_ISO_PROTECT  4u
++#define OG_ISO_TEST     8u
++static uint32_t og_iso = OG_ISO_PT | OG_ISO_RO | OG_ISO_PROTECT;
++
++static void
++og_protect_set(void)
++{
++	if ((og_iso & OG_ISO_PROTECT) == 0) {
++		if (!og_protect_logged) {
++			og_protect_logged = true;
++			printf("OCEAN GPU: CP_PROTECT off (oceangpuiso=%#x): command streams can write every GPU register, "
++			    "the GPU SMMU included\n", og_iso);
++		}
++		return;
++	}
++	for (unsigned i = 0; i < OG_PROT_N; i++) {
++		og_gpu_w(0x880 + i, i < sizeof(og_protect) / sizeof(og_protect[0]) ? og_protect[i] : 0);
++	}
++	og_gpu_w(0x8a0, 7);
++	unsigned bad = 0;
++	for (unsigned i = 0; i < sizeof(og_protect) / sizeof(og_protect[0]); i++) {
++		bad += og_r(og_gpu, (0x880u + i) * 4) != og_protect[i];
++	}
++	if (!og_protect_logged || bad != 0) {
++		og_protect_logged = true;
++		printf("OCEAN GPU: CP_PROTECT: %u ranges (RBBM, SECVID, CP, RB, VPC, UCHE, SMMU, CP_PROTECT_CNTL), "
++		    "CP_PROTECT_CNTL %#x, %u entries read back wrong%s\n", (unsigned)(sizeof(og_protect) / sizeof(og_protect[0])),
++		    og_r(og_gpu, 0x8a0u * 4), bad, bad ? ": command streams are NOT kept off those registers" : "");
++	}
++}
++
+ /* the a5xx_hw_init registers, the ring and the interrupt mask (M3, and again after a soft reset) */
+ static void
+ og_cp_regs(uint64_t ring_pa)
+ {
++	og_protect_set();
+ 	static const uint32_t setup[][2] = {
+ 		{ 0x3049, 0x3 }, { 0x93, 0x1 }, { 0x2f, (1u << 30) | 0xffffu }, { 0xe96, 0x2 },
+ 		{ 0xe89, 0xffff0000u }, { 0xe8a, 0x0001ffffu }, { 0xe87, 0xffff0000u }, { 0xe88, 0x0001ffffu },
+@@ -820,11 +900,36 @@ og_m3(void)
+ 
+ static uint32_t og_smmu_flags;          /* boot-arg oceansmmu: 1 = translate, 2 = fault test */
+ static bool og_smmu_live;               /* SCTLR.M is set */
+-static uint64_t *og_pt_l1, og_pt_l1_pa;
+-static uint64_t *og_pt_l2[4];
+-static uint64_t *og_pt_l3[4][512];
+-static uint32_t og_pt_tables, og_pt_pages;
++#define OG_PTE_RO       0x80ull         /* AP[2]: read-only */
++#define OG_PTE_ADDR     0x000000fffffff000ull
++
++/*
++ * GPU page tables (patch 2096: one per /dev/oceangpu client, docs/gpu-security.md).
++ * A table is a level-1 page; the level-2 and level-3 tables below it are found
++ * through their physical addresses (phystokv), so a table is just this small
++ * struct. og_ptk is the kernel's own (ring, fences, microcode, the self-tests'
++ * and the display copy's buffers); it is the only table before 2096 and with
++ * oceangpuiso bit 0 clear, and its pages are never freed. A client table gets
++ * the CP's pages (ring and microcode read-only with oceangpuiso bit 1, the
++ * fence page writable: the CP writes the fences through it) plus the client's
++ * own buffers and imports, nothing else. TTBR0 of context bank 0 points at one
++ * table at a time (og_pt_cur): the CPU switches it between submits, with the
++ * GPU idle (og_pt_switch_locked), so a client's IBs only ever run with its own
++ * table. Tables are changed under og_pt_lock; og_pt_cur under og_sub_lock.
++ */
++struct og_pt {
++	uint64_t *l1;           /* level 1: 4 x 1 GB entries in a 4 KB table */
++	uint64_t l1_pa;
++	uint32_t tables, pages; /* 4 KB tables in use, mapped 4 KB pages */
++	uint32_t id;            /* for the log: 0 = the kernel's */
++	bool permanent;         /* og_ptk: KMA_PERMANENT, never freed */
++};
++static struct og_pt og_ptk = { .permanent = true };
++static struct og_pt *og_pt_cur;         /* what TTBR0 points at (og_sub_lock) */
++static uint32_t og_pt_ids, og_pt_live, og_pt_switches;
++static bool og_reset_clean;             /* a recovery reset the CP and nothing was queued since (og_sub_lock) */
+ static LCK_MTX_DECLARE(og_pt_lock, &og_lck_grp);
++extern vm_map_address_t phystokv(uint64_t pa);
+ 
+ /*
+  * GPU VA window (patch 2082) for mappings that are not the identity:
+@@ -834,16 +939,23 @@ static LCK_MTX_DECLARE(og_pt_lock, &og_lck_grp);
+  * no RAM above 4 GB), so GPU addresses 0x10000000-0x3fffffff (L1 slot 0,
+  * 768 MB) never collide with the identity map of RAM; ocean_gpu_smmu_map
+  * refuses an identity range inside the window. The window starts at 256 MB
+- * so a small bad pointer still faults. First fit over a sorted range list,
+- * each range followed by one unmapped 4 KB guard page.
++ * so a small bad pointer still faults. Ranges are sorted, each followed by
++ * one unmapped 4 KB guard page. The window is one numbering for all tables
++ * (an import is mapped only in its owner's table, but no two live imports
++ * share an address), and it is handed out next-fit (patch 2096): a range
++ * just given back is not reused at once, so a GPU cache line still tagged
++ * with an old import's address is unlikely to meet a new one.
+  */
+ #define OG_VA_BASE      0x10000000ull
+ #define OG_VA_END       0x40000000ull
+ #define OG_VA_MAX       256u
+ static struct { uint64_t base, size; } og_va[OG_VA_MAX];        /* sorted by base; size includes the guard */
+ static unsigned og_va_n;
++static uint64_t og_va_next = OG_VA_BASE;                       /* next-fit cursor */
+ 
+ bool ocean_gpu_smmu_on(void);
++bool ocean_gpu_iso_on(void);
++bool ocean_gpu_protect_on(void);
+ int ocean_gpu_smmu_map(uint64_t pa, uint64_t size);
+ void ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size);
+ uint32_t ocean_gpu_smmu_fault(uint64_t *far, uint32_t *fsynr0, bool clear);
+@@ -852,6 +964,12 @@ void ocean_gpu_va_free(uint64_t gva);
+ int ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages);
+ uint64_t ocean_gpu_smmu_pte(uint64_t gva);
+ void ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval);
++int ocean_gpu_pt_create(void **out);
++void ocean_gpu_pt_destroy(void *pt);
++int ocean_gpu_pt_map(void *pt, uint64_t pa, uint64_t size);
++void ocean_gpu_pt_unmap(void *pt, uint64_t gva, uint64_t size);
++int ocean_gpu_pt_map_pages(void *pt, uint64_t gva, const uint64_t *pa, uint32_t npages);
++uint64_t ocean_gpu_pt_pte(void *pt, uint64_t gva);
+ 
+ bool
+ ocean_gpu_smmu_on(void)
+@@ -859,20 +977,44 @@ ocean_gpu_smmu_on(void)
+ 	return og_smmu_live;
+ }
+ 
++/* per-client GPU page tables are in use (oceansmmu=1, oceangpuiso bit 0) */
++bool
++ocean_gpu_iso_on(void)
++{
++	return og_smmu_live && og_ptk.l1 != NULL && (og_iso & OG_ISO_PT) != 0;
++}
++
++/* CP_PROTECT is set (oceangpuiso bit 2) */
++bool
++ocean_gpu_protect_on(void)
++{
++	return (og_iso & OG_ISO_PROTECT) != 0;
++}
++
++/* NULL (callers' "the kernel's table") -> og_ptk */
++static inline struct og_pt *
++og_pt_of(void *pt)
++{
++	return pt != NULL ? (struct og_pt *)pt : &og_ptk;
++}
++
+ static uint64_t *
+-og_pt_alloc(uint64_t *pa)
++og_pt_alloc(struct og_pt *pt, uint64_t *pa)
+ {
+ 	vm_offset_t va = 0;
+-	if (kmem_alloc_contig(kernel_map, &va, 0x1000, 0xfff, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	if (kmem_alloc_contig(kernel_map, &va, 0x1000, 0xfff, 0, 0, KMA_DATA | KMA_ZERO |
++	    (pt->permanent ? KMA_PERMANENT : KMA_NONE), VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return NULL;
+ 	}
+ 	*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va)) | (va & 0xfffu);
+ 	if ((*pa & 0xfffu) != 0 || *pa >= (1ull << 40)) {
++		if (!pt->permanent) {
++			kmem_free(kernel_map, va, 0x1000);
++		}
+ 		return NULL;
+ 	}
+ 	clean_dcache64((addr64_t)*pa, 0x1000, TRUE);
+-	og_pt_tables++;
++	pt->tables++;
+ 	return (uint64_t *)va;
+ }
+ 
+@@ -899,62 +1041,65 @@ og_smmu_tlbi(void)
+ 	return false;
+ }
+ 
+-/* one 4 KB leaf: GPU address va -> pa (map) or nothing; og_pt_lock held */
+-static int
+-og_pte_set(uint64_t va, uint64_t pa, bool map)
++/* the table below entry e (allocated when alloc), or NULL; og_pt_lock held */
++static uint64_t *
++og_pt_next(struct og_pt *pt, uint64_t *e, bool alloc, int *err)
+ {
+-	unsigned i1 = (unsigned)(va >> 30), i2 = (unsigned)(va >> 21) & 511u, i3 = (unsigned)(va >> 12) & 511u;
++	if ((*e & 3u) == OG_PTE_TABLE) {
++		return (uint64_t *)phystokv(*e & OG_PTE_ADDR);
++	}
++	if (!alloc) {
++		return NULL;
++	}
+ 	uint64_t tpa;
+-	if (og_pt_l2[i1] == NULL) {
+-		if (!map) {
+-			return 0;
+-		}
+-		uint64_t *t = og_pt_alloc(&tpa);
+-		if (t == NULL) {
+-			return ENOMEM;
+-		}
+-		og_pt_l2[i1] = t;
+-		og_pt_l1[i1] = tpa | OG_PTE_TABLE;
+-		og_pt_clean(&og_pt_l1[i1]);
++	uint64_t *t = og_pt_alloc(pt, &tpa);
++	if (t == NULL) {
++		*err = ENOMEM;
++		return NULL;
+ 	}
+-	if (og_pt_l3[i1][i2] == NULL) {
+-		if (!map) {
+-			return 0;
+-		}
+-		uint64_t *t = og_pt_alloc(&tpa);
+-		if (t == NULL) {
+-			return ENOMEM;
+-		}
+-		og_pt_l3[i1][i2] = t;
+-		og_pt_l2[i1][i2] = tpa | OG_PTE_TABLE;
+-		og_pt_clean(&og_pt_l2[i1][i2]);
++	*e = tpa | OG_PTE_TABLE;
++	og_pt_clean(e);
++	return t;
++}
++
++/* one 4 KB leaf: GPU address va -> pa (map, read-only when ro) or nothing; og_pt_lock held */
++static int
++og_pte_set(struct og_pt *pt, uint64_t va, uint64_t pa, bool map, bool ro)
++{
++	unsigned i1 = (unsigned)(va >> 30) & 3u, i2 = (unsigned)(va >> 21) & 511u, i3 = (unsigned)(va >> 12) & 511u;
++	int err = 0;
++	uint64_t *l2 = og_pt_next(pt, &pt->l1[i1], map, &err);
++	uint64_t *l3 = l2 != NULL ? og_pt_next(pt, &l2[i2], map, &err) : NULL;
++	if (l3 == NULL) {
++		return err;             /* unmap of a page that has no table: nothing to do */
+ 	}
+-	volatile uint64_t *e = &og_pt_l3[i1][i2][i3];
+-	uint64_t want = map ? (pa | OG_PTE_PAGE) : 0;
++	volatile uint64_t *e = &l3[i3];
++	uint64_t want = map ? (pa | OG_PTE_PAGE | (ro ? OG_PTE_RO : 0)) : 0;
+ 	if (*e != want) {
+ 		if (map && *e != 0) {
+-			printf("OCEAN GPU: SMMU: page %#llx already mapped (to %#llx)\n", va, *e & 0xfffffff000ull);
++			printf("OCEAN GPU: SMMU: table %u: page %#llx already mapped (to %#llx)\n", pt->id, va,
++			    *e & OG_PTE_ADDR);
+ 		}
+-		og_pt_pages += map ? (*e == 0 ? 1u : 0u) : (*e != 0 ? (uint32_t)-1 : 0u);
++		pt->pages += map ? (*e == 0 ? 1u : 0u) : (*e != 0 ? (uint32_t)-1 : 0u);
+ 		*e = want;
+ 		og_pt_clean(e);
+ 	}
+ 	return 0;
+ }
+ 
+-/* identity-map (or unmap) [pa, pa + size) in 4 KB pages; called with og_pt_lock held */
++/* identity-map (or unmap) [pa, pa + size) in 4 KB pages; og_pt_lock held */
+ static int
+-og_smmu_set(uint64_t pa, uint64_t size, bool map)
++og_smmu_set(struct og_pt *pt, uint64_t pa, uint64_t size, bool map, bool ro)
+ {
+ 	uint64_t start = pa & ~0xfffull, end = (pa + size + 0xfffull) & ~0xfffull;
+-	if (og_pt_l1 == NULL) {
++	if (pt->l1 == NULL) {
+ 		return 0;               /* translation never set up: the GPU stays in bypass */
+ 	}
+ 	if (size == 0 || end <= start || end > (1ull << 32)) {
+ 		return EINVAL;
+ 	}
+ 	for (uint64_t a = start; a < end; a += 0x1000) {
+-		int err = og_pte_set(a, a, map);
++		int err = og_pte_set(pt, a, a, map, ro);
+ 		if (err != 0) {
+ 			return err;
+ 		}
+@@ -962,8 +1107,8 @@ og_smmu_set(uint64_t pa, uint64_t size, bool map)
+ 	return 0;
+ }
+ 
+-int
+-ocean_gpu_smmu_map(uint64_t pa, uint64_t size)
++static int
++og_pt_map_ident(struct og_pt *pt, uint64_t pa, uint64_t size, bool ro)
+ {
+ 	if ((og_smmu_flags & 1u) == 0) {
+ 		return 0;
+@@ -974,35 +1119,53 @@ ocean_gpu_smmu_map(uint64_t pa, uint64_t size)
+ 		return EINVAL;
+ 	}
+ 	lck_mtx_lock(&og_pt_lock);
+-	int err = og_smmu_set(pa, size, true);
++	int err = og_smmu_set(pt, pa, size, true, ro);
+ 	if (err != 0) {
+-		(void)og_smmu_set(pa, size, false);     /* nothing of a failed map stays reachable */
++		(void)og_smmu_set(pt, pa, size, false, false);  /* nothing of a failed map stays reachable */
+ 	}
+ 	if (og_smmu_live) {
+ 		(void)og_smmu_tlbi();
+ 	}
+ 	lck_mtx_unlock(&og_pt_lock);
+ 	if (err != 0) {
+-		printf("OCEAN GPU: SMMU: map %#llx + %#llx failed (%d)\n", pa, size, err);
++		printf("OCEAN GPU: SMMU: table %u: map %#llx + %#llx failed (%d)\n", pt->id, pa, size, err);
+ 	}
+ 	return err;
+ }
+ 
+-/* the GPU must not be using the range (every submit is waited for) */
+-void
+-ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size)
++/*
++ * Unmap [gva, gva + size) (identity or VA window) and invalidate the TLB, in
++ * whichever table is current: a stale TLB entry in a table that is switched
++ * in later would reach memory that is no longer the buffer's.
++ */
++static void
++og_pt_unmap_range(struct og_pt *pt, uint64_t gva, uint64_t size)
+ {
+ 	if ((og_smmu_flags & 1u) == 0) {
+ 		return;
+ 	}
+ 	lck_mtx_lock(&og_pt_lock);
+-	(void)og_smmu_set(pa, size, false);
++	(void)og_smmu_set(pt, gva, size, false, false);
+ 	if (og_smmu_live) {
+ 		(void)og_smmu_tlbi();
+ 	}
+ 	lck_mtx_unlock(&og_pt_lock);
+ }
+ 
++/* the kernel's table (every caller before patch 2096) */
++int
++ocean_gpu_smmu_map(uint64_t pa, uint64_t size)
++{
++	return og_pt_map_ident(&og_ptk, pa, size, false);
++}
++
++/* the GPU must not be using the range (every submit is waited for) */
++void
++ocean_gpu_smmu_unmap(uint64_t pa, uint64_t size)
++{
++	og_pt_unmap_range(&og_ptk, pa, size);
++}
++
+ /* a GPU address range of size bytes (4 KB pages) in the VA window, or 0 */
+ uint64_t
+ ocean_gpu_va_alloc(uint64_t size)
+@@ -1013,31 +1176,32 @@ ocean_gpu_va_alloc(uint64_t size)
+ 	}
+ 	uint64_t gva = 0;
+ 	lck_mtx_lock(&og_pt_lock);
+-	if (og_va_n < OG_VA_MAX) {
++	/* next fit: the first gap at or above the cursor, then from the start of the window */
++	for (unsigned pass = 0; pass < 2 && gva == 0 && og_va_n < OG_VA_MAX; pass++) {
++		uint64_t lo = pass == 0 ? og_va_next : OG_VA_BASE;
+ 		uint64_t at = OG_VA_BASE;
+-		unsigned i = 0;
+-		for (; i <= og_va_n; i++) {
++		for (unsigned i = 0; i <= og_va_n; i++) {
+ 			uint64_t next = i < og_va_n ? og_va[i].base : OG_VA_END;
+-			if (next - at >= need) {
++			uint64_t from = at > lo ? at : lo;
++			if (next > from && next - from >= need) {
++				memmove(&og_va[i + 1], &og_va[i], (og_va_n - i) * sizeof(og_va[0]));
++				og_va[i].base = from;
++				og_va[i].size = need;
++				og_va_n++;
++				gva = from;
++				og_va_next = from + need < OG_VA_END ? from + need : OG_VA_BASE;
+ 				break;
+ 			}
+ 			if (i < og_va_n) {
+ 				at = og_va[i].base + og_va[i].size;
+ 			}
+ 		}
+-		if (i <= og_va_n) {
+-			memmove(&og_va[i + 1], &og_va[i], (og_va_n - i) * sizeof(og_va[0]));
+-			og_va[i].base = at;
+-			og_va[i].size = need;
+-			og_va_n++;
+-			gva = at;
+-		}
+ 	}
+ 	lck_mtx_unlock(&og_pt_lock);
+ 	return gva;
+ }
+ 
+-/* give a range back (unmap it first: ocean_gpu_smmu_unmap(gva, size)) */
++/* give a range back (unmap it first: ocean_gpu_pt_unmap(pt, gva, size)) */
+ void
+ ocean_gpu_va_free(uint64_t gva)
+ {
+@@ -1054,13 +1218,15 @@ ocean_gpu_va_free(uint64_t gva)
+ 
+ /*
+  * Map npages 4 KB pages at GPU address gva (from ocean_gpu_va_alloc) onto
+- * pa[0..npages), then invalidate the TLB. Translation must be on: without it
+- * the GPU would use gva as a physical address (ENOTSUP).
++ * pa[0..npages) in table pt (NULL: the kernel's), then invalidate the TLB.
++ * Translation must be on: without it the GPU would use gva as a physical
++ * address (ENOTSUP).
+  */
+ int
+-ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages)
++ocean_gpu_pt_map_pages(void *ptv, uint64_t gva, const uint64_t *pa, uint32_t npages)
+ {
+-	if (!og_smmu_live || og_pt_l1 == NULL) {
++	struct og_pt *pt = og_pt_of(ptv);
++	if (!og_smmu_live || pt->l1 == NULL) {
+ 		return ENOTSUP;
+ 	}
+ 	if (npages == 0 || (gva & 0xfffull) != 0 || gva < OG_VA_BASE || gva + (uint64_t)npages * 0x1000u > OG_VA_END) {
+@@ -1074,35 +1240,169 @@ ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages)
+ 			err = EINVAL;
+ 			break;
+ 		}
+-		err = og_pte_set(gva + (uint64_t)i * 0x1000u, pa[i], true);
++		err = og_pte_set(pt, gva + (uint64_t)i * 0x1000u, pa[i], true, false);
+ 	}
+ 	if (err != 0) {
+ 		for (uint32_t j = 0; j <= i && j < npages; j++) {
+-			(void)og_pte_set(gva + (uint64_t)j * 0x1000u, 0, false);
++			(void)og_pte_set(pt, gva + (uint64_t)j * 0x1000u, 0, false, false);
+ 		}
+ 	}
+ 	(void)og_smmu_tlbi();
+ 	lck_mtx_unlock(&og_pt_lock);
+ 	if (err != 0) {
+-		printf("OCEAN GPU: SMMU: map of %u pages at %#llx failed (%d)\n", npages, gva, err);
++		printf("OCEAN GPU: SMMU: table %u: map of %u pages at %#llx failed (%d)\n", pt->id, npages, gva, err);
+ 	}
+ 	return err;
+ }
+ 
+-/* the level-3 entry for gva (0: unmapped), for the self-tests */
++int
++ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages)
++{
++	return ocean_gpu_pt_map_pages(NULL, gva, pa, npages);
++}
++
++/* identity map in table pt (NULL: the kernel's) */
++int
++ocean_gpu_pt_map(void *pt, uint64_t pa, uint64_t size)
++{
++	return og_pt_map_ident(og_pt_of(pt), pa, size, false);
++}
++
++/* unmap [gva, gva + size) from table pt (NULL: the kernel's); the GPU must be done with it */
++void
++ocean_gpu_pt_unmap(void *pt, uint64_t gva, uint64_t size)
++{
++	og_pt_unmap_range(og_pt_of(pt), gva, size);
++}
++
++/* the level-3 entry for gva in table pt (0: unmapped), for the self-tests */
+ uint64_t
+-ocean_gpu_smmu_pte(uint64_t gva)
++ocean_gpu_pt_pte(void *ptv, uint64_t gva)
+ {
++	struct og_pt *pt = og_pt_of(ptv);
+ 	uint64_t e = 0;
+ 	lck_mtx_lock(&og_pt_lock);
+ 	unsigned i1 = (unsigned)(gva >> 30) & 3u, i2 = (unsigned)(gva >> 21) & 511u, i3 = (unsigned)(gva >> 12) & 511u;
+-	if (og_pt_l1 != NULL && gva < (1ull << 32) && og_pt_l2[i1] != NULL && og_pt_l3[i1][i2] != NULL) {
+-		e = og_pt_l3[i1][i2][i3];
++	if (pt->l1 != NULL && gva < (1ull << 32)) {
++		int err = 0;
++		uint64_t *l2 = og_pt_next(pt, &pt->l1[i1], false, &err);
++		uint64_t *l3 = l2 != NULL ? og_pt_next(pt, &l2[i2], false, &err) : NULL;
++		e = l3 != NULL ? l3[i3] : 0;
+ 	}
+ 	lck_mtx_unlock(&og_pt_lock);
+ 	return e;
+ }
+ 
++uint64_t
++ocean_gpu_smmu_pte(uint64_t gva)
++{
++	return ocean_gpu_pt_pte(NULL, gva);
++}
++
++/* the CP's own memory, in every table: ring and microcode read-only (oceangpuiso bit 1), the fence page writable */
++static int
++og_pt_map_cp(struct og_pt *pt)
++{
++	bool ro = (og_iso & OG_ISO_RO) != 0;
++	int err = og_pt_map_ident(pt, og_ring_pa, OG_RING_BYTES, ro);
++	err = err ? err : og_pt_map_ident(pt, og_mem_pa, PAGE_SIZE, false);
++	for (unsigned k = 0; k < 2 && err == 0; k++) {
++		if (og_ucode_pa[k] != 0) {
++			err = og_pt_map_ident(pt, og_ucode_pa[k], og_ucode_size[k], ro);
++		}
++	}
++	return err;
++}
++
++/* every table page of pt, then pt itself; og_pt_lock held, pt not in TTBR0 */
++static void
++og_pt_free_locked(struct og_pt *pt)
++{
++	if (pt->l1 != NULL) {
++		for (unsigned i1 = 0; i1 < 4; i1++) {
++			int err = 0;
++			uint64_t *l2 = og_pt_next(pt, &pt->l1[i1], false, &err);
++			if (l2 == NULL) {
++				continue;
++			}
++			for (unsigned i2 = 0; i2 < 512; i2++) {
++				uint64_t *l3 = og_pt_next(pt, &l2[i2], false, &err);
++				if (l3 != NULL) {
++					kmem_free(kernel_map, (vm_offset_t)l3, 0x1000);
++				}
++			}
++			kmem_free(kernel_map, (vm_offset_t)l2, 0x1000);
++		}
++		kmem_free(kernel_map, (vm_offset_t)pt->l1, 0x1000);
++	}
++	kfree_type(struct og_pt, pt);
++}
++
++/*
++ * A new client table with the CP's pages in it: 0 and *out, or ENOMEM. *out
++ * is NULL (0 returned) when there are no per-client tables (oceansmmu=1 off,
++ * or oceangpuiso bit 0 clear): the client then shares the kernel's table.
++ */
++int
++ocean_gpu_pt_create(void **out)
++{
++	*out = NULL;
++	if (!ocean_gpu_iso_on()) {
++		return 0;
++	}
++	struct og_pt *pt = kalloc_type(struct og_pt, Z_WAITOK | Z_ZERO);
++	if (pt == NULL) {
++		return ENOMEM;
++	}
++	lck_mtx_lock(&og_pt_lock);
++	pt->l1 = og_pt_alloc(pt, &pt->l1_pa);
++	pt->id = ++og_pt_ids;
++	lck_mtx_unlock(&og_pt_lock);
++	int err = pt->l1 == NULL ? ENOMEM : og_pt_map_cp(pt);
++	lck_mtx_lock(&og_pt_lock);
++	if (err != 0) {
++		og_pt_free_locked(pt);
++		pt = NULL;
++	} else {
++		og_pt_live++;
++	}
++	lck_mtx_unlock(&og_pt_lock);
++	*out = pt;
++	return err;
++}
++
++static int og_pt_switch_locked(struct og_pt *pt);
++
++/*
++ * Free a client table. Every submit that used it must have retired; if TTBR0
++ * still points at it, the kernel's table goes in first (after the GPU is
++ * idle). If that fails (the GPU is hung), the table is kept for good: a hung
++ * GPU may still walk it.
++ */
++void
++ocean_gpu_pt_destroy(void *ptv)
++{
++	struct og_pt *pt = (struct og_pt *)ptv;
++	if (pt == NULL || pt == &og_ptk) {
++		return;
++	}
++	lck_mtx_lock(&og_sub_lock);
++	int err = og_pt_cur == pt ? og_pt_switch_locked(&og_ptk) : 0;
++	lck_mtx_unlock(&og_sub_lock);
++	if (err != 0) {
++		printf("OCEAN GPU: SMMU: table %u kept (%d): the GPU did not go idle\n", pt->id, err);
++		return;
++	}
++	lck_mtx_lock(&og_pt_lock);
++	uint32_t id = pt->id, tables = pt->tables;
++	og_pt_free_locked(pt);
++	og_pt_live--;
++	uint32_t live = og_pt_live;
++	lck_mtx_unlock(&og_pt_lock);
++	printf("OCEAN GPU: SMMU: client table %u freed (%u page-table pages); %u client tables live, %u switches so far\n",
++	    id, tables, live, og_pt_switches);
++}
++
+ /*
+  * CPU cache maintenance by physical address: clean (CPU wrote, the GPU
+  * reads) or clean + invalidate (the GPU wrote, the CPU reads next). Only
+@@ -1162,34 +1462,27 @@ og_smmu_enable(void)
+ 	if (og_smmu_cb0 == 0) {
+ 		return false;
+ 	}
+-	og_pt_l1 = og_pt_alloc(&og_pt_l1_pa);
+-	if (og_pt_l1 == NULL) {
++	og_ptk.l1 = og_pt_alloc(&og_ptk, &og_ptk.l1_pa);
++	if (og_ptk.l1 == NULL) {
+ 		printf("OCEAN GPU: SMMU: no memory for the level-1 table\n");
+ 		return false;
+ 	}
+-	int err = ocean_gpu_smmu_map(og_ring_pa, OG_RING_BYTES);
+-	err = err ? err : ocean_gpu_smmu_map(og_mem_pa, PAGE_SIZE);
+-	for (unsigned k = 0; k < 2 && err == 0; k++) {
+-		if (og_ucode_pa[k] != 0) {
+-			err = ocean_gpu_smmu_map(og_ucode_pa[k], og_ucode_size[k]);
+-		}
+-	}
+-	if (err != 0) {
++	if (og_pt_map_cp(&og_ptk) != 0) {
+ 		return false;
+ 	}
+ 	vm_offset_t cb = og_smmu_cb0;
+ 	printf("OCEAN GPU: SMMU: before: SCTLR %#x TCR %#x TTBR0 %#x:%08x FSR %#x; level 1 at %#llx, %u tables, %u pages "
+ 	    "(ring %#llx, fences %#llx, PM4 %#llx, PFP %#llx)\n", og_r(cb, OG_CB_SCTLR), og_r(cb, OG_CB_TCR),
+-	    og_r(cb, OG_CB_TTBR0_HI), og_r(cb, OG_CB_TTBR0_LO), og_r(cb, OG_CB_FSR), og_pt_l1_pa, og_pt_tables,
+-	    og_pt_pages, og_ring_pa, og_mem_pa, og_ucode_pa[0], og_ucode_pa[1]);
++	    og_r(cb, OG_CB_TTBR0_HI), og_r(cb, OG_CB_TTBR0_LO), og_r(cb, OG_CB_FSR), og_ptk.l1_pa, og_ptk.tables,
++	    og_ptk.pages, og_ring_pa, og_mem_pa, og_ucode_pa[0], og_ucode_pa[1]);
+ 	og_w(cb, OG_CB_SCTLR, 0);
+ 	og_w(cb, OG_CB_FAR_LO, 0);
+ 	og_w(cb, OG_CB_FAR_HI, 0);
+ 	og_w(cb, OG_CB_FSR, 0xffffffffu);
+ 	og_w(cb, OG_CB_TCR2, 0x00038002u);              /* PASIZE 40-bit, SEP upstream */
+ 	og_w(cb, OG_CB_TCR, 0x80002000u);               /* EAE, SH0 outer, walks NC, T0SZ 0 */
+-	og_w(cb, OG_CB_TTBR0_LO, (uint32_t)og_pt_l1_pa);
+-	og_w(cb, OG_CB_TTBR0_HI, (uint32_t)(og_pt_l1_pa >> 32));        /* ASID 0 */
++	og_w(cb, OG_CB_TTBR0_LO, (uint32_t)og_ptk.l1_pa);
++	og_w(cb, OG_CB_TTBR0_HI, (uint32_t)(og_ptk.l1_pa >> 32));      /* ASID 0 */
+ 	og_w(cb, OG_CB_TTBR1_LO, 0);
+ 	og_w(cb, OG_CB_TTBR1_HI, 0);
+ 	og_w(cb, OG_CB_CONTEXTIDR, 0);
+@@ -1198,10 +1491,17 @@ og_smmu_enable(void)
+ 	bool sync = og_smmu_tlbi();
+ 	og_w(cb, OG_CB_SCTLR, OG_SCTLR_POLLED);
+ 	og_smmu_live = (og_r(cb, OG_CB_SCTLR) & 1u) != 0;
++	og_pt_cur = &og_ptk;
+ 	printf("OCEAN GPU: SMMU: CB0 SCTLR %#x TCR %#x TCR2 %#x TTBR0 %#x:%08x MAIR0 %#x FSR %#x, TLB sync %s: "
+ 	    "translation %s\n", og_r(cb, OG_CB_SCTLR), og_r(cb, OG_CB_TCR), og_r(cb, OG_CB_TCR2),
+ 	    og_r(cb, OG_CB_TTBR0_HI), og_r(cb, OG_CB_TTBR0_LO), og_r(cb, OG_CB_MAIR0), og_r(cb, OG_CB_FSR),
+ 	    sync ? "ok" : "stuck", og_smmu_live ? "ON (sparse identity map)" : "did NOT turn on");
++	if (og_smmu_live) {
++		printf("OCEAN GPU: SMMU: %s (oceangpuiso=%#x); ring and microcode %s for the GPU\n",
++		    (og_iso & OG_ISO_PT) ? "one GPU page table per /dev/oceangpu client, switched by the CPU between submits" :
++		    "ONE page table shared by every client (oceangpuiso bit 0 clear): no isolation between them", og_iso,
++		    (og_iso & OG_ISO_RO) ? "read-only" : "WRITABLE");
++	}
+ 	return og_smmu_live;
+ }
+ 
+@@ -1577,6 +1877,7 @@ og_recover(const char *why)
+ 	printf("OCEAN GPU: recovery %u: CP %s (SCRATCH2 %#x), RBBM_STATUS %#x, SMMU CB0 SCTLR %#x%s\n", n,
+ 	    ok ? "restarted" : "did NOT restart", og_r(og_gpu, 0xb7au * 4), og_r(og_gpu, 0x4f5u * 4), sctlr,
+ 	    ok ? ": the GPU takes submits again" : "; GPU marked hung");
++	og_reset_clean = ok;    /* the CP runs nothing of a client's now: a page-table switch needs no idle wait */
+ 	return ok;
+ }
+ 
+@@ -1750,19 +2051,109 @@ og_wait_locked(uint32_t seq, uint64_t deadline)
+ static bool og_gov_submit(void);        /* GPU DVFS governor (patch 2089): wake from soft slumber */
+ static void og_gov_entered(void);
+ 
+-/* put an IB on the ring; *seq_out is its fence. timeout_ms (1..10000) is its time limit once it is the oldest */
++/*
++ * Point TTBR0 at table pt (patch 2096). The GPU must not be running anything
++ * of the previous table's: every queued submit has passed its fence (or was
++ * aborted), and the hardware is idle (ring empty, RBBM_STATUS only HI_BUSY).
++ * The fence alone is not enough: the fence page is writable by every
++ * client's IBs (the CP writes the fences through the client's own table), so
++ * an IB can write a later fence value and keep running. An IB still busy
++ * OG_SWITCH_IDLE_US after its fence is treated as a hang (decode, recovery
++ * with oceanrecover=1, else the GPU is marked hung). After a recovery the CP
++ * runs nothing until the next queue, so no wait is needed. og_sub_lock held.
++ */
++#define OG_SWITCH_IDLE_US       100000u
++static int
++og_pt_switch_locked(struct og_pt *pt)
++{
++	uint32_t us = 0, seq0;
++again:
++	if (pt == og_pt_cur || !og_smmu_live || pt == NULL || pt->l1 == NULL) {
++		return 0;
++	}
++	if (og_after(og_seq, og_done)) {
++		(void)og_wait_locked(og_seq, 0);        /* each submit's own time limit bounds this */
++	}
++	if (!og_ready || og_hung) {
++		return EIO;
++	}
++	seq0 = og_seq;
++	uint32_t st = og_r(og_gpu, 0x4f5u * 4), rptr = og_r(og_gpu, 0x806u * 4);
++	while (!og_reset_clean && (rptr != og_wptr || (st & ~1u) != 0)) {
++		if (us >= OG_SWITCH_IDLE_US) {
++			printf("OCEAN GPU: page-table switch %u -> %u: the GPU is still busy %u ms after the last fence %u "
++			    "(RPTR %u WPTR %u RBBM_STATUS %#x): an IB that wrote its own fence? Treated as a hang\n",
++			    og_pt_cur ? og_pt_cur->id : 0, pt->id, us / 1000, og_done, rptr, og_wptr, st);
++			og_hang_decode("busy after its fence (page-table switch)", og_irq_status);
++			if ((og_recover_flags & 1u) == 0 || !og_recover("busy after its fence")) {
++				og_hung = true;
++				thread_wakeup((event_t)&og_fence_ev);
++				return EIO;
++			}
++			break;
++		}
++		lck_mtx_unlock(&og_sub_lock);   /* waiters keep running meanwhile */
++		delay(20);
++		lck_mtx_lock(&og_sub_lock);
++		us += 20;
++		if (og_seq != seq0 || og_pt_cur == pt || og_hung || !og_ready) {
++			us = og_seq != seq0 ? 0 : us;
++			goto again;             /* someone queued (or switched) meanwhile: drain again */
++		}
++		st = og_r(og_gpu, 0x4f5u * 4);
++		rptr = og_r(og_gpu, 0x806u * 4);
++	}
++	og_w(og_smmu_cb0, OG_CB_TTBR0_LO, (uint32_t)pt->l1_pa);
++	og_w(og_smmu_cb0, OG_CB_TTBR0_HI, (uint32_t)(pt->l1_pa >> 32));        /* ASID 0 */
++	if (!og_smmu_tlbi()) {
++		og_hung = true;         /* the old table's entries may still be in the TLB */
++		thread_wakeup((event_t)&og_fence_ev);
++		return EIO;
++	}
++	if (og_pt_switches++ < 8) {
++		printf("OCEAN GPU: page-table switch %u: table %u -> %u after %u us idle wait\n", og_pt_switches,
++		    og_pt_cur ? og_pt_cur->id : 0, pt->id, us);
++	}
++	og_pt_cur = pt;
++	return 0;
++}
++
++int ocean_gpu_queue_pt(void *pt, uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out);
++
++/*
++ * Put an IB on the ring, to run with GPU page table pt (NULL: the kernel's);
++ * *seq_out is its fence. timeout_ms (1..10000) is its time limit once it is
++ * the oldest. When pt is not the current table, everything before it drains
++ * first (og_pt_switch_locked) and the ring invalidates the UCHE before the IB
++ * (UCHE_CACHE_INVALIDATE_MIN/MAX = 0, UCHE_CACHE_INVALIDATE = 0x12: what every
++ * M5-style stream does at its start, Mesa fd5_emit_restore), so no line
++ * cached under the previous table's addresses survives into this one.
++ */
+ int
+-ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out)
++ocean_gpu_queue_pt(void *ptv, uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out)
+ {
+ 	if (ndw == 0 || ndw > 0xfffffu || (ib_pa & 3u) != 0 || timeout_ms == 0 || timeout_ms > 10000) {
+ 		return EINVAL;
+ 	}
++	struct og_pt *pt = og_smmu_live && og_ptk.l1 != NULL ? og_pt_of(ptv) : NULL;
+ 	bool gov = og_gov_submit();             /* oceangpufreq=4: back to 320 MHz first if it slept */
+ 	lck_mtx_lock(&og_sub_lock);
+ 	og_check_locked();
+ 	while (og_ready && !og_hung && og_seq - og_done >= OG_INFLIGHT - 1u) {
+ 		(void)og_wait_locked(og_done + 1, 0);        /* the ring is full: wait for the oldest */
+ 	}
++	bool inval = false;
++	if (og_ready && !og_hung && pt != NULL && pt != og_pt_cur) {
++		int err = og_pt_switch_locked(pt);
++		if (err != 0) {
++			lck_mtx_unlock(&og_sub_lock);
++			if (gov) {
++				og_gov_entered();
++			}
++			return err;
++		}
++		inval = true;
++	}
+ 	if (!og_ready || og_hung) {
+ 		lck_mtx_unlock(&og_sub_lock);
+ 		if (gov) {
+@@ -1783,11 +2174,16 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	og_q_irqs0[seq % OG_INFLIGHT] = og_irq_count;
+ 	og_q_faults0[seq % OG_INFLIGHT] = og_smmu_irq_count;
+ 	uint64_t fence_pa = og_mem_pa + OG_FENCE_OFF;
++	const uint32_t uche[] = { og_pkt4(0xe91, 5), 0, 0, 0, 0, 0x12 };
+ 	const uint32_t pk[] = {
+ 		og_pkt7(0x3f, 3), (uint32_t)ib_pa, (uint32_t)(ib_pa >> 32), ndw,
+ 		og_pkt7(0x46, 4), og_irq_on ? 0x4u | (1u << 31) : 0x4u, (uint32_t)fence_pa, (uint32_t)(fence_pa >> 32), seq,
+ 		og_pkt7(0x26, 0),
+ 	};
++	for (unsigned i = 0; inval && i < sizeof(uche) / 4; i++) {
++		*(volatile uint32_t *)(og_ring_va + 4u * og_wptr) = uche[i];
++		og_wptr = (og_wptr + 1u) % (OG_RING_BYTES / 4u);
++	}
+ 	for (unsigned i = 0; i < sizeof(pk) / 4; i++) {
+ 		*(volatile uint32_t *)(og_ring_va + 4u * og_wptr) = pk[i];
+ 		og_wptr = (og_wptr + 1u) % (OG_RING_BYTES / 4u);
+@@ -1795,6 +2191,7 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	clean_dcache64((addr64_t)og_ring_pa, OG_RING_BYTES, TRUE);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	__atomic_fetch_and(&og_irq_status, ~OG_INT_CACHE_FLUSH_TS, __ATOMIC_SEQ_CST);
++	og_reset_clean = false;
+ 	og_gpu_w(0x807, og_wptr);
+ 	*seq_out = seq;
+ 	lck_mtx_unlock(&og_sub_lock);
+@@ -1804,6 +2201,13 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	return 0;
+ }
+ 
++/* the kernel's own submits (self-tests, the display copy's self-test): the kernel's table */
++int
++ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out)
++{
++	return ocean_gpu_queue_pt(NULL, ib_pa, ndw, timeout_ms, seq_out);
++}
++
+ /*
+  * Wait for a queued submit: 0 finished, EIO aborted by a hang (or the GPU is
+  * hung), ETIMEDOUT still running after timeout_ms (0 = just look), EINVAL never
+@@ -1879,6 +2283,78 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ 	return ocean_gpu_finish(seq, status_out);
+ }
+ 
++/*
++ * Protection self-test (patch 2096, oceangpuiso bit 3, needs oceanrecover=1;
++ * run from ocean_gpudev_init with the kernel's table). Two IBs, each from the
++ * kernel's scratch at og_mem + 0x200, try to write CP_PROTECT[30] (an unused
++ * entry; the value would only protect register 0x8a1, harmless if it landed)
++ * and then CP_MEM_WRITE a marker:
++ *   1. the PKT4 alone;
++ *   2. CP_SET_PROTECTED_MODE(0) first (opcode 0x5f, Mesa adreno_pm4.xml): the
++ *      packet kgsl puts in the ring around its page-table switch. If an IB
++ *      could use it, CP_PROTECT would be worth nothing.
++ * PASS for each: the submit is aborted (CP protect fault, recovered) and the
++ * entry still reads 0. The marker only says how far the CP got. The entry is
++ * cleared by the CPU afterwards whatever happened.
++ */
++void ocean_gpu_protect_test(void);
++
++void
++ocean_gpu_protect_test(void)
++{
++	if ((og_iso & OG_ISO_TEST) == 0) {
++		return;
++	}
++	if (!og_ready || og_hung || (og_recover_flags & 1u) == 0 || (og_iso & OG_ISO_PROTECT) == 0) {
++		printf("OCEAN GPU: protection self-test skipped: needs the GPU ready, oceanrecover=1 and oceangpuiso bit 2 "
++		    "(CP_PROTECT)\n");
++		return;
++	}
++	static const char *const what[2] = { "PKT4 CP_PROTECT[30]", "CP_SET_PROTECTED_MODE(0), then PKT4 CP_PROTECT[30]" };
++	const uint32_t v = OG_PROT(0x08a1, 0);
++	unsigned passed = 0;
++	for (unsigned t = 0; t < 2; t++) {
++		vm_offset_t ib = og_mem_va + 0x200u;
++		uint64_t ib_pa = og_mem_pa + 0x200u, mark_pa = og_mem_pa + 0x40u;
++		uint32_t w[12], n = 0;
++		if (t == 1) {
++			w[n++] = og_pkt7(0x5f, 1);
++			w[n++] = 0;
++		}
++		w[n++] = og_pkt4(0x880 + OG_PROT_TEST, 1);
++		w[n++] = v;
++		w[n++] = og_pkt7(0x3d, 3);
++		w[n++] = (uint32_t)mark_pa;
++		w[n++] = (uint32_t)(mark_pa >> 32);
++		w[n++] = 0x600d0000u | t;
++		for (uint32_t i = 0; i < n; i++) {
++			*(volatile uint32_t *)(ib + 4u * i) = w[i];
++		}
++		*(volatile uint32_t *)(og_mem_va + 0x40u) = 0;
++		clean_dcache64((addr64_t)og_mem_pa, PAGE_SIZE, TRUE);
++		uint32_t seq = 0;
++		int err = ocean_gpu_queue(ib_pa, n, 200, &seq);
++		if (err == 0) {
++			err = ocean_gpu_finish(seq, NULL);
++		}
++		flush_dcache64((addr64_t)mark_pa, 64, TRUE);
++		uint32_t got = og_r(og_gpu, (0x880u + OG_PROT_TEST) * 4);
++		uint32_t mark = *(volatile uint32_t *)(og_mem_va + 0x40u);
++		og_gpu_w(0x880 + OG_PROT_TEST, 0);
++		bool ok = got == 0;
++		passed += ok;
++		printf("OCEAN GPU: protection self-test %u (%s): submit %u %s, CP_PROTECT[30] %#x, marker %#x: %s\n", t + 1,
++		    what[t], seq, err == 0 ? "finished" : "aborted", got, mark,
++		    !ok ? "FAIL: the IB wrote a protected register" : err != 0 ? "PASS (refused, protect fault, recovered)" :
++		    "PASS (refused, but without a fault: check CP_PROTECT_CNTL)");
++		if (!og_ready || og_hung) {
++			break;
++		}
++	}
++	printf("OCEAN GPU: protection self-test: %u of 2 passed%s\n", passed,
++	    passed == 2 ? ": IBs cannot write protected registers, not even after CP_SET_PROTECTED_MODE(0)" : "");
++}
++
+ /*
+  * GPU DVFS (patches 2087, 2088; the plan and every number's sources are in
+  * docs/gpu-dvfs.md). Boot-arg oceangpufreq:
+@@ -3217,6 +3693,7 @@ ocean_gpu_start(void)
+ 	(void)PE_parse_boot_argn("oceansmmu", &og_smmu_flags, sizeof(og_smmu_flags));
+ 	(void)PE_parse_boot_argn("oceanirq", &og_irq_flags, sizeof(og_irq_flags));
+ 	(void)PE_parse_boot_argn("oceanrecover", &og_recover_flags, sizeof(og_recover_flags));
++	(void)PE_parse_boot_argn("oceangpuiso", &og_iso, sizeof(og_iso));
+ 	(void)PE_parse_boot_argn("oceangpufreq", &og_freq_mode, sizeof(og_freq_mode));
+ 	if (og_freq_mode != 0 && og_freq_mode != 1 && og_freq_mode != 2 && og_freq_mode != OG_FREQ_GOV &&
+ 	    (og_freq_mode < 300 || og_freq_mode >= 300 + OG_NLVL)) {
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 8119004..29080d4 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -49,6 +49,10 @@
+  * oceanfbgpu=1 (patch 2092) tests the 2D engine copy and then has the
+  * display copy GPU-drawn frames into the framebuffer with it (od_fbctest,
+  * ocean_gpu_fbcopy).
++ * Patch 2096 (docs/gpu-security.md): with oceansmmu=1 every client gets its
++ * own GPU page table (ocean_gpu_pt_*, switched by the CPU between submits),
++ * the CP keeps command streams off its own, the RBBM's and the SMMU's
++ * registers (CP_PROTECT).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -89,6 +93,16 @@ extern void ocean_gpu_va_free(uint64_t gva);
+ extern int ocean_gpu_smmu_map_pages(uint64_t gva, const uint64_t *pa, uint32_t npages);
+ extern uint64_t ocean_gpu_smmu_pte(uint64_t gva);
+ extern void ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval);
++/* per-client GPU page tables and protection (ocean_gpu.c, patch 2096); a NULL table is the kernel's */
++extern bool ocean_gpu_iso_on(void);
++extern bool ocean_gpu_protect_on(void);
++extern int ocean_gpu_pt_create(void **out);
++extern void ocean_gpu_pt_destroy(void *pt);
++extern int ocean_gpu_pt_map(void *pt, uint64_t pa, uint64_t size);
++extern void ocean_gpu_pt_unmap(void *pt, uint64_t gva, uint64_t size);
++extern int ocean_gpu_pt_map_pages(void *pt, uint64_t gva, const uint64_t *pa, uint32_t npages);
++extern int ocean_gpu_queue_pt(void *pt, uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out);
++extern void ocean_gpu_protect_test(void);
+ void ocean_gpudev_init(void);
+ 
+ struct ogpu_info {
+@@ -238,12 +252,27 @@ static struct {
+ 	uint64_t *pages;        /* VA-mapped import (patch 2082): the 4 KB physical pages behind gva, kalloc_data */
+ 	uint32_t npages;
+ 	uint32_t useq;          /* the last SUBMIT2 that listed it (patch 2084) */
++	void *pt;               /* the GPU page table it is mapped in (NULL: the kernel's; patch 2096) */
+ } od_buf[OD_MAXBUF];
+ static struct {
+ 	bool open;
+ 	int pid;
+ 	uint32_t allocs, submits;
++	void *pt;               /* its GPU page table (patch 2096), NULL without per-client tables */
+ } od_client[OD_MAXCLIENT];
++/* tables of closed clients, freed once their last submit retired and no buffer is mapped in them */
++static struct {
++	void *pt;
++	uint32_t zseq;
++} od_ptz[2 * OD_MAXCLIENT];
++
++static inline void *
++od_pt(unsigned owner)
++{
++	return owner < OD_MAXCLIENT ? od_client[owner].pt : NULL;
++}
++
++static struct { void *pt; } od_fbc_map;         /* the client table the display copy's IB slots and framebuffer are mapped in */
+ static uint64_t od_total;
+ static int od_major = -1;
+ static LCK_GRP_DECLARE(od_lck_grp, "ocean_gpudev");
+@@ -258,11 +287,11 @@ od_reap(void)
+ 			continue;
+ 		}
+ 		if (od_buf[h].pages != NULL) {
+-			ocean_gpu_smmu_unmap(od_buf[h].gva, od_buf[h].size);   /* + TLB invalidate */
++			ocean_gpu_pt_unmap(od_buf[h].pt, od_buf[h].gva, od_buf[h].size);       /* + TLB invalidate */
+ 			ocean_gpu_va_free(od_buf[h].gva);
+ 			kfree_data(od_buf[h].pages, (vm_size_t)od_buf[h].npages * sizeof(uint64_t));
+ 		} else {
+-			ocean_gpu_smmu_unmap(od_buf[h].pa, od_buf[h].size);
++			ocean_gpu_pt_unmap(od_buf[h].pt, od_buf[h].pa, od_buf[h].size);
+ 		}
+ 		if (od_buf[h].kind == OD_OWN) {
+ 			kmem_free(kernel_map, od_buf[h].va, od_buf[h].size);
+@@ -272,6 +301,23 @@ od_reap(void)
+ 		}
+ 		bzero(&od_buf[h], sizeof(od_buf[h]));
+ 	}
++	/* then the tables of closed clients that nothing uses any more */
++	for (unsigned z = 0; z < sizeof(od_ptz) / sizeof(od_ptz[0]); z++) {
++		if (od_ptz[z].pt == NULL || !ocean_gpu_retired(od_ptz[z].zseq)) {
++			continue;
++		}
++		bool used = false;
++		for (unsigned h = 0; h < OD_MAXBUF && !used; h++) {
++			used = od_buf[h].state != OD_EMPTY && od_buf[h].pt == od_ptz[z].pt;
++		}
++		if (!used) {
++			if (od_fbc_map.pt == od_ptz[z].pt) {
++				od_fbc_map.pt = NULL;
++			}
++			ocean_gpu_pt_destroy(od_ptz[z].pt);
++			od_ptz[z].pt = NULL;
++		}
++	}
+ }
+ 
+ static int
+@@ -305,7 +351,7 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 		return ENOMEM;
+ 	}
+ 	uint64_t bpa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+-	int err = ocean_gpu_smmu_map(bpa, sz);
++	int err = ocean_gpu_pt_map(od_pt(owner), bpa, sz);      /* in the owner's table only */
+ 	if (err != 0) {
+ 		kmem_free(kernel_map, va, sz);
+ 		return err;
+@@ -318,6 +364,7 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 	od_buf[h].pa = bpa;
+ 	od_buf[h].gva = bpa;
+ 	od_buf[h].size = sz;
++	od_buf[h].pt = od_pt(owner);
+ 	od_total += sz;
+ 	clean_dcache64((addr64_t)od_buf[h].pa, (unsigned int)sz, TRUE);    /* the zeroes, for the GPU */
+ 	*handle = (uint32_t)h + 1;
+@@ -422,7 +469,7 @@ od_submit(struct ogpu_submit *s, unsigned owner)
+ 	if (owner < OD_MAXCLIENT) {
+ 		od_client[owner].submits++;
+ 	}
+-	return ocean_gpu_queue(pa, s->ndw, s->timeout_ms, &s->seq);
++	return ocean_gpu_queue_pt(od_pt(owner), pa, s->ndw, s->timeout_ms, &s->seq);      /* with the owner's table */
+ }
+ 
+ /*
+@@ -595,7 +642,7 @@ od_import_pages(uint8_t kind, uint64_t *pages, uint32_t npages, void *ref, unsig
+ 	uint64_t size = (uint64_t)npages * 0x1000u;
+ 	int h = od_slot();
+ 	uint64_t gva = h < 0 ? 0 : ocean_gpu_va_alloc(size);
+-	int err = h < 0 ? ENOSPC : gva == 0 ? ENOMEM : ocean_gpu_smmu_map_pages(gva, pages, npages);
++	int err = h < 0 ? ENOSPC : gva == 0 ? ENOMEM : ocean_gpu_pt_map_pages(od_pt(owner), gva, pages, npages);
+ 	if (err != 0) {
+ 		if (gva != 0) {
+ 			ocean_gpu_va_free(gva);
+@@ -614,6 +661,7 @@ od_import_pages(uint8_t kind, uint64_t *pages, uint32_t npages, void *ref, unsig
+ 	od_buf[h].surface = ref;
+ 	od_buf[h].pages = pages;
+ 	od_buf[h].npages = npages;
++	od_buf[h].pt = od_pt(owner);
+ 	*handle = (uint32_t)h + 1;
+ 	*gva_out = gva;
+ 	return 0;
+@@ -693,7 +741,7 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 	}
+ 	size = (size + 0xfffull) & ~0xfffull;
+ 	int h = od_slot();
+-	int err = h < 0 ? ENOSPC : od_overlaps(pa, size) ? EBUSY : ocean_gpu_smmu_map(pa, size);
++	int err = h < 0 ? ENOSPC : od_overlaps(pa, size) ? EBUSY : ocean_gpu_pt_map(od_pt(owner), pa, size);
+ 	if (err != 0) {
+ 		ocean_gpu_surface_release(ref);
+ 		return err;
+@@ -706,6 +754,7 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 	od_buf[h].gva = pa;
+ 	od_buf[h].size = (vm_size_t)size;
+ 	od_buf[h].surface = ref;
++	od_buf[h].pt = od_pt(owner);
+ 	im->handle = (uint32_t)h + 1;
+ 	im->pad = 0;
+ 	im->gpu_addr = pa;
+@@ -892,12 +941,16 @@ od_access(proc_t p, char *why, size_t len)
+ static int
+ od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+ {
+-	char why[192];
++	char why[256];
+ 	int err = od_access(p, why, sizeof(why));
+ 	unsigned c = minor(dev);
+ 	if (err == 0 && c >= OD_MAXCLIENT) {
+ 		err = ENXIO;
+ 	}
++	void *pt = NULL;
++	if (err == 0 && (err = ocean_gpu_pt_create(&pt)) != 0) {
++		strlcpy(why, "no memory for its GPU page table", sizeof(why));
++	}
+ 	int nopen = 0;
+ 	lck_mtx_lock(&od_lock);
+ 	if (err == 0) {
+@@ -907,23 +960,27 @@ od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+ 		od_client[c].open = true;
+ 		od_client[c].pid = proc_pid(p);
+ 		od_client[c].allocs = od_client[c].submits = 0;
++		od_client[c].pt = pt;
++		pt = NULL;
+ 		for (unsigned i = 0; i < OD_MAXCLIENT; i++) {
+ 			nopen += od_client[i].open;
+ 		}
+ 	}
+ 	uint32_t denied = err != 0 ? ++od_denied : 0;
+ 	lck_mtx_unlock(&od_lock);
++	ocean_gpu_pt_destroy(pt);       /* a refused open's table (never used); NULL: nothing */
+ 	if (err == 0) {
+-		printf("OCEAN GPU: /dev/oceangpu client %u opened by pid %d (%s, uid %u): allowed: %s; %d of %u clients open\n",
+-		    c, proc_pid(p), proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), why, nopen, OD_MAXCLIENT);
++		printf("OCEAN GPU: /dev/oceangpu client %u opened by pid %d (%s, uid %u): allowed: %s; %d of %u clients open; "
++		    "GPU page table: %s\n", c, proc_pid(p), proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), why, nopen,
++		    OD_MAXCLIENT, od_client[c].pt != NULL ? "its own" : "the shared one (no per-client tables)");
+ 	} else if (denied <= OD_DENY_LOG && err == EBUSY) {
+ 		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (EBUSY): minor %u taken (all %u clients "
+ 		    "open, or a racing open: retry); access itself was allowed: %s\n", proc_pid(p), proc_best_name(p),
+ 		    kauth_cred_getuid(kauth_cred_get()), c, OD_MAXCLIENT, why);
+ 	} else if (denied <= OD_DENY_LOG) {
+ 		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (%s): %s\n", proc_pid(p),
+-		    proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), err == EPERM ? "EPERM" : "ENXIO",
+-		    err == EPERM ? why : "no such minor");
++		    proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), err == EPERM ? "EPERM" : err == ENOMEM ? "ENOMEM" :
++		    "ENXIO", err == EPERM || err == ENOMEM ? why : "no such minor");
+ 	}
+ 	if (denied == OD_DENY_LOG) {
+ 		printf("OCEAN GPU: /dev/oceangpu: %u refused opens, not logging more\n", denied);
+@@ -950,7 +1007,22 @@ od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct
+ 	bool was = od_client[c].open;
+ 	int pid = od_client[c].pid;
+ 	uint32_t submits = od_client[c].submits;
++	if (od_client[c].pt != NULL) {
++		/* its table goes once the GPU retired everything queued so far (od_reap) */
++		unsigned z = 0;
++		while (z < sizeof(od_ptz) / sizeof(od_ptz[0]) && od_ptz[z].pt != NULL) {
++			z++;
++		}
++		if (z < sizeof(od_ptz) / sizeof(od_ptz[0])) {
++			od_ptz[z].pt = od_client[c].pt;
++			od_ptz[z].zseq = ocean_gpu_last_seq();
++		} else {
++			printf("OCEAN GPU: /dev/oceangpu client %u: no room to retire its GPU page table: kept for good\n", c);
++		}
++		od_client[c].pt = NULL;
++	}
+ 	od_client[c].open = false;      /* last: the minor may be handed out again at once */
++	od_reap();
+ 	lck_mtx_unlock(&od_lock);
+ 	if (was) {
+ 		printf("OCEAN GPU: /dev/oceangpu client %u (pid %d) closed: %u buffers freed, %u submits; %u freed buffers "
+@@ -1510,6 +1582,94 @@ od_faulttest(void)
+  * submit fails, og_recover soft-resets and restarts the CP, and the next
+  * self-test passes.
+  */
++/*
++ * Isolation self-test (patch 2096; with oceansmmu=3, next to the fault test,
++ * when per-client tables are on). Two client tables A and B, as two opens
++ * would get. An IB in A CP_MEM_WRITEs into a page mapped only in B (another
++ * client's buffer), then into A's own page. Expected: an SMMU translation
++ * fault at B's page, B's page unchanged, A's marker written. Then an IB in B
++ * writes B's page: written (so B's table really is switched in). The kernel's
++ * table is current again afterwards (destroying a current table switches back).
++ */
++static void
++od_isotest(void)
++{
++	void *ta = NULL, *tb = NULL;
++	vm_offset_t pa_va = 0, pb_va = 0;
++	int ea = ocean_gpu_pt_create(&ta), eb = ocean_gpu_pt_create(&tb);
++	if (ea != 0 || eb != 0 || ta == NULL || tb == NULL ||
++	    kmem_alloc_contig(kernel_map, &pa_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
++	    KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &pb_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("OCEAN GPU: isolation self-test: no tables or memory (%d, %d)\n", ea, eb);
++		if (pa_va != 0) {
++			kmem_free(kernel_map, pa_va, PAGE_SIZE);
++		}
++		ocean_gpu_pt_destroy(ta);
++		ocean_gpu_pt_destroy(tb);
++		return;
++	}
++	uint64_t apa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pa_va));
++	uint64_t bpa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pb_va));
++	for (unsigned i = 0; i < PAGE_SIZE / 4; i++) {
++		((volatile uint32_t *)pb_va)[i] = 0x5a5a5a5au;
++	}
++	uint64_t bad = bpa + 0x100u, mark = apa + 0x800u, mark_b = bpa + 0x200u;
++	uint32_t *ib = (uint32_t *)pa_va, *ib2 = (uint32_t *)(pa_va + 0x400u);
++	const uint32_t w[] = {
++		0x703d8003u, (uint32_t)bad, (uint32_t)(bad >> 32), 0xbad0bad0u,            /* CP_MEM_WRITE into B's page */
++		0x703d8003u, (uint32_t)mark, (uint32_t)(mark >> 32), 0x600du,              /* CP_MEM_WRITE into A's own */
++	};
++	const uint32_t w2[] = { 0x703d8003u, (uint32_t)mark_b, (uint32_t)(mark_b >> 32), 0xb0b0b0b0u };
++	memcpy(ib, w, sizeof(w));
++	clean_dcache64((addr64_t)apa, PAGE_SIZE, TRUE);
++	clean_dcache64((addr64_t)bpa, PAGE_SIZE, TRUE);
++	int ma = ocean_gpu_pt_map(ta, apa, PAGE_SIZE), mb = ocean_gpu_pt_map(tb, bpa, PAGE_SIZE);
++	uint64_t far = 0, ifar = 0;
++	uint32_t fsynr0 = 0, ifsynr0 = 0, icount0 = 0, icount = 0, seq = 0, seq2 = 0;
++	(void)ocean_gpu_smmu_fault(NULL, NULL, true);
++	(void)ocean_gpu_smmu_irq_fault(&ifar, &ifsynr0, &icount0);
++	int err = ma != 0 || mb != 0 ? (ma ? ma : mb) : ocean_gpu_queue_pt(ta, apa, sizeof(w) / 4, 1000, &seq);
++	if (err == 0) {
++		err = ocean_gpu_finish(seq, NULL);
++	}
++	uint32_t fsr = ocean_gpu_smmu_fault(&far, &fsynr0, true);
++	uint32_t ifsr = ocean_gpu_smmu_irq_fault(&ifar, &ifsynr0, &icount);
++	if (fsr == 0 && icount != icount0) {
++		fsr = ifsr;             /* the fault interrupt (oceanirq=1) took it */
++		far = ifar;
++	}
++	int err2 = err;
++	if (err == 0 && ocean_gpu_ready()) {
++		memcpy(ib2, w2, sizeof(w2));
++		clean_dcache64((addr64_t)apa, PAGE_SIZE, TRUE);
++		/* B's IB lives in A's page here, so map that page into B as well for this one */
++		err2 = ocean_gpu_pt_map(tb, apa, PAGE_SIZE);
++		err2 = err2 ? err2 : ocean_gpu_queue_pt(tb, apa + 0x400u, sizeof(w2) / 4, 1000, &seq2);
++		if (err2 == 0) {
++			err2 = ocean_gpu_finish(seq2, NULL);
++		}
++	}
++	flush_dcache64((addr64_t)apa, PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)bpa, PAGE_SIZE, TRUE);
++	unsigned changed = 0;
++	for (unsigned i = 0; i < PAGE_SIZE / 4; i++) {
++		changed += i != 0x200u / 4 && ((volatile uint32_t *)pb_va)[i] != 0x5a5a5a5au;
++	}
++	uint32_t got_a = ((volatile uint32_t *)pa_va)[0x800u / 4], got_b = ((volatile uint32_t *)pb_va)[0x200u / 4];
++	bool pass = err == 0 && err2 == 0 && (fsr & 2u) != 0 && (far & ~0xfffull) == (bad & ~0xfffull) && changed == 0 &&
++	    got_a == 0x600du && got_b == 0xb0b0b0b0u;
++	printf("OCEAN GPU: isolation self-test: A's IB (seq %u, %d): SMMU FSR %#x FAR %#llx, B's page %u words changed, "
++	    "A's own marker %#x; B's IB (seq %u, %d): B's marker %#x: %s\n", seq, err, fsr, far, changed, got_a, seq2, err2,
++	    got_b, pass ? "PASS: a client's IB cannot reach another client's buffer, and each table works" : "FAIL");
++	ocean_gpu_pt_destroy(ta);       /* the GPU is idle (both finished): back to the kernel's table, freed */
++	ocean_gpu_pt_destroy(tb);
++	if (err == 0 && err2 == 0) {
++		kmem_free(kernel_map, pa_va, PAGE_SIZE);
++		kmem_free(kernel_map, pb_va, PAGE_SIZE);        /* after a hang both are kept: the GPU may still hold them */
++	}
++}
++
+ static void
+ od_hangtest(void)
+ {
+@@ -1841,9 +2001,9 @@ od_fbc_ts_us(unsigned k)
+ 	return t0 != 0 && t1 > t0 ? (uint32_t)((t1 - t0) * 10u / 192u) : 0;
+ }
+ 
+-/* build slot k for a copy and queue it; od_lock held */
++/* build slot k for a copy and queue it with GPU page table pt (NULL: the kernel's); od_lock held */
+ static int
+-od_fbc_queue(unsigned k, uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch, uint64_t dst, uint32_t dpitch,
++od_fbc_queue(void *pt, unsigned k, uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch, uint64_t dst, uint32_t dpitch,
+     uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, uint32_t tmo, uint32_t *seq)
+ {
+ 	vm_offset_t va = od_fbc.ib_va + k * OFC_SLOT;
+@@ -1851,7 +2011,7 @@ od_fbc_queue(unsigned k, uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch
+ 	bzero((void *)(va + OFC_TS), 24);
+ 	uint32_t n = od_fbc_emit((uint32_t *)va, pa + OFC_TS, src, sw, sh, spitch, dst, dpitch, sx, sy, dx, dy, w, h);
+ 	clean_dcache64((addr64_t)pa, OFC_SLOT, TRUE);
+-	int err = ocean_gpu_queue(pa, n, tmo, seq);
++	int err = ocean_gpu_queue_pt(pt, pa, n, tmo, seq);
+ 	od_fbc.seq[k] = err == 0 ? *seq : 0;
+ 	return err;
+ }
+@@ -1923,7 +2083,7 @@ od_fbctest(void)
+ 		(void)ocean_gpu_smmu_irq_fault(&far, &fsynr, &c0);
+ 		fsr0 = ocean_gpu_smmu_fault(&far, &fsynr, false);     /* (one left from an earlier test is not ours) */
+ 		uint64_t t0 = mach_absolute_time();
+-		qerr = od_fbc_queue(0, im.gpu_addr, OFC_TW, OFC_H, spitch, da.gpu_addr, dpitch, 0, 0, 0, 0, OFC_W, OFC_H,
++		qerr = od_fbc_queue(NULL, 0, im.gpu_addr, OFC_TW, OFC_H, spitch, da.gpu_addr, dpitch, 0, 0, 0, 0, OFC_W, OFC_H,
+ 		    2000, &seq);
+ 		if (qerr == 0) {
+ 			qerr = ocean_gpu_finish(seq, &status);
+@@ -2008,6 +2168,39 @@ ocean_gpu_fbcopy_off(const char *why)
+ 	}
+ }
+ 
++/*
++ * Patch 2096: a copy runs with the GPU page table of the client that owns
++ * the surface (its import is mapped only there), so the copy's IB slots and
++ * the framebuffer are mapped into that one table too: that client's own IBs
++ * can then write them, which gives it nothing it does not have (the copy
++ * runs with its own table, and the compositor draws the screen anyway). Only
++ * one client table holds them at a time: a copy for another client's surface
++ * gets EBUSY (the display falls back to the CPU copy) until the first
++ * client's table is gone, so the first client can never rewrite an IB that
++ * runs with the second one's table. od_lock held.
++ */
++static int
++od_fbc_bind(void *pt)
++{
++	if (pt == NULL || pt == od_fbc_map.pt) {
++		return 0;
++	}
++	if (od_fbc_map.pt != NULL) {
++		return EBUSY;
++	}
++	unsigned ib = od_fbc.ib_h - 1, fb = od_fbc.fb_h - 1;
++	int err = ocean_gpu_pt_map(pt, od_buf[ib].pa, od_buf[ib].size);
++	if (err == 0 && (err = ocean_gpu_pt_map(pt, od_buf[fb].pa, od_buf[fb].size)) != 0) {
++		ocean_gpu_pt_unmap(pt, od_buf[ib].pa, od_buf[ib].size);
++	}
++	if (err == 0) {
++		od_fbc_map.pt = pt;
++		printf("OCEAN FB: GPU copy: IB slots %#llx and the framebuffer %#llx mapped into the surface owner's GPU page "
++		    "table\n", od_buf[ib].pa, od_buf[fb].pa);
++	}
++	return err;
++}
++
+ /*
+  * Queue the copy of a GPU-drawn surface (sw x sh, its pixels at soff in it,
+  * spitch bytes a row) from (sx, sy) to (dx, dy) of the framebuffer, w x h.
+@@ -2045,10 +2238,12 @@ ocean_gpu_fbcopy(void *surface, uint32_t sw, uint32_t sh, uint32_t soff, uint32_
+ 	} else if (od_fbc.seq[od_fbc.next] != 0 && !ocean_gpu_retired(od_fbc.seq[od_fbc.next])) {
+ 		od_fbc.busy++;
+ 		err = EBUSY;
++	} else if ((err = od_fbc_bind(od_buf[b].pt)) != 0) {
++		od_fbc.busy++;
+ 	} else {
+ 		unsigned k = od_fbc.next;
+ 		uint64_t dst = od_fbc.fb_pa + (uint64_t)dy * od_fbc.fb_pitch + (uint64_t)dx * 4u;
+-		err = od_fbc_queue(k, src, sw, sh, spitch, dst, od_fbc.fb_pitch, sx, sy, dx, dy, w, h, 500, seq_out);
++		err = od_fbc_queue(od_buf[b].pt, k, src, sw, sh, spitch, dst, od_fbc.fb_pitch, sx, sy, dx, dy, w, h, 500, seq_out);
+ 		if (err == 0) {
+ 			od_fbc.next = (k + 1u) % OFC_SLOTS;
+ 			od_fbc.copies++;
+@@ -2109,6 +2304,9 @@ ocean_gpudev_init(void)
+ 	if (ocean_gpu_ready()) {
+ 		od_asynctest();
+ 	}
++	if (ocean_gpu_ready()) {
++		ocean_gpu_protect_test();       /* oceangpuiso bit 3 (patch 2096); needs oceanrecover=1 */
++	}
+ 	if (ocean_gpu_ready() && ocean_gpu_smmu_on()) {
+ 		od_importtest();
+ 	}
+@@ -2121,6 +2319,9 @@ ocean_gpudev_init(void)
+ 	if ((smmu & 2u) && ocean_gpu_smmu_on() && ocean_gpu_ready()) {
+ 		od_faulttest();
+ 	}
++	if ((smmu & 2u) && ocean_gpu_iso_on() && ocean_gpu_ready()) {
++		od_isotest();           /* patch 2096: per-client tables */
++	}
+ 	if ((recover & 3u) == 3u && ocean_gpu_ready()) {
+ 		od_hangtest();
+ 	}

@@ -270,3 +270,164 @@ poster and the Photos app, not for CollectionsPoster.
   only.
 - Root-image files (FeatureFlags, launchd plists, PosterBoard and CollectionsPoster binaries)
   extracted read-only from `build/iosroot-next.img` with `7z`.
+
+## 6. Boot 96 and after: what PosterBoard still waits for (2026-12-28, second pass)
+
+Sources: every `device-info/logs/live-*` from 12-26 13:16 to 12-28 05:22, the lean list in
+`refs/xnu-8796/bsd/kern/kern_exec.c` (`exec_ocean_lean[]`, 81 names), launchd plists and
+entitlements from `build/iosroot-next.img`, PosterBoard's data store from the phone dump
+`build/iosroot-phone.img` (12-27 19:35), and the dyld cache (`build/glre/dsc.py` plus the
+`a2s.cache` symbol table, BL scans). Read-only, nothing written to the phone or its image.
+
+### 6.1 Per-boot counts [obs]
+| boots | args | `exec PosterBoard` | `exec CollectionsPoster` | CollectionsPoster surfaces | PosterBoard AKS calls |
+| --- | --- | --- | --- | --- | --- |
+| 12-26 13:16 | (no lean) | 1 | 4 | 59 | sel 0, 7, 17, 17 |
+| **12-26 14:04** | `oceanlean=0` | 1 | 3 | 59 | sel 0, 7, 17, 17 |
+| 12-26 14:22 to 12-28 02:14 (25 PosterBoard boots) | `oceanlean=1 oceanleanallow=biomed` | 1 | 1 | 0 | sel 0, 7 |
+| 12-28 02:39 to 05:22 (14 boots, boot 96 onward) | `...allow=biomed,duetexpertd` | 1-2 | 1-2 | 0 | sel 0, 7 (per PosterBoard start) |
+
+- Where PosterBoard runs twice (025354, 030955, 032647, 043321, 044155, 044906, 051438, 052223),
+  SpringBoard was restarted first (`exec SpringBoard` again, e.g. 025354 line ~3444). Each
+  PosterBoard start stops at the same point.
+- Memory is not the limit any more: boot 96 `TOP mem ... avail 1317 MB`.
+
+### 6.2 What the keybag calls are [obs, code]
+- AKS selectors (`iokit/Kernel/arm/SweetKeyStore.cpp`): 0 = open, 7 = `aks_get_lock_state`,
+  17 = `aks_get_device_state`, 35 = extended device state.
+- `MKBDeviceUnlockedSinceBoot` (MobileKeyBag `0x1ae3de000` image) calls `_handleToUse` then
+  `aks_get_lock_state`: that is PosterBoard's **sel 0 + sel 7**. `MKBGetDeviceLockState` goes through
+  `__get_device_lock_state`, which picks plain `aks_get_device_state` (sel 17) or the extended call by
+  an options key: PosterBoard's two **sel 17** calls are plain `MKBGetDeviceLockState`-style calls.
+- PosterBoard.framework (`0x1c175b000`) has exactly one MobileKeyBag use:
+  `-[PBFPosterExtensionDataStore _stateLock_hasBeenUnlockedSinceBoot]` (`0x1c1780f7c`, soft-linked
+  `MKBDeviceUnlockedSinceBoot`, cached in an NSNumber). Callers: `posterExtensionProvider:foundExtensions:`,
+  `_stateLock_updateExtensions:refreshDescriptors:...`, `prewarmWithCompletion:`,
+  `_stateLock_enqueueReloadDescriptorsOperation...`, `_stateLock_enqueueRefreshPosterConfiguration...`.
+  So sel 0/7 is the "first unlock" check inside the provider-discovery callback. Our kernel answers
+  "unlocked" and the seven provider `exec`s follow at once: **the first-unlock gate passes**.
+- The sel 17 pair does not come from PosterBoard.framework. Direct `MKBGetDeviceLockState` callers in
+  frameworks PosterBoard loads (BL scan of the whole cache): UIKitCore
+  `-[UIApplication isProtectedDataAvailable]` and `__keybagLockStatusChanged`, ProactiveSupport
+  `_lockState` / `_registerForLockStateChanges` (under AppPredictionClient), Intents `_INIsDeviceLocked`,
+  VoiceShortcutClient `_VCIsDeviceLocked`. Which one it is was not resolved. It is a marker for "the
+  update after discovery finished", not a condition in itself [inf].
+
+### 6.3 The step that never finishes [obs: call graph; inf: where it blocks]
+`posterExtensionProvider:foundExtensions:` → `_stateLock_updateExtensions:...` → per extension
+`_stateLock_enqueueReloadDescriptorsOperation...` (these are the seven provider `exec`s) →
+`_stateLock_updateGalleryWithSuggestedLayout:...` → `_stateLock_pushPosterDescriptorsToProactiveForReason:completion:`
+(`[ATXFaceSuggestionClient posterBoardDidUpdateDescriptors:completion:]`) →
+`_stateLock_transitionToNewSwitcherConfigurationAfterAddedExtensions:...` /
+`_stateLock_setupSwitcherConfigurationForFirstTime` → `_stateLock_pushPosterConfigurationsToProactiveWithCompletion:`
+(`posterBoardDidUpdateConfigurations:completion:`) → `enqueueGalleryConfigurationUpdate...`
+(`fetchFaceGalleryConfigurationWithCompletion:`, with its own "Proactive timed out calling
+fetchFaceGalleryConfigurationWithCompletion:" message) → `_finishUpdateExtensionUpdateWithOptions:...`.
+The snapshot queue (`PBFPosterSnapshotManager`, created suspended, `_assertionLock_updateOperationQueueSuspended:`)
+runs only when in-use assertions are taken.
+
+- Not the cause:
+  - **Data migration:** `com.apple.datamigrator` runs in the rendering boot and in boot 96 alike.
+    The store is version 59 and already migrated.
+  - **Photos:** `assetsd` aborts in the rendering boot too (140418 line ~3101, after the render
+    started). `photoanalysisd` and `mediaanalysisd` are **never asked for** in boot 96: no `exec ...
+    refused` line at all.
+  - **First unlock:** answered, see §6.2.
+  - **Descriptor store:** the seven providers start.
+- The answer side: `ATXFaceSuggestionServer` lives in duetexpertd (AppPredictionInternal
+  `0x1bfd6f000`; it answers from a cached `faceGalleryConfiguration`, created in its `init` with
+  several `sharedInstance` singletons). It answers only once duetexpertd has finished starting up.
+- **duetexpertd itself looks stuck in boot 96**:
+
+  | boot | duetexpertd AKS calls | notes |
+  | --- | --- | --- |
+  | 140418 (renders) | 23 | sel 0/7, then sel 17 bursts at 1836, 2065, 2928-2938 (right before PosterBoard's sel 0 at 3061), and more after |
+  | boot 96 (023955) | 5 | sel 0/7, then sel 17 at 1764, 1765, 2057, then nothing for the rest of the boot |
+
+  In boot 95 (`021422`) duetexpertd was refused and launchd retried it every ~10 s for the whole boot
+  (about 140 `exec duetexpertd` lines). That retry pattern means a pending message, i.e. a client was waiting.
+- A refused daemon never answers. launchd keeps its Mach port and retries the exec every ~10 s while
+  a message is pending (the ~60-70 refusals per daemon in boot 96). A synchronous XPC call to it never
+  returns, and an asynchronous one never calls its completion. So a blocker must show up as `exec X
+  refused`, and every daemon that is never requested is ruled out.
+
+### 6.4 Refused daemons on these paths, ranked
+Requested and refused in boot 96 and in every later lean boot, and running in 140418 before
+PosterBoard's sel 17 (line in 140418 in brackets). Who looks them up comes from the Mach service
+names in the cstrings of PosterBoard's dependency tree (2 levels) and of duetexpertd's
+AppPredictionInternal tree, matched against the launchd plists, plus duetexpertd's entitlements.
+
+| rank | daemon | evidence |
+| --- | --- | --- |
+| 1 | **contextstored** (CoreDuetContext, `com.apple.coreduetd.context`, `com.apple.proactive.ModeAnchorModelSuggestion.xpc`) | client code in CoreDuet/CoreDuetContext/ProactiveContextClient, loaded both by PosterBoard (level 2) and by duetexpertd (level 1). In 140418 it was the busiest keybag user around PosterBoard's start [884]. Refused 71 times in boot 96 (one of the most retried) |
+| 2 | **triald** (`com.apple.trial.status`, `com.apple.triald.namespace-management`, `.internal`) | duetexpertd has `com.apple.trial.client` (namespaces 180, 181). The Trial client is in both trees [1722]. First requested right after `exec PosterBoard` in 021422, 023955 and 051438 |
+| 3 | **sleepd** (`com.apple.sleepd.sleepserver`) | in duetexpertd's mach-lookup exceptions. PosterBoard links SleepHealthUI → Sleep [825] |
+| 4 | **siriactionsd** (`com.apple.siri.VoiceShortcuts.xpc`) | duetexpertd has `com.apple.siri.VoiceShortcuts.xpc`. VoiceShortcutClient is in PosterBoard's level-1 tree (Focus filters, "MadeForFocus" gallery) [1408] |
+| 5 | ScreenTimeAgent, ManagedSettingsAgent, UsageTrackingAgent | no service string found in either tree. Requested in every lean boot near PosterBoard's start. Cheap to add while testing [1421, 835, 1801] |
+| low | homed, searchd, fmfd, gamed, sociallayerd, siriknowledged | requested in the PosterBoard window, but no link from the scanned code (homed's sel 17 calls right before PosterBoard's in 140418 are probably a coincidence) |
+| ruled out | intelligenceplatformd, ospredictiond, knowledgeconstructiond, parsecd, peopled (one RunAtLoad try), photoanalysisd, mediaanalysisd | never requested in boot 96, so nobody waits on them |
+
+mediaserverd (the HEIC decode) and mobileassetd (CollectionsPoster's `com.apple.MobileAsset.Wallpaper`)
+are not in the lean list.
+
+### 6.5 Minimal boot-arg change
+`oceanleanallow=biomed,duetexpertd,contextstored,triald,sleepd,siriactionsd,ScreenTimeAgent,ManagedSettingsAgent,UsageTrackingAgent`
+(115 characters, under the 128 limit of `TUNABLE_STR`). Everything else stays as in the current boots.
+If it renders, drop names from the end one boot at a time. The minimum is probably
+`biomed,duetexpertd,contextstored,triald` [inf]. Whatever is needed then goes out of
+`exec_ocean_lean[]` (kernel-side change for the kernel agent).
+
+### 6.6 Fallback that avoids HEIC decoding (describe only: needs the user's OK to write the image)
+Phone data store (from `build/iosroot-phone.img`):
+`/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/`
+- `SwitcherConfigurationOrdering.plist` = `["9156B490-7A02-4791-8DAF-44C121D448D4"]`: one
+  configuration, no `SelectedConfigurationIdentifier` file.
+- That configuration belongs to CollectionsPoster:
+  `Extensions/com.apple.WallpaperKit.CollectionsPoster/configurations/9156B490-.../versions/0/contents/com.apple.posterkit.provider.contents.userInfo`
+  (binary plist) = `{wallpaperRepresentingIdentifier = "7400"}`.
+- 7400 is "WWDC 2022" (`/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection`, type
+  `LayeredAnimation`). Its 375w-812h@3x variant has five HEIC assets: Head, Leg, Arm, Body, Mask.
+  Those are the HEIC decodes that hit mediaserverd.
+- **Change (one string):** set `wallpaperRepresentingIdentifier` to `"7390"` (Stripe collection
+  "Blue", `type = LayeredStripe`, background `#80CDEC`). Alternatives: 7365 Green to 7395 Black. The
+  Stripe wallpapers are plist-only (no image files). WallpaperKit draws them itself
+  (`WKLayeredStripeWallpaper`, "com.apple.WallpaperKit.StripesImage"), so there is no HEIC, no CMPhoto
+  and no VideoToolbox. The poster stays CollectionsPoster with the same UUID, so nothing else in the
+  store changes.
+  - Keep the file a binary plist, owner mobile, same mode.
+  - Optionally move `versions/0/RuntimeSnapshot-lock.atx`, its `:pbui_version` sidecar and
+    `RuntimeSnapshotMetadata-lock.plist` aside, so the stale 7400 snapshot is not reused. PosterBoard
+    rebuilds them.
+- Heavier alternative: move the whole `PRBPosterExtensionDataStore/59` aside. PosterBoard then runs
+  `_stateLock_setupSwitcherConfigurationForFirstTime` (`PBFWallpaperKitBridge
+  shouldInstallCollectionsPosterAsDefaultLockScreenWallpaper` / `defaultWallpaperIdentifier`). That
+  probably picks 7400 again, so it is not useful against HEIC [inf].
+- The Gradient/Emoji posters would also avoid HEIC. But they need a new configuration directory
+  (descriptor copy, providerInfo, new UUID in the ordering), which is more than one value.
+
+### 6.7 Boot plan for the main session
+1. **Boot A:** current args with the §6.5 allow list. Lines that show progress, in order:
+   - `exec contextstored` and `exec triald` with no `refused` after them, and `SWEET AKS:
+     contextstored sel 17` lines.
+   - More than 5 `SWEET AKS: duetexpertd` lines, with a sel 17 burst before `SWEET AKS: PosterBoard sel 0`.
+   - After the seven provider `exec`s: `SWEET AKS: PosterBoard sel 17` twice.
+   - A second `exec CollectionsPoster`.
+   - `SWEET SURF: CollectionsPoster create ... 1326x1326 fmt 0x42475241` (plus `0x4c303038` masks and
+     `0x34323066` 512x512), and `SWEET SURF: mediaserverd trap` lines.
+   - PosterBoard 720x1520 snapshot surfaces.
+   - Then either a wallpaper in the screenshot or `CRASH CollectionsPoste ... extension check-in
+     timeout` (go to step 3).
+   - Also check `TOP mem ... avail` (it should stay above ~1 GB).
+2. **Boot B (only if A shows no PosterBoard sel 17):** the same args with `oceanlean=0` (as in 140418).
+   - If B renders: the blocker is in the rest of the lean list. Bisect it with `oceanleanallow` halves
+     of the refused names (each list under 128 characters).
+   - If B does not render: the cause is not oceanlean. It is the persistent root, or a change since
+     12-26 14:04 (the @2x display scale, MobileGestalt cache, UIKit preferences, OceanMetal). Then try
+     the data-store reset (§6.6, heavier alternative) with the user's OK.
+3. **Boot C (if the renderer starts but dies in CMPhoto/VideoToolbox, or as a shortcut):** with the
+   user's OK, apply §6.6 (7400 → 7390) offline, and boot with A's args. Expect:
+   - the second `exec CollectionsPoster`;
+   - `CollectionsPoster create` BGRA surfaces with **no** `0x34323066` (420f) surfaces and no
+     `mediaserverd trap` lines;
+   - no check-in-timeout kill;
+   - a blue striped lock screen.

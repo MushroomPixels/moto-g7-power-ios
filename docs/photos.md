@@ -1,9 +1,14 @@
 # Photos (MobileSlideShow) and assetsd
 
-Status 2026-12-28 (boot 137, kernel 2105): the Photos app opens to nothing because its library
-daemon `assetsd` dies in a loop. Below: what the crash is, where in assetsd it happens, what is
-ruled out, and what the next boot must log to name the cause. Nothing on the phone or its image was
-changed. Tags: [obs] seen in a log, a binary or the image; [inf] inferred.
+Status 2026-12-28 (boot 140, a kernel before 2107): the Photos app opens to nothing because its library
+daemon `assetsd` dies in a loop. **Cause found in boot 140** (section 4a): tccd grants assetsd
+kTCCServicePhotos but cannot issue the sandbox extension that goes with it, because our kernel's
+stand-in "Sandbox" policy refused extension issue (op 5, ENOENT); assetsd then throws
+"assetsd requires TCCPhotosService access". `syncdefaultsd`'s crash loop has a second, separate
+kernel cause (op 4 container path answered "success" with no path). Both are fixed by **xnu 2107**
+(section 4b), not yet booted. Sections 1-4 are the boot 137 analysis that led there. Nothing on the
+phone or its image was changed, and the fix needs no change there (no TCC.db row).
+Tags: [obs] seen in a log, a binary or the image; [inf] inferred.
 
 Sources: `device-info/logs/live-20261228-110526.txt` (boot 137) and the earlier live logs, the dyld
 cache of 20H392 (`build/dyld/20H392__iPhone10,3_6`, symbols from `build/dyld/a2s.cache`), assetsd,
@@ -136,6 +141,93 @@ Then pick the fix by where the reason points:
 | a missing system capability (volume capabilities, clone, file protection on HFS+) | kernel answer (patch proposal 2106+) |
 | a bad file in PhotoData or the assetsd preferences | move that file aside on the image, described for the user's OK first |
 
+## 4a. Boot 140: the reasons
+
+Log `device-info/logs/live-20261228-121805.txt`, a kernel before 2107, `sweetscan=assetsd,syncdefaultsd`.
+3 assetsd and 9 syncdefaultsd crashes, all scanned.
+
+**assetsd** [obs, STR lines]:
+
+```
+*** Terminating app due to uncaught exception 'NSInternalInconsistencyException',
+    reason: 'assetsd requires TCCPhotosService access'
+```
+
+Next to it on the heap, two tccd replies (XPC dictionaries):
+
+| reply | result | auth_value | auth_reason | auth_error_code | auth_error_string |
+| --- | --- | --- | --- | --- | --- |
+| 1 | true | 2 (allowed) | 11 (entitled) | - | - |
+| 2 | false | 0 (denied) | 1 (error) | 6 | "Failed to issue Sandbox Extension for kTCCServicePhotos from Resp:{TCCDProcess: identi..." |
+
+So TCC itself works: tccd reads assetsd's entitlements through our kernel (SWEET AMFI XML
+entitlements, csops), and grants by entitlement (reason 11). TCC.db is not involved: no row is
+missing, nothing to write on the phone. What fails is the last step of the Photos grant: tccd
+issues a sandbox extension for the library to the requester, and that fails, so the whole answer
+becomes "denied" [obs: tccd's strings "Failed to issue Sandbox Extension for %@ from %@" and
+"Failed to issue sandbox extension for class: %{public}s", imports `sandbox_extension_issue_file`
+and `sandbox_extension_issue_generic`; the log has `SWEET Sandbox: tccd op 5`].
+
+Why it fails [obs, kernel source + libsystem_sandbox in the 20H392 cache]: every
+`sandbox_extension_issue_*` call ends in `__sandbox_extension_issue` (0x1d1af4f98), which
+mallocs a 2048-byte token buffer and calls `__sandbox_ms("Sandbox", 5, args)` with
+`{ class, type, data, flags, token buffer, pid, pidversion }` (8 bytes each). SWEET's stand-in
+policy (`bsd/kern/sweet_amfi.c`, `sweet_sandbox_syscall`) answered op 5 (issue) and op 6
+(consume) with ENOENT, so every extension issue on the system returned NULL.
+
+**syncdefaultsd** [obs]: `NSInvalidArgumentException`, `-[NSURL initFileURLWithPath:isDirectory:]:
+nil string parameter`, thrown from syncdefaultsd+0x1cf44 in an NSXPC handler. That code calls
+`sandbox_container_path_for_audit_token(client, buf, 1024)` with `buf` an uninitialised stack
+buffer, and when the call returns 0 and `buf[0]` is not NUL, does
+`[NSURL fileURLWithPath:[NSString stringWithUTF8String:buf] isDirectory:YES]` (selectors read
+from its `__objc_stubs`). libsystem_sandbox passes op 4's return value straight back and never
+touches the buffer itself. Our op 4 (`topaz_sandbox_container.c`, the container path from the
+client's `CFFIXED_USER_HOME`) returned **0 without writing anything** when the client has no such
+variable, i.e. for every daemon: stack garbage, invalid UTF-8, nil string, exception. Not related
+to assetsd.
+
+## 4b. Fix: xnu 2107 (`xnu/patches/2107-ocean-sandbox-extensions.patch`)
+
+- **Op 5 (extension issue)** writes a well-formed token into the caller's buffer: fields separated
+  by `;`, with the class and the data (path, service name) in it. Nothing is enforced on SWEET, so
+  no one needs to check it; it only has to be a non-empty string under 2048 bytes.
+- **Op 6 (consume)** returns a handle (counting up from 1) through the caller's pointer; release
+  (op 7) already succeeded.
+- **Op 4 (container path)** returns ENOENT when the process has no container (no
+  `CFFIXED_USER_HOME`, or its arguments cannot be read), as for an unsandboxed process on iOS.
+  Processes with a container (apps, extensions) get their path as before.
+- Boot-arg **`sweetsbext`**: 1 (default) the above, **2** also logs each issue as
+  `SWEET Sandbox: <proc> issue <class> type <n> to pid <pid>: <data> -> <errno>`,
+  0 restores the old ENOENT answers for ops 5/6 (op 4's change has no switch).
+
+Side effects [inf]: every daemon that hands out extensions (tccd, lsd, containermanagerd,
+pkd, fileproviderd, ...) now gets tokens instead of NULL, and their consumers succeed. That is the
+normal iOS behaviour, and the permissive policy still allows everything, so nothing is opened up
+that was closed. A caller that read "no extension" as fatal before now goes on.
+
+### Next boot (kernel 2107)
+
+Replace `sweetscan=assetsd,syncdefaultsd` with
+
+```
+sweetscan=assetsd sweetsbext=2
+```
+
+(boot 140's arguments are 601 characters; this makes 600, limit 607). Keep the same payload.
+
+Look for:
+
+- `SWEET Sandbox: tccd issue com.apple.tcc.kTCCServicePhotos ...` (or a similar Photos class)
+  `-> 0`, issued to assetsd's pid.
+- No `CRASH assetsd` after its `SWEET AKS: assetsd sel 7`; instead assetsd stays up and
+  `/private/var/mobile/Media/PhotoData/Photos.sqlite` gets created (next phone dump), Photos shows an
+  empty library. If assetsd still dies, the `STR` lines give the next reason (section 4's table).
+- No `CRASH syncdefaultsd`.
+- Nothing new failing among extension consumers: a sudden crash of a daemon that used to run
+  (compare the CRASH counts with boot 140: AegirPoster 58, syncdefaultsd 9, webbookmarksd 4,
+  assetsd 3, backboardd 2, GCWidgets 2, LockScreenPeople 2, CollectionsPoster 1, driverkitd 1).
+  If one appears and the `issue` lines point at it, `sweetsbext=0` isolates the extension change.
+
 ## 5. What Photos needs after assetsd [inf unless marked]
 
 - **assetsd** owns the library and every client talks to it (`com.apple.photos.service`): Photos,
@@ -159,6 +251,9 @@ Then pick the fix by where the reason points:
 
 - `tools/ocean-symbolicate.py LOG [PROCESS]`: symbolicates the CRASH lines of a live log with the
   slide from each header (needs `build/dyld/a2s.txt`, a sorted text dump of `a2s.cache`; see the
-  script's help).
+  script's help). `build/dyld/a2s.txt` now exists (made 12-28 from `a2s.cache` with the few lines
+  of Go the script's help describes; 10.9 M symbols).
+- Boot-arg `sweetscan=PROC,...` (heap strings of a crashing process, section 4) named both
+  reasons in boot 140; `sweetsbext=2` (xnu 2107) logs sandbox extension issues.
 - File owners were read with a short read-only HFS+ catalog walk (volume header -> catalog fork
   extents -> leaf records, BSD info at +32 of each file/folder record); the image was not mounted.

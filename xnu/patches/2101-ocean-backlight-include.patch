@@ -1,0 +1,17 @@
+ocean: backlight driver includes kern/sched_prim.h
+
+2098 did not compile in CI (implicit declarations of assert_wait_deadline and
+thread_block in bsd/dev/ocean_backlight.c).
+
+diff --git a/bsd/dev/ocean_backlight.c b/bsd/dev/ocean_backlight.c
+index 4c20336..992ebc1 100644
+--- a/bsd/dev/ocean_backlight.c
++++ b/bsd/dev/ocean_backlight.c
+@@ -31,6 +31,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>

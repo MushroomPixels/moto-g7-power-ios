@@ -3,6 +3,7 @@
 #   build/oceanmetal/OceanMetal.bundle/{OceanMetal,Info.plist}   (MH_BUNDLE)
 #   build/oceanmetal/OceanMetal.bundle/ocean-shaders.cache        (if built: the AOT shader cache)
 #   build/oceanmetal/mtl-probe                                    (MH_EXECUTE)
+#   build/oceanmetal/ca-swap                                      (MH_EXECUTE, docs/ca-swap-test.md)
 # Freestanding arm64 iOS 16 Mach-Os, no SDK: prototypes in runtime.h, the
 # libraries are the stub .tbd files in tbd/, both are ad-hoc signed by lld.
 #   tools/oceanmetal/build.sh [OUTDIR]      (default build/oceanmetal)
@@ -65,5 +66,10 @@ clang "${cflags[@]}" -fblocks -c "$here/mtl-probe.c" -o "$tmp/mtl-probe.o"
 clang "${cflags[@]}" ${pflags[@]+"${pflags[@]}"} -c "$here/mtl-probe-m8.c" -o "$tmp/mtl-probe-m8.o"
 ld64.lld "${ldflags[@]}" -o "$out/mtl-probe" "$tmp/mtl-probe.o" "$tmp/mtl-probe-m8.o" \
 	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
+clang "${cflags[@]}" -c "$here/ca-swap.c" -o "$tmp/ca-swap.o"
+ld64.lld "${ldflags[@]}" -o "$out/ca-swap" "$tmp/ca-swap.o" \
+	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd" \
+	"$tbd/IOMobileFramebuffer.tbd"
 echo "$out/OceanMetal.bundle"
 echo "$out/mtl-probe"
+echo "$out/ca-swap"

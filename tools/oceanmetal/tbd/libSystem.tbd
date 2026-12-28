@@ -13,5 +13,6 @@ exports:
                          _dispatch_group_create, _dispatch_group_enter, _dispatch_group_leave, _dispatch_group_wait,
                          _dispatch_time, _mach_absolute_time, _mach_timebase_info,
                          _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
-                         _pthread_create, _pthread_detach, ___error ]
+                         _pthread_create, _pthread_detach, ___error,
+                         _setenv, _execv, _fork, _pipe, _kill, __exit, _proc_listallpids, _proc_name, _getuid ]
 ...

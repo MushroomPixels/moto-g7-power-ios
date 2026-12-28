@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:           4
+targets:               [ arm64-ios ]
+install-name:          '/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer'
+current-version:       1
+compatibility-version: 1
+exports:
+  - targets:           [ arm64-ios ]
+    symbols:           [ _IOMobileFramebufferGetMainDisplay, _IOMobileFramebufferGetDisplaySize,
+                         _IOMobileFramebufferSwapBegin, _IOMobileFramebufferSwapSetLayer,
+                         _IOMobileFramebufferSwapEnd, _IOMobileFramebufferSwapWait ]
+...

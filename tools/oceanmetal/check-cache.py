@@ -19,7 +19,8 @@ import struct
 import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# OM_RE_ROOT: a checkout whose build/ has the local RE tools (e.g. the main one, from a worktree)
+ROOT = os.environ.get('OM_RE_ROOT') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'build/metalre'))
 import ann  # noqa: E402  (local RE helper on the dyld cache)
 
@@ -29,6 +30,7 @@ IMAGES = {
     'IOKit': ['/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'],
     'Metal': ['/System/Library/Frameworks/Metal.framework/Metal'],
     'IOSurface': ['/System/Library/Frameworks/IOSurface.framework/IOSurface'],
+    'IOMobileFramebuffer': ['/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer'],
     'libSystem': ['/usr/lib/system/' + n for n in (
         'libdyld.dylib', 'libsystem_kernel.dylib', 'libsystem_c.dylib', 'libsystem_trace.dylib',
         'libsystem_platform.dylib', 'libsystem_pthread.dylib', 'libsystem_malloc.dylib',

@@ -112,7 +112,9 @@ fastboot boot build/ocean-xnu-bootNN.img
 
 `--oceanmetal` adds `OceanMetal.bundle` and `mtl-probe` and the lines
 `env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle` and
-`run bin/mtl-probe --delay=60` (what the root's `com.ocean.mtl-probe` job did). Other options:
+`run bin/mtl-probe --delay=60` (what the root's `com.ocean.mtl-probe` job did). `--ca-swap` adds
+`bin/ca-swap` and `run bin/ca-swap --gate --delay=180`, which presents test frames only with boot-arg
+`oceancaswap=1` (docs/ca-swap-test.md). Other options:
 `--run`, `--wait`, `--sleep`, `--env`, `--conf FILE`, `--size`; `SRC:DEST` places a file anywhere
 in the payload. `DEVPAYLOAD=IMG tools/mkboot-xnu.sh ...` works too; without the option the boot
 image is built exactly as before.

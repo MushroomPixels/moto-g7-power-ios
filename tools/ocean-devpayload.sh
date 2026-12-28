@@ -19,6 +19,10 @@
 #                       mtl-probe -> bin/mtl-probe, plus the lines
 #                       "env OCEANMETAL_BUNDLE=<that bundle>" and
 #                       "run bin/mtl-probe --delay=60" (as the root's com.ocean.mtl-probe)
+#   --ca-swap[=DIR]     DIR (default build/oceanmetal): ca-swap -> bin/ca-swap, plus
+#                       "run bin/ca-swap --gate --delay=180": it presents frames only
+#                       when the boot-args have oceancaswap=1 (2: with backboardd
+#                       paused); docs/ca-swap-test.md. Use with --oceanmetal.
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
 # Then: tools/mkboot-xnu.sh --devpayload=OUT.img KERNEL [BOOT.img] [boot-args]
 # SPDX-License-Identifier: MIT
@@ -46,6 +50,13 @@ while [ $# -gt 0 ]; do
 		items+=("$d/OceanMetal.bundle:Extensions/OceanMetal.bundle" "$d/mtl-probe:bin/mtl-probe")
 		conf+=("env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle"
 			"run bin/mtl-probe --delay=60")
+		shift ;;
+	--ca-swap|--ca-swap=*)
+		d=$root/build/oceanmetal
+		[ "$1" = --ca-swap ] || d=${1#--ca-swap=}
+		[ -f "$d/ca-swap" ] || { echo "ocean-devpayload: $d/ca-swap missing (run tools/oceanmetal/build.sh)" >&2; exit 1; }
+		items+=("$d/ca-swap:bin/ca-swap")
+		conf+=("run bin/ca-swap --gate --delay=180")
 		shift ;;
 	--size) size=(--size "$2"); shift 2 ;;
 	-h|--help) usage ;;

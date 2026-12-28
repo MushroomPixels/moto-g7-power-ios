@@ -441,6 +441,7 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
 ### Suggested order on the phone
 1. Driver items 1-5 + K1 + K2 stopgap. Run a standalone client that renders into a
    720x1520 BGRA IOSurface and swaps it (sel 4/5) by hand.
+   That client is `tools/oceanmetal/ca-swap` (docs/ca-swap-test.md).
 2. Item 3 + K3. Publish `oceanmetal=1` with `CAEnableMetalWhippet=false`,
    `CA_DISABLE_PRECOMPILED_PIPELINES=1`, `CA_DISABLE_TILE_SHADERS=1`, `CA_DISABLE_DIRTY_REGIONS=1`,
    the HDR knobs, and compression off. backboardd composites through Metal.

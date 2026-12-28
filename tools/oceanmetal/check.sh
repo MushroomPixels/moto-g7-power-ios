@@ -1,9 +1,11 @@
 #!/bin/bash
 # Offline checks of the OceanMetal build (no phone needed):
 #   tools/oceanmetal/check.sh [OUTDIR]          (default build/oceanmetal)
+#   OM_RE_ROOT=DIR: take build/metalre (dyld cache tools) from DIR's build/
+#   (e.g. the main checkout, when run in a git worktree)
 # - file type, platform, linked dylibs, initialiser section, LC_CODE_SIGNATURE;
 # - every undefined symbol binds to one of our stub .tbd files and is listed
-#   there (the .tbd files in tbd/ list exactly the symbols the two binaries
+#   there (the .tbd files in tbd/ list exactly the symbols the three binaries
 #   use; all were checked against the 20H392 dyld cache exports);
 # - with the local dyld cache tools (build/metalre, git-ignored): every import
 #   exists in the export trie of the real image (check-cache.py);
@@ -23,9 +25,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-build/oceanmetal}
 bundle=$out/OceanMetal.bundle/OceanMetal
 probe=$out/mtl-probe
+caswap=$out/ca-swap
+re_root=${OM_RE_ROOT:-$here/../..}
 fail=0
 
-for bin in "$bundle" "$probe"; do
+for bin in "$bundle" "$probe" "$caswap"; do
 	echo "== $bin"
 	hdr=$(llvm-objdump --macho --private-headers "$bin")
 	echo "$hdr" | awk '/filetype/{getline; print "  header:", $0}'
@@ -56,17 +60,17 @@ for bin in "$bundle" "$probe"; do
 	echo "  $(llvm-nm -m -u "$bin" | grep -c external) undefined symbols, all listed in tools/oceanmetal/tbd/*.tbd unless reported above"
 done
 
-if [ -f "$here/../../build/metalre/ann.py" ]; then
-	python3 "$here/check-cache.py" "$bundle" "$probe" || fail=1
+if [ -f "$re_root/build/metalre/ann.py" ]; then
+	OM_RE_ROOT=$re_root python3 "$here/check-cache.py" "$bundle" "$probe" "$caswap" || fail=1
 else
 	echo "(build/metalre not present: skipped the dyld cache export check)"
 fi
 
 echo "== PM4 emitter (om_pm4.h) against tools/oceangpu/gen-tri.py"
-python3 -I "$here/pm4-check.py" || fail=1
+python3 -I "$here/pm4-check.py" ${OM_RE_ROOT:+"$re_root/build/mesa"} || fail=1
 
 echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
-python3 -I "$here/m8-check.py" || fail=1
+python3 -I "$here/m8-check.py" ${OM_RE_ROOT:+--build "$re_root/build"} || fail=1
 
 echo "== M10 command buffer scheduler and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / WAIT"
 m10tmp=$(mktemp -d)

@@ -10,5 +10,6 @@ exports:
                          _IOSurfaceGetBaseAddressOfPlane, _IOSurfaceGetBytesPerRowOfPlane, _IOSurfaceGetBytesPerElementOfPlane,
                          _IOSurfaceGetWidthOfPlane, _IOSurfaceGetHeightOfPlane, _IOSurfaceGetPlaneCount,
                          _IOSurfaceGetBytesPerRow, _IOSurfaceGetWidth, _IOSurfaceGetHeight, _IOSurfaceGetAllocSize,
-                         _IOSurfaceGetPixelFormat, _IOSurfaceIncrementUseCount, _IOSurfaceDecrementUseCount ]
+                         _IOSurfaceGetPixelFormat, _IOSurfaceIncrementUseCount, _IOSurfaceDecrementUseCount,
+                         _IOSurfaceIsInUse ]
 ...

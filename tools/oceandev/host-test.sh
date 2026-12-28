@@ -5,7 +5,8 @@
 # fake root where dev/md0 is the image and "mount" extracts it with
 # tools/ocean-devpayload.py. Checks each boot case of docs/dev-payload.md, and the
 # M9 lines of docs/m9-bringup.md: inject (a fake kern.exec_inject file), kickstart (a
-# respawn loop stands in for launchd), and ocean-caenv preloaded into sh.
+# respawn loop stands in for launchd), leanallow (a fake kern.ocean_lean_allow file), and
+# ocean-caenv preloaded into sh.
 #   tools/oceandev/host-test.sh
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -164,6 +165,29 @@ echo cache-C > "$t/root/$mgc"
 check "mgcache: 10 copies kept" "$(run 'oceanmg=12121212')" "already holds 10 saved caches (.0-.9): cache NOT moved, stamp kept"
 [ "$(cat "$t/root/$mgc")" = cache-C ] && [ "$(cat "$t/root/private/var/ocean/mg-adt-stamp")" = 55554444 ] \
 	&& echo "ok   mgcache: cap leaves cache and stamp" || { echo "FAIL mgcache cap"; fail=1; }
+
+# leanallow (ocean 2104): names go into kern.ocean_lean_allow (a file here), merged, no duplicates;
+# a kernel without the sysctl (no file) is reported, not written
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --waitgpu 1 --leanallow ospredictiond,sleepd \
+	--leanallow sleepd,homed "$t/la.img" "$t/src/hello" > "$t/labuild.log"
+check "leanallow payload build" "$(cat "$t/labuild.log")" "fsck.hfsplus: OK" "  leanallow ospredictiond,sleepd,sleepd,homed"
+grep -A1 '^  mgcache$' "$t/labuild.log" | grep -q '^  leanallow ' && echo "ok   leanallow right after mgcache" \
+	|| { echo "FAIL leanallow is not the line after mgcache"; fail=1; }
+if "$root/tools/ocean-devpayload.sh" --leanallow 'bad name' "$t/bad.img" "$t/src/hello" >/dev/null 2>&1; then
+	echo "FAIL --leanallow took a bad list"; fail=1
+else
+	echo "ok   --leanallow refuses a bad list"
+fi
+fake none
+cp "$t/la.img" "$t/root/dev/md0"; ln -s md0 "$t/root/dev/rmd0"
+check "leanallow without the sysctl" "$(run)" "leanallow: no sysctl kern.ocean_lean_allow (kernel before ocean 2104): not set" "done"
+[ ! -e "$t/root/sysctl/kern.ocean_lean_allow" ] && echo "ok   leanallow wrote nothing" || { echo "FAIL leanallow created the sysctl"; fail=1; }
+mkdir -p "$t/root/sysctl"
+printf 'biomed' > "$t/root/sysctl/kern.ocean_lean_allow"
+check "leanallow" "$(run)" "leanallow: kern.ocean_lean_allow = biomed,ospredictiond,sleepd,homed" "done"
+[ "$(cat "$t/root/sysctl/kern.ocean_lean_allow")" = biomed,ospredictiond,sleepd,homed ] && echo "ok   kern.ocean_lean_allow written" \
+	|| { echo "FAIL kern.ocean_lean_allow: $(cat "$t/root/sysctl/kern.ocean_lean_allow")"; fail=1; }
+check "leanallow again" "$(run)" "leanallow: nothing new, kern.ocean_lean_allow = biomed,ospredictiond,sleepd,homed"
 
 # ocean-caenv (host build, preloaded into sh): only its own program's and "*" lines
 printf 'caenv sh CA_A=1\ncaenv backboardd CA_B=1\ncaenv * OM=2\n  # caenv sh CA_C=1\ncaenv sh bad\n' > "$t/caenv.conf"

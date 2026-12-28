@@ -246,7 +246,9 @@ cpr4-apss-regulator.c, spm-regulator.c, msm-apm, mem-acc; facts, not code):
 - `oceanlean=1` (2037/2040) refuses ~80 daemons with no use here yet. The data migration needs
   healthd, suggestd and familycircled (removed from the list), and SpringBoard's backlight
   services need biomed (`oceanleanallow=biomed`, now a default). With that, 1.3 GB stays
-  available.
+  available. Since 2104 lean is the kernel's default (`oceanlean=0`: off) and root can extend
+  the allow list at run time with `kern.ocean_lean_allow` (dev payload `--leanallow`,
+  docs/dev-payload.md).
 - **Boot 46: the home screen.** The lock screen kept redrawing (the clock ticked), and the
   synthetic swipe (`oceanswipe=S`) unlocked it: the iOS 16 home screen with Photos, App Store,
   Settings, Search and the dock (Phone, Safari, Messages), about 7 minutes after boot.

@@ -51,6 +51,7 @@ One command per line, `#` starts a comment, words are split on blanks (no quotin
 | `caenv PROG NAME=VALUE` | logged only; an injected `lib/ocean-caenv.dylib` setenv()s it in PROG |
 | `kickstart LABEL [PROC]` | SIGTERM (SIGKILL after 5 s) to every PROC (default: LABEL's last part), log the new pid launchd starts |
 | `watch PROC SECONDS [N]` | background watcher: N (4) more starts of PROC within SECONDS take the payload's libraries out of `kern.exec_inject` |
+| `leanallow NAME[,NAME]...` | add the names to the kernel's `kern.ocean_lean_allow` (ocean 2104), skipping ones already there; see "Lean allow list" below |
 | `mgcache` | move MobileGestalt's cache to `/private/var/ocean/orig/` when boot-arg `oceanmg=` differs from `/private/var/ocean/mg-adt-stamp` (docs/mobilegestalt.md); `ocean-devpayload.sh` puts it first in every m9.conf (`--no-mgcache`: not) |
 
 The `inject` to `watch` lines are new (docs/m9-bringup.md), `mgcache` newer still. A root whose one-time loader predates them still
@@ -78,6 +79,31 @@ per file, owner root:wheel, the source's mode bits; its size is a multiple of 16
 ends where md0 ends. `tools/ocean-devpayload.py` writes it from scratch (volume headers, bitmap,
 empty extents and attributes B-trees, multi-level catalog B-tree) and reads it back
 (`ls`, `extract`). `ocean-devpayload.sh` runs `fsck.hfsplus -n` on every image.
+
+### Lean allow list (`leanallow`, kernel 2104)
+
+The kernel's lean mode (`exec_ocean_lean[]` in bsd/kern/kern_exec.c, on by default since 2104,
+boot-arg `oceanlean=0` turns it off) refuses ~80 daemons. Two lists let some of them run: the
+boot-arg `oceanleanallow=NAME[,NAME]` (128 characters, and the boot-args hold only 607 bytes)
+and, since 2104, the sysctl `kern.ocean_lean_allow` (512 bytes, same format, root-only write,
+only `[A-Za-z0-9._-]` and commas, a write replaces it and the kernel logs
+`ocean: kern.ocean_lean_allow = "..." (oceanlean on)`). A name in either list runs; a name
+also in `sweetnoexec=` is still refused.
+
+```bash
+tools/ocean-devpayload.sh --leanallow ospredictiond,intelligenceplatformd \
+    --leanallow sleepd,siriactionsd --wkfix --m9 build/devpayload.img
+```
+
+puts `leanallow ospredictiond,intelligenceplatformd,sleepd,siriactionsd` into m9.conf right after
+`mgcache`, i.e. before `waitgpu` and the kickstarts, a few seconds after launchd starts the
+loader. A daemon refused before that is retried by launchd about every 10 s and comes up at its
+next try (`exec NAME` without `refused` in the log). The loader logs
+`ocean-devload: leanallow: kern.ocean_lean_allow = ...`, or `no sysctl kern.ocean_lean_allow
+(kernel before ocean 2104): not set` on an older kernel. To bisect, change only the payload:
+the boot-args stay the same from boot to boot. By hand (root shell): `sysctl
+kern.ocean_lean_allow=a,b` replaces the list, `sysctl kern.ocean_lean_allow=""` empties it
+(daemons already running keep running).
 
 ## Once: install the loader into the root
 
@@ -189,6 +215,9 @@ that gets one copy from Metal and another from `OCEANMETAL_BUNDLE` would registe
   runs the loader (built for Linux with `-DOD_HOST`) against a fake root for each case: no md0,
   md0 without HFS+, `oceandev=0`, `oceandev=1`, full run (env, run, wait, sleep, exit status,
   missing binary) and a second run on an already mounted payload; payload files byte-identical.
+  Also `leanallow` (a file stands in for `kern.ocean_lean_allow`): merged into an existing value
+  without duplicates, a second run adds nothing, no file (older kernel) is reported and not
+  created, and `--leanallow` refuses a bad list and puts its line right after `mgcache`.
 - `fsck.hfsplus -n` clean on payloads with 1800 files in 30 folders (3-level catalog B-tree),
   with empty files and symlinks; `ocean-devpayload.py extract` gives back identical trees.
 - `mkboot-xnu.sh --devpayload=`: the boot image's ramdisk equals the payload, its last segment

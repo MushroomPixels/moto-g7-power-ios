@@ -25,8 +25,11 @@ out=${2:-$root/build/ocean-xnu-boot.img}
 # sweetfb_stayon/noconsole: keep the panel on (no wake input before 2028/2029)
 # and hide the kernel console under the UI. sweetnoexec: services that only
 # crash-loop here (FairPlay, Bluetooth without a driver, ReportCrash).
-# oceanlean=1: refuse the daemons in 2037's list (1.45 GB of RAM, see the plan).
-args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 oceanpanicfb=60 sweetfb_native=1 oceangold=1401 sweetfb_stayon=1 sweetfb_noconsole=1 oceanlean=1 oceanleanallow=biomed sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash -v"}
+# Lean mode (refuse the daemons in 2037's list, 1.45 GB of RAM, see the plan) is the
+# kernel's default since 2104, so oceanlean=1 is no longer passed (12 bytes); oceanlean=0
+# turns it off. A kernel before 2104 needs oceanlean=1 in the boot-args. More allowed
+# daemons: the dev payload's --leanallow (kern.ocean_lean_allow), not oceanleanallow=.
+args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 oceanpanicfb=60 sweetfb_native=1 oceangold=1401 sweetfb_stayon=1 sweetfb_noconsole=1 oceanleanallow=biomed sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash -v"}
 mkdir -p "$root/build"
 # oceanmg=HASH: the ADT parts MobileGestalt reads (tools/mkadt_ocean.py --mg-hash) plus the
 # sweetfb_* boot-args (the framebuffer size and pitch MobileGestalt gets from the kernel).

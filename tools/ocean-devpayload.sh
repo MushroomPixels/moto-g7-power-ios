@@ -68,6 +68,10 @@
 #                       lib/ocean-wkfix.dylib CollectionsPoster" (or the listed programs): WallpaperKit
 #                       then loads the @3x-only wallpaper bundles (only the 375w-812h@3x variant).
 #                       Give it before --m9, so the inject line is not behind --m9's waitgpu.
+#   --leanallow NAMES   NAME[,NAME]: the line "leanallow NAMES" right after mgcache, at the top of
+#                       m9.conf (repeatable, names merged): the payload's loader adds them to the
+#                       kernel's kern.ocean_lean_allow (ocean 2104), so daemons of the kernel's lean
+#                       list run without boot-arg oceanleanallow= (launchd retries each ~10 s)
 #   --no-mgcache        leave out the "mgcache" line every payload otherwise starts m9.conf
 #                       with: the payload's loader moves MobileGestalt's answer cache aside
 #                       (to /private/var/ocean/orig/, never deleted) when the ADT hash in
@@ -117,11 +121,23 @@ add_bundle() {
 }
 # mgcache (docs/mobilegestalt.md): first line of m9.conf unless --no-mgcache is given anywhere
 mgcache=1
-for a in "$@"; do [ "$a" != --no-mgcache ] || mgcache=0; done
+leanallow=
+prev=
+for a in "$@"; do
+	[ "$a" != --no-mgcache ] || mgcache=0
+	if [ "$prev" = --leanallow ]; then
+		[[ $a =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || { echo "ocean-devpayload: bad --leanallow list '$a'" >&2; exit 1; }
+		leanallow=${leanallow:+$leanallow,}$a
+	fi
+	prev=$a
+done
 [ $mgcache = 0 ] || m9line "mgcache"
+# leanallow (ocean 2104): early, before any waitgpu/kickstart, so launchd's next retry starts them
+[ -z "$leanallow" ] || m9line "leanallow $leanallow"
 while [ $# -gt 0 ]; do
 	case $1 in
 	--no-mgcache) shift ;;
+	--leanallow) [ $# -ge 2 ] || usage; shift 2 ;;
 	--run) conf+=("run $2"); shift 2 ;;
 	--wait) conf+=("wait $2"); shift 2 ;;
 	--sleep) conf+=("sleep $2"); shift 2 ;;

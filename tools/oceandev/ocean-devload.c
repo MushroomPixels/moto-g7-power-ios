@@ -32,6 +32,9 @@
  *                              kern.exec_inject if PROC starts N (default 4)
  *                              more times within SECONDS: a crash loop then
  *                              ends with a stock PROC
+ *        leanallow NAME[,NAME]... add the names to the kernel's kern.ocean_lean_allow
+ *                              (ocean 2104): daemons of its lean list that may run
+ *                              (launchd's next retry, ~10 s, starts them)
  *        mgcache               move MobileGestalt's answer cache aside when the
  *                              ADT hash in boot-arg oceanmg= differs from
  *                              /private/var/ocean/mg-adt-stamp (do_mgcache)
@@ -406,21 +409,25 @@ spawn(char **argv, int wait_for_it)
 #define INJECT_SYSCTL "kern.exec_inject"
 #define TMPDIR "/private/var/tmp"
 
-/* kern.exec_inject as a string ("" when unset); host test: a file in the fake root */
+/* a string sysctl ("" when unset); host test: the file /sysctl/NAME in the fake root, and
+ * no such file = no such sysctl (an older kernel) */
 static int
-inject_get(char *buf, size_t n)
+sysstr_get(const char *name, char *buf, size_t n)
 {
 	size_t len = n - 1;
 #ifdef OD_HOST
-	char path[512];
-	int fd = open(rp(path, sizeof(path), "/sysctl/" INJECT_SYSCTL), O_RDONLY);
+	char path[512], file[300];
+	int fd = open(rp(path, sizeof(path), cat3(file, sizeof(file), "/sysctl/", name, NULL)), O_RDONLY);
+	if (fd < 0 && !streq(name, INJECT_SYSCTL)) {
+		return -1;
+	}
 	ssize_t r = fd >= 0 ? read(fd, buf, n - 1) : 0;
 	if (fd >= 0) {
 		(void)close(fd);
 	}
 	len = r > 0 ? (size_t)r : 0;
 #else
-	if (sysctlbyname(INJECT_SYSCTL, buf, &len, NULL, 0) != 0) {
+	if (sysctlbyname(name, buf, &len, NULL, 0) != 0) {
 		return -1;
 	}
 #endif
@@ -432,12 +439,12 @@ inject_get(char *buf, size_t n)
 }
 
 static int
-inject_set(const char *val)
+sysstr_set(const char *name, const char *val)
 {
 #ifdef OD_HOST
-	char path[512];
+	char path[512], file[300];
 	(void)mkdirs("/sysctl");
-	int fd = open(rp(path, sizeof(path), "/sysctl/" INJECT_SYSCTL), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int fd = open(rp(path, sizeof(path), cat3(file, sizeof(file), "/sysctl/", name, NULL)), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
 		return -1;
 	}
@@ -445,8 +452,21 @@ inject_set(const char *val)
 	(void)close(fd);
 	return w == (ssize_t)slen(val) ? 0 : -1;
 #else
-	return sysctlbyname(INJECT_SYSCTL, NULL, NULL, (void *)val, slen(val) + 1);
+	return sysctlbyname(name, NULL, NULL, (void *)val, slen(val) + 1);
 #endif
+}
+
+/* kern.exec_inject as a string ("" when unset) */
+static int
+inject_get(char *buf, size_t n)
+{
+	return sysstr_get(INJECT_SYSCTL, buf, n);
+}
+
+static int
+inject_set(const char *val)
+{
+	return sysstr_set(INJECT_SYSCTL, val);
 }
 
 /* a 64-bit Mach-O (thin or fat) at PATH? dyld aborts a program whose inserted library is missing */
@@ -499,6 +519,103 @@ do_inject(char **argv)
 		return;
 	}
 	say("ocean-devload: inject: " INJECT_SYSCTL " = ");
+	say(val);
+	say("\n");
+}
+
+/*
+ * leanallow NAME[,NAME]...: add the names to the kernel's kern.ocean_lean_allow (ocean 2104), the
+ * run-time twin of boot-arg oceanleanallow=: daemons of the kernel's lean list (exec_ocean_lean[])
+ * that may run after all. Names already in it are skipped. launchd retries a refused daemon about
+ * every 10 s, so a daemon refused before this line comes up at its next try. Names: [A-Za-z0-9._-]
+ * (the kernel refuses anything else).
+ */
+#define LEAN_SYSCTL "kern.ocean_lean_allow"
+
+static int
+in_list(const char *list, const char *name, size_t nl)
+{
+	for (const char *t = list; *t;) {
+		const char *e = t;
+		while (*e && *e != ',') {
+			e++;
+		}
+		if ((size_t)(e - t) == nl) {
+			size_t i = 0;
+			while (i < nl && t[i] == name[i]) {
+				i++;
+			}
+			if (i == nl) {
+				return 1;
+			}
+		}
+		t = *e ? e + 1 : e;
+	}
+	return 0;
+}
+
+static void
+do_leanallow(char **argv)
+{
+	static char cur[512], val[512];
+	size_t k;
+	int added = 0;
+	if (sysstr_get(LEAN_SYSCTL, cur, sizeof(cur)) != 0) {
+		say("ocean-devload: leanallow: no sysctl " LEAN_SYSCTL " (kernel before ocean 2104): not set\n");
+		return;
+	}
+	k = 0;
+	for (const char *s = cur; *s && k < sizeof(val) - 1; s++) {
+		val[k++] = *s;
+	}
+	val[k] = 0;
+	for (int a = 0; argv[a]; a++) {
+		for (const char *t = argv[a]; *t;) {
+			const char *e = t;
+			int ok = 1;
+			while (*e && *e != ',') {
+				char c = *e++;
+				ok &= (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				    c == '.' || c == '_' || c == '-';
+			}
+			size_t nl = (size_t)(e - t);
+			if (nl && !ok) {
+				say("ocean-devload: leanallow: bad name in ");
+				say(argv[a]);
+				say(": skipped\n");
+			} else if (nl && !in_list(val, t, nl)) {
+				val[k] = 0;
+				if (k + (k ? 1 : 0) + nl >= sizeof(val) - 1) {
+					say("ocean-devload: leanallow: " LEAN_SYSCTL " would be too long: not all names added\n");
+					goto out;
+				}
+				if (k) {
+					val[k++] = ',';
+				}
+				for (size_t i = 0; i < nl; i++) {
+					val[k++] = t[i];
+				}
+				val[k] = 0;
+				added++;
+			}
+			t = *e ? e + 1 : e;
+		}
+	}
+out:
+	val[k] = 0;
+	if (!added) {
+		say("ocean-devload: leanallow: nothing new, " LEAN_SYSCTL " = ");
+		say(val);
+		say("\n");
+		return;
+	}
+	if (sysstr_set(LEAN_SYSCTL, val) != 0) {
+		say("ocean-devload: leanallow: writing " LEAN_SYSCTL " failed, error ");
+		saynum(errno);
+		say("\n");
+		return;
+	}
+	say("ocean-devload: leanallow: " LEAN_SYSCTL " = ");
 	say(val);
 	say("\n");
 }
@@ -1064,7 +1181,9 @@ run_conf(char *text)
 			spawn(argv + 1, argv[0][0] == 'w');
 		} else if (streq(argv[0], "inject") && argc >= 3) {
 			do_inject(argv + 1);
-		} else if (streq(argv[0], "caenv") && argc == 3) {
+		} else if (streq(argv[0], "leanallow") && argc >= 2) {
+		do_leanallow(argv + 1);
+	} else if (streq(argv[0], "caenv") && argc == 3) {
 			say("ocean-devload: caenv ");
 			say(argv[1]);
 			say(" ");

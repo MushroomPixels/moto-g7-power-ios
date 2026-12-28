@@ -1,0 +1,125 @@
+ocean: lean: kern.ocean_lean_allow, a root-writable allow list next to oceanleanallow=; lean on by default
+
+The wallpaper needs more of the lean list's daemons (ospredictiond,
+intelligenceplatformd, maybe sleepd, siriactionsd, the ScreenTime
+agents, homed; docs/wallpaper-statusbar.md 7.6), but boot 121's
+boot-args were 598 of mkpayload.py's 607 bytes and oceanleanallow= holds
+128, so finding them one boot-arg at a time is not practical. With
+oceanlean=0 (boot 123) the CPUs are ~70% busy and the UI fps drops.
+
+kern.ocean_lean_allow (string, 512 bytes, NAME[,NAME] like the
+boot-arg): a lean-list daemon runs when its name is in either list.
+Writable by root only (no CTLFLAG_ANYBODY), [A-Za-z0-9._-] and commas,
+a write replaces the list and is logged ("ocean: kern.ocean_lean_allow =
+..."); a mutex keeps exec from reading a half-written list. The dev
+payload's "leanallow" line writes it early in the boot; launchd retries
+a refused daemon every ~10 s, so names allowed after launchd started
+still come up at the next try. A lean-list name that is allowed still
+goes through sweetnoexec=, as before.
+
+oceanlean now defaults to 1 (every boot since 42 passed oceanlean=1);
+oceanlean=0 turns lean off. tools/mkboot-xnu.sh drops the 12 bytes.
+
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 84141e7..d09c69a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2636,7 +2636,7 @@ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+ static TUNABLE_STR(exec_sweet_noexec, 128, "sweetnoexec", "");
+ 
+ /*
+- * ocean: boot-arg oceanlean=1 also refuses these daemons. XNU has 1.45 GB
++ * ocean: lean mode (the default; boot-arg oceanlean=0: off) also refuses these daemons. XNU has 1.45 GB
+  * here (no swap); with everything running, boot 42 had ~190 MB available
+  * and ~500 MB in the compressor, and mediaserverd (which SpringBoard waits
+  * on) crawled through page faults. None of these has hardware or use on
+@@ -2667,10 +2667,22 @@ static const char *const exec_ocean_lean[] = {
+ 	"syncdefaultsd", "backupd", "familynotificationd", "coreidvd",
+ 	"ScreenTimeAgent", "UsageTrackingAgent", "ManagedSettingsAgent",
+ };
+-static TUNABLE(uint32_t, exec_ocean_lean_on, "oceanlean", 0);
++/* ocean 2104: lean is the default (every boot since 42 had oceanlean=1); oceanlean=0 turns it off */
++static TUNABLE(uint32_t, exec_ocean_lean_on, "oceanlean", 1);
+ /* boot-arg oceanleanallow=NAME[,NAME]: run these although they are in the list */
+ static TUNABLE_STR(exec_ocean_lean_allow, 128, "oceanleanallow", "");
+ 
++/*
++ * ocean 2104: sysctl kern.ocean_lean_allow, the same NAME[,NAME] list, checked together with
++ * the boot-arg. Root can write it at run time (the dev payload's "leanallow" line), so the
++ * allow list costs no boot-arg bytes: launchd retries a refused daemon every ~10 s, so a name
++ * added after launchd started still comes up at its next try. Only [A-Za-z0-9._-] and commas;
++ * a write replaces the whole list ("" clears it). The lock keeps exec from reading a
++ * half-written list.
++ */
++static char exec_ocean_lean_allow_rt[512];
++static LCK_MTX_DECLARE(exec_ocean_lean_lock, &proc_lck_grp);
++
+ static bool
+ exec_name_in_list(const char *list, const char *name)
+ {
+@@ -2689,14 +2701,62 @@ exec_name_in_list(const char *list, const char *name)
+ 	return false;
+ }
+ 
++static int
++sysctl_ocean_lean_allow SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[sizeof(exec_ocean_lean_allow_rt)];
++	int changed = 0, error;
++
++	lck_mtx_lock(&exec_ocean_lean_lock);
++	strlcpy(buf, exec_ocean_lean_allow_rt, sizeof(buf));
++	lck_mtx_unlock(&exec_ocean_lean_lock);
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	for (const char *c = buf; *c; c++) {
++		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
++		    *c == '.' || *c == '_' || *c == '-' || *c == ',')) {
++			return EINVAL;
++		}
++	}
++	lck_mtx_lock(&exec_ocean_lean_lock);
++	strlcpy(exec_ocean_lean_allow_rt, buf, sizeof(exec_ocean_lean_allow_rt));
++	lck_mtx_unlock(&exec_ocean_lean_lock);
++	printf("ocean: kern.ocean_lean_allow = \"%s\" (oceanlean %s)\n", buf, exec_ocean_lean_on ? "on" : "off");
++	return 0;
++}
++/* CTLFLAG_RW without CTLFLAG_ANYBODY: only root writes (sysctl_root's proc_suser check) */
++SYSCTL_PROC(_kern, OID_AUTO, ocean_lean_allow, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_ocean_lean_allow, "A", "NAME[,NAME]: lean-list daemons allowed to run (with boot-arg oceanleanallow=)");
++
++/* NAME is in boot-arg oceanleanallow= or in kern.ocean_lean_allow */
++static bool
++exec_ocean_lean_allowed(const char *name)
++{
++	bool allowed;
++
++	if (exec_name_in_list(exec_ocean_lean_allow, name)) {
++		return true;
++	}
++	lck_mtx_lock(&exec_ocean_lean_lock);
++	allowed = exec_name_in_list(exec_ocean_lean_allow_rt, name);
++	lck_mtx_unlock(&exec_ocean_lean_lock);
++	return allowed;
++}
++
+ static bool
+ exec_sweet_noexec_match(const char *name)
+ {
+ 	size_t n = strlen(name);
+-	if (exec_ocean_lean_on && !exec_name_in_list(exec_ocean_lean_allow, name)) {
++	if (exec_ocean_lean_on) {
+ 		for (size_t i = 0; i < sizeof(exec_ocean_lean) / sizeof(exec_ocean_lean[0]); i++) {
+ 			if (strcmp(exec_ocean_lean[i], name) == 0) {
+-				return true;
++				if (!exec_ocean_lean_allowed(name)) {
++					return true;
++				}
++				break;
+ 			}
+ 		}
+ 	}

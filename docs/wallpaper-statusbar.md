@@ -576,6 +576,11 @@ own layers above it.
   ~10 s, so names allowed after launchd started still come up at the next retry. That moves the
   allow list into the dev payload and costs no boot-arg bytes. Once the needed names are known,
   take them out of `exec_ocean_lean[]` (as was done for biomed, healthd, suggestd, familycircled).
+- **Done in 2104** (xnu/patches/2104-ocean-lean-allow-sysctl.patch): `kern.ocean_lean_allow` as
+  proposed, and `tools/ocean-devpayload.sh --leanallow NAME[,NAME]` (m9.conf line `leanallow`,
+  right after `mgcache`; docs/dev-payload.md "Lean allow list"). Lean is now the kernel's default,
+  so `oceanlean=1` can go from the boot-args (12 bytes); keep `oceanlean=0` to turn it off. Not
+  booted yet.
 
 ### 7.7 Next boot (main session)
 - Payload: `tools/oceandev/build.sh`, then `tools/ocean-devpayload.sh --wkfix --m9 ...` (the

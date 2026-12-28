@@ -1,0 +1,102 @@
+# Default real-use scenario for tools/ocean-ui.py run (iOS 16 on ocean, GPU UI).
+#
+# Panel pixels 720x1520, origin top left (iOS points x2: 360x760 pt).
+# One command per line, "#" starts a comment:
+#   step NAME                       new numbered step (report section, screenshot prefix)
+#   tap X Y [HOLD_MS]               default hold 80 ms; 500+ is a long press
+#   swipe X1 Y1 X2 Y2 [MS [HOLD]]   default 300 ms; HOLD keeps the finger at the end
+#   key power|volup|voldown|home [press|down|up] [HOLD_MS]
+#   wait SECONDS
+#   shot [LABEL]                    screenshot NN-step-LABEL.png (tools/ocean-screenshot.py)
+#   waitlog REGEX [SECONDS]         wait for a kernel log line (default 10 s)
+#   note TEXT                       a line in the report
+#   set NAME VALUE                  $NAME / ${NAME} later; --set NAME=VALUE overrides
+#
+# Positions that depend on the home screen layout are variables: check the
+# first home screen shot (step 02) and override them, e.g.
+#   tools/ocean-ui.py run --set SETTINGS="98 1030"
+
+set SETTINGS 622 1030       # Settings icon (iOS 16 default page 1: last row, 4th column - check!)
+set SEARCH 360 330          # Settings' search field once pulled into view
+set HOME_SWIPE 360 1515 360 700 250     # home indicator flick up: go home / unlock
+
+step lock screen
+shot
+
+step unlock
+note swipe up from the bottom (the oceanswipe gesture, faster)
+swipe 360 1515 360 515 400
+wait 2
+shot home
+
+step home pages
+swipe 620 760 100 760 250   # to page 2 (App Library after the last page)
+wait 1.5
+shot page2
+swipe 100 760 620 760 250   # back to page 1
+wait 1.5
+swipe 100 760 620 760 250   # Today view (widgets)
+wait 1.5
+shot today
+swipe 620 760 100 760 250   # page 1
+wait 1.5
+shot page1
+
+step control center
+swipe 640 5 640 900 300     # down from the top right corner
+wait 1.5
+shot open
+swipe $HOME_SWIPE           # close
+wait 1.5
+shot closed
+
+step notifications
+swipe 200 5 200 1000 350    # down from the top left / middle: Notification Center
+wait 1.5
+shot open
+swipe $HOME_SWIPE           # close
+wait 1.5
+shot closed
+
+step app switcher
+swipe 360 1515 360 900 500 400   # slow up to the middle and hold
+wait 1.5
+shot open
+swipe $HOME_SWIPE           # home
+wait 1.5
+shot closed
+
+step open settings
+tap $SETTINGS
+wait 3
+shot
+
+step settings scroll
+swipe 360 1250 360 450 450  # scroll down
+wait 1.5
+shot down
+swipe 360 1250 360 450 120  # fling
+wait 2
+shot fling
+swipe 360 400 360 1300 300  # back up
+swipe 360 400 360 1300 300
+wait 1.5
+shot top
+
+step keyboard
+swipe 360 500 360 800 300   # pull the list down a little: the search field shows
+wait 1
+tap $SEARCH
+wait 2
+shot keyboard
+tap 120 1250                # a key or two on the keyboard
+tap 300 1250
+wait 1
+shot typed
+
+step back home
+swipe $HOME_SWIPE           # (first one may only hide the keyboard)
+wait 1.5
+swipe $HOME_SWIPE
+wait 2
+shot home

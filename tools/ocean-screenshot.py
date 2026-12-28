@@ -19,6 +19,7 @@ import time
 import zlib
 
 PHONE = ("192.168.7.2", 5141)
+LOCAL = "192.168.7.1"     # this PC on the phone's USB link (tools/ocean-ui.py may change both)
 
 
 def png(path, w, h, rgb):
@@ -39,7 +40,7 @@ def png(path, w, h, rgb):
 def shot(scale, timeout=30.0):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
-    s.bind(("192.168.7.1", 0))
+    s.bind((LOCAL, 0))
     s.settimeout(5.0)
     s.sendto(b"shot%d" % scale, PHONE)
     buf = None

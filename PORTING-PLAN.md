@@ -604,3 +604,13 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   the GPU through OceanMetal: guard cleared after 30 commits, frames complete (4 draws, generic shader,
   ~97 ms per frame), GPU readbacks of the swap surfaces contain the clock/date, and the panel shows the
   lock screen (white clock, date, battery, camera button, home indicator) at @2x. No wallpaper (poster).
+
+## Boots 105-108 (2026-12-28): specialised shaders, and backboardd stops after ~18 frames
+- **105-107 (--m9-specialised):** CA uses the specialised shaders; logged fc-miss sets (8, then 17 total)
+  added to the cache (1360 entries); first measured frame 86 ms -> 52 ms; boot 107 no misses.
+- **108 (kernel 2091, oceanswipe=480):** three synthetic swipes, but no new frames: backboardd committed
+  only 18 frames in the whole boot. The lock screen clock is frozen at 4:03 in boots 104/107/108 (the
+  clock starts at 16:00 every boot): with backboardd on the GPU, CA stops rendering after its first
+  ~18 frames and the panel keeps the last one. Boot 104's "lock screen on the GPU" is that frozen frame.
+  Suspect: CA waits for a frame-done / surface-free signal (handlers, IOMFB swap-complete, IOSurface
+  in-use) that never arrives. Being debugged.

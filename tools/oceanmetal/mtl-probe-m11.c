@@ -189,7 +189,8 @@ tex_get(id t, uint32_t *p, uint64_t w, uint64_t h)
 	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), p, w * 4, rg, 0);
 }
 
-/* encoder of a new command buffer */
+/* encoder of a new command buffer; both are autoreleased (+0: commandBuffer and
+ * computeCommandEncoder are not new/alloc/copy selectors), so the caller must not release *cb */
 static id
 begin(id q, id *cb)
 {
@@ -279,7 +280,6 @@ t_pattern(id dev, id q, id ps, int threads)
 		say(" of 24 sentinels overwritten)");
 	}
 	result("pattern", st == 4 && bad == 0);
-	msg_v(cb, "release");
 	msg_v(out, "release");
 	msg_v(ids, "release");
 }
@@ -320,7 +320,6 @@ t_reduce(id dev, id q, id ps)
 	sayu("/", M11_RED_GROUPS);
 	sayx(" group sums right, out[0] ", o[0]);
 	result("reduce", st == 4 && good == M11_RED_GROUPS);
-	msg_v(cb, "release");
 	msg_v(in, "release");
 	msg_v(out, "release");
 }
@@ -381,7 +380,6 @@ t_image(id dev, id q, id ps)
 		sayx(" = ", g_img[first]);
 	}
 	result("image", st == 4 && good == M11_IMG_W * M11_IMG_H);
-	msg_v(cb, "release");
 	msg_v(src, "release");
 	msg_v(dst, "release");
 }
@@ -440,7 +438,6 @@ t_sample(id dev, id q, id ps)
 		sayu(" r*1000 = ", (uint64_t)(o[4 * first] * 1000.0f));
 	}
 	result("sample", st == 4 && good == M11_SMP_W * M11_SMP_H);
-	msg_v(cb, "release");
 	msg_v(src, "release");
 	msg_v(out, "release");
 	msg_v(samp, "release");
@@ -509,7 +506,6 @@ t_apl_fast(id dev, id ps)
 	}
 	sayu(", status ", st);
 	result("apl_fast", st == 4 && good == M11_APL_GROUPS);
-	msg_v(cb, "release");
 	msg_v(src, "release");
 	msg_v(lut, "release");
 	msg_v(out, "release");

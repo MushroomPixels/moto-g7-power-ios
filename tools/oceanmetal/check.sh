@@ -139,6 +139,18 @@ else
 fi
 rm -rf "$stmp"
 
+echo "== pooled / inline command buffer memory: job.seg (seg_inline) and the IB stream (cb_stream) freed only by their helpers"
+# boot 101: the completion thread free()d the inline segment list and libmalloc aborted the process
+bad_free=$(grep -nE 'free\([^)]*(seg|->dw)\)' "$here/cmdbuf.c" "$here/objects.c" "$here/render.c" "$here/events.c" |
+	grep -v 'cb_segs_free\|free(c->job.seg);\|free(dw);' || true)
+if [ -n "$bad_free" ]; then
+	echo "  FAILED: a direct free of a pooled or inline buffer:"
+	echo "$bad_free" | sed 's/^/    /'
+	fail=1
+else
+	echo "  ok: job.seg only through cb_segs_free, command streams only through cb_stream_put"
+fi
+
 echo "== M10 command buffer scheduler, SUBMIT2 lists, IB ring and robustness (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT (aborts, timeouts, ENOMEM, device lost)"
 m10tmp=$(mktemp -d)
 if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/m10-host.c" "$here/m10core.c" -o "$m10tmp/m10-host"; then

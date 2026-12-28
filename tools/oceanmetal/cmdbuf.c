@@ -333,6 +333,18 @@ cb_stream_put(uint32_t *dw)
 	free(dw);
 }
 
+/* the segment list build_segs made: c->seg_inline (part of the command buffer) or malloc'ed.
+ * Every free of job.seg goes through here (boot 101: the completion thread's free() of the
+ * inline list aborted in libmalloc at the first asynchronous commit) */
+static void
+cb_segs_free(struct om_cb *c)
+{
+	if (c->job.seg != c->seg_inline) {
+		free(c->job.seg);
+	}
+	c->job.seg = NULL;
+}
+
 int
 cb_emit(struct om_cb *c, const struct om_draw *d)
 {
@@ -1252,8 +1264,7 @@ completion_main(void *arg)
 			struct om_job *next = fin->next;
 			struct om_cb *c = fin->owner;
 			id self = c->self;
-			free(fin->seg);
-			fin->seg = NULL;
+			cb_segs_free(c);
 			cb_finish(c, !fin->failed, 1);
 			objc_release(self);     /* commit's retain */
 			fin = next;
@@ -1645,9 +1656,7 @@ cb_dealloc(id self, SEL _cmd)
 		if (c->sgroup) {
 			dispatch_release(c->sgroup);
 		}
-		if (c->job.seg != c->seg_inline) {
-			free(c->job.seg);
-		}
+		cb_segs_free(c);
 		set_obj(&c->queue, NULL);
 		set_obj(&c->label, NULL);
 		set_obj(&c->error, NULL);

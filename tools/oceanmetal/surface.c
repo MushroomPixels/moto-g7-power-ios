@@ -280,6 +280,119 @@ dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
 
 static uint32_t g_nsurflog, g_import_fail_logged, g_base_fail_logged;
 
+/*
+ * Swap-surface lifetime check (boot 108, docs/m9-bringup.md section 13): with backboardd on the
+ * GPU, CoreAnimation renders into a new 720x1520 IOSurface nearly every frame and the kernel's
+ * wired memory grew by one surface (5.5 MB) per frame until the phone had 30 MB left and CA
+ * stalled. For each render-target IOSurface texture the driver drops, this records whether
+ * anyone else in the process still retains the IOSurface (CFGetRetainCount > 1: CA's pool keeps
+ * it), and looks the id up again 16 render-target imports (frames) later, when CA's own free
+ * list (5 frames) has let go: a lookup that still finds it is a leak. A looked-up object only our
+ * lookup retains points at the kernel (display hold, GPU import, a user count); more retains, at
+ * CA's swap-buffer pool. One IOSurfaceLookup per released swap surface; OCEANMETAL_SURFLEAK=0
+ * turns it off.
+ */
+typedef long CFIndex;
+CFIndex CFGetRetainCount(CFTypeRef cf);
+IOSurfaceRef IOSurfaceLookup(uint32_t csid);
+#define SURFLEAK_RING 32
+#define SURFLEAK_DELAY 16       /* render-target imports between the release and the lookup */
+static struct {
+	int on;                 /* -1 unread */
+	uint32_t ids[SURFLEAK_RING], due[SURFLEAK_RING], n;
+	uint64_t imports, released, held_by_process, checked, leaked, kernel_only;
+	uint32_t logged;
+} g_sl = { -1, { 0 }, { 0 }, 0, 0, 0, 0, 0, 0, 0, 0 };
+static os_unfair_lock g_sl_lock;       /* zero: unlocked */
+
+static int
+surfleak_on(void)
+{
+	if (g_sl.on < 0) {
+		const char *e = getenv("OCEANMETAL_SURFLEAK");
+		g_sl.on = !(e && e[0] == '0');
+	}
+	return g_sl.on;
+}
+
+static int
+surfleak_tracked(const struct om_res *r)
+{
+	return (r->usage & 4) && (uint64_t)r->pitch * r->ht >= (1u << 20);  /* render target, >= 1 MB */
+}
+
+static void
+surfleak_summary(void)
+{
+	logf2("swap surfaces: render-target IOSurface textures imported / released", " ", g_sl.imports, " / ",
+	    g_sl.released);
+	logf2("swap surfaces: at the texture's release still retained elsewhere in this process", " ",
+	    g_sl.held_by_process, ", looked up again 16 frames later: ", g_sl.checked);
+	logf2("swap surfaces: still alive 16 frames after the texture's release (leaked)", " ", g_sl.leaked,
+	    ", of them retained by nobody but our lookup (kernel side): ", g_sl.kernel_only);
+}
+
+/* at a texture's release, before its CFRelease */
+static void
+surfleak_release(const struct om_res *r)
+{
+	if (!surfleak_on() || !surfleak_tracked(r)) {
+		return;
+	}
+	CFIndex rc = CFGetRetainCount(r->surf);
+	os_unfair_lock_lock(&g_sl_lock);
+	g_sl.released++;
+	g_sl.held_by_process += rc > 1;
+	uint32_t i = g_sl.n++ % SURFLEAK_RING;
+	g_sl.ids[i] = IOSurfaceGetID(r->surf);
+	g_sl.due[i] = (uint32_t)g_sl.imports + SURFLEAK_DELAY;
+	int sum = (g_sl.released & 63) == 0;
+	os_unfair_lock_unlock(&g_sl_lock);
+	if (sum) {
+		surfleak_summary();
+	}
+}
+
+/* at each render-target IOSurface import: look up ids released SURFLEAK_DELAY imports ago */
+static void
+surfleak_import(const struct om_res *r)
+{
+	if (!surfleak_on() || !surfleak_tracked(r)) {
+		return;
+	}
+	uint32_t check[SURFLEAK_RING], nc = 0;
+	os_unfair_lock_lock(&g_sl_lock);
+	g_sl.imports++;
+	for (uint32_t i = 0; i < SURFLEAK_RING; i++) {
+		if (g_sl.ids[i] && (int32_t)((uint32_t)g_sl.imports - g_sl.due[i]) >= 0) {
+			check[nc++] = g_sl.ids[i];
+			g_sl.ids[i] = 0;
+		}
+	}
+	os_unfair_lock_unlock(&g_sl_lock);
+	for (uint32_t i = 0; i < nc; i++) {
+		IOSurfaceRef s = IOSurfaceLookup(check[i]);
+		os_unfair_lock_lock(&g_sl_lock);
+		g_sl.checked++;
+		int log = 0;
+		CFIndex rc = s ? CFGetRetainCount(s) : 0;
+		if (s) {
+			g_sl.leaked++;
+			g_sl.kernel_only += rc <= 1;
+			log = g_sl.logged < 4;
+			g_sl.logged += log;
+		}
+		os_unfair_lock_unlock(&g_sl_lock);
+		if (s) {
+			if (log) {
+				logf2("swap surfaces: IOSurface still alive 16 frames after its texture was released (its memory "
+				      "stays wired)", "; id ", check[i], ", retain count of the looked-up object ", (uint64_t)rc);
+			}
+			CFRelease(s);   /* our lookup's reference */
+		}
+	}
+}
+
 static void
 surf_destroy(struct om_res *r)
 {
@@ -290,6 +403,7 @@ surf_destroy(struct om_res *r)
 		r->h = 0;
 	}
 	if (r->surf) {
+		surfleak_release(r);
 		CFRelease(r->surf);
 	}
 	free(r->stage);
@@ -527,6 +641,7 @@ dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t
 	r->plane = plane;
 	r->surf = (void *)CFRetain(s);
 	r->on_destroy = surf_destroy;
+	surfleak_import(r);
 	/* import or allocate; lazily again at the first commit if the GPU is not open yet. Out of
 	 * handles / GPU memory: nil, as Metal (logged by om_surf_gpu) */
 	if (!res_gpu(r) && g_fd >= 0 && om_alloc_exhausted(g_gpu_errno)) {

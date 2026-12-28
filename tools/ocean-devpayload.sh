@@ -133,7 +133,12 @@ while [ $# -gt 0 ]; do
 		have_caenv=1
 		# docs/m9-bringup.md: backboardd only gets the device (boot-arg oceanmetal=1 keeps
 		# every other process on the gate), CoreAnimation's bring-up options, then a restart
-		for v in OCEANMETAL_ALLPROCS=1 "$shader_env" "${M9_CAENV[@]}"; do
+		# M9_DIRTY_REGIONS=1: leave CA_DISABLE_DIRTY_REGIONS out (partial redraws). Only worth it once
+		# CA reuses its swap surfaces (docs/m9-bringup.md section 13): a fresh surface is redrawn whole
+		caenv=("${M9_CAENV[@]}")
+		[ "${M9_DIRTY_REGIONS:-0}" = 1 ] && caenv=("${caenv[@]/CA_DISABLE_DIRTY_REGIONS=1/}")
+		for v in OCEANMETAL_ALLPROCS=1 "$shader_env" "${caenv[@]}"; do
+			[ -n "$v" ] || continue
 			m9line "caenv backboardd $v"
 		done
 		m9line "inject lib/ocean-caenv.dylib backboardd"

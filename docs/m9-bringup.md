@@ -521,3 +521,88 @@ non-zero colour in its grid, and the panel no longer black. If the grid is all z
 alpha set, the draws write black: the `dump draw` lines (viewport/scissor in pixels, blend, the
 bound textures and their surfaces) are where to look next (SpringBoard's content may also simply not
 be in the tree yet: three quads per frame).
+
+## 13. Boot 108: the frozen clock is memory exhaustion; CA's swap-surface pool
+
+Log: `device-info/logs/live-20261228-052223.txt`. The lock screen froze on 4:03.
+
+**What stops CA is memory, not a missing completion signal** [obs]. backboardd composited 227
+commits (`guard: frames: 211 commits, +65 in 10 s` at line 6584; only the first 16 frames log a
+`commit:` line, OCEANMETAL_DUMP=1), then +1 commit per ~20 s, then nothing. The kernel's TOP line
+goes from `wired 136 ... avail 1336 MB` (line 1879) to `wired 1332 ... avail 54 MB` (6823) and
+`wired 1347 ... file 0 ... avail 30 MB` (6960): +1196 MB, about 215 x 5,554,176 bytes, one
+720x1520 swap surface per frame (IOSurface ids 7 ... 231 in this boot). The SMP samples show the
+render thread inside `IOSurfaceCreate` (sample 2) and in our `newTextureWithDescriptor:iosurface:`
+(sample 1), not blocked on a wait. Software-rendered boots (2026-12-27) create exactly two swap
+surfaces (ids 2, 3) and reuse them.
+
+**What CA's swap pool checks (QuartzCore, iOS 16.7, facts)**:
+- `IOMFBDisplay` keeps a list of `Buffer`s (display + 0x4a0; refcount +8, damage shape +0x10,
+  `WindowServer::Surface` +0x20) and 2 `Page`s (display + 0x3a8 + 0x30 * i: pending +0, buffer
+  +8, swap id +0x18, flags +0x28).
+- `can_update_`: for every page but the one shown last, `IOMobileFramebufferSwapWait(swap id)`;
+  on success the page's buffer is released (refcount - 1) and goes back to the pool. Our sel 6
+  returns success at once, so CA never waits here.
+- `begin_update` -> `allocate_buffer(page, bool, protection)`: the free buffer (refcount 0) whose
+  surface's `IOSurfaceGetProtectionOptions` equals the frame's protection, least damage first;
+  else a new buffer.
+- `render_display` -> `update_surface` -> `current_page_surface`: the buffer's surface is kept only
+  if width, height, pixel format (`IOSurfaceGetPixelFormat` vs the requested one), the passthrough
+  bit and `IOSurfaceGetProtectionOptions` (vs the update's protection, update + 0x100) all match;
+  otherwise `Display::allocate_surface` (a 5-frame free list with the same keys) or a new
+  `IOSurfaceCreate`. Requested format: the software renderer (`sw_renderer_p`) forces 'BGRA';
+  Metal asks `AppleDisplay::compressed_pixel_format(framebuffer_pixel_format())` ('BGRA' with
+  CA_DISABLE_FRAMEBUFFER_COMPRESSION, as the kernel logs).
+- `finish_update_` -> `collect_buffers(protection)`: frees free buffers whose surface's protection
+  differs; `Display::purge_surfaces` destroys free-list surfaces after 5 frames.
+- Not used for swap surfaces [obs: every IOSurfaceIsInUse call site]: `IOSurfaceIsInUse`, use
+  counts, purgeability, IOMFB swap-complete callbacks. `IOSurfaceIsInUse` is only called by
+  `ImageQueue::did_display`, CABackingStore `buffer_is_unused`, HDRProcessor and CAPSEProcessor.
+  The driver's use-count increments (cmdbuf.c, balanced at completion) and the kernel's display
+  hold do not decide swap-surface reuse.
+- `CAIOSurfaceCreate` puts `kIOSurfaceProtectionOptions` into the create dictionary when the
+  protection is non-zero; SweetSurface does not parse it and its lock result leaves +0x60
+  (IOSurfaceClient + 0xc8, what `IOSurfaceGetProtectionOptions` returns) zero.
+
+**Most likely cause of the per-frame surface** [inf]: a protection mismatch. It is the one key
+compared at all four places (allocate_buffer, current_page_surface, the free list,
+collect_buffers), which matches what the log shows (no surface ever reused), and MetalContext is
+the only context with `enforces_protection` = 1 (Context and SWContext return 0). Not proven:
+the frame's protection value is not visible from the driver.
+
+**Kernel requirements (SweetSurface, for the kernel agent)**:
+1. Memory of a surface every process has released must be freed. Boot 108 leaked one swap
+   surface per frame. Check `trapRelease` -> `sweet_surface_put` -> `SweetSurface::free` for a
+   surface that was (a) shown by SweetFramebuffer (fPendHold / fShowHold / fRetireHold must each
+   drop their retain when the next frame replaces it) and (b) imported by ocean_gpudev
+   (`OGPU_FREE` -> zombie -> `od_reap` -> `ocean_gpu_surface_release`). The driver's new
+   `swap surfaces:` lines (below) say which side holds them.
+2. Store `IOSurfaceProtectionOptions` (u64) from the create dictionary and return it at lock
+   result + 0x60 (sel 0 and sel 4/34 lookups), so `IOSurfaceGetProtectionOptions` round-trips.
+3. SwapWait (sel 6, swap id) should return once the display no longer reads that swap's surfaces
+   (the next swap latched and the copy finished). Today's immediate success is what lets CA
+   re-render a surface the vsync copy may still be reading, once surfaces are reused.
+
+**Driver diagnostic** (surface.c, OCEANMETAL_SURFLEAK=0 turns it off): for every render-target
+IOSurface texture of 1 MB or more the driver releases, it notes whether another retain exists in
+backboardd, and 16 frames later looks the id up again. Every 64 releases:
+`swap surfaces: render-target IOSurface textures imported / released N / M`,
+`... still retained elsewhere in this process R, looked up again 16 frames later: C`,
+`... still alive 16 frames after the texture's release (leaked) L, of them retained by nobody but
+our lookup (kernel side): K`, plus up to 4 `IOSurface still alive ... id I, retain count ...`.
+L near C with K near L: the kernel keeps released surfaces (requirement 1). L near C with K small:
+CA's pool keeps them (look at protection, requirement 2). L zero and wired still climbing: the
+memory goes elsewhere.
+
+**Dirty regions**: CA_DISABLE_DIRTY_REGIONS stays in `--m9` while every frame gets a new surface:
+CA tracks damage per buffer, a new buffer's damage is the whole screen, so partial updates cannot
+save anything yet. When surfaces are reused, `M9_DIRTY_REGIONS=1 tools/ocean-devpayload.sh --m9`
+leaves the option out. The driver side is ready for it: a reused, zero-copy imported surface
+keeps its contents under loadAction Load (the GPU renders straight into the IOSurface pages,
+sysmem bypass mode), and per-draw scissor/viewport are emitted as CA sets them (`dump draw` shows
+`vp`/`sc`). CA_FORCE_RESOURCE_SYNC stays for now (finish_image waits for completion: images CA
+writes from the CPU are not raced by our asynchronous submit).
+
+**Next boot should show**: the `swap surfaces:` lines every 64 frames; with a kernel fix for
+requirement 1, a flat `wired` in TOP lines and no freeze even while surfaces still churn; with
+requirement 2 as well, two swap surface ids reused (no `SWEET SURF: backboardd create` per frame).

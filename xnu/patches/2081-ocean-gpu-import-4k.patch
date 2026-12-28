@@ -1,0 +1,35 @@
+ocean: GPU API 2: imports need 4 KB alignment, not a 16 KB page
+
+Boot 84: the API 2 self-test's framebuffer import returned ENOTSUP (45).
+od_import checked the start against PAGE_MASK and rounded the size with
+round_page, both 16 KB here, but the boot framebuffer starts at
+0x90001000 (the M5 panel target 0x9010f000 is row 384 of it). The GPU
+SMMU maps 4 KB pages, so imports now need 4 KB alignment and are rounded
+to 4 KB. A process mapping of such an import (OGPU_MAP) covers the 16 KB
+pages around it, and IOKit adds the offset to the address it returns.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 757155a..49048e1 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -439,11 +439,17 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 	} else {
+ 		return EINVAL;
+ 	}
+-	if ((pa & PAGE_MASK) != 0) {
++	/*
++	 * The SMMU maps 4 KB pages, xnu's pages are 16 KB: the boot framebuffer
++	 * starts at 0x90001000 on this phone (boot 84: PAGE_MASK made it ENOTSUP),
++	 * so imports need only 4 KB alignment. A user mapping of such an import
++	 * covers the whole 16 KB pages around it (IOKit adds the offset).
++	 */
++	if ((pa & 0xfffull) != 0) {
+ 		ocean_gpu_surface_release(ref);
+ 		return ENOTSUP;
+ 	}
+-	size = round_page(size);
++	size = (size + 0xfffull) & ~0xfffull;
+ 	int h = od_slot();
+ 	int err = h < 0 ? ENOSPC : od_overlaps(pa, size) ? EBUSY : ocean_gpu_smmu_map(pa, size);
+ 	if (err != 0) {

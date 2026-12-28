@@ -160,7 +160,7 @@ GPU can render into them or sample them. WRITE, READ and use as an IB buffer do 
 because they have no kernel mapping (EINVAL).
 
 Limits of the identity map, and what is still missing:
-- The surface must be one physically contiguous, page-aligned range. Today that covers the framebuffer
+- The surface must be one physically contiguous range aligned to 4 KB, the SMMU's page size (patch 2081: xnu's pages are 16 KB, and the boot framebuffer starts at 0x90001000). Mapping such an import into a process maps the whole 16 KB pages around it, and the returned `addr` includes the offset. Today that covers the framebuffer
   surface (`sweet_surface_create_physical`), surfaces from the topaz GPU scanout pool (`gpuPool`) and
   contiguous IOBufferMemoryDescriptor surfaces. Anything else returns ENOTSUP: ordinary pageable
   surfaces CoreAnimation creates for CPU rendering, and wrapped task memory, which the task could unmap.

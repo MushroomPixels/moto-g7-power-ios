@@ -1,0 +1,125 @@
+ocean: gpu: 1024 handles (768 per client, reported in OGPU_INFO), 256 MB pool, 1024 VA ranges
+
+Boot 125, the first with the lock-screen wallpaper on the GPU: backboardd's
+OceanMetal reached all 256 /dev/oceangpu handles ("allocs 251 26.2 MB,
+imports 5 21.7 MB") and its frames waited up to 2 s for a set*Bytes arena,
+while 4.5-9.3 MB OGPU_ALLOCs failed with ENOMEM after two
+vm_page_find_contiguous scans each (no 570-page run left), with only
+37-52 MB of the 128 MB pool in use.
+
+The driver now sub-allocates small resources and puts large textures in
+IOSurfaces of its own (no contiguous memory), so this is headroom for
+4 GB of RAM, not the fix itself:
+- OD_MAXBUF 256 -> 1024 handles (the table is ~100 KB of kernel data);
+  one client may hold OD_MAXCLIENTBUF (768) live ones, so another client
+  (an app's Metal, the payload loader's waitgpu) still gets some (ENOSPC
+  as before when either limit is reached).
+- OGPU_INFO's pad (0 until now) is that per-client limit: OceanMetal's
+  usage and frame lines print it ("kernel limit 768 for this client").
+- OD_MAXTOTAL 128 -> 256 MB of contiguous OGPU_ALLOC memory for all
+  clients together (ENOMEM from the cap; ENOMEM from a failed contiguous
+  allocation is unchanged).
+- OG_VA_MAX 256 -> 1024 ranges in the GPU VA window (one per VA-mapped
+  import; the window stays 768 MB).
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c32be90..c18bdf7 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -956,7 +956,7 @@ extern vm_map_address_t phystokv(uint64_t pa);
+  */
+ #define OG_VA_BASE      0x10000000ull
+ #define OG_VA_END       0x40000000ull
+-#define OG_VA_MAX       256u
++#define OG_VA_MAX       1024u           /* ranges: one per VA-mapped import (patch 2105: was 256, as many as the handles) */
+ static struct { uint64_t base, size; } og_va[OG_VA_MAX];        /* sorted by base; size includes the guard */
+ static unsigned og_va_n;
+ static uint64_t og_va_next = OG_VA_BASE;                       /* next-fit cursor */
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 0282922..1f2cec9 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -231,9 +231,18 @@ extern unsigned ocean_gpufreq_cap(void);
+ extern int ocean_gpufreq_gov_start(void);
+ extern int ocean_gpu_temp(int *decidegrees);
+ 
+-#define OD_MAXBUF       256
++/*
++ * Handles and memory (patch 2105). Boot 125 (lock-screen wallpaper on the GPU): backboardd's
++ * OceanMetal held all 256 handles with ~50 MB in use, mostly 8-64 KB buffers and textures, and its
++ * frames waited for handles; with 4 GB of RAM the table is 1024 entries (about 100 KB of kernel
++ * data), one client may hold OD_MAXCLIENTBUF of them so the others still get some, and OGPU_INFO's
++ * pad reports that per-client figure (0 before 2105: 256 for everyone together). OD_MAXTOTAL, the
++ * physically contiguous OGPU_ALLOC memory of every client together, is 256 MB (was 128).
++ */
++#define OD_MAXBUF       1024
++#define OD_MAXCLIENTBUF 768             /* live handles of one client */
+ #define OD_MAXSIZE      (32u << 20)     /* per buffer */
+-#define OD_MAXTOTAL     (128u << 20)    /* allocated buffers, freed ones the GPU may still use included */
++#define OD_MAXTOTAL     (256u << 20)    /* allocated buffers, freed ones the GPU may still use included */
+ #define OD_MAXIMPORT    (64u << 20)     /* per surface import through the GPU VA window */
+ #define OD_MAXCLIENT    8               /* opens at a time: minors of the cloning node */
+ #define OD_KERNEL       0xffu           /* owner of the self-tests' buffers; their pointers are kernel addresses */
+@@ -324,15 +333,22 @@ od_reap(void)
+ 	}
+ }
+ 
++/* a free entry for OWNER, or -1 (ENOSPC): none left, or OWNER (a client) has OD_MAXCLIENTBUF live */
+ static int
+-od_slot(void)
++od_slot(unsigned owner)
+ {
++	int free_h = -1;
++	unsigned live = 0;
+ 	for (unsigned h = 0; h < OD_MAXBUF; h++) {
+ 		if (od_buf[h].state == OD_EMPTY) {
+-			return (int)h;
++			if (free_h < 0) {
++				free_h = (int)h;
++			}
++		} else if (od_buf[h].state == OD_LIVE && od_buf[h].owner == owner) {
++			live++;
+ 		}
+ 	}
+-	return -1;
++	return owner < OD_MAXCLIENT && live >= OD_MAXCLIENTBUF ? -1 : free_h;
+ }
+ 
+ static int
+@@ -345,7 +361,7 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 	if (od_total + sz > OD_MAXTOTAL) {
+ 		return ENOMEM;
+ 	}
+-	int h = od_slot();
++	int h = od_slot(owner);
+ 	if (h < 0) {
+ 		return ENOSPC;
+ 	}
+@@ -644,7 +660,7 @@ od_import_pages(uint8_t kind, uint64_t *pages, uint32_t npages, void *ref, unsig
+ {
+ 	vm_size_t asize = (vm_size_t)npages * sizeof(uint64_t);
+ 	uint64_t size = (uint64_t)npages * 0x1000u;
+-	int h = od_slot();
++	int h = od_slot(owner);
+ 	uint64_t gva = h < 0 ? 0 : ocean_gpu_va_alloc(size);
+ 	int err = h < 0 ? ENOSPC : gva == 0 ? ENOMEM : ocean_gpu_pt_map_pages(od_pt(owner), gva, pages, npages);
+ 	if (err != 0) {
+@@ -744,7 +760,7 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 		return ENOTSUP;
+ 	}
+ 	size = (size + 0xfffull) & ~0xfffull;
+-	int h = od_slot();
++	int h = od_slot(owner);
+ 	int err = h < 0 ? ENOSPC : od_overlaps(pa, size) ? EBUSY : ocean_gpu_pt_map(od_pt(owner), pa, size);
+ 	if (err != 0) {
+ 		ocean_gpu_surface_release(ref);
+@@ -798,7 +814,7 @@ od_ioctl_locked(u_long cmd, caddr_t data, unsigned owner)
+ 		i->chip_id = 0x05000600u;
+ 		i->gmem_bytes = 0x22000u;
+ 		i->ready = ocean_gpu_ready() ? 1u : 0u;
+-		i->pad = 0;
++		i->pad = OD_MAXCLIENTBUF;      /* patch 2105: the handles one client may hold (0 before) */
+ 		return 0;
+ 	}
+ 	case OGPU_ALLOC: {

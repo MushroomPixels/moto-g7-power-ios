@@ -13,7 +13,7 @@ struct ogpu_info {
 	uint32_t chip_id;       /* 0x05000600: Adreno 506 */
 	uint32_t gmem_bytes;
 	uint32_t ready;
-	uint32_t pad;
+	uint32_t pad;           /* patch 2105: the handles one client may hold (0 before: 256 for all) */
 };
 struct ogpu_alloc {
 	uint64_t size;

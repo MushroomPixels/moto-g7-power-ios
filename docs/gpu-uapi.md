@@ -76,7 +76,7 @@ Without `oceansmmu=1`, a command buffer can reach all of RAM.
   specifies the app rule, an IOAcceleratorES user client and OGPU_SURF_WAIT for the kernel.) Apps (user `mobile`, not on the list)
   get EPERM. If apps are ever allowed in, each Metal app uses one more client. A refused open is
   retried once a second (`om_gpu_open`), which is why only the first 32 refusals are logged.
-  The buffer limits are global, not per client: 256 handles (`OD_MAXBUF`) and 128 MB of
+  The buffer limits are global, not per client (patch 2105 adds a per-client cap, below): 256 handles (`OD_MAXBUF`) and 128 MB of
   allocated buffers (`OD_MAXTOTAL`), shared by all clients. Every imported IOSurface uses a handle
   until FREE. A compositor that imports every layer surface and never frees one would use up the
   handles for everyone, so it should free imports it no longer needs. The kernel reclaims a client's
@@ -93,7 +93,12 @@ Without `oceansmmu=1`, a command buffer can reach all of RAM.
   write to them.
 - Limits: 256 buffers in total, 32 MB per buffer, 128 MB in total (allocated buffers plus freed ones
   the GPU may still use). Allocations are physically contiguous (`kmem_alloc_contig`) and can fail
-  with ENOMEM long before the limit when memory is fragmented.
+  with ENOMEM long before the limit when memory is fragmented (boot 125: 4.5-9.3 MB failed with
+  37 MB in use; each failure scans all of RAM twice in the ioctl).
+- **Patch 2105**: 1024 handles in total (`OD_MAXBUF`), at most 768 live ones per client
+  (`OD_MAXCLIENTBUF`; ENOSPC past either), 256 MB in total (`OD_MAXTOTAL`), 1024 ranges in the GPU VA
+  window (`OG_VA_MAX`). `OGPU_INFO` returns the per-client handle limit in `pad` (0 before 2105:
+  256 for all clients together); OceanMetal prints it on its usage and frame lines.
 
 ## GPU addresses
 
@@ -240,7 +245,7 @@ always documented as opaque).
   DRAM is 0x40000000-0xffffffff (`device-info/iomem.txt`, nothing above 4 GB), so the identity map of
   RAM can never collide with it; `ocean_gpu_smmu_map` refuses an identity range inside the window.
   It starts at 256 MB so a small bad pointer still faults. First fit over a sorted list of at most
-  256 ranges, each followed by one unmapped 4 KB guard page.
+  256 ranges (1024 since patch 2105), each followed by one unmapped 4 KB guard page.
 - With translation on, **every** `OGPU_IMPORT_SURFACE` (scattered or contiguous) is mapped this way:
   the surface's descriptor is prepared (wired), its 4 KB physical pages are collected with
   `getPhysicalSegment`, mapped one by one at consecutive GPU addresses, and `gpu_addr` is the start of

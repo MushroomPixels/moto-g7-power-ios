@@ -86,6 +86,7 @@
  */
 #include "om_obj.h"
 #include "omlife.h"
+#include "om_surfplan.h"     /* OM_SURF_SCANOUT */
 
 /* ------------------------------------------------------------ time */
 
@@ -919,14 +920,35 @@ post_targets(struct om_cb *c)
 	return ok;
 }
 
-/* The command buffer is done: the display's scanout surface it drew gets the finished frame
- * (surface.c om_surf_publish; nothing for other targets) */
+/* The command buffer is done (OK: without a failure): the display's scanout surface it drew has the
+ * finished frame (its GPU blit ran: statistics, CPU caches) or gets it now (CPU copy, surface.c
+ * om_surf_publish); nothing for other targets */
 static void
-publish_targets(struct om_cb *c)
+publish_targets(struct om_cb *c, int ok)
 {
 	for (uint32_t i = 0; i < c->ntargets; i++) {
-		if (c->target_written[i]) {
+		if (c->scan_pub == i + 1) {
+			om_surf_published(c->targets[i], c->scan_slot, ok);
+		} else if (c->target_written[i]) {
 			om_surf_publish(c->targets[i]);
+		}
+	}
+}
+
+/* At -commit: a render target that is the display's scanout surface (its private copy) gets its
+ * GPU publish appended, after everything else in the stream (surface.c om_surf_publish_emit). One
+ * per command buffer; any other one is published by CPU copy at retirement. */
+static void
+publish_emit(struct om_cb *c)
+{
+	c->scan_pub = 0;
+	for (uint32_t i = 0; !c->bad && i < c->ntargets; i++) {
+		struct om_res *r = om_root(c->targets[i]);
+		if (c->target_written[i] && r->surf_mode == OM_SURF_SCANOUT) {
+			if (om_surf_publish_emit(c, r, &c->scan_slot)) {
+				c->scan_pub = i + 1;
+			}
+			return;
 		}
 	}
 }
@@ -1647,7 +1669,7 @@ commit_sync(struct om_cb *c, int fast)
 		}
 	}
 	os_unfair_lock_unlock(&g_gpu_lock);
-	publish_targets(c);
+	publish_targets(c, ok);
 	c->t_gpu_end = mach_absolute_time();
 	if (err == OM_ETIMEDOUT) {
 		health_after_abort();   /* hung for good, or recovered (oceanrecover=1) */
@@ -1712,7 +1734,11 @@ static int g_submit2_off;       /* the kernel answered ENOTTY to OGPU_SUBMIT2: S
 /* GPU ranges go out with OGPU_SUBMIT2 (sched lock held) */
 static int use_submit2(void) { return g_api >= 3 && !g_submit2_off; }
 
-/* C's resource list as m10core sees it (IN has room for CB_MAXTARGETS) */
+/* C's resource list as m10core sees it (IN has room for CB_RESIN). The GPU publish (publish_emit):
+ * the display surface's import is one more entry, written (its SUBMIT2 surface fence: SwapEnd waits
+ * for the blit), and the private copy counts as no IOSurface (the frame reaches the surface with
+ * the GPU work, not at retirement: -commitAndWaitUntilSubmitted may return once queued). */
+#define CB_RESIN (CB_MAXTARGETS + 1)
 static uint32_t
 cb_resin(struct om_cb *c, struct om_resin *in)
 {
@@ -1723,7 +1749,18 @@ cb_resin(struct om_cb *c, struct om_resin *in)
 		in[i].surf = (uint8_t)(r->surf != NULL);
 		in[i].written = c->target_written[i];
 	}
-	return c->ntargets;
+	uint32_t n = c->ntargets;
+	if (c->scan_pub && c->scan_pub <= n) {
+		struct om_res *r = om_root(c->targets[c->scan_pub - 1]);
+		uint32_t h = om_surf_scan_handle(r);
+		in[c->scan_pub - 1].surf = 0;
+		if (h) {
+			in[n++] = (struct om_resin){ h, 1, 1, 1 };
+		} else {
+			in[c->scan_pub - 1].surf = 1;   /* (cannot happen: the import goes only with the open) */
+		}
+	}
+	return n;
 }
 
 /* SUBMIT2 of 4N bytes at OFF in g_ib listing RES[0..NRES): 0 and *seq, or the errno */
@@ -1752,8 +1789,8 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	 * two ranges may have written one: the kernel cleans it again); beyond OGPU_MAXRES the written
 	 * ones first, the read ones left out are cleaned here (flush_targets, as on API 2) */
 	int k2 = use_submit2();
-	static struct om_resin in[CB_MAXTARGETS];       /* sched lock held */
-	static uint8_t drv[CB_MAXTARGETS];
+	static struct om_resin in[CB_RESIN];    /* sched lock held */
+	static uint8_t drv[CB_RESIN];
 	struct om_resent res[OM_MAXRES];
 	int unfenced = 0;
 	uint32_t nin = k2 ? cb_resin(c, in) : 0;
@@ -1771,7 +1808,11 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 			j++;
 		}
 		if (drv[i] && j == i) {         /* each handle once */
-			flushed = res_flush(om_root(c->targets[i]));    /* not listed: the kernel does not clean it */
+			if (i < c->ntargets) {
+				flushed = res_flush(om_root(c->targets[i]));    /* not listed: the kernel does not clean it */
+			} else {
+				om_surf_scan_clean(c->targets[c->scan_pub - 1]);        /* the GPU publish's destination */
+			}
 			OM_PERF_ADD(res_unlisted, 1);
 		}
 	}
@@ -1923,7 +1964,7 @@ s_retired(void *ctx, struct om_job *j)
 {
 	(void)ctx;
 	struct om_cb *c = j->owner;
-	publish_targets(c);     /* before the status: -waitUntilCompleted and SwapEnd come after it */
+	publish_targets(c, !j->failed); /* before the status: -waitUntilCompleted (and SwapEnd, CPU copy) come after it */
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->target_busy[i]) {
 			om_root(c->targets[i])->busy--;
@@ -2211,6 +2252,7 @@ cb_commit(id self, SEL _cmd)
 	}
 	/* life.c: the import cache's clock, the usage line, OCEANMETAL_TEST_HANG_AT (appends to the stream) */
 	uint64_t tp = mach_absolute_time();
+	publish_emit(c);        /* the display's scanout surface: its GPU publish ends the stream */
 	om_life_commit(c, wait_room());
 	c->self = self;
 	uint64_t t0 = c->t_kernel_start = mach_absolute_time();
@@ -2376,7 +2418,7 @@ cb_commitAndWait(id self, SEL _cmd)
 	int measure = 0;
 	if (c && c->job.owner == c) {   /* the asynchronous path took it */
 		cb_waitScheduled(self, _cmd);
-		struct om_resin in[CB_MAXTARGETS];
+		struct om_resin in[CB_RESIN];
 		os_unfair_lock_lock(&g_sched_lock);
 		int early = om_submit_return_early(g_api, c->nsubmit, c->nsubmit2, c->job.failed, in, cb_resin(c, in)) &&
 		    !c->unfenced;       /* a written import left out of a SUBMIT2 list has no surface fence */

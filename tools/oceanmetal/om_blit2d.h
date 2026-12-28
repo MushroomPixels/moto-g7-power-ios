@@ -186,6 +186,30 @@ om_b2d_buffer(struct om_pm4 *s, uint64_t src, uint64_t dst, uint64_t n)
 static inline uint64_t om_b2d_buffer_rows(uint64_t n) { return (n + OM_B2D_BUF_ROW - 1u) / OM_B2D_BUF_ROW; }
 #define OM_B2D_BUFROW_DW (OM_B2D_RECT_DW + 1u)
 
+/* a whole W x H image of BPP-byte texels, PITCH bytes a row, from SRC to DST (the display publish,
+ * surface.c OM_SURF_SCANOUT): one rectangle from (0, 0) to (0, 0), in 2D texels; -1 (nothing emitted)
+ * when the engine cannot address it (texel size, alignment, past 16383) */
+static inline int
+om_b2d_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h)
+{
+	uint32_t fmt, k;
+	if (!om_b2d_fmt(bpp, &fmt, &k) || (uint64_t)w * bpp > pitch || w * k >= 0x8000u) {
+		return -1;
+	}
+	struct om_b2d_surf ss = { src, pitch, w * k, h, pitch * h }, ds = { dst, pitch, w * k, h, pitch * h };
+	return om_b2d_rect(s, fmt, &ss, 0, 0, &ds, 0, 0, w * k, h);
+}
+
+/* CP_EVENT_WRITE RB_DONE_TS | TIMESTAMP (Mesa fd5_query.c timestamp_resume): once the RB is done
+ * with everything before it, the 19.2 MHz always-on counter (64 bits) to GA */
+#define OM_B2D_RB_DONE_TS       0x16u
+#define OM_B2D_TS_DW            5u
+static inline void
+om_b2d_timestamp(struct om_pm4 *s, uint64_t ga)
+{
+	P7(s, OM_CP_EVENT_WRITE, 1u << 30 | OM_B2D_RB_DONE_TS, OM_LO(ga), OM_HI(ga), 0u);
+}
+
 /* fd5_emit_sysmem_fini's flushes (the kernel's od_fbc_emit end): the destination reaches memory, and
  * the work after it waits for that. SCRATCH: 16 bytes for the flush timestamps (never address 0). */
 static inline void

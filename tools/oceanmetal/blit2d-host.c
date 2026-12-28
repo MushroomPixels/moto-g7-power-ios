@@ -137,7 +137,31 @@ main(void)
 		covered += x2 - x1 + 1;
 	}
 	check(covered == n, "buffer rows cover every byte once");
-	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals: %s\n",
+	/* the display publish (om_b2d_image between two om_b2d_timestamp): the 720 x 1520 BGRA panel surface,
+	 * 2880 bytes a row (45 x 64), private copy -> surface, as blit.c om_blit_publish emits it */
+	uint64_t ps = 0x40000000ull, pd = 0x7f0001000ull, ts = 0x123440ull;
+	s.n = 0;
+	g_nblit = 0;
+	om_b2d_timestamp(&s, ts);
+	check(s.n == OM_B2D_TS_DW && dw[1] == (1u << 30 | OM_B2D_RB_DONE_TS) && dw[2] == (uint32_t)ts && dw[3] == 0,
+	    "publish: RB_DONE_TS | TIMESTAMP to the slot (OM_B2D_TS_DW)");
+	uint32_t n0 = s.n;
+	check(om_b2d_image(&s, 4, ps, pd, 2880, 720, 1520) == 0 && s.n - n0 == OM_B2D_RECT_DW, "publish: one rectangle");
+	om_b2d_timestamp(&s, ts + 8);
+	check(walk(dw, s.n, &bad) == 0 && g_nblit == 1, "publish: headers, one CP_BLIT");
+	check(g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 1] == (uint32_t)ps && g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 2] == 0 &&
+	    g_reg[OM_B2D_REG_RB_2D_DST_INFO + 1] == (uint32_t)pd && g_reg[OM_B2D_REG_RB_2D_DST_INFO + 2] == 7 &&
+	    (g_reg[OM_B2D_REG_RB_2D_DST_INFO + 3] & 0xffffu) == 45 && (g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 3] & 0xffffu) == 45,
+	    "publish: source the private copy, destination the surface (64-bit), pitch 2880 >> 6 both");
+	check(g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 1] == (720u | 1520u << 15) &&
+	    g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 4] == 45u << 9, "publish: TPL1_A2D source 720 x 1520, pitch 45");
+	check(g_blit[0][1] == 0 && g_blit[0][2] == (719u | 1519u << 16) && g_blit[0][3] == 0 &&
+	    g_blit[0][4] == (719u | 1519u << 16), "publish: CP_BLIT (0, 0)-(719, 1519) on both sides");
+	check(om_b2d_image(&s, 4, ps, pd, 2900, 720, 1520) != 0 && om_b2d_image(&s, 4, ps + 4, pd, 2880, 720, 1520) != 0 &&
+	    om_b2d_image(&s, 3, ps, pd, 2880, 720, 1520) != 0 && om_b2d_image(&s, 4, ps, pd, 2880, 721, 1520) != 0,
+	    "publish: an odd pitch, base, texel size or a row wider than the pitch is refused (CPU copy)");
+	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals, "
+	    "display publish: %s\n",
 	    g_bad ? "FAILED" : "ok");
 	return g_bad;
 }

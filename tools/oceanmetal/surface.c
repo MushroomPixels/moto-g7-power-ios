@@ -394,9 +394,20 @@ surfleak_import(const struct om_res *r)
 	}
 }
 
+static void scan_release(struct om_res *r, int all);
+
 static void
 surf_destroy(struct om_res *r)
 {
+	if (r->scan_h || r->scan_shadow) {
+		os_unfair_lock_lock(&g_gpu_lock);
+		scan_release(r, 1);     /* the display surface's import, the shadow's (r->h) */
+		os_unfair_lock_unlock(&g_gpu_lock);
+	}
+	if (r->scan_shadow) {
+		CFRelease(r->scan_shadow);
+		r->scan_shadow = NULL;
+	}
 	if (r->h && (r->import || r->gen == g_gpu_gen)) {     /* prompt: the import's handle is one of 256 for everyone */
 		os_unfair_lock_lock(&g_gpu_lock);
 		if (r->import) {
@@ -456,20 +467,59 @@ surf_footprint(const struct om_res *r)
  * composited, then the finished frame). The kernel's copies of surface 7's
  * frames into the same memory also raced the GPU drawing the next frame there.
  *
- * So that surface is never imported: its textures render into a private GPU
- * copy (cached mapping; CPU readers such as the backdrop's copyFromTexture: and
- * getBytes: see it after the usual invalidate) and the command buffer's
- * retirement copies the finished frame into the plane at once (om_surf_publish,
- * a 4.4 MB memcpy plus a cache clean), before -commitAndWaitUntilSubmitted
- * returns and CoreAnimation's SwapEnd. Which surface that is: the default
- * surface of IOMobileFramebufferGetMainDisplay, looked up once through dlsym
- * (only in a process that has IOMobileFramebuffer loaded: backboardd), or
- * OCEANMETAL_SCANOUT=N (that IOSurface id), OCEANMETAL_SCANOUT=0: off (render
- * in place as before, for comparison).
+ * So that surface is never a render target: its textures render into a
+ * private copy (cached mapping; CPU readers such as the backdrop's
+ * copyFromTexture: and getBytes: see it after the usual invalidate), and only
+ * finished frames go into the surface ("publish"). Which surface that is: the
+ * default surface of IOMobileFramebufferGetMainDisplay, looked up once through
+ * dlsym (only in a process that has IOMobileFramebuffer loaded: backboardd),
+ * or OCEANMETAL_SCANOUT=N (that IOSurface id), OCEANMETAL_SCANOUT=0: off
+ * (render in place as before, for comparison).
+ *
+ * The private copy is an IOSurface of our own, imported (its pages mapped
+ * through the SMMU: outside the kernel's 128 MB OGPU_ALLOC pool, nothing
+ * contiguous needed); an OGPU_ALLOC only if that fails. Boot 123 had it as a
+ * 4.7 MB OGPU_ALLOC, and Control Center's 4.7 MB backdrop textures then failed
+ * with ENOMEM 16 times, each after up to 100 ms of om_life_relief waiting.
+ *
+ * Publishing, OCEANMETAL_SCANOUT_PUBLISH=gpu (the default) or =cpu:
+ * - gpu: the surface is imported too, but only ever written by one 2D-engine
+ *   blit (blit.c om_blit_publish, om_blit2d.h) of the whole private copy, which
+ *   -commit appends after all other GPU work of the command buffer that drew
+ *   the frame (cmdbuf.c). The import is in that command buffer's SUBMIT2 list
+ *   as written: the kernel's surface fence makes SwapEnd wait for the blit,
+ *   and -commitAndWaitUntilSubmitted may return once queued again (as before
+ *   boot 119). Cost: the blit's GPU time (timed: two timestamps), no CPU copy;
+ *   at retirement an OGPU_SYNC invalidate of the surface for CPU readers of the
+ *   IOSurface itself (timed).
+ * - cpu (boot 123's way, for comparison; also the fallback when the surface
+ *   cannot be imported or the blit not emitted): the command buffer's
+ *   retirement copies the finished frame into the plane (om_surf_publish, a
+ *   4.4 MB memcpy plus a cache clean; boot 123: avg 12.6 ms, max 60 ms, on the
+ *   completion thread under the scheduler lock), before -waitUntilCompleted
+ *   returns and CoreAnimation's SwapEnd.
  */
 static uint32_t g_scanout_id = ~0u;     /* ~0u: not looked up yet; 0: none */
-static uint32_t g_scan_publishes, g_scan_logged;
+static int g_scan_gpu = -1;             /* OCEANMETAL_SCANOUT_PUBLISH: 1 gpu, 0 cpu, -1 not read yet */
+/* publish statistics: CPU copies (host ticks); GPU blits (GPU ticks at 19.2 MHz, host ticks of the
+ * emit at commit and of the invalidate at retirement, blits without timestamps); blits not emitted
+ * (CPU copy instead); failed command buffers */
+static uint32_t g_scan_ncpu, g_scan_ngpu, g_scan_nfall, g_scan_nfailed, g_scan_logged, g_scan_nbad_ts;
 static uint64_t g_scan_ticks, g_scan_max_ticks;
+static uint64_t g_scan_gpu_ticks, g_scan_gpu_max, g_scan_emit_ticks, g_scan_inval_ticks, g_scan_inval_max;
+
+/* OCEANMETAL_SCANOUT_PUBLISH: 1 gpu (default), 0 cpu */
+static int
+om_scan_gpu(void)
+{
+	int v = __atomic_load_n(&g_scan_gpu, __ATOMIC_RELAXED);
+	if (v < 0) {
+		const char *e = getenv("OCEANMETAL_SCANOUT_PUBLISH");
+		v = !(e && e[0] == 'c' && e[1] == 'p' && e[2] == 'u' && e[3] == 0);
+		__atomic_store_n(&g_scan_gpu, v, __ATOMIC_RELAXED);
+	}
+	return v;
+}
 
 typedef int (*iomfb_main_fn)(void **fb);
 typedef int (*iomfb_default_fn)(void *fb, int layer, IOSurfaceRef *surface);
@@ -517,7 +567,10 @@ om_scanout_id(void)
 		if (id) {
 			put_s(&l, ": IOSurface ");
 			put_u(&l, id);
-			put_s(&l, " (drawn into a private copy, published when the command buffer is done)");
+			put_s(&l, om_scan_gpu() ? " (drawn into a private copy, published by a GPU blit at the end of the command "
+						  "buffer that drew it; OCEANMETAL_SCANOUT_PUBLISH=cpu: by CPU copy)"
+						: " (drawn into a private copy, published by CPU copy when the command buffer is "
+						  "done: OCEANMETAL_SCANOUT_PUBLISH=cpu)");
 		}
 		line_emit(&l);
 		return id;
@@ -532,28 +585,179 @@ om_scanout_set(uint32_t id)
 	__atomic_store_n(&g_scanout_id, id, __ATOMIC_RELEASE);
 }
 
+/* host ticks -> us */
+static uint64_t
+scan_us(uint64_t ticks)
+{
+	struct mach_timebase_info tb;
+	(void)mach_timebase_info(&tb);
+	if (tb.denom == 0) {
+		tb.numer = tb.denom = 1;
+	}
+	return ticks * tb.numer / tb.denom / 1000;
+}
+
+/* the publish line, after the 1st, 16th, 128th and then every 512th publish (64 lines at most) */
+static void
+scan_log(uint32_t n, uint32_t sid)
+{
+	if (!(n == 1 || n == 16 || n == 128 || n % 512 == 0) || __atomic_fetch_add(&g_scan_logged, 1, __ATOMIC_RELAXED) >= 64) {
+		return;
+	}
+	uint32_t ng = __atomic_load_n(&g_scan_ngpu, __ATOMIC_RELAXED), nc = __atomic_load_n(&g_scan_ncpu, __ATOMIC_RELAXED);
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "display scanout surface: published ");
+	put_u(&l, n);
+	put_s(&l, " finished frame(s) into IOSurface ");
+	put_u(&l, sid);
+	put_s(&l, ": GPU blit ");
+	put_u(&l, ng);
+	if (ng) {
+		/* GPU ticks at 19.2 MHz: us = ticks * 10 / 192 */
+		put_s(&l, " (GPU avg ");
+		put_u(&l, __atomic_load_n(&g_scan_gpu_ticks, __ATOMIC_RELAXED) / ng * 10 / 192);
+		put_s(&l, " us, max ");
+		put_u(&l, __atomic_load_n(&g_scan_gpu_max, __ATOMIC_RELAXED) * 10 / 192);
+		put_s(&l, " us; CPU: emit avg ");
+		put_u(&l, scan_us(__atomic_load_n(&g_scan_emit_ticks, __ATOMIC_RELAXED) / ng));
+		put_s(&l, " us, invalidate avg ");
+		put_u(&l, scan_us(__atomic_load_n(&g_scan_inval_ticks, __ATOMIC_RELAXED) / ng));
+		put_s(&l, " us, max ");
+		put_u(&l, scan_us(__atomic_load_n(&g_scan_inval_max, __ATOMIC_RELAXED)));
+		put_s(&l, " us; untimed ");
+		put_u(&l, __atomic_load_n(&g_scan_nbad_ts, __ATOMIC_RELAXED));
+		put_s(&l, ")");
+	}
+	put_s(&l, ", CPU copy ");
+	put_u(&l, nc);
+	if (nc) {
+		put_s(&l, " (copy avg ");
+		put_u(&l, scan_us(__atomic_load_n(&g_scan_ticks, __ATOMIC_RELAXED) / nc));
+		put_s(&l, " us, max ");
+		put_u(&l, scan_us(__atomic_load_n(&g_scan_max_ticks, __ATOMIC_RELAXED)));
+		put_s(&l, " us)");
+	}
+	put_s(&l, "; blits not emitted (CPU copy instead) ");
+	put_u(&l, __atomic_load_n(&g_scan_nfall, __ATOMIC_RELAXED));
+	put_s(&l, ", failed command buffers ");
+	put_u(&l, __atomic_load_n(&g_scan_nfailed, __ATOMIC_RELAXED));
+	put_s(&l, om_scan_gpu() ? " (OCEANMETAL_SCANOUT_PUBLISH=gpu)" : " (OCEANMETAL_SCANOUT_PUBLISH=cpu)");
+	line_emit(&l);
+}
+
+static void
+scan_max(uint64_t *m, uint64_t v)
+{
+	uint64_t cur = __atomic_load_n(m, __ATOMIC_RELAXED);
+	while (v > cur && !__atomic_compare_exchange_n(m, &cur, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+/* an NSString (STR) or NSNumber (V) through the runtime: alloc / INIT, released by the caller */
+static id
+scan_obj(const char *cls, const char *init, uint32_t v, const char *str)
+{
+	Class c = objc_getClass(cls);
+	id o = c ? ((id (*)(id, SEL))objc_msgSend)((id)c, S("alloc")) : NULL;
+	if (o == NULL) {
+		return NULL;
+	}
+	return str ? ((id (*)(id, SEL, const char *))objc_msgSend)(o, S(init), str)
+		   : ((id (*)(id, SEL, uint32_t))objc_msgSend)(o, S(init), v);
+}
+
+/* an IOSurface of our own for R's private copy: W x HT, the plane's bytesPerRow and pixel format;
+ * NULL if Foundation is not there or IOSurface does not give that layout */
+static IOSurfaceRef
+scan_shadow_create(struct om_res *r)
+{
+	Class dc = objc_getClass("NSMutableDictionary");
+	id d = dc ? ((id (*)(id, SEL))objc_msgSend)((id)dc, S("alloc")) : NULL;
+	d = d ? ((id (*)(id, SEL))objc_msgSend)(d, S("init")) : NULL;
+	if (d == NULL) {
+		return NULL;
+	}
+	static const char *const keys[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow",
+		"IOSurfaceBytesPerElement", "IOSurfacePixelFormat" };
+	uint32_t vals[] = { r->w, r->ht, r->pitch, om_bpp(r), IOSurfaceGetPixelFormat(r->surf) };
+	int ok = 1;
+	for (uint32_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		id k = scan_obj("NSString", "initWithUTF8String:", 0, keys[i]);
+		id v = scan_obj("NSNumber", "initWithUnsignedInt:", vals[i], NULL);
+		if (k && v) {
+			((void (*)(id, SEL, id, id))objc_msgSend)(d, S("setObject:forKey:"), v, k);
+		} else {
+			ok = 0;
+		}
+		if (k) {
+			objc_release(k);
+		}
+		if (v) {
+			objc_release(v);
+		}
+	}
+	IOSurfaceRef s = ok ? IOSurfaceCreate((CFTypeRef)d) : NULL;
+	objc_release(d);
+	if (s && (IOSurfaceGetBytesPerRow(s) != r->pitch || IOSurfaceGetBaseAddress(s) == NULL ||
+	          IOSurfaceGetAllocSize(s) < r->len)) {
+		CFRelease(s);
+		s = NULL;
+	}
+	return s;
+}
+
+static uint32_t g_scan_alloc_logged;
+
 /* the private copy of a scanout texture (gpu lock not held): 1, or 0 to fall back to the import */
 static int
 scan_alloc(struct om_res *r)
 {
 	uint64_t sz = ((uint64_t)r->pitch * ((r->ht + 31) & ~31u) + 4095) & ~4095ull;
+	int fresh = r->scan_shadow == NULL;
+	if (fresh) {
+		r->scan_shadow = scan_shadow_create(r);
+	}
 	uint32_t h = 0;
-	uint64_t ga = 0;
+	uint64_t ga = 0, isz = 0;
 	uint8_t *p = NULL;
+	int shadow = 0;
 	os_unfair_lock_lock(&g_gpu_lock);
-	if (om_map_ok() && gpu_alloc(sz, &h, &ga)) {
+	if (r->scan_shadow && g_api >= 2 && om_life_import(r->scan_shadow, &h, &ga, &isz) == 0) {
+		if (isz >= surf_footprint(r) && om_surf_base_ok(ga, 0)) {
+			p = IOSurfaceGetBaseAddress(r->scan_shadow);
+			shadow = 1;
+			sz = isz;
+		} else {
+			om_life_unimport(r->scan_shadow, h, g_gpu_gen);
+		}
+	}
+	if (!shadow && om_map_ok() && gpu_alloc(sz, &h, &ga)) {
 		p = gpu_map(h, 1);
 		if (p == NULL) {
 			gpu_free(h);
 		}
 	}
 	os_unfair_lock_unlock(&g_gpu_lock);
+	if (!shadow && r->scan_shadow) {
+		CFRelease(r->scan_shadow);      /* not importable: the OGPU_ALLOC (or nothing) instead */
+		r->scan_shadow = NULL;
+	}
 	if (p == NULL) {
-		logf2("display scanout surface: no private copy (OGPU_ALLOC/OGPU_MAP failed): drawn in place",
+		logf2("display scanout surface: no private copy (IOSurface import and OGPU_ALLOC/OGPU_MAP failed): drawn in place",
 		    "; IOSurface id ", IOSurfaceGetID(r->surf), ", bytes ", sz);
 		return 0;
 	}
-	om_memcpy(p, r->scan_plane, r->len);    /* what the panel shows now: the starting contents */
+	if (!shadow || fresh) {
+		om_memcpy(p, r->scan_plane, r->len);    /* what the panel shows now: the starting contents */
+	}                                               /* (after a re-open the shadow keeps its own pixels) */
+	if (__atomic_fetch_add(&g_scan_alloc_logged, 1, __ATOMIC_RELAXED) < 8) {
+		logf2(shadow ? "display scanout surface: the private copy is an IOSurface of our own, imported (outside the "
+			       "kernel's 128 MB OGPU_ALLOC pool)"
+			     : "display scanout surface: the private copy is an OGPU_ALLOC (the IOSurface import failed: it counts "
+			       "against the kernel's 128 MB pool)",
+		    "; IOSurface id ", shadow ? IOSurfaceGetID(r->scan_shadow) : IOSurfaceGetID(r->surf), ", bytes ", sz);
+	}
 	r->h = h;
 	r->ga = ga;
 	r->gsize = sz;
@@ -566,6 +770,181 @@ scan_alloc(struct om_res *r)
 	r->gen = g_gpu_gen;
 	r->dirty = 1;           /* cleaned before the first GPU use */
 	return 1;
+}
+
+/* R's scanout handles of an old /dev/oceangpu open (ALL: every one, R goes) are let go (gpu lock held) */
+static void
+scan_release(struct om_res *r, int all)
+{
+	if (r->scan_h && (all || r->scan_gen != g_gpu_gen)) {
+		om_life_unimport(r->surf, r->scan_h, r->scan_gen);
+		r->scan_h = 0;
+		r->scan_gen = 0;
+	}
+	if (r->scan_shadow && r->h && (all || r->gen != g_gpu_gen)) {
+		om_life_unimport(r->scan_shadow, r->h, r->gen);
+		r->h = 0;
+	}
+}
+
+/* GPU publish: the display surface's own import, the blit's destination (no lock held); 1 if there.
+ * One try per /dev/oceangpu open. */
+static int
+scan_import(struct om_res *r)
+{
+	if (om_surf_scan_handle(r)) {
+		return 1;
+	}
+	if (r->scan_gen == g_gpu_gen) {
+		return 0;               /* tried with this open and failed: CPU publish */
+	}
+	uint32_t h = 0;
+	uint64_t ga = 0, isz = 0;
+	int ok = 0, ir = -1;
+	os_unfair_lock_lock(&g_gpu_lock);
+	if (r->scan_h) {        /* an old open's */
+		om_life_unimport(r->surf, r->scan_h, r->scan_gen);
+	}
+	if (g_api >= 2) {
+		ir = om_life_import(r->surf, &h, &ga, &isz);
+		if (ir == 0 && r->hoff + surf_footprint(r) <= isz && om_surf_base_ok(ga, r->hoff)) {
+			ok = 1;
+		} else if (ir == 0) {
+			om_life_unimport(r->surf, h, g_gpu_gen);
+		}
+	}
+	r->scan_gen = g_gpu_gen;
+	r->scan_h = ok ? h : 0;
+	r->scan_ga = ok ? ga + r->hoff : 0;
+	os_unfair_lock_unlock(&g_gpu_lock);
+	if (ok) {
+		/* written back and dropped from the CPU caches once (nothing of ours writes it by CPU from
+		 * now on; SUBMIT2 does it again for each frame) */
+		(void)gpu_sync(h, r->hoff, r->len, OGPU_SYNC_CLEAN);
+		(void)gpu_sync(h, r->hoff, r->len, OGPU_SYNC_INVAL);
+	}
+	logf2(ok ? "display scanout surface: imported as the GPU publish's destination (a 2D blit target only, never a "
+		   "render target)"
+		 : "display scanout surface: OGPU_IMPORT of the surface failed or too small: published by CPU copy",
+	    "; IOSurface id ", IOSurfaceGetID(r->surf), ok ? ", GPU address " : ", import result ",
+	    ok ? r->scan_ga : (uint64_t)(uint32_t)ir);
+	return ok;
+}
+
+/* the blits' timestamps: SCAN_TS_SLOTS pairs in a write-combined GPU buffer (read after retirement
+ * without cache maintenance, as gputime.c's) */
+#define SCAN_TS_SLOTS 64u
+static os_unfair_lock g_scan_ts_lock;
+static uint32_t g_scan_ts_gen, g_scan_ts_next;
+static uint64_t g_scan_ts_ga;
+static volatile uint64_t *g_scan_ts_cpu;
+
+static int
+scan_ts_slot(uint32_t *slot, uint64_t *ga)
+{
+	os_unfair_lock_lock(&g_scan_ts_lock);
+	if (g_scan_ts_cpu == NULL || g_scan_ts_gen != g_gpu_gen) {
+		uint32_t h = 0;
+		uint64_t a = 0;
+		void *p = NULL;
+		os_unfair_lock_lock(&g_gpu_lock);
+		if (gpu_alloc(SCAN_TS_SLOTS * 16u, &h, &a)) {
+			p = gpu_map(h, 0);
+			if (p == NULL) {
+				gpu_free(h);
+			}
+		}
+		os_unfair_lock_unlock(&g_gpu_lock);
+		g_scan_ts_cpu = p;      /* NULL: an old open's memory went with it, and none now */
+		g_scan_ts_ga = a;
+		g_scan_ts_gen = g_gpu_gen;
+	}
+	int ok = g_scan_ts_cpu != NULL;
+	if (ok) {
+		*slot = g_scan_ts_next++ % SCAN_TS_SLOTS;
+		*ga = g_scan_ts_ga + 16ull * *slot;
+		g_scan_ts_cpu[2 * *slot] = 0;
+		g_scan_ts_cpu[2 * *slot + 1] = 0;
+	}
+	os_unfair_lock_unlock(&g_scan_ts_lock);
+	return ok;
+}
+
+static uint32_t g_scan_fall_logged;
+
+int
+om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
+{
+	r = om_root(r);
+	if (r == NULL || r->surf_mode != OM_SURF_SCANOUT || r->gen != g_gpu_gen || !r->ga || !om_scan_gpu()) {
+		return 0;
+	}
+	uint64_t t0 = mach_absolute_time(), ts = 0;
+	const char *why = NULL;
+	if (!scan_import(r)) {
+		return 0;               /* logged once by scan_import */
+	} else if (!scan_ts_slot(slot, &ts)) {
+		why = "no GPU buffer for its timestamps; IOSurface id ";
+	} else if (!om_blit_publish(c, om_bpp(r), r->ga, r->scan_ga, r->pitch, r->w, r->ht, ts)) {
+		why = "the 2D engine cannot address it, or no room in the command stream; IOSurface id ";
+	}
+	if (why) {
+		__atomic_add_fetch(&g_scan_nfall, 1, __ATOMIC_RELAXED);
+		if (__atomic_fetch_add(&g_scan_fall_logged, 1, __ATOMIC_RELAXED) < 8) {
+			logf2("display scanout surface: GPU publish not emitted, CPU copy at retirement instead: ", why,
+			    IOSurfaceGetID(r->surf), ", pitch ", r->pitch);
+		}
+		return 0;
+	}
+	__atomic_add_fetch(&g_scan_emit_ticks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
+	return 1;
+}
+
+void
+om_surf_published(struct om_res *r, uint32_t slot, int ok)
+{
+	r = om_root(r);
+	if (r == NULL || r->surf_mode != OM_SURF_SCANOUT) {
+		return;
+	}
+	r->scan_written = 0;
+	if (!ok) {
+		__atomic_add_fetch(&g_scan_nfailed, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	/* CPU readers of the IOSurface itself: a line fetched (speculatively) while the GPU wrote it */
+	uint64_t t0 = mach_absolute_time();
+	uint32_t h = om_surf_scan_handle(r);
+	if (h) {
+		(void)gpu_sync(h, r->hoff, r->len, OGPU_SYNC_INVAL);
+	}
+	uint64_t ti = mach_absolute_time() - t0, gt = 0;
+	os_unfair_lock_lock(&g_scan_ts_lock);
+	if (g_scan_ts_cpu && g_scan_ts_gen == g_gpu_gen && slot < SCAN_TS_SLOTS) {
+		uint64_t a = g_scan_ts_cpu[2 * slot], b = g_scan_ts_cpu[2 * slot + 1];
+		gt = a && b >= a && b - a < 19200000ull ? b - a : 0;    /* 0: not written, or nonsense (> 1 s) */
+	}
+	os_unfair_lock_unlock(&g_scan_ts_lock);
+	__atomic_add_fetch(&g_scan_inval_ticks, ti, __ATOMIC_RELAXED);
+	scan_max(&g_scan_inval_max, ti);
+	if (gt) {
+		__atomic_add_fetch(&g_scan_gpu_ticks, gt, __ATOMIC_RELAXED);
+		scan_max(&g_scan_gpu_max, gt);
+	} else {
+		__atomic_add_fetch(&g_scan_nbad_ts, 1, __ATOMIC_RELAXED);
+	}
+	uint32_t n = __atomic_add_fetch(&g_scan_ngpu, 1, __ATOMIC_RELAXED) + __atomic_load_n(&g_scan_ncpu, __ATOMIC_RELAXED);
+	scan_log(n, IOSurfaceGetID(r->surf));
+}
+
+void
+om_surf_scan_clean(struct om_res *r)
+{
+	r = om_root(r);
+	uint32_t h = r ? om_surf_scan_handle(r) : 0;
+	if (h) {
+		(void)gpu_sync(h, r->hoff, r->len, OGPU_SYNC_CLEAN);
+	}
 }
 
 void
@@ -582,30 +961,10 @@ om_surf_publish(struct om_res *r)
 	sys_dcache_flush(r->scan_plane, r->len);       /* to memory: the panel and the kernel's copies read it there */
 	(void)IOSurfaceUnlock(r->surf, 0, NULL);
 	uint64_t t = mach_absolute_time() - t0;
-	uint32_t n = __atomic_add_fetch(&g_scan_publishes, 1, __ATOMIC_RELAXED);
-	uint64_t sum = __atomic_add_fetch(&g_scan_ticks, t, __ATOMIC_RELAXED);
-	if (t > __atomic_load_n(&g_scan_max_ticks, __ATOMIC_RELAXED)) {
-		__atomic_store_n(&g_scan_max_ticks, t, __ATOMIC_RELAXED);
-	}
-	if ((n == 1 || n == 16 || n % 1024 == 0) && g_scan_logged++ < 64) {
-		struct mach_timebase_info tb;
-		(void)mach_timebase_info(&tb);
-		if (tb.denom == 0) {
-			tb.numer = tb.denom = 1;
-		}
-		struct line l;
-		line_begin(&l);
-		put_s(&l, "display scanout surface: published ");
-		put_u(&l, n);
-		put_s(&l, " finished frame(s) into IOSurface ");
-		put_u(&l, IOSurfaceGetID(r->surf));
-		put_s(&l, ", copy avg ");
-		put_u(&l, sum / n * tb.numer / tb.denom / 1000);
-		put_s(&l, " us, max ");
-		put_u(&l, __atomic_load_n(&g_scan_max_ticks, __ATOMIC_RELAXED) * tb.numer / tb.denom / 1000);
-		put_s(&l, " us");
-		line_emit(&l);
-	}
+	__atomic_add_fetch(&g_scan_ticks, t, __ATOMIC_RELAXED);
+	scan_max(&g_scan_max_ticks, t);
+	uint32_t n = __atomic_add_fetch(&g_scan_ncpu, 1, __ATOMIC_RELAXED) + __atomic_load_n(&g_scan_ngpu, __ATOMIC_RELAXED);
+	scan_log(n, IOSurfaceGetID(r->surf));
 }
 
 int
@@ -617,6 +976,11 @@ om_surf_gpu(struct om_res *r)
 	if (r->h && r->import) {        /* the import cache's entry of the old open: let it go */
 		os_unfair_lock_lock(&g_gpu_lock);
 		om_life_unimport(r->surf, r->h, r->gen);
+		os_unfair_lock_unlock(&g_gpu_lock);
+	}
+	if (r->scan_plane) {    /* the shadow's import and the display surface's of the old open */
+		os_unfair_lock_lock(&g_gpu_lock);
+		scan_release(r, 0);
 		os_unfair_lock_unlock(&g_gpu_lock);
 	}
 	r->h = 0;       /* none, or one of a /dev/oceangpu open that is gone: import again */
@@ -1178,6 +1542,20 @@ static BOOL dev_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
 /* private (mtl-probe SURF scanout): -oceanSetScanoutSurfaceID: IOSurface ID is the display's scanout
  * surface for textures made from now on (0: none) */
 static void dev_oceanSetScanoutSurfaceID(id self, SEL _cmd, uint32_t sid) { NOTE(self, _cmd); om_scanout_set(sid); }
+/* private (mtl-probe SURF scanout): -oceanSetScanoutPublishGPU: YES gpu / NO cpu (OCEANMETAL_SCANOUT_PUBLISH), and
+ * -oceanScanoutPublishes: GPU blits << 32 | CPU copies so far */
+static void
+dev_oceanSetScanoutPublishGPU(id self, SEL _cmd, BOOL on)
+{
+	NOTE(self, _cmd);
+	__atomic_store_n(&g_scan_gpu, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+static uint64_t
+dev_oceanScanoutPublishes(id self, SEL _cmd)
+{
+	NOTE(self, _cmd);
+	return (uint64_t)__atomic_load_n(&g_scan_ngpu, __ATOMIC_RELAXED) << 32 | __atomic_load_n(&g_scan_ncpu, __ATOMIC_RELAXED);
+}
 static uint64_t dev_zero(id self, SEL _cmd) { NOTE(self, _cmd); return 0; }
 static uint64_t dev_64(id self, SEL _cmd) { NOTE(self, _cmd); return 64; }
 static uint64_t dev_64_fmt(id self, SEL _cmd, uint64_t fmt) { (void)fmt; NOTE(self, _cmd); return 64; }
@@ -1368,6 +1746,8 @@ om_surface_init(Class dev)
 	    "@48@0:8^v16Q24@32@?40");
 	ok &= om_add(dev, "newDepthStencilStateWithDescriptor:", (void *)dev_newDepthStencilState, "@24@0:8@16");
 	ok &= om_add(dev, "oceanSetScanoutSurfaceID:", (void *)dev_oceanSetScanoutSurfaceID, "v20@0:8I16");
+	ok &= om_add(dev, "oceanSetScanoutPublishGPU:", (void *)dev_oceanSetScanoutPublishGPU, "v20@0:8B16");
+	ok &= om_add(dev, "oceanScanoutPublishes", (void *)dev_oceanScanoutPublishes, "Q16@0:8");
 	/* respondsToSelector:-checked by CoreAnimation; NO: no 12-bit packed YCbCr */
 	ok &= om_add(dev, "supportsYCBCRPackedFormats12", (void *)dev_no, "B16@0:8");
 	ok &= om_add(dev, "supportsYCBCRFormats", (void *)dev_no, "B16@0:8");
@@ -1417,7 +1797,7 @@ om_res_describe(struct line *l, struct om_res *r)
 		put_s(l, " plane ");
 		put_u(l, o->plane);
 		put_s(l, o->surf_mode == OM_SURF_IMPORT ? " import" : o->surf_mode == OM_SURF_COPY ? " copy" :
-			 o->surf_mode == OM_SURF_REPACK ? " repack" : o->surf_mode == OM_SURF_SCANOUT ? " scanout (private copy)" :
+			 o->surf_mode == OM_SURF_REPACK ? " repack" : o->surf_mode == OM_SURF_SCANOUT ? (o->scan_shadow ? " scanout (private copy: IOSurface)" : " scanout (private copy: OGPU_ALLOC)") :
 			 " (not on the GPU yet)");
 	}
 }

@@ -740,3 +740,84 @@ an A/B), `OCEANMETAL_SCANOUT=N` names the surface id. mtl-probe SURF has a `scan
   mapping of the framebuffer is uncached and the copy should move to the GPU);
 - Control Center / Notification Center screenshots without bands, no flicker on the panel;
 - no more `OCEAN GPU: swap: surface 1 waited for GPU submit` (surface 1 is no longer GPU-written).
+
+## 16. Boot 123: the CPU publish costs three ways; publish on the GPU instead
+
+Boot 123 (`device-info/logs/live-20261228-084750.txt`, UI run `device-info/ui-runs/20261228-085104`)
+ran section 15's fix: no bands, but Control Center at ~4 fps. Boot 123 also had `oceanlean=0`
+(CPUs ~70 % busy), so compare with boot 122 (`live-20261228-082956.txt`: `oceanlean=0` as well,
+surface 1 still drawn in place). Three costs came with the private copy, only one of them the copy:
+- **The copy itself**: `published 16 finished frame(s) into IOSurface 1, copy avg 12645 us, max
+  60093 us` (a 4.4 MB memcpy + `sys_dcache_flush`, on the completion thread under the scheduler
+  lock: the next command buffer's retirement and every `-waitUntilCompleted` waits behind it; the
+  60 ms max is CPU contention from `oceanlean=0`). The line was logged at 1 / 16 / 1024 publishes
+  only, so the Control Center frames themselves have no number.
+- **Pipelining lost**: a written IOSurface that is a copy reaches its memory only at retirement, so
+  `-commitAndWaitUntilSubmitted` waits for completion (`commitAndWaitUntilSubmitted: waits for
+  completion (... a copied IOSurface written)` at line 3443, right after the first publish). Every
+  other frame CoreAnimation's render thread blocked for the whole GPU frame plus the copy (frame
+  lines: `wait avg 21-31 ms`, `post-GPU sync` 29-60 ms in Control Center); boot 122 had `0 waits`.
+- **GPU memory**: the private copy was a 4.7 MB `OGPU_ALLOC`, which counts against the kernel's
+  128 MB pool of contiguous buffers shared by every client. In Control Center 16 allocations of
+  4.7 MB (backdrop textures) failed with ENOMEM after `om_life_relief` (`waited for in-flight
+  command buffers to retire: 0`, up to 100 ms each): `frame CPU ... driver: textures 86-156 ms`
+  per frame, against at most 7 ms in boot 122 (same `oceanlean=0`, no private copy, no ENOMEM).
+  This, not the copy, is most of Control Center's 100-150 ms encode time.
+
+`oceanlean=0` explains the slow CPU copies' spread and the generally higher encode times (boot 122's
+home screen frames already show 6-20 ms encode), but not the waits or the ENOMEM stalls.
+
+Fix (surface.c, cmdbuf.c, blit.c, om_blit2d.h):
+- **GPU publish** (`OCEANMETAL_SCANOUT_PUBLISH=gpu`, the default): surface 1 is imported as well,
+  but only as the destination of one 2D-engine blit (`om_b2d_image`, Mesa fd5_blitter emit_blit, as
+  blit.c's copies) of the whole private copy, which `-commit` appends after all other GPU work of the
+  command buffer that drew the frame (`publish_emit`). The panel memory only ever receives finished
+  frames, written in one burst by the GPU. The import is listed with SUBMIT2 as written (the
+  kernel's surface fence makes SwapEnd wait for the blit), the private copy no longer counts as a
+  copied IOSurface, so `-commitAndWaitUntilSubmitted` returns once queued again. Two `RB_DONE_TS`
+  timestamps around the blit give its GPU time; at retirement an `OGPU_SYNC` invalidate of surface 1
+  keeps CPU readers of the IOSurface itself coherent (timed). CPU readers of the texture
+  (`getBytes:`, CPU blits, the backdrop's `copyFromTexture:`) read the private copy as before.
+- **Private copy outside the pool**: an IOSurface of our own (same width, height, bytesPerRow and
+  pixel format), imported: its pages are mapped through the SMMU and do not count against the
+  128 MB of `OGPU_ALLOC`; an `OGPU_ALLOC` only if that fails (logged which).
+- `OCEANMETAL_SCANOUT_PUBLISH=cpu`: boot 123's CPU copy at retirement, for an A/B; also the fallback
+  per frame when the surface cannot be imported or the blit cannot be emitted (logged, counted).
+  `OCEANMETAL_SCANOUT=0 / N` as before.
+- Host checks: blit2d-host (the publish stream for 720x1520 at pitch 2880: one CP_BLIT, both
+  addresses, the timestamps, refusals), m10-host (the SUBMIT2 list with the surface's import first
+  and written, early return with the GPU publish, none with the CPU one). mtl-probe SURF runs the
+  `scanout` case in both modes and checks `-oceanScanoutPublishes` (the mode asked for did both
+  publishes).
+
+A race this does not remove: with `oceanfb_now=1` the kernel's present thread CPU-copies surface 7's
+frames into the same memory after their fence. If that copy of frame N is still running when frame
+N+1's blit lands, rows of N and N+1 mix (two finished frames, never a half-drawn one) or N wins until
+N+2. Steering CoreAnimation's swap chain off surface 1 altogether (so the kernel copies every frame,
+or `oceanfbgpu=1` blits it) would need AppleCLCD to hand out a layer-0 default surface that is not
+the boot framebuffer, a kernel change.
+
+**Next boot should show** (backboardd):
+- `display scanout surface: IOMobileFramebuffer main display, layer-0 default surface: IOSurface 1
+  (drawn into a private copy, published by a GPU blit at the end of the command buffer that drew
+  it; ...)` once;
+- `display scanout surface: the private copy is an IOSurface of our own, imported (outside the
+  kernel's 128 MB OGPU_ALLOC pool); IOSurface id 0x..., bytes 0x...` (the OGPU_ALLOC variant means
+  the import failed: look for the reason above it);
+- `display scanout surface: imported as the GPU publish's destination (a 2D blit target only,
+  never a render target); IOSurface id 0x1, GPU address 0x...`;
+- `display scanout surface: published 1 / 16 / 128 / 512 ... finished frame(s) into IOSurface 1:
+  GPU blit N (GPU avg U us, max U us; CPU: emit avg U us, invalidate avg U us, max U us; untimed 0),
+  CPU copy 0; blits not emitted (CPU copy instead) 0, failed command buffers 0`. Expected: GPU
+  in the order of 1-2 ms per blit (4.4 MB read, 4.4 MB written; not measured on this phone yet),
+  emit well under 100 us, the invalidate around 1 ms (if it is more, it can go: 60fps-plan item 3,
+  the present thread invalidates anyway). `CPU copy` above 0 with `blits not emitted 0` means the
+  import failed;
+- `commitAndWaitUntilSubmitted: returns once queued` and no `waits for completion (... a copied
+  IOSurface written)`; frame lines with `wait avg` near 0 again (as boot 122);
+- no `GPU handles / memory exhausted` / `OGPU_ALLOC failed ... ENOMEM` in Control Center, and
+  `frame CPU ... driver: textures` back to single-digit ms;
+- `OCEAN GPU: swap: surface 1 waited for GPU submit` lines come back (surface 1 is GPU-written
+  again, by the blit only: SwapEnd waiting for it is the no-tearing guarantee);
+- Control Center / Notification Center screenshots still without bands. With `oceanlean=1` again,
+  Control Center fps should be at least boot 119's (in place) minus ~2 ms of GPU per frame.

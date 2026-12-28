@@ -183,10 +183,19 @@ tex_surf(struct om_res *r, uint32_t level, uint32_t image, uint32_t *fmt, uint32
 
 /* the stream of C ready for a GPU copy of BODY dwords (restore and 2D setup emitted), *SCRATCH the
  * flush timestamps' memory; 0: take the CPU path */
+static int gpu_begin_ts(struct om_cb *c, uint64_t body, uint64_t *scratch, uint64_t ts);
+
 static int
 gpu_begin(struct om_cb *c, uint64_t body, uint64_t *scratch)
 {
-	if (blit_cpu_only() || c->bad || g_fd < 0 || !om_gpu_open(0)) {
+	return !blit_cpu_only() && gpu_begin_ts(c, body, scratch, 0);
+}
+
+/* gpu_begin for any copy (not switched by OCEANMETAL_BLIT_CPU); TS: a GPU timestamp there first (0: none) */
+static int
+gpu_begin_ts(struct om_cb *c, uint64_t body, uint64_t *scratch, uint64_t ts)
+{
+	if (c->bad || g_fd < 0 || !om_gpu_open(0)) {
 		return 0;
 	}
 	*scratch = om_gpu_scratch();
@@ -204,11 +213,14 @@ gpu_begin(struct om_cb *c, uint64_t body, uint64_t *scratch)
 		g_restore_dw = r.n;
 	}
 	/* the gputime.c pass timestamps around it (two CP_EVENT_WRITEs) */
-	uint64_t need = g_restore_dw + OM_B2D_BEGIN_DW + body + OM_B2D_END_DW + 10u;
+	uint64_t need = g_restore_dw + OM_B2D_BEGIN_DW + body + OM_B2D_END_DW + 10u + (ts ? 2u * OM_B2D_TS_DW : 0u);
 	if (need > 0x40000000ull || !cb_stream_room(c, (uint32_t)need) || c->s.overflow) {
 		return 0;       /* more than a stream chunk holds: the CPU path */
 	}
 	om_gt_pass_begin(c, 0, 0);      /* GPU time of the copy (no render target pixels) */
+	if (ts) {
+		om_b2d_timestamp(&c->s, ts);
+	}
 	struct oa5_ring r;
 	oa5_ring_init(&r, c->s.dw + c->s.n, c->s.cap - c->s.n, NULL, 0);
 	oa5_emit_restore(&r);
@@ -229,6 +241,33 @@ gpu_end(struct om_cb *c, uint64_t scratch, const char *what)
 	if (__atomic_fetch_add(&g_nlog_gpu, 1, __ATOMIC_RELAXED) == 0) {
 		om_log("blit: copies run on the GPU's 2D engine (CP_BLIT) inside the command buffer's stream; first: ", what);
 	}
+}
+
+/*
+ * The display publish (surface.c om_surf_publish_emit, OM_SURF_SCANOUT in GPU mode): the frame's
+ * private copy into the panel's memory, after everything else the command buffer's GPU work does
+ * (cmdbuf.c appends it at -commit). The surface is only the blit's destination (RB_2D_DST), never a
+ * render target, so the panel only ever gets finished frames, in one ~1 ms burst. Timestamps
+ * before (once the RB is done with the frame's passes) and after (the CCU flushes done) give its
+ * GPU time. The private copy is already in the command buffer's list (the render target the
+ * frame wrote); the destination is no om_res: cmdbuf.c lists its import with SUBMIT2.
+ */
+int
+om_blit_publish(struct om_cb *c, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h,
+    uint64_t ts)
+{
+	uint32_t tmp[64];
+	struct om_pm4 probe = { tmp, 0, 64, 0 };
+	uint64_t scratch;
+	/* a dry run (addressable at all?) before anything goes into the real stream */
+	if (ts == 0 || om_b2d_image(&probe, bpp, src, dst, pitch, w, h) != 0 || !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, ts)) {
+		return 0;
+	}
+	(void)om_b2d_image(&c->s, bpp, src, dst, pitch, w, h);
+	om_b2d_end(&c->s, scratch);
+	om_b2d_timestamp(&c->s, ts + 8u);
+	om_gt_pass_end(c);      /* timed as a pass too (GPU exec); not counted as a blit (frames2's "blits GPU") */
+	return 1;
 }
 
 /* src / dst listed with the command buffer (read / written); 0 when the list is full */

@@ -217,6 +217,14 @@ struct om_res {
 	 * buffer is done (om_surf_publish) instead of half-drawn frames reaching the panel */
 	uint8_t *scan_plane;    /* the plane's own CPU address */
 	int scan_written;       /* the GPU wrote the private copy since the last publish */
+	/* the private copy's memory: an IOSurface of our own (SCAN_SHADOW, h is its OGPU_IMPORT: pages
+	 * outside the kernel's 128 MB OGPU_ALLOC pool, nothing contiguous) or, failing that, an
+	 * OGPU_ALLOC (SCAN_SHADOW NULL) */
+	void *scan_shadow;      /* retained IOSurfaceRef */
+	/* GPU publish (om_scan_gpu): the display surface's own OGPU_IMPORT (blit destination only, never
+	 * a render target), its plane's GPU address and the open it belongs to; SCAN_H 0: CPU publish */
+	uint32_t scan_h, scan_gen;
+	uint64_t scan_ga;
 	uint64_t view_off;      /* views: byte offset into the parent's memory */
 	void (*on_destroy)(struct om_res *r);   /* surface.c: IOSurface release, NoCopy deallocator */
 	void *nocopy_block;     /* newTextureWithBytesNoCopy: deallocator (copied block) */
@@ -250,6 +258,18 @@ int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
 /* a command buffer that wrote R is done (retired, or the synchronous commit ran): the display's
  * scanout surface gets the private copy's pixels (OM_SURF_SCANOUT; nothing for any other R) */
 void om_surf_publish(struct om_res *r);
+struct om_cb;
+/* GPU publish (OCEANMETAL_SCANOUT_PUBLISH, default gpu): at commit, C wrote R, the display's scanout
+ * surface: append a full-surface 2D-engine blit of the private copy into the surface's memory after
+ * all of C's other GPU work; 1 appended (*SLOT: its timestamp slot), 0: publish on the CPU at
+ * retirement (om_surf_publish) */
+int om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot);
+/* C (that appended R's blit) is done: statistics, CPU caches of the surface invalidated (OK: it ran) */
+void om_surf_published(struct om_res *r, uint32_t slot, int ok);
+/* the display surface's import handle R's GPU publish writes (0: none), for the SUBMIT2 list */
+static inline uint32_t om_surf_scan_handle(const struct om_res *r) { return r->scan_h && r->scan_gen == g_gpu_gen ? r->scan_h : 0; }
+/* a SUBMIT2 list left that import out: clean it the driver's way (sched lock held) */
+void om_surf_scan_clean(struct om_res *r);
 /* the IOSurface id of the display's scanout memory (looked up once; 0: none), and mtl-probe's override */
 uint32_t om_scanout_id(void);
 void om_scanout_set(uint32_t id);
@@ -370,6 +390,10 @@ struct om_cb {
 	struct om_gt_pass gt_pass[OM_GT_PASSES];
 	/* the frames2 line (cmdbuf.c): this command buffer's post-GPU sync and CPU steps (ticks) */
 	uint64_t t_post, t_steps;
+	/* surface.c's GPU publish of the display's scanout surface: the target (index + 1; 0: none)
+	 * whose finished frame the last GPU work of this command buffer blits into the panel's memory,
+	 * and that blit's timestamp slot */
+	uint32_t scan_pub, scan_slot;
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
@@ -444,6 +468,11 @@ void om_cb_commit_now(id self);         /* cmdbuf.c: the rest of a held -commit 
 
 int om_cmdbuf_init(Class dev);
 int om_blit_init(Class dev);
+/* blit.c, for surface.c's GPU publish: the whole W x H image (BPP bytes a texel, PITCH bytes a row)
+ * at GPU address SRC copied to DST on the 2D engine at the end of C's stream, between two GPU
+ * timestamps (RB_DONE_TS) at TS and TS + 8; 1 emitted, 0 nothing (no room, no GPU, unaddressable) */
+int om_blit_publish(struct om_cb *c, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h,
+    uint64_t ts);
 int om_compute_init(Class dev);       /* compute.c (M11) */
 int om_tile_init(Class dev);          /* tile.c: tile shaders unsupported (docs/metal-tile-shaders.md) */
 struct om_cb *om_enc_cb(id enc);      /* objects.c: a render encoder's command buffer state, NULL if none */

@@ -800,6 +800,19 @@ reslist_test(void)
 	CHECK(!om_submit_return_early(3, 2, 2, 0, w, 2), "copied surface written");
 	w[1].surf = 0;
 	CHECK(om_submit_return_early(3, 2, 2, 0, w, 2), "written plain buffer");
+	/* the display publish as cmdbuf.c cb_resin lists it: the scanout surface's private copy (an
+	 * IOSurface's import, not the surface itself: no surf), then the surface's own import, written */
+	struct om_resin pub[3] = { { 5, 0, 0, 1 }, { 7, 1, 1, 0 }, { 9, 1, 1, 1 } };
+	struct om_resent pe[4];
+	uint8_t pdrv[3];
+	int punf = 0;
+	int pk = om_reslist_split(pub, 3, pe, 4, pdrv, &punf);
+	CHECK(pk == 2 && pe[0].handle == 9 && pe[0].flags == (OM_RES_READ | OM_RES_WRITE) && pe[1].handle == 7 &&
+	    pe[1].flags == OM_RES_READ && !punf && !pdrv[0] && !pdrv[2],
+	    "GPU publish: the surface's import listed first, written; the private copy not listed");
+	CHECK(om_submit_return_early(3, 1, 1, 0, pub, 3), "GPU publish: returns once queued (SwapEnd waits on the surface's fence)");
+	pub[0].surf = 1;        /* CPU publish: the private copy reaches the surface at retirement */
+	CHECK(!om_submit_return_early(3, 1, 1, 0, pub, 2), "CPU publish: waits for completion");
 	printf("m10-host: SUBMIT2 lists: OGPU_MAXRES limit and the split beyond it, repeats, flags, early-return rule: %s\n", g_bad ? "FAIL" : "ok");
 }
 

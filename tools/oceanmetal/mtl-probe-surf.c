@@ -27,8 +27,12 @@
  * surface made the scanout surface through the private
  * -oceanSetScanoutSurfaceID: gets a render target texture in mode 's' (a
  * private copy); a render pass clears it, and after waitUntilCompleted every
- * pixel of the surface holds the clear colour (published at retirement), and
- * a second command buffer that only loads and stores leaves it so.
+ * pixel of the surface holds the clear colour, and a second command buffer
+ * that only loads and stores leaves it so. Twice: with the GPU publish (a 2D
+ * blit at the end of the command buffer's stream, the default) and the CPU
+ * publish (a copy at retirement), switched with the private
+ * -oceanSetScanoutPublishGPU:; -oceanScanoutPublishes must show that the
+ * mode asked for did both publishes (no silent fallback to the CPU copy).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -413,18 +417,31 @@ scan_wrong(IOSurfaceRef s, uint32_t w, uint32_t h, uint32_t want)
 	return base ? bad : (uint64_t)w * h;
 }
 
+/* GPU blits << 32 | CPU copies published so far (-oceanScanoutPublishes) */
+static uint64_t
+scan_counts(id dev)
+{
+	return ((uint64_t (*)(id, SEL))objc_msgSend)(dev, S("oceanScanoutPublishes"));
+}
+
 static int
-scanout_case(id dev, id q)
+scanout_case(id dev, id q, int gpu)
 {
 	static const struct scase c = { "scanout BGRA 256x64 bpr 1024", FCC('B', 'G', 'R', 'A'), 4, 1024, 256, 64, 0,
 		{ { 0 } }, 0, 80, 's' };
-	say("mtl-probe: SURF scanout (the display's own memory: drawn into a private copy, published when done): ");
-	BOOL has = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetScanoutSurfaceID:"));
+	say(gpu ? "mtl-probe: SURF scanout, GPU publish (the display's own memory: drawn into a private copy, a 2D blit "
+		  "at the end of the stream): "
+		: "mtl-probe: SURF scanout, CPU publish (drawn into a private copy, copied at retirement): ");
+	BOOL has = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetScanoutSurfaceID:")) &&
+		   ((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetScanoutPublishGPU:"));
 	IOSurfaceRef s = has ? make_surface(&c) : NULL;
 	if (s == NULL) {
-		say(has ? "IOSurfaceCreate failed: FAIL\n" : "no -oceanSetScanoutSurfaceID: (not OceanMetal?): FAIL\n");
+		say(has ? "IOSurfaceCreate failed: FAIL\n"
+			: "no -oceanSetScanoutSurfaceID: / -oceanSetScanoutPublishGPU: (not OceanMetal?): FAIL\n");
 		return 0;
 	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetScanoutPublishGPU:"), gpu ? YES : NO);
+	uint64_t n0 = scan_counts(dev);
 	fill(s, &c, 0, c.w, c.h, 4);
 	sayu("surface ", IOSurfaceGetID(s));
 	((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), IOSurfaceGetID(s));
@@ -451,7 +468,13 @@ scanout_case(id dev, id q)
 		sayu("; load + store: status ", st);
 		sayu(", wrong pixels ", bad);
 		pass &= st == 4 && bad == 0;
+		uint64_t n1 = scan_counts(dev);
+		uint64_t ng = (n1 >> 32) - (n0 >> 32), nc = (n1 & 0xffffffffu) - (n0 & 0xffffffffu);
+		sayu("; published by GPU blit ", ng);
+		sayu(", by CPU copy ", nc);
+		pass &= gpu ? ng == 2 && nc == 0 : ng == 0 && nc == 2;
 	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetScanoutPublishGPU:"), YES);  /* the default again */
 	say(pass ? ": PASS\n" : ": FAIL\n");
 	if (tex) {
 		msg_v(tex, "release");
@@ -466,7 +489,8 @@ mtl_probe_surf(id dev, void (*sayfn)(const char *))
 	say = sayfn;
 	say("mtl-probe: SURF: IOSurface planes and formats CoreAnimation samples (420f planes, L008, LA08, L016, wide BGRA)\n");
 	id sq = msg_id(dev, "newCommandQueue");
-	int scan_ok = sq && scanout_case(dev, sq);
+	int scan_ok = sq && scanout_case(dev, sq, 1);
+	scan_ok &= sq && scanout_case(dev, sq, 0);
 	if (sq) {
 		msg_v(sq, "release");
 	}

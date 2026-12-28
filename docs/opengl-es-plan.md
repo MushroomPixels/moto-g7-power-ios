@@ -32,7 +32,9 @@ the Adreno through `/dev/oceangpu` (later an IOKit user client with SMMU-isolate
 1. **Fast userland iteration.** Every root-image change costs a 14-minute pull, a sudo install
    and a block sync. Carry development files in the boot image instead (a small HFS ramdisk
    mounted at boot, e.g. under /private/var/ocean), so a driver change only needs a new
-   `fastboot boot` image.
+   `fastboot boot` image. Implemented (offline-checked, not booted yet): docs/dev-payload.md
+   (`tools/ocean-devpayload.sh`, `tools/mkboot-xnu.sh --devpayload=`, the one-time loader
+   `ocean-root-tweaks.py --devpayload`; `--devpayload-ext=OceanGLD` for this bundle).
 2. **Probe driver.** An `OceanGLD` bundle exporting all 131 `gld*` symbols as logging stubs,
    plus a test program that creates an `EAGLContext`. Log the call order, return values GLEngine
    expects, and the arguments, to learn the ABI step by step.

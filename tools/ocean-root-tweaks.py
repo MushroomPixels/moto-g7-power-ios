@@ -2,7 +2,9 @@
 """Adjust a mounted iOS root (from tools/mkiosroot-ocean.sh) for ocean.
 
     sudo python3 -I tools/ocean-root-tweaks.py MOUNTED_ROOT [--dry-run] [--ogpu-test=BIN]
-                                               [--oceanmetal=DIR] [--ogpu-only]
+                                               [--oceanmetal=DIR] [--devpayload=BIN]
+                                               [--devpayload-ext=NAME]... [--remove-job=LABEL]...
+                                               [--ogpu-only]
 
 Mount the image read-write first (fsck.hfsplus -fy IMG; mount -t hfsplus
 -o loop,force IMG DIR). Safe to run again. ios-topaz reached the iOS 16.7
@@ -40,8 +42,23 @@ notes); this is an independent implementation of them:
                   only registers its device in mtl-probe unless boot-arg
                   oceanmetal=2 (then in every process, backboardd too).
                   Removing the bundle directory turns the driver off again.
-  --ogpu-only     with --ogpu-test and/or --oceanmetal: install only those,
-                  change nothing else
+  --devpayload=BIN optional, one-time: BIN (tools/oceandev/build.sh, default
+                  output build/oceandev/ocean-devload) installed as
+                  /usr/local/bin/ocean-devload, run once at boot as root by
+                  launchd job com.ocean.devpayload; mount point
+                  /private/var/ocean/dev. When the boot image carries a dev
+                  payload (tools/mkboot-xnu.sh --devpayload=IMG) it mounts it
+                  there read-only and runs the jobs in its devpayload.conf;
+                  without one it does nothing (docs/dev-payload.md)
+  --devpayload-ext=NAME optional, repeatable: /System/Library/Extensions/NAME.bundle
+                  becomes a symlink to /private/var/ocean/dev/Extensions/NAME.bundle,
+                  so the copy in the boot image's payload is the one Metal / GL
+                  load; an existing bundle is moved to /private/var/ocean/orig/.
+                  Boots without a payload then have no NAME bundle (driver off)
+  --remove-job=LABEL optional, repeatable: drop the launchd job LABEL (e.g.
+                  com.ocean.mtl-probe once the payload runs the probe instead)
+  --ogpu-only     with --ogpu-test, --oceanmetal, --devpayload, --devpayload-ext
+                  and/or --remove-job: do only those, change nothing else
 
 The image contains Apple's software: keep it in build/, never publish it.
 """
@@ -232,6 +249,9 @@ def oceanmetal(root, build_dir):
     if not os.path.isdir(ext):
         sys.exit(f'--oceanmetal: {ext} missing: not an iOS root?')
     dst_bundle = os.path.join(ext, 'OceanMetal.bundle')
+    if os.path.islink(dst_bundle):
+        sys.exit(f'--oceanmetal: {dst_bundle} is a symlink (--devpayload-ext=OceanMetal): '
+                 'put the bundle in the dev payload instead')
     log('oceanmetal:', src_bundle, '->', '/System/Library/Extensions/OceanMetal.bundle')
     if not DRY:
         os.makedirs(dst_bundle, exist_ok=True)
@@ -257,24 +277,115 @@ def oceanmetal(root, build_dir):
     log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
 
 
+DEV_MOUNT = '/private/var/ocean/dev'
+
+
+def make_dir(root, rel, mode=0o755):
+    d = os.path.join(root, rel)
+    if os.path.isdir(d):
+        return
+    log('mkdir', rel)
+    if not DRY:
+        os.makedirs(d)
+        os.chown(d, 0, 0)
+        os.chmod(d, mode)
+
+
+def devpayload(root, binary):
+    """One-time loader of the boot image's dev payload (docs/dev-payload.md)."""
+    if not os.path.isfile(binary):
+        sys.exit(f'--devpayload: {binary} missing (run tools/oceandev/build.sh)')
+    log('devpayload:', binary, '->', '/usr/local/bin/ocean-devload')
+    copy_file(binary, os.path.join(root, 'usr/local/bin/ocean-devload'), 0o755)
+    make_dir(root, 'private/var/ocean')
+    make_dir(root, DEV_MOUNT.lstrip('/'))
+    key = '/System/Library/LaunchDaemons/com.ocean.devpayload.plist'
+
+    def change(plist):
+        plist['LaunchDaemons'][key] = {
+            'Label': 'com.ocean.devpayload',
+            'Program': '/usr/local/bin/ocean-devload',
+            'UserName': 'root',
+            'RunAtLoad': True,
+            'LaunchOnlyOnce': True,
+            'StandardOutPath': '/dev/console',
+            'StandardErrorPath': '/dev/console',
+        }
+        return 'job com.ocean.devpayload added'
+    log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
+
+
+def devpayload_ext(root, name):
+    """/System/Library/Extensions/NAME.bundle -> the dev payload's copy."""
+    if not name or '/' in name or name.startswith('.') or name.endswith('.bundle'):
+        sys.exit(f'--devpayload-ext: give the bundle name without .bundle, not {name!r}')
+    ext = os.path.join(root, 'System/Library/Extensions')
+    if not os.path.isdir(ext):
+        sys.exit(f'--devpayload-ext: {ext} missing: not an iOS root?')
+    link = os.path.join(ext, name + '.bundle')
+    target = f'{DEV_MOUNT}/Extensions/{name}.bundle'
+    rel = f'/System/Library/Extensions/{name}.bundle'
+    if os.path.islink(link) and os.readlink(link) == target:
+        log('devpayload-ext:', rel, '->', target, 'already')
+        return
+    if os.path.lexists(link):
+        aside = os.path.join(root, 'private/var/ocean/orig', name + '.bundle')
+        if os.path.lexists(aside):
+            sys.exit(f'--devpayload-ext: {aside} exists; remove it or {link} first')
+        make_dir(root, 'private/var/ocean')
+        make_dir(root, 'private/var/ocean/orig')
+        log('devpayload-ext:', rel, 'moved to /private/var/ocean/orig/' + name + '.bundle')
+        if not DRY:
+            shutil.move(link, aside)
+    log('devpayload-ext:', rel, '->', target)
+    if not DRY:
+        os.symlink(target, link)
+        os.lchown(link, 0, 0)
+
+
+def remove_job(root, label):
+    def change(plist):
+        jobs = plist['LaunchDaemons']
+        gone = [k for k, job in jobs.items() if job.get('Label') == label]
+        for k in gone:
+            del jobs[k]
+        return f'{len(gone)} job(s) {label} removed'
+    log('launchd.plist:', rewrite_in_place(os.path.join(root, 'System/Library/xpc/launchd.plist'), change))
+
+
 def main():
-    ogpu = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--ogpu-test=')]
-    metal = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--oceanmetal=')]
+    def opt(name):
+        return [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith(name + '=')]
+    ogpu = opt('--ogpu-test')
+    metal = opt('--oceanmetal')
+    dev = opt('--devpayload')
+    dev_ext = opt('--devpayload-ext')
+    drop = opt('--remove-job')
     only = '--ogpu-only' in sys.argv
+    valued = ('--ogpu-test=', '--oceanmetal=', '--devpayload=', '--devpayload-ext=', '--remove-job=')
     args = [a for a in sys.argv[1:] if a not in ('--dry-run', '--ogpu-only')
-            and not a.startswith('--ogpu-test=') and not a.startswith('--oceanmetal=')]
+            and not a.startswith(valued)]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
     if not DRY and os.geteuid() != 0:
         sys.exit('run as root (files are owned by root, mobile and _installd)')
-    if only:
-        if not ogpu and not metal:
-            sys.exit('--ogpu-only needs --ogpu-test=BIN and/or --oceanmetal=DIR')
+    def extras():
         for binary in ogpu:
             ogpu_test(root, binary)
         for d in metal:
             oceanmetal(root, d)
+        for binary in dev:
+            devpayload(root, binary)
+        for name in dev_ext:
+            devpayload_ext(root, name)
+        for label in drop:
+            remove_job(root, label)
+    if only:
+        if not (ogpu or metal or dev or dev_ext or drop):
+            sys.exit('--ogpu-only needs --ogpu-test, --oceanmetal, --devpayload, '
+                     '--devpayload-ext and/or --remove-job')
+        extras()
         return
     launch_daemons(root)
     container_skeleton(root)
@@ -301,10 +412,7 @@ def main():
     mobile_prefs(root, 'com.apple.managedconfiguration.notbackedup', {
         'LockdownActivationIndicatesCloudConfigurationAvailable': False,
     })
-    for binary in ogpu:
-        ogpu_test(root, binary)
-    for d in metal:
-        oceanmetal(root, d)
+    extras()
 
 
 if __name__ == '__main__':

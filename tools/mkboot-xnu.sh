@@ -2,10 +2,18 @@
 # Build a fastboot-bootable image that boots xnu on ocean (RAM only):
 #   kernel  = our shim
 #   ramdisk = SWEETXNU payload (CI kernel + ocean ADT + boot-args)
-# Usage: tools/mkboot-xnu.sh KERNEL [OUT.img] ["boot-args"]
+#             [+ dev payload, see below]
+# Usage: tools/mkboot-xnu.sh [--devpayload=IMG] KERNEL [OUT.img] ["boot-args"]
+# --devpayload=IMG (or DEVPAYLOAD=IMG): IMG (tools/ocean-devpayload.sh) rides
+# in the payload as xnu's RAM disk (mkpayload.py --ramdisk: ADT /chosen/
+# memory-map RAMDisk). xnu makes it /dev/md0 while the root stays rd=emmcroot0;
+# ocean-devload (tools/ocean-root-tweaks.py --devpayload) mounts it on
+# /private/var/ocean/dev and runs its jobs (docs/dev-payload.md).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-kernel=${1:?usage: tools/mkboot-xnu.sh KERNEL [OUT.img] [boot-args]}
+devpayload=${DEVPAYLOAD:-}
+case ${1:-} in --devpayload=*) devpayload=${1#--devpayload=}; shift ;; esac
+kernel=${1:?usage: tools/mkboot-xnu.sh [--devpayload=IMG] KERNEL [OUT.img] [boot-args]}
 out=${2:-$root/build/ocean-xnu-boot.img}
 # sweetbattery/sweetcpufreq/sweetfb_direct default on in topaz and read SD685
 # hardware (I2C1, CPU freq LUT, MDP), which raises an SError on ocean.
@@ -21,6 +29,13 @@ out=${2:-$root/build/ocean-xnu-boot.img}
 args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 oceanpanicfb=60 sweetfb_native=1 oceangold=1401 sweetfb_stayon=1 sweetfb_noconsole=1 oceanlean=1 oceanleanallow=biomed sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash -v"}
 mkdir -p "$root/build"
 python3 -I "$root/tools/mkadt_ocean.py" "$root/build/ocean.adt"
-python3 -I "$root/tools/third_party/ios-sweet/mkpayload.py" "$kernel" "$root/build/ocean.adt" \
-	"$root/build/ocean-xnu.payload" --cmdline "$args" >/dev/null
+rd=()
+if [ -n "$devpayload" ]; then
+	[ -f "$devpayload" ] || { echo "mkboot-xnu: $devpayload missing" >&2; exit 1; }
+	rd=(--ramdisk "$devpayload")
+fi
+info=$(python3 -I "$root/tools/third_party/ios-sweet/mkpayload.py" "$kernel" "$root/build/ocean.adt" \
+	"$root/build/ocean-xnu.payload" --cmdline "$args" "${rd[@]}")
+[ -z "$devpayload" ] || echo "dev payload $devpayload: $(echo "$info" | grep '^ramdisk:')"
+
 RAMDISK="$root/build/ocean-xnu.payload" "$root/shim/build.sh" "$root/backups/boot_b.img" "$out"

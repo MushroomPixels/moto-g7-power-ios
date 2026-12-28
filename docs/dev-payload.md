@@ -1,0 +1,199 @@
+# Dev payload: userland test files in the boot image
+
+Status 2026-12-27: built and checked offline only (the payload image, the boot image that carries
+it, the loader's logic on the PC, the root tweak on a fake root). Not booted yet.
+
+Testing a new userland build (OceanMetal.bundle + mtl-probe, ogpu-pipe, ...) used to cost an
+Android `adb root`, a 7-14 minute pull of `/data/iosroot.img`, a sudo install into a copy and a
+block sync. With a dev payload those files travel in the `fastboot boot` image instead, so a driver
+change needs only a new boot image. The iOS root changes once, to install a small loader.
+
+## How it works
+
+```
+tools/ocean-devpayload.sh  ->  devpayload.img (HFSX volume, built in user space, no sudo)
+tools/mkboot-xnu.sh --devpayload=devpayload.img
+    mkpayload.py --ramdisk: the image is one more payload segment right after the kernel, and
+    the ADT gets /chosen/memory-map "RAMDisk" = <phys, size>
+boot: the shim copies it like a kernel segment, below the ADT and boot_args (inside
+    topOfKernelData, so the VM never takes it over)
+xnu IOFindBSDRoot: a RAMDisk entry always becomes /dev/md0 (mdevadd); rd=emmcroot0 still roots
+    on the eMMC, so md0 is just a spare block device
+launchd job com.ocean.devpayload -> /usr/local/bin/ocean-devload (installed once):
+    no /dev/md0 or no HFS+ header on it -> exit (normal boot)
+    mount("hfs", /dev/md0, MNT_RDONLY|MNT_NODEV) on /private/var/ocean/dev
+    print devpayload.id, then do devpayload.conf line by line (env / sleep / run / wait)
+/System/Library/Extensions/OceanMetal.bundle -> /private/var/ocean/dev/Extensions/OceanMetal.bundle
+    (symlink, installed once), so Metal's own MetalPluginName load and mtl-probe's dlopen both
+    get the payload's copy
+```
+
+No kernel change: md0 from the memory-map `RAMDisk` property is stock xnu
+(iokit/bsddev/IOKitBSDInit.cpp, before the ocean `emmcroot0` case), and ios-sweet booted root
+file systems from exactly this `mkpayload.py --ramdisk` placement on its phone (boots 0024-0027:
+`Added memory device md0`, `hfs: mounted SweetRoot on device b(1, 0)`). HFS is built into our
+kernel (topaz 0026). Nothing is written to the root: the payload is in RAM, mounted read-only, and
+a boot image without a payload leaves `/private/var/ocean/dev` an empty directory.
+
+### devpayload.conf
+
+One command per line, `#` starts a comment, words are split on blanks (no quoting):
+
+| line | effect |
+| --- | --- |
+| `env NAME=VALUE` | added to the environment of the jobs after it |
+| `sleep N` | wait N seconds |
+| `run PATH ARG...` | start PATH, do not wait |
+| `wait PATH ARG...` | start PATH, wait, log `exited N` / `killed by signal N` |
+
+A PATH without a leading `/` is inside the payload. Jobs run as root, with stdout and stderr on
+`/dev/console` (the USB live log shows them), `OCEAN_DEV=/private/var/ocean/dev`,
+`PATH=$OCEAN_DEV/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, `HOME=/var/root`.
+
+Boot-arg `oceandev=0`: ignore the payload; `oceandev=1`: mount it but run nothing (to start jobs
+by hand).
+
+### Payload layout (ocean-devpayload.sh defaults)
+
+```
+/devpayload.conf             the jobs
+/devpayload.id               image name, build time (UTC), git revision (-dirty)
+/bin/NAME                    executables given as SRC
+/Extensions/NAME.bundle      bundles given as SRC (the targets of the Extensions symlinks)
+```
+
+The image is HFSX (case-sensitive HFS+, binary name order), 4 KB blocks, one contiguous extent
+per file, owner root:wheel, the source's mode bits; its size is a multiple of 16 KB so that it
+ends where md0 ends. `tools/ocean-devpayload.py` writes it from scratch (volume headers, bitmap,
+empty extents and attributes B-trees, multi-level catalog B-tree) and reads it back
+(`ls`, `extract`). `ocean-devpayload.sh` runs `fsck.hfsplus -n` on every image.
+
+## Once: install the loader into the root
+
+At the next root-image install (the same mount steps as `tools/ocean-ogpu-install.sh`), with sudo:
+
+```bash
+tools/oceandev/build.sh                       # build/oceandev/ocean-devload (+ a host build)
+img=build/iosroot-ogpu.img                    # the copy that goes to the phone
+sudo fsck.hfsplus -f -y "$img"
+m=$(mktemp -d)
+sudo mount -t hfsplus -o loop,force,nodev,nosuid,noexec "$img" "$m"
+sudo python3 -I tools/ocean-root-tweaks.py "$m" --ogpu-only \
+    --devpayload=build/oceandev/ocean-devload \
+    --devpayload-ext=OceanMetal \
+    --remove-job=com.ocean.mtl-probe
+sudo umount "$m"; rmdir "$m"
+sudo fsck.hfsplus -f -y "$img"; sudo fsck.hfsplus -f -y "$img"
+# then tools/ocean-image-sync.py as usual
+```
+
+- `--devpayload=BIN`: `/usr/local/bin/ocean-devload`, launchd job `com.ocean.devpayload`
+  (run once at load, root, output on `/dev/console`), mount point `/private/var/ocean/dev`.
+- `--devpayload-ext=OceanMetal`: moves the installed bundle to `/private/var/ocean/orig/` and
+  makes `/System/Library/Extensions/OceanMetal.bundle` a symlink into the payload. A boot without
+  a payload then has no OceanMetal at all (driver off, which is the safe default). Repeat for
+  other bundles later (e.g. `--devpayload-ext=OceanGLD` for docs/opengl-es-plan.md step 2).
+- `--remove-job=com.ocean.mtl-probe`: the root's own probe job would otherwise also run (from
+  `/usr/local/bin`, an old build); the payload starts the probe instead. Likewise
+  `--remove-job=com.ocean.ogpu-test`.
+
+All three are safe to repeat. `--oceanmetal=DIR` refuses to write through the symlink afterwards.
+
+## Each iteration
+
+```bash
+tools/oceanmetal/build.sh                     # or any other userland build
+tools/ocean-devpayload.sh --oceanmetal build/devpayload.img \
+    build/oceangpu/ogpu-pipe --wait "bin/ogpu-pipe"      # extra files/jobs as needed
+tools/mkboot-xnu.sh --devpayload=build/devpayload.img xnu/out/kernel.development.sweet \
+    build/ocean-xnu-bootNN.img                # same kernel, same boot-args
+fastboot boot build/ocean-xnu-bootNN.img
+```
+
+`--oceanmetal` adds `OceanMetal.bundle` and `mtl-probe` and the lines
+`env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle` and
+`run bin/mtl-probe --delay=60` (what the root's `com.ocean.mtl-probe` job did). Other options:
+`--run`, `--wait`, `--sleep`, `--env`, `--conf FILE`, `--size`; `SRC:DEST` places a file anywhere
+in the payload. `DEVPAYLOAD=IMG tools/mkboot-xnu.sh ...` works too; without the option the boot
+image is built exactly as before.
+
+The console then shows, e.g.:
+
+```
+ocean-devload: /dev/md0 mounted read-only on /private/var/ocean/dev
+ocean-devload: payload devpayload.img 2026-12-27T19:10:00Z 981e00e-dirty
+ocean-devload: run bin/mtl-probe --delay=60
+```
+
+Size: the payload is in the boot image and stays in xnu's RAM for the whole boot (about
+0.7 MB for OceanMetal + mtl-probe). `ocean-devpayload.sh` warns above 64 MB; LK loads the boot
+ramdisk at 0x81000000 and the shim refuses one that reaches xnu's RAM at 0x92000000 (272 MB).
+
+## mtl-probe without the symlink (proposed change, not applied)
+
+`tools/oceanmetal/mtl-probe.c` dlopens the fixed path
+`/System/Library/Extensions/OceanMetal.bundle/OceanMetal`. With `--devpayload-ext=OceanMetal`
+that path already resolves into the payload, so mtl-probe needs no change. To also let it load
+a bundle from anywhere (a root without the symlink, or a second bundle under test), it could take
+the bundle directory from `OCEANMETAL_BUNDLE`, which the payload already sets (`getenv` is
+already in its libSystem.tbd):
+
+```c
+/* mtl-probe.c: replaces the uses of BUNDLE_EXE in the direct-load path */
+static const char *
+bundle_exe(void)
+{
+	static char buf[512];
+	const char *dir = getenv("OCEANMETAL_BUNDLE");  /* e.g. /private/var/ocean/dev/Extensions/OceanMetal.bundle */
+	size_t i = 0;
+	if (dir == NULL || dir[0] != '/') {
+		return BUNDLE_EXE;
+	}
+	for (const char *s = dir; *s && i < sizeof(buf) - 12; s++) {
+		buf[i++] = *s;
+	}
+	for (const char *s = "/OceanMetal"; *s; s++) {
+		buf[i++] = *s;
+	}
+	buf[i] = 0;
+	return buf;
+}
+...
+	say("mtl-probe: direct: dlopen ");
+	say(bundle_exe());
+	say("\n");
+	if (dlopen(bundle_exe(), RTLD_NOW) == NULL) {
+```
+
+Keep the symlink anyway when Metal itself loads the driver (`oceanmetal=1` kernel,
+MetalPluginName): Metal builds `/System/Library/Extensions/<name>.bundle` itself, and a process
+that gets one copy from Metal and another from `OCEANMETAL_BUNDLE` would register the
+`OceanMTLDevice` class twice.
+
+## Checks done offline
+
+- `tools/oceandev/host-test.sh`: builds a payload of shell-script jobs, `fsck.hfsplus -n`, then
+  runs the loader (built for Linux with `-DOD_HOST`) against a fake root for each case: no md0,
+  md0 without HFS+, `oceandev=0`, `oceandev=1`, full run (env, run, wait, sleep, exit status,
+  missing binary) and a second run on an already mounted payload; payload files byte-identical.
+- `fsck.hfsplus -n` clean on payloads with 1800 files in 30 folders (3-level catalog B-tree),
+  with empty files and symlinks; `ocean-devpayload.py extract` gives back identical trees.
+- `mkboot-xnu.sh --devpayload=`: the boot image's ramdisk equals the payload, its last segment
+  equals the dev image, the ADT's RAMDisk = <segment PA, size> and ends at kernel_end; without
+  the option the output equals the previous script's (apart from the ADT, which differs between
+  any two builds).
+- The phone build of ocean-devload: every import is in the 20H392 dyld cache
+  (tools/oceanmetal/check-cache.py), LC_CODE_SIGNATURE present.
+- `ocean-root-tweaks.py --devpayload --devpayload-ext --remove-job` on a fake root (dry run, then
+  twice for real with chown stubbed): files, symlink, moved bundle and launchd.plist as expected.
+
+## Not tested yet (needs the phone)
+
+- md0 and the HFS mount on ocean: the `hfs_mount_args` layout passed to `mount(2)` (taken from
+  Apple's hfs_mount.h, checked with a static assert, not against a real mount_hfs) and the read of
+  the RAM disk through the kernel's static mapping on the 4 KB-page kernel. Failure shows as
+  `ocean-devload: mount /dev/md0 ... failed, error N` and the boot otherwise continues.
+- Code signing / dyld of binaries and bundles on the md0 mount and through the Extensions symlink
+  (same ad-hoc signatures as from the root, so expected to behave the same).
+- Ordering: processes that load Metal before the payload is mounted (backboardd with
+  `oceanmetal=2`) see a dangling symlink; mtl-probe, started by the loader, does not race.

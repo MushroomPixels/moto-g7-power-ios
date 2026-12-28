@@ -469,3 +469,13 @@ ogpu-pipe (M7), mtl-probe and OceanMetal.bundle (installed via tools/ocean-ogpu-
   the direct path (dlopen, initWithAcceleratorPort: on the IOAcceleratorES service, MTLAddDevice) works,
   after which MTLCreateSystemDefaultDevice() returns OceanMTLDevice ("Adreno 506 (ocean)"). MTLAddDevice
   only calls featureProfile and maxBufferLength. newCommandQueue / newBuffer are still nil (M6 work).
+
+## Dev payload (2026-12-27): userland tests without a root-image install
+- docs/dev-payload.md. `tools/ocean-devpayload.sh` builds a small HFSX image in user space
+  (no sudo); `tools/mkboot-xnu.sh --devpayload=IMG` carries it as xnu's RAM disk
+  (mkpayload.py `--ramdisk`, ADT `/chosen/memory-map` RAMDisk). xnu makes that /dev/md0 even
+  with `rd=emmcroot0` (no kernel change). The one-time loader (`ocean-root-tweaks.py
+  --devpayload=build/oceandev/ocean-devload`, launchd job `com.ocean.devpayload`) mounts it
+  read-only on /private/var/ocean/dev and runs the jobs in its devpayload.conf;
+  `--devpayload-ext=OceanMetal` points /System/Library/Extensions/OceanMetal.bundle into it.
+  Checked offline only (fsck, boot image layout, loader on a fake root); first phone boot pending.

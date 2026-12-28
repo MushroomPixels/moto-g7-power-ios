@@ -24,13 +24,91 @@
  * installName, label, device.
  * Function: name, functionType, device, label, options, the cache entry.
  *
+ * The function-constant part of the cache key (om_fc_add + osc_fc_digest)
+ * touches no Objective-C: with -DOM_FC_HOST only that part is compiled, for
+ * the host check fc-host.c (the digests CoreAnimation's constant sets give
+ * must be the ones mkcache.py wrote, docs/metal-ca-variants.md).
+ *
  * SPDX-License-Identifier: MIT
  */
+#include "m8core.h"
+
+/* ------------------------------------------------------------ function constants (no ObjC) */
+
+/* the value bits of one constant (docs/metal-shader-cache.md 3.4): the
+ * scalars of om_fc_value, and vectors of 8- and 16-bit elements up to 32 bits
+ * with element i at bit i * width (CoreAnimation's uchar3 fc_color_opcodes,
+ * read as 3 bytes as Metal does) */
+static int
+fc_value_bits(uint32_t type, const void *data, uint32_t *out)
+{
+	const uint8_t *b = data;
+	unsigned n = 0, w = 0;
+	switch (type) {
+	case 46: case 47: case 48: /* Char2..4 */
+	case 50: case 51: case 52: /* UChar2..4 */
+		n = type - (type >= 50 ? 48 : 44);
+		w = 1;
+		break;
+	case 38: case 42: /* Short2, UShort2 */
+	case 17:          /* Half2 */
+		n = 2;
+		w = 2;
+		break;
+	default:
+		return om_fc_value(type, data, out);
+	}
+	uint32_t v = 0;
+	for (unsigned i = 0; i < n * w; i++) {
+		v |= (uint32_t)b[i] << (8 * i);
+	}
+	*out = v;
+	return 0;
+}
+
+int om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_t type, const void *data,
+              struct osc_fc *rec, unsigned cap, unsigned *nrec, const char **why);
+
+/* one MTLFunctionConstantValues entry of function FN into REC[*NREC]: by
+ * NAME (resolved with FN's CNST table) or, when NAME is NULL, by INDEX; TYPE
+ * is the MTLDataType the caller gave, DATA its value. A later value for the
+ * same index replaces the earlier one. 0, or -1 with *WHY */
+int
+om_fc_add(const struct om_mlib_fn *fn, const char *name, uint32_t index, uint32_t type, const void *data,
+          struct osc_fc *rec, unsigned cap, unsigned *nrec, const char **why)
+{
+	uint32_t val = 0, dtype = 0;
+	if (name && om_mlib_fc_lookup(fn, name, &index, &dtype) != 0) {
+		*why = "a named function constant is not declared by the function";
+		return -1;
+	}
+	if (data == NULL || fc_value_bits(type, data, &val) != 0) {
+		*why = "function constant of a type the cache cannot key (scalars, 8/16-bit vectors up to 32 bits)";
+		return -1;
+	}
+	unsigned k = 0;
+	while (k < *nrec && rec[k].id != index) {
+		k++;
+	}
+	if (k == *nrec) {
+		if (*nrec >= cap) {
+			*why = "too many function constants";
+			return -1;
+		}
+		(*nrec)++;
+	}
+	rec[k].id = (uint16_t)index;
+	rec[k].type = (uint8_t)type;
+	rec[k].flags = 1;
+	rec[k].value = val;
+	return 0;
+}
+
+#ifndef OM_FC_HOST
 #include "runtime.h"
 #include "om.h"
 #include "m8.h"
 #include "om_objc.h"
-#include "m8core.h"
 
 #define NOTE(self, cmd) om_note(ORIG_IMPL, (self), (cmd), NULL, NULL)
 
@@ -460,39 +538,17 @@ fc_records(const struct om_mlib_fn *fn, id cv, struct osc_fc *rec, unsigned cap,
 		uint64_t cnt = m_u64(arr, "count");
 		for (uint64_t i = 0; i < cnt; i++) {
 			id v = m_id_u64(arr, "objectAtIndex:", i);
-			uint32_t type = (uint32_t)m_u64(v, "dataType"), index = 0, val = 0, dtype = 0;
+			uint32_t type = (uint32_t)m_u64(v, "dataType");
 			const void *data = ((const void *(*)(id, SEL))objc_msgSend)(v, S_("data"));
-			if (named) {
-				const char *nm = om_cstring(m_id(v, "name"));
-				if (om_mlib_fc_lookup(fn, nm, &index, &dtype) != 0) {
-					*why = "a named function constant is not declared by the function";
-					objc_release(arr);
-					return -1;
+			const char *nm = named ? om_cstring(m_id(v, "name")) : NULL;
+			uint32_t index = named ? 0 : (uint32_t)m_u64(v, "index");
+			if ((named && nm == NULL) || om_fc_add(fn, nm, index, type, data, rec, cap, nrec, why) != 0) {
+				if (named && nm == NULL) {
+					*why = "a named function constant without a name";
 				}
-			} else {
-				index = (uint32_t)m_u64(v, "index");
-			}
-			if (data == NULL || om_fc_value(type, data, &val) != 0) {
-				*why = "function constant of a type the cache cannot key (only scalars)";
 				objc_release(arr);
 				return -1;
 			}
-			unsigned k = 0;
-			while (k < *nrec && rec[k].id != index) {
-				k++;
-			}
-			if (k == *nrec) {
-				if (*nrec >= cap) {
-					*why = "too many function constants";
-					objc_release(arr);
-					return -1;
-				}
-				(*nrec)++;
-			}
-			rec[k].id = (uint16_t)index;
-			rec[k].type = (uint8_t)type;
-			rec[k].flags = 1;
-			rec[k].value = val;
 		}
 		if (arr) {
 			objc_release(arr);
@@ -762,3 +818,5 @@ om_library_init(Class dev)
 	ok &= add(dev, "newLibraryWithSource:options:error:", (void *)dev_newLibraryWithSource, "@40@0:8@16@24^@32");
 	return ok;
 }
+
+#endif /* OM_FC_HOST */

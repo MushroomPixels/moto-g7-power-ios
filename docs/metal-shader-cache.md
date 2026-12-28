@@ -29,21 +29,29 @@ python3 -I tools/metalsh/check-emit.py               # regenerates ocean_a5xx_re
 build/metalsh/emit-test build/metalsh/ocean-shaders.cache info
 ```
 
-`mkcache.py [-o OUT] [-j N] [--variants FILE] [--tile-fallback] [LIB.metallib | DIR]...`. By default
-it reads `build/metalre-sh/QuartzCore-default.metallib` and `build/metalre-sh/pl/libs/*.metallib`
-(the 451 pipelinelib functions). A variants file adds function-constant specialisations, one per
-line: `<function name> ID=VALUE ...`.
+`mkcache.py [-o OUT] [-j N] [--variants FILE]... [--tile-fallback] [--ca-set adreno|pipelinelib|all|none]
+[--desc PIPELINES.DESC] [LIB.metallib | DIR]...`.
+- By default it reads `build/metalre-sh/QuartzCore-default.metallib` and
+  `build/metalre-sh/pl/libs/*.metallib` (the 451 pipelinelib functions).
+- It adds CoreAnimation's function-constant sets, decoded from `default.pipelinelib/pipelines.desc` by
+  `cavariants.py` (`docs/metal-ca-variants.md`). The default is `--ca-set all`.
+- A variants file adds more specialisations, one per line: `<function name> KEY=VALUE ...`. KEY is an
+  index or a CNST name, optionally `name:type`. VALUE is the bit pattern.
+- `<cache>.ca-variants` lists the CA sets that made it into the cache, for `tools/oceanmetal/fc-host.c`.
 
 ## 2. Cache contents (current build)
 
-- **514 entries**: 46 vertex, 465 fragment, 3 kernel. **858,368 bytes**, of which 500,168 bytes are code.
+- With the CA sets (default): **1335 entries**, 100 vertex, 1232 fragment, 3 kernel, of which 821 are
+  specialised. **3,261,056 bytes**, of which 1,212,432 bytes are code. All 821 CA sets compile
+  (`docs/metal-ca-variants.md` §5).
+- With `--ca-set none` (the counts below): **514 entries**: 46 vertex, 465 fragment, 3 kernel.
+  **858,368 bytes**, of which 500,168 bytes are code.
   - 588 (library, function) aliases: 137 QuartzCore + 451 pipelinelib functions.
   - 74 pipelinelib functions have the same bitcode (same HASH) as another one and share its entry.
 - 4 failures: `tile_downsample_{1,2,4,8}` (imageblock). With `--tile-fallback` the cache has 518 entries and no failures (§6).
 - Each HASH tag is checked during the build: it must equal the SHA-256 of the function's wrapped bitcode.
-- All entries are compiled without function constants. The pipelinelib functions are already
-  specialised. QuartzCore's uber shaders need `--variants` once the FC sets CA uses are known
-  (`pipelines.desc` is not decoded).
+- The pipelinelib functions are already specialised and get no variants. QuartzCore's four lph uber
+  shaders get CA's sets: `fixed_vert_lph_{gen,spc}` and `fixed_frag_lph_{cph,cpf}`.
 
 Feature counts over the entries, from the flags (§3.5):
 
@@ -321,8 +329,8 @@ Fixed-point fields take floats, and `shr` is applied. Of the first draft, one na
 4. `emit-test info` checks the C reader against the Python writer:
    - sort order;
    - every entry found again by `osc_find`;
-   - every stored fc_digest recomputed by `osc_fc_digest`, also on a cache built with `--variants`
-     (2 specialised entries).
+   - every stored fc_digest recomputed by `osc_fc_digest`, on the default cache (821 specialised
+     entries).
    Result: 0 errors.
 5. `air2ir3`'s machine code is unchanged by the JSON additions. The cache's M7 entries produce the
    streams above, and `cmp` of the `.bin` files is identical.
@@ -372,8 +380,9 @@ cached).
 - **VS SSBOs** (23 VS, among them the generic vertex-pulling shader): a5xx's `SB4_SSBO` state is
   shared by the graphics stages. Mesa never emits VS SSBOs on a5xx. The emitter merges the VS and FS
   tables and fails on a conflict. This is untested.
-- **Function constants:** only explicit `--variants`. The FC sets CA requests (in `pipelines.desc`)
-  are not decoded, and FC types come from the module's `!air.function_constants` via `llvm-dis`.
+- **Function constants:** CA's sets are decoded and cached (`docs/metal-ca-variants.md`). The set
+  for our device is a projection of Apple's precompiled list, not a trace, so a spec outside it has no
+  entry (§7 there). FC types come from the CNST table, or from `llvm-dis` for a function without one.
 - Constexpr sampler bits (`packed_state`) are not decoded. The caller must supply equivalent
   `oa5_sampler`s.
 - Provoking vertex (Metal flat shading) and front-face winding with the flipped viewport are options

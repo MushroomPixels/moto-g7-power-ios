@@ -3,7 +3,8 @@
 """Build the ahead-of-time Adreno 506 shader cache (format: docs/metal-shader-cache.md,
 C view: tools/metalsh/ocean_shader_cache.h).
 
-    python3 -I tools/metalsh/mkcache.py [-o OUT.cache] [-j N] [--variants FILE] [--tile-fallback]
+    python3 -I tools/metalsh/mkcache.py [-o OUT.cache] [-j N] [--variants FILE]... [--tile-fallback]
+                                        [--ca-set adreno|pipelinelib|all|none] [--desc PIPELINES.DESC]
                                         [LIB.metallib | LIBDIR]...
 
 Defaults: QuartzCore's default.metallib (build/metalre-sh/QuartzCore-default.metallib)
@@ -12,13 +13,24 @@ build/metalsh/ocean-shaders.cache plus a text report next to it (.txt).
 
 Every vertex/fragment/kernel function of every library is extracted (metallib.py),
 its HASH tag checked against SHA-256 of the wrapped bitcode, and compiled with
-build/metalsh/air2ir3 for gpu id 506. Without --variants each function is compiled
-once with no function-constant values (as newFunctionWithName: without
-constantValues). A variants file adds specialisations, one per line:
+build/metalsh/air2ir3 for gpu id 506. Each function is compiled once with no
+function-constant values (as newFunctionWithName: without constantValues), plus
+one entry per function-constant variant:
 
-    <function name> ID=VALUE [ID=VALUE]...        # '#' starts a comment
+- CoreAnimation's sets (cavariants.py, docs/metal-ca-variants.md), generated from
+  QuartzCore's default.pipelinelib/pipelines.desc when it is found (--desc), set
+  chosen with --ca-set (default all; none turns them off);
+- variants files (--variants, repeatable), one specialisation per line:
 
-(applied to every library that has a function of that name). --tile-fallback
+    <function name> KEY=VALUE [KEY=VALUE]...       # '#' starts a comment
+
+  KEY is a constant index or a name, optionally with the MTLDataType name CA passes
+  (fc_blend_function:uchar=54); names are resolved with the function's CNST table.
+  VALUE is the bit pattern (decimal or 0x hex; float bits; vector element i at bit
+  i * width, so uchar3 {5, 1, 6} is 0x060105).
+
+A variant applies to every library function of that name that declares all its
+constants (the 451 pipelinelib functions are already specialised: none). --tile-fallback
 retries functions that fail on an imageblock argument with air2ir3 -tile-fallback
 (imageblock reads become texel fetches of the render target, entry flag
 TILE_FALLBACK). Functions that do not
@@ -103,7 +115,7 @@ HWIN_SYSVAL, HWIN_BARY, HWIN_FLAT, HWIN_RASTERFLAT, HWIN_HALF = 1, 2, 4, 8, 16
 INTERP = {'perspective': 0, 'no_perspective': 1, 'flat': 2}
 SAMPLING = {'center': 0, 'centroid': 1, 'sample': 2}
 FC_TYPES = {'bool': 53, 'char': 45, 'uchar': 49, 'short': 37, 'ushort': 41, 'int': 29, 'uint': 33,
-            'half': 16, 'float': 3}   # MTLDataType numbering
+            'half': 16, 'float': 3}   # MTLDataType numbering (llvm-dis type names)
 
 
 def fc_digest(fcs):
@@ -283,7 +295,7 @@ def build_entry(r, strings, data):
         if x.get('maps_to') == 'ssbo' and not x.get('unused'):
             ssbo_mask |= 1 << x['index']
     arrays = {
-        A_FC: [(fid, FC_TYPES.get(r['fc_types'].get(fid, 'int'), 29), 1, val & 0xffffffff) for fid, val in r['fcs']],
+        A_FC: [(fid, r['fc_types'].get(fid, 29), 1, val & 0xffffffff) for fid, val in r['fcs']],
         A_HWIN: [(x['slot'], x['regid'], x['compmask'], x['inloc'],
                   (HWIN_SYSVAL if x['sysval'] else 0) | (HWIN_BARY if x.get('bary') else 0) |
                   (HWIN_FLAT if x.get('flat') else 0) | (HWIN_RASTERFLAT if x.get('rasterflat') else 0) |
@@ -343,17 +355,49 @@ class Blob:
 
 
 def fc_types_of(bc_path):
-    """function-constant id -> AIR type name, from the disassembled module if llvm-dis exists"""
+    """function-constant id -> MTLDataType, from the disassembled module if llvm-dis exists
+    (for functions without a CNST table)"""
     try:
         p = subprocess.run(['llvm-dis', '-o', '-', bc_path], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out = {}
     for m in re.finditer(r'MTL_FC_INIT_(\d+)_\w*",?\s*!"(\w+)"', p.stdout):
-        out[int(m[1])] = m[2]
+        out[int(m[1])] = FC_TYPES.get(m[2], 29)
     for m in re.finditer(r'!\{ptr addrspace\(2\) @\S+MTL_FC_INIT_\w+, !"(\w+)", !"[^"]*", i32 (\d+)', p.stdout):
-        out[int(m[2])] = m[1]
+        out[int(m[2])] = FC_TYPES.get(m[1], 29)
     return out
+
+
+def parse_variant_line(ln, where):
+    """'<function> KEY=VALUE...' -> (function, [(key, value)]), key an int index or a name"""
+    ln = ln.split('#')[0].split()
+    if not ln:
+        return None
+    kvs = []
+    for kv in ln[1:]:
+        k, eq, v = kv.partition('=')
+        if not eq:
+            sys.exit(f'{where}: {kv}: expected KEY=VALUE')
+        k = k.split(':')[0]
+        kvs.append((int(k, 0) if k[0].isdigit() else k, int(v, 0) & 0xffffffff))
+    return ln[0], kvs
+
+
+def resolve_variant(f, kvs):
+    """[(key, value)] -> sorted [(id, value)] for function F (metallib.py record), or None when
+    F does not declare every constant (index or name) of the variant"""
+    by_name = {n: i for n, t, i, fl in f.get('constants', [])}
+    ids = set(by_name.values())
+    if not ids:
+        return None
+    out = {}
+    for k, v in kvs:
+        fid = by_name.get(k) if isinstance(k, str) else k
+        if fid not in ids:
+            return None
+        out[fid] = v
+    return sorted(out.items())
 
 
 def main(argv):
@@ -361,6 +405,7 @@ def main(argv):
     out = os.path.join(REPO, 'build/metalsh/ocean-shaders.cache')
     jobs_n = os.cpu_count() or 4
     variants = []
+    ca_set, desc_path = 'all', None
     libs = []
     i = 1
     while i < len(argv):
@@ -372,11 +417,15 @@ def main(argv):
         elif a == '--tile-fallback':
             TILE_FALLBACK, i = True, i + 1
         elif a == '--variants':
-            for ln in open(argv[i + 1]):
-                ln = ln.split('#')[0].split()
-                if ln:
-                    variants.append((ln[0], [tuple(int(v, 0) for v in kv.split('=')) for kv in ln[1:]]))
+            for n, ln in enumerate(open(argv[i + 1])):
+                v = parse_variant_line(ln, f'{argv[i + 1]}:{n + 1}')
+                if v:
+                    variants.append(v)
             i += 2
+        elif a == '--ca-set':
+            ca_set, i = argv[i + 1], i + 2
+        elif a == '--desc':
+            desc_path, i = argv[i + 1], i + 2
         elif a in ('-h', '--help'):
             print(__doc__)
             return 0
@@ -394,6 +443,17 @@ def main(argv):
             paths.append(p)
     if not os.access(AIR2IR3, os.X_OK):
         sys.exit(f'{AIR2IR3} missing: run tools/metalsh/build.sh')
+    ca = []
+    if ca_set != 'none':
+        import cavariants
+        desc_path = desc_path or cavariants.find_desc()
+        if desc_path:
+            ca = cavariants.variants(cavariants.Desc(desc_path), ca_set)
+            variants += [(fn, [(n, v) for n, (t, v) in sorted(d_.items())]) for label, fn, d_ in ca]
+            print(f'{len(ca)} CoreAnimation variants ({ca_set}) from {os.path.relpath(desc_path, REPO)}',
+                  file=sys.stderr)
+        else:
+            print('pipelines.desc not found: no CoreAnimation variants (--desc)', file=sys.stderr)
 
     strings = Strings()
     lib_recs, work = [], []
@@ -421,11 +481,17 @@ def main(argv):
             if not os.path.exists(bcp) or open(bcp, 'rb').read() != bc:
                 open(bcp, 'wb').write(bc)
             vlist = [[]]
-            vlist += [fcs for name, fcs in variants if name == f['NAME']]
+            for name, kvs in variants:
+                if name == f['NAME']:
+                    fcs = resolve_variant(f, kvs)
+                    if fcs is not None and fcs not in vlist:
+                        vlist.append(fcs)
+            ctypes = {i: t for n, t, i, fl in f.get('constants', [])}
             for vi, fcs in enumerate(vlist):
-                tag = safe if not fcs else safe + '.' + '_'.join(f'{a}-{b}' for a, b in fcs)
+                tag = safe if not fcs else f'{safe}.fc{fc_digest(fcs):016x}'
                 work.append(dict(lib=li, libname=libname, fidx=fi, name=f['NAME'], type=f['TYPE'], hash=fh,
-                                 bc=bcp, out=os.path.join(wdir, tag), fcs=sorted(fcs)))
+                                 bc=bcp, out=os.path.join(wdir, tag), fcs=fcs, ctypes=ctypes,
+                                 cnst={n: i for n, t, i, fl in f.get('constants', [])}))
     print(f'{len(paths)} libraries, {len(work)} compile jobs, {jobs_n} in parallel', file=sys.stderr)
     with cf.ThreadPoolExecutor(jobs_n) as ex:
         res = list(ex.map(compile_one, [(w['bc'], w['out'], w['fcs']) for w in work]))
@@ -438,7 +504,7 @@ def main(argv):
         w['json'] = json.load(open(w['out'] + '.json'))
         w['bin'] = open(w['out'] + '.bin', 'rb').read()
         w['asm'] = open(w['out'] + '.asm').read()
-        w['fc_types'] = fc_types_of(w['bc']) if w['fcs'] else {}
+        w['fc_types'] = (w['ctypes'] or fc_types_of(w['bc'])) if w['fcs'] else {}
         ok.append(w)
     # duplicate keys (same bitcode in two libraries): keep the first, the code is identical
     seen, uniq, dups = {}, [], 0
@@ -497,8 +563,21 @@ def main(argv):
             j = w['json']
             rep.write(f'{w["hash"].hex()} {fc_digest(w["fcs"]):016x} {w["libname"]}:{w["name"]} '
                       f'{j["stage"][12:].lower()} dwords={j["dwords"]} constlen={j["constlen"]}\n')
+    # the CoreAnimation sets that made it into the cache, by name and CA's types, for
+    # tools/oceanmetal/fc-host.c (library.c's digest of them must find these entries)
+    have = {(w['name'], fc_digest(w['fcs'])) for w in ok}
+    cnst = {w['name']: w['cnst'] for w in ok if w['cnst']}
+    ca_ok = 0
+    with open(out + '.ca-variants', 'w') as cv:
+        cv.write(f'# CoreAnimation function-constant sets ({ca_set}) compiled into {os.path.basename(out)}\n')
+        for label, fn, d_ in ca:
+            ids = cnst.get(fn, {})
+            fcs = sorted((ids[n], v) for n, (t, v) in d_.items() if n in ids)
+            if len(fcs) == len(d_) and (fn, fc_digest(fcs)) in have:
+                cv.write(cavariants.format_line(label, fn, d_))
+                ca_ok += 1
     print(f'{out}: {len(uniq)} entries, {file_size} bytes (code {code}), {len(failed)} failed, '
-          f'{dups} duplicates', file=sys.stderr)
+          f'{dups} duplicates; {ca_ok} of {len(ca)} CoreAnimation variants', file=sys.stderr)
     for w, err in failed:
         print(f'  FAIL {w["libname"]}:{w["name"]}: {err}', file=sys.stderr)
     return 0

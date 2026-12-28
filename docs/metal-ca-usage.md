@@ -114,9 +114,8 @@ The order follows the code. Values come from `mov w2,#imm` at each call.
 `supportsNativeHardwareFP16` YES. This sends CA down its most generic path, and the lph (half) shaders still
 need FP16.
 
-Not answered statically: whether `supportsFamily:1001`=NO also turns off framebuffer fetch. The
-`fc_framebuffer_fetch` function constant exists, but the bit-to-feature mapping in the context flags is not
-decoded.
+Framebuffer fetch does not depend on `supportsFamily:`. `new_metal_context` always sets the context
+flag that makes `fc_framebuffer_fetch` 1 (docs/metal-ca-variants.md §3).
 
 Feature-set queries: `load_pipeline_state`/`load_pipeline` also call `supportsFeatureSet:`, with values read
 from a table, when they pick precompiled pipelines.

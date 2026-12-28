@@ -10,7 +10,8 @@
 //     -> machine code (.bin) + disassembly + a JSON reflection side file
 //
 //   air2ir3 [-fc ID=VAL]... [-fcdef ID]... [-o OUT.bin] [-r OUT.json] [-nir] [-ll] [-tile-fallback] FUNC.bc
-//     -fc ID=VAL  set function constant ID (also marks it defined); others are 0/undefined
+//     -fc ID=VAL  set function constant ID (also marks it defined); others are 0/undefined.
+//                 VAL is the bit pattern (float bits; vector element i at bit i * width)
 //     -o          raw ir3 machine code      -r  JSON reflection (bindings, regs, consts)
 //     -nir / -ll  dump NIR / the prepared LLVM module
 //     -tile-fallback  experimental: imageblock reads become texel fetches of the render target (texture 30 - rt)
@@ -151,7 +152,7 @@ struct Ctx {
    std::map<const PHINode *, nir_variable *> phis;
    std::vector<ArgInfo> outs;            /* return value layout */
    std::vector<nir_variable *> out_vars; /* parallel to outs */
-   std::map<std::string, int> fc_vals;   /* function constant id -> value */
+   std::map<std::string, uint32_t> fc_vals; /* function constant id -> value bits (docs/metal-shader-cache.md 3.4) */
    std::set<int> fc_defined;
    std::map<const GlobalVariable *, int> const_samplers;
    std::map<const GlobalVariable *, nir_variable *> privates;
@@ -232,6 +233,20 @@ static unsigned
 bits(Type *t)
 {
    return t->getScalarSizeInBits();
+}
+
+/* Function-constant values are given (-fc ID=VAL) as the constant's bit pattern, the
+ * encoding of the cache's fc digest (docs/metal-shader-cache.md 3.4): bool 0/1, integers
+ * zero-extended, float/half bits, vector element i at bit i * element width (uchar3
+ * fc_color_opcodes 0x060105 = {5, 1, 6}). Lane I of type T from that pattern. */
+static uint64_t
+fc_lane_bits(Type *t, uint32_t val, unsigned i)
+{
+   unsigned w = bits(t), n = ncomp(t);
+   if (n > 1 && n * w > 32)
+      unsupported("vector function constant wider than 32 bits");
+   uint64_t mask = w >= 64 ? ~0ull : (1ull << w) - 1;
+   return ((uint64_t)val >> (i * w)) & mask;
 }
 
 static nir_def *imm_const(Ctx &c, const Constant *k, Type *t);
@@ -694,11 +709,15 @@ load_const_global(Ctx &c, const Val &p, Type *t)
    auto pos = name.find("MTL_FC_INIT_");
    if (pos != std::string::npos) {
       int id = atoi(name.c_str() + pos + 12);
-      int val = c.fc_vals.count(std::to_string(id)) ? c.fc_vals[std::to_string(id)] : 0;
+      uint32_t val = c.fc_vals.count(std::to_string(id)) ? c.fc_vals[std::to_string(id)] : 0;
       jadd(c, "{\"function_constant\":" + std::to_string(id) + ",\"value\":" + std::to_string(val) + "}");
-      if (t->isFloatingPointTy())
-         return nir_imm_floatN_t(&c.b, val, bits(t));
-      return nir_imm_intN_t(&c.b, val, bits(t));
+      if (!t->isIntOrIntVectorTy() && !t->isFPOrFPVectorTy())
+         unsupported("function constant of a non-scalar, non-vector type");
+      nir_def *lane[NIR_MAX_VEC_COMPONENTS];
+      unsigned n = ncomp(t);
+      for (unsigned i = 0; i < n; i++)
+         lane[i] = nir_imm_intN_t(&c.b, fc_lane_bits(t, val, i), bits(t));
+      return n == 1 ? lane[0] : nir_vec(&c.b, lane, n);
    }
    if (!gv->hasInitializer())
       unsupported("load from constant global without initializer: " + name);
@@ -1482,6 +1501,22 @@ instr(Ctx &c, const Instruction &I)
 
 /* ------------------------------------------------------------ driver */
 
+/* the LLVM constant of type T for a function-constant value (bit pattern, see fc_lane_bits) */
+static Constant *
+fc_constant(Type *t, uint32_t val)
+{
+   Type *et = t->getScalarType();
+   if (!et->isIntegerTy() && !et->isHalfTy() && !et->isFloatTy() && !et->isDoubleTy())
+      unsupported("function constant of a non-scalar, non-vector type");
+   std::vector<Constant *> lanes;
+   for (unsigned i = 0; i < ncomp(t); i++) {
+      APInt v(bits(t), fc_lane_bits(t, val, i));
+      lanes.push_back(et->isIntegerTy() ? (Constant *)ConstantInt::get(et, v)
+                                        : ConstantFP::get(et, APFloat(et->getFltSemantics(), v)));
+   }
+   return isa<FixedVectorType>(t) ? ConstantVector::get(lanes) : lanes[0];
+}
+
 /* LLVM-level preparation of the AIR module:
  *  - bake function constants (MTL_FC_INIT_<id> globals, is_function_constant_defined)
  *  - run the static initialisers (they compute derived predicates) at entry
@@ -1507,11 +1542,10 @@ prepare_module(Ctx &c, Module &M)
          continue;
       int id = atoi(gv.getName().data() + pos + 12);
       std::string ids = std::to_string(id);
-      int val = c.fc_vals.count(ids) ? c.fc_vals[ids] : 0;
+      uint32_t val = c.fc_vals.count(ids) ? c.fc_vals[ids] : 0;
       for (User *u : make_early_inc_range(gv.users())) {
          if (auto *ld = dyn_cast<LoadInst>(u)) {
-            Type *t = ld->getType();
-            Constant *k = t->isFloatingPointTy() ? ConstantFP::get(t, (double)val) : ConstantInt::get(t, val);
+            Constant *k = fc_constant(ld->getType(), val);
             ld->replaceAllUsesWith(k);
             ld->eraseFromParent();
          } else if (auto *call = dyn_cast<CallInst>(u)) {
@@ -1781,7 +1815,12 @@ main(int argc, char **argv)
       else if (a == "-fc" && i + 1 < argc) {
          std::string kv = argv[++i];
          auto eq = kv.find('=');
-         c.fc_vals[kv.substr(0, eq)] = atoi(kv.c_str() + eq + 1);
+         if (eq == std::string::npos) {
+            fprintf(stderr, "air2ir3: -fc needs ID=VALUE\n");
+            return 2;
+         }
+         /* the value's bit pattern: decimal, 0x hex, or negative */
+         c.fc_vals[std::to_string(atoi(kv.c_str()))] = (uint32_t)strtoll(kv.c_str() + eq + 1, nullptr, 0);
          c.fc_defined.insert(atoi(kv.c_str()));
       } else if (a == "-fcdef" && i + 1 < argc)
          c.fc_defined.insert(atoi(argv[++i]));

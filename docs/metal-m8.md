@@ -29,7 +29,8 @@ bytes per row).
 - `newFunctionWithName:` / `...constantValues:error:` / `newFunctionWithDescriptor:error:` (+ the
   `completionHandler:` forms) bind the function to the cache entry (HASH, fc digest). Constant values are read
   with `MTLFunctionConstantValues`' `newIndexedConstantArray` / `newNamedConstantArray` (names resolved with
-  the CNST table); scalars only (bool, char, short, int, their unsigned forms, half and float bits). A
+  the CNST table, `om_fc_add`): scalars (bool, char, short, int, their unsigned forms, half and float bits)
+  and 8/16-bit vectors up to 32 bits (CA's `uchar3 fc_color_opcodes`; docs/metal-ca-variants.md). A
   function whose entry is missing is still returned; pipeline creation then fails and says why.
 - The cache comes from `$OCEANMETAL_SHADER_CACHE` or `OceanMetal.bundle/ocean-shaders.cache` (next to the
   bundle executable, found with `dladdr`). `build.sh` copies `build/metalsh/ocean-shaders.cache` there
@@ -99,8 +100,8 @@ Since the streams equal M7's, ogpu-pipe's result predicts M8's; a difference bet
 Objective-C glue (bindings, uploads) rather than the GPU state.
 
 ## Gaps
-- Not run on hardware. Function-constant specialisations need `mkcache.py --variants` entries (CA's FC sets
-  are not decoded), so CA's QuartzCore uber shaders only bind without constants.
+- Not run on hardware. CA's uber-shader function-constant sets are cached for the specs Apple precompiles
+  (adapted to no memoryless attachments, docs/metal-ca-variants.md); a spec outside them has no entry.
 - Only colour attachment 0 is rendered (objects.c's pass); no depth/stencil, MSAA, wireframe, compute, tile
   shaders; border colours other than transparent black; render.c's texture descriptors cover 2D, level 0 (surface.c can create more types, levels and formats).
 - Pushed constants are captured at encode time, not at execution.

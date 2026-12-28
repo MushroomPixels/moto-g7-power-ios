@@ -14,6 +14,8 @@
 #   and build/oceangpu/m7/sh);
 # - the M10 scheduler / IB ring (m10core.c) keep their ordering rules against
 #   a mock kernel (m10-host.c, built with the host cc);
+# - library.c's function-constant digest of CoreAnimation's constant sets finds
+#   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -75,6 +77,24 @@ else
 	fail=1
 fi
 rm -rf "$m10tmp"
+
+echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
+root=$(cd "$here/../.." && pwd)
+fccache=${OM_SHADER_CACHE:-$root/build/metalsh/ocean-shaders.cache}
+fclib=$root/build/metalre-sh/QuartzCore-default.metallib
+if [ -f "$fccache" ] && [ -f "$fccache.ca-variants" ] && [ -f "$fclib" ]; then
+	fctmp=$(mktemp -d)
+	if cc -O1 -Wall -Wextra -Werror -DOM_FC_HOST -I "$here" -I "$here/../metalsh" "$here/fc-host.c" \
+		"$here/library.c" "$here/m8core.c" "$here/../metalsh/ocean_a5xx_emit.c" -o "$fctmp/fc-host"; then
+		"$fctmp/fc-host" "$fccache" "$fclib" "$fccache.ca-variants" | tail -2 || fail=1
+	else
+		echo "  fc-host did not build"
+		fail=1
+	fi
+	rm -rf "$fctmp"
+else
+	echo "  (no shader cache with CoreAnimation variants, or no QuartzCore default.metallib: skipped)"
+fi
 
 if [ -f "$out/OceanMetal.bundle/ocean-shaders.cache" ]; then
 	echo "== bundle shader cache: $(stat -c %s "$out/OceanMetal.bundle/ocean-shaders.cache") bytes"

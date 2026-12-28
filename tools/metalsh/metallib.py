@@ -102,9 +102,38 @@ def parse(path):
     if o < pub_off:
         tags, _ = parse_tags(b, o)
         ext = [(t, decode_tag(t, v)) for t, v in tags]
+    for f in funcs:
+        try:
+            f["constants"] = function_constants(b, pub_off, pub_sz, f)
+        except (ValueError, IndexError, struct.error):
+            f["constants"] = []   # malformed public metadata: as if there were no constants
     hdr["functions"] = funcs
     hdr["header_ext"] = ext
     return b, hdr
+
+
+def function_constants(b, pub_off, pub_sz, f):
+    """The function's CNST tag in the public metadata (as tools/oceanmetal/m8core.c
+    reads it): u16 count, then per constant name NUL, u8 MTLDataType, u16 index,
+    u8 flags. Returns [(name, MTLDataType, index, flags)]."""
+    po = f.get("OFFT", {}).get("public_md")
+    if po is None or po + 4 > pub_sz:
+        return []
+    psz = u32(b, pub_off + po)
+    if psz < 4 or po + psz > pub_sz:
+        return []
+    tags, _ = parse_tags(b, pub_off + po + 4, pub_off + po + psz)
+    c = next((v for t, v in tags if t == "CNST"), None)
+    if not c or len(c) < 2:
+        return []
+    out, i = [], 2
+    for _ in range(u16(c, 0)):
+        e = c.index(b"\0", i)
+        if e + 5 > len(c):
+            raise ValueError(f"{f.get('NAME')}: truncated CNST")
+        out.append((c[i:e].decode(), c[e + 1], u16(c, e + 2), c[e + 4]))
+        i = e + 5
+    return out
 
 
 def raw_bitcode(blob):

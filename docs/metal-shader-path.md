@@ -279,7 +279,8 @@ tools/metalsh/run-corpus.sh build/metalre-sh/bc/QuartzCore-default build/metalre
   predicate folds to false.
 - The JSON also gives the hardware input/output register ids (`hw_input`/`hw_output`: slot, regid,
   compmask, inloc), which the SP/VPC/VFD register setup needs.
-- Function constants: `-fc ID=VAL`; undefined ones are 0 and "not defined". The LLVM pre-pass folds
+- Function constants: `-fc ID=VAL`, VAL being the bit pattern (vector element i at bit i × width, float
+  bits); undefined ones are 0 and "not defined". The LLVM pre-pass folds
   them, runs the static initialiser at the entry, resolves derived globals stored once with a
   constant, inlines helpers, and cleans up (`always-inline,function(sroa,early-cse,gvn,sccp,simplifycfg,adce)`).
 
@@ -326,7 +327,8 @@ tools/metalsh/run-corpus.sh build/metalre-sh/bc/QuartzCore-default build/metalre
    - Option 2: it plugs into `MTLCompilerService` as the "compiler plugin".
    - Either way, cache by `HASH` + FC values.
 5. **On-device build** of `air2ir3` (arm64 iOS: LLVM static libraries + Mesa). Until then, use AOT for
-   CA's known pipelines: `pipelines.desc` lists the specialisations CA asks for.
+   CA's known pipelines: `pipelines.desc` lists the specialisations CA asks for (decoded and cached,
+   `docs/metal-ca-variants.md`).
 
 No large toolchains were downloaded. Everything used the system LLVM 23, the existing Mesa checkout
 (`build/mesa`, main at 0dd1b30) and the existing `build/pyenv`.

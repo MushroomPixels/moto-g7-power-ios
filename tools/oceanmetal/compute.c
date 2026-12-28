@@ -332,11 +332,12 @@ cenc_setPipeline(id self, SEL _cmd, id pipe)
 
 /* LEN bytes of the encoder's arena, 16-byte aligned */
 static int
-arena_alloc(struct om_cenc *e, uint32_t len, id *obj, uint64_t *off, uint8_t **cpu)
+arena_alloc_aligned(struct om_cenc *e, uint32_t len, uint32_t align, id *obj, uint64_t *off, uint8_t **cpu)
 {
 	if (len == 0 || len > OM_ARENA_SIZE) {
 		return 0;
 	}
+	e->arena_used = (e->arena_used + align - 1) & ~(align - 1);    /* align: a power of two >= 16 */
 	if (e->arena == NULL || e->arena_used + len > OM_ARENA_SIZE) {
 		id b = om_arena_get(g_device);
 		if (b == NULL) {
@@ -357,6 +358,14 @@ arena_alloc(struct om_cenc *e, uint32_t len, id *obj, uint64_t *off, uint8_t **c
 	*cpu = e->arena_cpu + e->arena_used;
 	e->arena_used = (e->arena_used + len + 15u) & ~15u;
 	return 1;
+}
+
+#define TABLE_ALIGN 256u        /* as render.c: texture descriptor tables and border colours */
+
+static int
+arena_alloc(struct om_cenc *e, uint32_t len, id *obj, uint64_t *off, uint8_t **cpu)
+{
+	return arena_alloc_aligned(e, len, 16, obj, off, cpu);
 }
 
 static void
@@ -627,7 +636,7 @@ dispatch(id self, struct mtl_size groups, struct mtl_size local, struct mtl_size
 	struct om_res *ar;
 	uint32_t tsz = ocs_tex_table_size(&k);
 	if (!fail && tsz) {
-		if (arena_alloc(e, tsz, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
+		if (arena_alloc_aligned(e, tsz, TABLE_ALIGN, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
 			b.tex_table = (struct oa5_mem){ acpu, ga_addr(ar->ga + aoff), tsz };
 		} else {
 			fail = "no memory for the texture table";
@@ -635,7 +644,7 @@ dispatch(id self, struct mtl_size groups, struct mtl_size local, struct mtl_size
 	}
 	uint32_t bsz = fail ? 0 : ocs_border_size(&k, &b);   /* bound and constexpr samplers */
 	if (bsz) {
-		if (arena_alloc(e, bsz, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
+		if (arena_alloc_aligned(e, bsz, TABLE_ALIGN, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
 			b.border = (struct oa5_mem){ acpu, ga_addr(ar->ga + aoff), bsz };
 		} else {
 			fail = "no memory for the border colours";

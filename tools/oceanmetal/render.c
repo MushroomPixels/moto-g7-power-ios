@@ -586,6 +586,14 @@ om_m8_enc_free(void *p)
 
 static int g_draw_full;         /* OCEANMETAL_DRAW_FULL=1: the complete sequence for every draw */
 
+/* private, for mtl-probe's CA frame diagnostics: OCEANMETAL_DRAW_FULL at run time */
+static void
+dev_oceanSetDrawFull(id self, SEL _cmd, BOOL on)
+{
+	NOTE(self, _cmd);
+	g_draw_full = on ? 1 : 0;
+}
+
 /* OBJ (a buffer, or a texture when TEX) stays alive with CB until it retired and is in its
  * resource list if it needs sync (om_cb_hold): once per encoder (the encoder belongs to one
  * command buffer); 0 if the list is full */
@@ -609,11 +617,12 @@ keep(id cb, struct m8_enc *st, id obj, int tex)
 
 /* LEN bytes of the arena (16-byte aligned): buffer object and offset */
 static int
-arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uint8_t **cpu)
+arena_alloc_aligned(id enc, struct m8_enc *st, uint32_t len, uint32_t align, id *obj, uint64_t *off, uint8_t **cpu)
 {
 	if (len == 0 || len > ARENA_SIZE) {
 		return 0;
 	}
+	st->arena_used = (st->arena_used + align - 1) & ~(align - 1);    /* align: a power of two >= 16 */
 	if (st->arena == NULL || st->arena_used + len > ARENA_SIZE) {
 		id b = arena_get(m_id(enc, "device"));
 		if (b == NULL) {
@@ -634,6 +643,17 @@ arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uin
 	*cpu = st->arena_cpu + st->arena_used;
 	st->arena_used = (st->arena_used + len + 15u) & ~15u;
 	return 1;
+}
+
+/* descriptor tables and border colours: the texture unit reads them at a 64-byte stride from a base
+ * that must be aligned (boot 111: an image layer's table at a 16-byte aligned arena offset sampled
+ * as transparent black); 256 covers both */
+#define TABLE_ALIGN 256u
+
+static int
+arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uint8_t **cpu)
+{
+	return arena_alloc_aligned(enc, st, len, 16, obj, off, cpu);
 }
 
 static void
@@ -1172,7 +1192,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	/* bound and constexpr samplers; the emitter writes the colours */
 	uint32_t bsz = fail ? 0 : oa5_border_size(&p, &ds);
 	if (bsz) {
-		if (arena_alloc(enc, st, bsz, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+		if (arena_alloc_aligned(enc, st, bsz, TABLE_ALIGN, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
 			memset(acpu, 0, bsz);
 			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), bsz };
 			if (!keep(cb, st, aobj, 0)) {
@@ -1185,7 +1205,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	for (int s = 0; s < 2 && !fail; s++) {
 		uint32_t n = oa5_tex_table_size(s ? &p.fs : &p.vs);
 		if (n) {
-			if (arena_alloc(enc, st, n, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+			if (arena_alloc_aligned(enc, st, n, TABLE_ALIGN, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
 				(s ? &ds.fs : &ds.vs)->tex_table = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), n };
 				if (!keep(cb, st, aobj, 0)) {
 					fail = "too many resources in the command buffer (texture table)";
@@ -1416,6 +1436,7 @@ om_m8_init(Class dev, Class renc)
 	}
 
 	ok &= add(dev, "newSamplerStateWithDescriptor:", (void *)dev_newSamplerStateWithDescriptor, "@24@0:8@16");
+	ok &= add(dev, "oceanSetDrawFull:", (void *)dev_oceanSetDrawFull, "v20@0:8B16");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)dev_newRPSOptions,
 	    "@48@0:8@16Q24^@32^@40");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:completionHandler:", (void *)dev_newRPSHandler,

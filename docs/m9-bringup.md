@@ -477,6 +477,22 @@ The two lines side by side are the generic-versus-specialised decision in number
 `OCEANMETAL_DRAW_FULL=1` and/or `OCEANMETAL_FS_TWO_QUADS=1` in mtl-probe's environment the same test shows
 the old draw path and thread size.
 
+**Boot 111: the specialised frame was the clear colour.** The source texels read back right, the output
+stayed 0xff000000. The image-layer FS (`fixed_frag_lph_cph` TimgA2Xhf_Isrc/A1, 11 instructions:
+`samb t#3, s#0`) is flagged `FB_FETCH` by its `[[color(0)]]` argument (`fc_framebuffer_fetch` 1), so its
+textures go through the emitter's indirect descriptor table, which render.c put in the `set*Bytes` arena
+at a 16-byte aligned offset (after the 64 + 64 + 4 bytes of `set*Bytes` data: 0x90, then 0x800 apart).
+The shader sweep, which passes, has its tables at aligned addresses of its own; M8 `tex` (passes) has no
+table. The YCbCr pipeline's planes read 0 the same way (docs/metal-ca-compositing.md §6.5). Changes:
+- render.c and compute.c put descriptor tables and border colours at 256-byte aligned arena offsets
+  (`TABLE_ALIGN`) [inf: the texture unit needs an aligned table base; not verified];
+- the emitter loads the direct texture / sampler state (slots 0..15) as well when it uses the table, for
+  the plain `t#`/`s#` forms such shaders contain next to `sam.s2en`;
+- the CA frame test runs three more variants of the same frame, each with the same expected picture:
+  `specialised, OCEANMETAL_DRAW_FULL` (the old per-draw sequence: isolates the continued-pass / prebaked
+  path), `specialised, blending off` (0x00000000 = the FS wrote transparent black, the texture read 0;
+  the clear colour = nothing rasterised), and the generic fallback (now also after a failure).
+
 ## 12. Boot 100: frames complete, the panel stays black
 
 Log: `device-info/logs/live-20261228-032647.txt`. backboardd (pid 499) composited on the GPU: the

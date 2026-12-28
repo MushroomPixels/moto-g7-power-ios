@@ -113,6 +113,7 @@ static void msg_v_id(id o, const char *s, id a) { ((void (*)(id, SEL, id))objc_m
 static void msg_v_u64(id o, const char *s, uint64_t a) { ((void (*)(id, SEL, uint64_t))objc_msgSend)(o, S(s), a); }
 static id msg_id_u64(id o, const char *s, uint64_t a) { return ((id (*)(id, SEL, uint64_t))objc_msgSend)(o, S(s), a); }
 static id cls(const char *n) { return (id)objc_getClass(n); }
+static BOOL msg_b_sel(id o, const char *s, SEL a) { return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(o, S(s), a); }
 static id str(const char *s) { return ((id (*)(id, SEL, const char *))objc_msgSend)(cls("NSString"), S("stringWithUTF8String:"), s); }
 
 #define CB_COMPLETED 4
@@ -470,7 +471,7 @@ say_ms3(const char *label, double v)
  * TimgA2Xhf_Isrc/A1: all 58 constants; NOISE_WIDTH 0) and its vertex set (VfxU100Xh);
  * NOISE_WIDTH != 0 makes a set the cache does not have: the generic fallback (section 8) */
 static id
-image_layer_pipeline(id dev, uint8_t noise_width)
+image_layer_pipeline(id dev, uint8_t noise_width, int blend)
 {
 	id url = ((id (*)(id, SEL, id))objc_msgSend)(cls("NSURL"), S("fileURLWithPath:"),
 	    str("/System/Library/Frameworks/QuartzCore.framework/default.metallib"));
@@ -527,7 +528,7 @@ image_layer_pipeline(id dev, uint8_t noise_width)
 		msg_v_id(pd, "setFragmentFunction:", ff);
 		id ca = msg_id_u64(msg_id(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
 		msg_v_u64(ca, "setPixelFormat:", PF_BGRA8);
-		((void (*)(id, SEL, BOOL))objc_msgSend)(ca, S("setBlendingEnabled:"), YES);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(ca, S("setBlendingEnabled:"), blend ? YES : NO);
 		msg_v_u64(ca, "setSourceRGBBlendFactor:", BF_ONE);
 		msg_v_u64(ca, "setSourceAlphaBlendFactor:", BF_ONE);
 		msg_v_u64(ca, "setDestinationRGBBlendFactor:", BF_ONE_MINUS_SRC_ALPHA);
@@ -881,12 +882,28 @@ ca_timing(id dev, id q)
 		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	}
 	int ok = sc.vb && sc.ib && sc.wall && sc.icon[3] && sc.samp;
-	id ps = ok ? image_layer_pipeline(dev, 0) : NULL;
+	int have = ok;
+	id ps = ok ? image_layer_pipeline(dev, 0, 1) : NULL;
 	if (ps == NULL) {
 		ok = result("timing (no image-layer pipeline: TimgA2Xhf_Isrc/A1 + VfxU100Xh)", 0);
 	} else {
 		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
+		/* the same draws with the old draw path (restore, prep and program per draw): isolates
+		 * the continued-pass / prebaked-program stream (render.c, OCEANMETAL_DRAW_FULL) */
+		BOOL full = msg_b_sel(dev, "respondsToSelector:", S("oceanSetDrawFull:"));
+		if (full) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetDrawFull:"), YES);
+			ok &= ca_timing_run(dev, q, "specialised, OCEANMETAL_DRAW_FULL", ps, &sc, 3);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetDrawFull:"), NO);
+		}
 		msg_v(ps, "release");
+		/* blending off: the FS output itself lands (texel colours), or 0x00000000 (the FS wrote
+		 * transparent black: the texture read 0), or the clear colour stays (nothing rasterised) */
+		id nb = image_layer_pipeline(dev, 0, 0);
+		if (nb) {
+			ok &= ca_timing_run(dev, q, "specialised, blending off", nb, &sc, 3);
+			msg_v(nb, "release");
+		}
 	}
 	/* the same frame through the generic fallback (an image-layer set the cache does not have:
 	 * fc_noise_width 7); the miss stays out of the miss file */
@@ -896,12 +913,12 @@ ca_timing(id dev, id q)
 		keep[i] = old[i];
 	}
 	(void)setenv("OCEANMETAL_FC_MISS_LOG", "", 1);
-	id gps = ok ? image_layer_pipeline(dev, 7) : NULL;
+	id gps = have ? image_layer_pipeline(dev, 7, 1) : NULL;     /* also after a failure: compares */
 	(void)setenv("OCEANMETAL_FC_MISS_LOG", old ? keep : "/private/var/tmp/oceanmetal-fc-misses.txt", 1);
 	if (gps) {
 		ok &= ca_timing_run(dev, q, "generic fallback", gps, &sc, 5);
 		msg_v(gps, "release");
-	} else if (ok) {
+	} else if (have) {
 		ok = result("timing (no generic fallback pipeline)", 0);
 	}
 	id objs[] = { sc.vb, sc.ib, sc.wall, sc.icon[0], sc.icon[1], sc.icon[2], sc.icon[3], sc.samp };

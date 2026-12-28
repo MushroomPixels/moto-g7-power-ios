@@ -1081,6 +1081,41 @@ fb_read_words(struct oa5_ring *r, const struct oa5_framebuffer *fb, unsigned rt,
 }
 
 /* emit_textures (direct) / emit_textures_indirect */
+/* textures / samplers as CP_LOAD_STATE4 ST4_CONSTANTS / ST4_SHADER (fd5 emit_textures) */
+static void
+emit_direct_tex(struct oa5_ring *r, uint32_t block, const struct oa5_stage_bindings *b,
+                const struct oa5_sampler *const samp[32], unsigned bcolor_base, unsigned nt, unsigned ns, bool *border)
+{
+   if (ns) {
+      load_state4_direct(r, block, A5E_ST4_SHADER, ns, 0, 4 * ns);
+      for (unsigned i = 0; i < ns; i++) {
+         uint32_t d[4];
+         oa5_sampler_words(r, samp[i], bcolor_base + i, d, border);
+         for (unsigned k = 0; k < 4; k++)
+            out(r, d[k]);
+      }
+   }
+   if (nt) {
+      load_state4_direct(r, block, A5E_ST4_CONSTANTS, nt, 0, 12 * nt);
+      for (unsigned i = 0; i < nt; i++) {
+         const struct oa5_texture *t = b->textures[i];
+         uint32_t d[12];
+         tex_words(r, t, d);
+         for (unsigned k = 0; k < 4; k++)
+            out(r, d[k]);
+         if (t) {
+            reloc(r, t->base, false, 0);
+            reloc(r, t->base, true, d[5]);
+         } else {
+            out(r, d[4]);
+            out(r, d[5]);
+         }
+         for (unsigned k = 6; k < 12; k++)
+            out(r, d[k]);
+      }
+   }
+}
+
 static bool
 emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_shader *s,
               const struct oa5_stage_bindings *b, bool fs, unsigned bcolor_base, const struct oa5_mem *bmem,
@@ -1109,39 +1144,20 @@ emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
          fail(r, "%s: border colour %u needs CPU-visible ds->border memory", osc_str(s->f, e->name),
               samp[i]->border_color);
    }
-   if (!uses_indirect_tex(e)) {
-      if (ns) {
-         load_state4_direct(r, block, A5E_ST4_SHADER, ns, 0, 4 * ns);
-         for (unsigned i = 0; i < ns; i++) {
-            uint32_t d[4];
-            oa5_sampler_words(r, samp[i], bcolor_base + i, d, &border);
-            for (unsigned k = 0; k < 4; k++)
-               out(r, d[k]);
-         }
-      }
-      if (nt) {
-         load_state4_direct(r, block, A5E_ST4_CONSTANTS, nt, 0, 12 * nt);
-         for (unsigned i = 0; i < nt; i++) {
-            const struct oa5_texture *t = b->textures[i];
-            uint32_t d[12];
-            tex_words(r, t, d);
-            for (unsigned k = 0; k < 4; k++)
-               out(r, d[k]);
-            if (t) {
-               reloc(r, t->base, false, 0);
-               reloc(r, t->base, true, d[5]);
-            } else {
-               out(r, d[4]);
-               out(r, d[5]);
-            }
-            for (unsigned k = 6; k < 12; k++)
-               out(r, d[k]);
-         }
-      }
+   bool indirect = uses_indirect_tex(e);
+   if (indirect) {
+      /* the direct state too, for the plain t#/s# forms the code may use next to (or instead
+       * of) sam.s2en: boot 111's specialised image layer (fixed_frag_lph_cph TimgA2Xhf_Isrc,
+       * flagged FB_FETCH by its [[color(0)]] argument, reading t#3/s#0) drew nothing with the
+       * descriptors in the table only. Slots 0..15, as many as the code can reach directly. */
+      unsigned dt = nt < 16 ? nt : 16, dsn = ns < 16 ? ns : 16;
+      emit_direct_tex(r, block, b, samp, bcolor_base, dt, dsn, &border);
+   } else {
+      emit_direct_tex(r, block, b, samp, bcolor_base, nt, ns, &border);
       return border;
    }
    /* indirect: twelve-dword descriptors at a sixteen-dword stride in memory,
-    * read by sam.s2en (and the plain t#/s# forms) through TPL1_xS_TEX_CONST/SAMP */
+    * read by sam.s2en through TPL1_xS_TEX_CONST/SAMP (the plain forms: the direct state above) */
    uint32_t con_bytes = (nt * 64 + 63) & ~63u;
    uint32_t samp_bytes = ((ns ? ns : 1) * 16 + 63) & ~63u;
    if (!b->tex_table.cpu || b->tex_table.size < con_bytes + samp_bytes) {

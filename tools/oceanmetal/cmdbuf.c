@@ -13,7 +13,7 @@
  * -contents writes are not tracked); after it, those the GPU wrote are
  * invalidated / copied back (res_invalidate). Nothing else is touched.
  *
- * Asynchronous path (M10; /dev/oceangpu API 2 with OGPU_SUBMIT_ASYNC +
+ * Asynchronous path (M10; /dev/oceangpu API >= 2 with OGPU_SUBMIT_ASYNC +
  * OGPU_WAIT, the IB ring allocated, not -oceanSetLegacyCommits:YES):
  *   - -commit turns the steps into m10core.c segments and appends the command
  *     buffer to the device-wide om_sched queue, which submits every GPU range
@@ -33,10 +33,18 @@
  *     order (copy-back / invalidate, status, IOSurface use counts, completed
  *     handlers) and starts what became startable (CPU steps, later ranges).
  *     With nothing queued it sleeps on a semaphore that -commit signals.
+ *   - API 3: every GPU range goes out with OGPU_SUBMIT2 instead, listing each
+ *     imported IOSurface the command buffer uses (READ, plus WRITE when the
+ *     GPU writes it; m10core.c om_reslist_build). The kernel then does the
+ *     cache maintenance for those (the driver's OGPU_SYNC clean is skipped)
+ *     and records the submit on each surface, so SwapEnd waits for it. The
+ *     invalidate after completion stays (CPU readers). A kernel answering
+ *     ENOTTY switches the process back to SUBMIT_ASYNC.
  *   - -waitUntilCompleted waits on the command buffer's fence (OGPU_WAIT) and
- *     then for its retirement; -commitAndWaitUntilSubmitted (YES) still waits
- *     for completion (the display path needs "the GPU wrote the IOSurface"
- *     until the kernel fences swaps, K3).
+ *     then for its retirement; -commitAndWaitUntilSubmitted (YES) returns
+ *     once the command buffer is queued when the kernel fences the display
+ *     for it (om_submit_return_early: SUBMIT2 only, every written IOSurface
+ *     imported), else after completion as before (K3).
  * Synchronous path (API 1 kernels, legacy mode, no IB ring or no thread):
  * -commit runs everything on the calling thread with OGPU_SUBMIT through
  * g_ring and returns after the GPU finished, as in M6-M9 (after draining the
@@ -404,9 +412,12 @@ make_error(struct om_cb *c, long code, const char *why)
 static int *errno_ptr(void) { return __error(); }
 
 /* Before a GPU range: what the CPU changed, to the GPU (IOSurfaces re-read on
- * the first range of the commit: anyone may have drawn into them). */
+ * the first range of the commit: anyone may have drawn into them). KERNEL:
+ * the range goes out with OGPU_SUBMIT2 listing every imported IOSurface, so
+ * the kernel cleans (read) / cleans + invalidates (written) them itself and
+ * the driver skips its own OGPU_SYNC for those. */
 static int
-flush_targets(struct om_cb *c)
+flush_targets(struct om_cb *c, int kernel)
 {
 	int ok = 1;
 	if (!c->prepared) {
@@ -420,7 +431,9 @@ flush_targets(struct om_cb *c)
 	}
 	for (uint32_t i = 0; ok && i < c->ntargets; i++) {
 		struct om_res *r = om_root(c->targets[i]);
-		if (r->dirty || !r->is_tex) {   /* buffers: -contents writes are not tracked */
+		if (kernel && r->import) {
+			r->dirty = 0;           /* in the SUBMIT2 list (s_submit) */
+		} else if (r->dirty || !r->is_tex) {    /* buffers: -contents writes are not tracked */
 			ok = res_flush(r);
 		}
 	}
@@ -428,7 +441,12 @@ flush_targets(struct om_cb *c)
 }
 
 /* After GPU work (finished): what the GPU wrote, back to the CPU's view
- * (also after a failure: shows what the GPU did). */
+ * (also after a failure: shows what the GPU did). Imported IOSurfaces too,
+ * with SUBMIT2 as well: the kernel only invalidates before the GPU work (and
+ * SwapEnd for the display's own copy), so a CPU reader of the surface
+ * (getBytes:, a CPU blit, IOSurface base-address reads after
+ * waitUntilCompleted) still needs OGPU_SYNC_INVAL after the fence: a cached
+ * line may have been fetched (speculatively) while the GPU was writing. */
 static int
 post_targets(struct om_cb *c)
 {
@@ -462,7 +480,7 @@ log_commit(struct om_cb *c, int ok, int async)
 		put_s(&l, " CPU steps");
 	}
 	if (c->nsubmit) {
-		put_s(&l, async ? ", SUBMIT_ASYNC x" : ", SUBMIT x");
+		put_s(&l, !async ? ", SUBMIT x" : c->nsubmit2 == c->nsubmit ? ", SUBMIT2 x" : ", SUBMIT_ASYNC x");
 		put_u(&l, c->nsubmit);
 		put_s(&l, " seq ");
 		put_u(&l, c->seq);
@@ -515,7 +533,7 @@ cb_scheduled(struct om_cb *c)
 static int
 run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 {
-	if (!flush_targets(c)) {
+	if (!flush_targets(c, 0)) {
 		c->why = "copying data to the GPU failed";
 		return 0;
 	}
@@ -622,6 +640,46 @@ ring_wait(void *ctx, uint32_t seq, int block)
 	}
 }
 
+/* ---- OGPU_SUBMIT2 (API 3) */
+
+_Static_assert(sizeof(struct om_resent) == sizeof(struct ogpu_res) && OM_RES_READ == OGPU_RES_READ &&
+    OM_RES_WRITE == OGPU_RES_WRITE && OM_MAXRES == OGPU_MAXRES, "m10core.h's SUBMIT2 list is struct ogpu_res");
+/* a command buffer lists at most CB_MAXTARGETS resources, so its imports always fit one SUBMIT2;
+ * om_reslist_build's -1 (the command buffer fails) guards against either limit changing */
+_Static_assert(CB_MAXTARGETS <= OGPU_MAXRES, "more resources per command buffer than OGPU_MAXRES");
+
+static int g_submit2_off;       /* the kernel answered ENOTTY to OGPU_SUBMIT2: SUBMIT_ASYNC from then on */
+
+/* GPU ranges go out with OGPU_SUBMIT2 (sched lock held) */
+static int use_submit2(void) { return g_api >= 3 && !g_submit2_off; }
+
+/* C's resource list as m10core sees it (IN has room for CB_MAXTARGETS) */
+static uint32_t
+cb_resin(struct om_cb *c, struct om_resin *in)
+{
+	for (uint32_t i = 0; i < c->ntargets; i++) {
+		struct om_res *r = om_root(c->targets[i]);
+		in[i].handle = r->h;
+		in[i].import = (uint8_t)(r->import && r->h);
+		in[i].surf = (uint8_t)(r->surf != NULL);
+		in[i].written = c->target_written[i];
+	}
+	return c->ntargets;
+}
+
+/* SUBMIT2 of 4N bytes at OFF in g_ib listing RES[0..NRES): 0 and *seq, or the errno */
+static int
+submit2(uint64_t off, uint32_t n, const struct om_resent *res, int nres, uint32_t *seq)
+{
+	struct ogpu_submit2 s2 = { g_ib.handle, n, off, SUBMIT_TIMEOUT_MS, 0, (uint32_t)nres, 0, (uint64_t)(uintptr_t)res };
+	if (ioctl(g_fd, OGPU_SUBMIT2, &s2) != 0) {
+		int e = *errno_ptr();
+		return e ? e : 1;
+	}
+	*seq = s2.seq;
+	return 0;
+}
+
 static int
 s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 {
@@ -631,7 +689,17 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	if (c->t_kernel_end == 0) {
 		c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
 	}
-	if (!flush_targets(c)) {
+	/* API 3: every import the command buffer uses, on each of its GPU ranges (a CPU step between
+	 * two ranges may have written one: the kernel cleans it again) */
+	int k2 = use_submit2();
+	struct om_resin in[CB_MAXTARGETS];
+	struct om_resent res[OM_MAXRES];
+	int nres = k2 ? om_reslist_build(in, cb_resin(c, in), res, OM_MAXRES) : 0;
+	if (nres < 0) {
+		c->why = "more imported IOSurfaces in one command buffer than OGPU_SUBMIT2 can list (OGPU_MAXRES)";
+		return 1;
+	}
+	if (!flush_targets(c, k2)) {
 		c->why = "copying data to the GPU failed";
 		return 1;
 	}
@@ -646,15 +714,36 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		c->why = "copying the command stream to the GPU failed";
 		return 1;
 	}
-	struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
-	if (ioctl(g_fd, OGPU_SUBMIT_ASYNC, &sb) != 0) {
-		int e = *errno_ptr();
-		c->why = "OGPU_SUBMIT_ASYNC failed (see the kernel log)";
-		return e ? e : 1;
+	uint32_t s = 0;
+	int e = k2 ? submit2((uint64_t)off, n, res, nres, &s) : -1;
+	if (e == 25 /* ENOTTY: a kernel that answers 3 but has no SUBMIT2 */) {
+		g_submit2_off = 1;
+		om_log("OGPU_SUBMIT2: ENOTTY: SUBMIT_ASYNC and the driver's own IOSurface cache maintenance from now on", NULL);
+		for (uint32_t i = 0; i < c->ntargets; i++) {
+			struct om_res *r = om_root(c->targets[i]);
+			if (r->import && !res_flush(r)) {       /* what the kernel would have cleaned */
+				c->why = "copying data to the GPU failed";
+				return 1;
+			}
+		}
+	} else if (e > 0) {
+		c->why = e == 22 ? "OGPU_SUBMIT2 failed: EINVAL (a listed buffer not live?)" : "OGPU_SUBMIT2 failed (see the kernel log)";
+		return e;
 	}
-	om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, sb.seq);
+	if (e != 0) {
+		struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
+		if (ioctl(g_fd, OGPU_SUBMIT_ASYNC, &sb) != 0) {
+			e = *errno_ptr();
+			c->why = "OGPU_SUBMIT_ASYNC failed (see the kernel log)";
+			return e ? e : 1;
+		}
+		s = sb.seq;
+	} else {
+		c->nsubmit2++;
+	}
+	om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);
 	c->nsubmit++;
-	c->seq = sb.seq;
+	c->seq = s;
 	/* copied resources this GPU work writes: later command buffers that use them wait for our retirement */
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		struct om_res *r = om_root(c->targets[i]);
@@ -663,7 +752,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 			c->target_busy[i] = 1;
 		}
 	}
-	*seq = sb.seq;
+	*seq = s;
 	return 0;
 }
 
@@ -952,8 +1041,45 @@ cb_waitScheduled(id self, SEL _cmd)
 	}
 }
 
-/* YES, after completion: the display path reads the IOSurface right after (K3) */
-static BOOL cb_commitAndWait(id self, SEL _cmd) { cb_commit(self, _cmd); cb_wait(self, _cmd); return YES; }
+/*
+ * YES. When it returns (docs/metal-m10.md "API 3: OGPU_SUBMIT2", om_submit_return_early):
+ *   - API 3, asynchronous path, every GPU range of the command buffer went out
+ *     with OGPU_SUBMIT2, it has not failed, and every IOSurface its GPU work
+ *     writes is imported: once every segment is queued (Scheduled). The
+ *     kernel recorded the submit on each listed surface and SwapEnd waits for
+ *     it (up to 100 ms) before the display reads the surface, which is what
+ *     the display path needs the wait for (K3).
+ *   - otherwise after completion, as before: a copied surface only reaches its
+ *     IOSurface at retirement (OGPU_READ), and SUBMIT_ASYNC arms no fence.
+ * Status, completed handlers and IOSurface use counts follow completion
+ * either way.
+ */
+static uint32_t g_nearly, g_nlate;
+
+static BOOL
+cb_commitAndWait(id self, SEL _cmd)
+{
+	cb_commit(self, _cmd);
+	struct om_cb *c = ST(self, K_CB);
+	if (c && c->job.owner == c) {   /* the asynchronous path took it */
+		cb_waitScheduled(self, _cmd);
+		struct om_resin in[CB_MAXTARGETS];
+		os_unfair_lock_lock(&g_sched_lock);
+		int early = om_submit_return_early(g_api, c->nsubmit, c->nsubmit2, c->job.failed, in, cb_resin(c, in));
+		os_unfair_lock_unlock(&g_sched_lock);
+		uint32_t *cnt = early ? &g_nearly : &g_nlate;
+		if ((*cnt)++ == 0) {
+			om_log(early ? "commitAndWaitUntilSubmitted: returns once queued (SUBMIT2: SwapEnd waits for the surface's submit)"
+				     : "commitAndWaitUntilSubmitted: waits for completion (no SUBMIT2, a failure, or a copied IOSurface written)",
+			    NULL);
+		}
+		if (early) {
+			return YES;
+		}
+	}
+	cb_wait(self, _cmd);
+	return YES;
+}
 
 static void
 cb_enqueue(id self, SEL _cmd)

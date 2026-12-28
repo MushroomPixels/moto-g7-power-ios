@@ -18,7 +18,7 @@ which mtl-probe uses for the comparison).
 ## Files
 | file | what |
 |---|---|
-| `m10core.[ch]` | no Objective-C, no ioctls: `om_sched` (the in-order queue of committed command buffers and its rules) and `om_ibring` (IB space of in-flight submits) |
+| `m10core.[ch]` | no Objective-C, no ioctls: `om_sched` (the in-order queue of committed command buffers and its rules), `om_ibring` (IB space of in-flight submits), the `OGPU_SUBMIT2` resource list and the `commitAndWaitUntilSubmitted` rule |
 | `m10-host.c` | host check: drives m10core against a mock kernel (in-order GPU, wrapping fences, injected submit errors and hangs) and checks the ordering rules; built and run by `check.sh` |
 | `cmdbuf.c` | rewritten commit: segments, the `om_sched` callbacks (submit, wait, post-GPU sync, CPU steps, retire), the completion thread, the synchronous fallback |
 | `objects.c` | `res_backing` (mapped GPU memory or shadow), cache-aware `res_flush` / `res_invalidate`, the clear-colour shader slots, `om_cb_use_buffer`, the IB ring and slot buffers at open, the private `oceanSetLegacyCommits:` / `oceanAsyncCommits` |
@@ -39,7 +39,7 @@ the free.
 | buffer, `MTLResourceCPUCacheModeWriteCombined` (M8 code heap, M8 arenas) | write-combined | nothing (the submit ioctl orders the writes) | not listed (the GPU does not write buffers in this driver) |
 | buffer, default cache mode | write-back | `OGPU_SYNC` clean, whenever referenced (`-contents` writes are not tracked) | - |
 | texture (`newTextureWithDescriptor:`, NoCopy) | write-back | clean if the CPU changed it (`dirty`: replaceRegion, CPU blits, mipmaps) | `OGPU_SYNC` invalidate |
-| IOSurface texture | import (unchanged, surface.c) | clean (re-read on the first range of each commit) | invalidate |
+| IOSurface texture | import (unchanged, surface.c) | clean (re-read on the first range of each commit); API 3: the kernel's, through the `OGPU_SUBMIT2` list | invalidate |
 | IOSurface the kernel cannot import, any API 1 resource, resources made before the GPU was open or in legacy mode | shadow + GPU copy | `OGPU_WRITE` | `OGPU_READ` |
 
 Textures are cached because the CPU reads them (`getBytes:`, the CPU blits, mipmap generation);
@@ -108,8 +108,8 @@ completed handlers. With nothing queued it sleeps on a semaphore that `commit` s
 - `waitUntilCompleted`: `OGPU_WAIT` on the command buffer's fence (once all its segments started), then
   waits for its retirement (a dispatch group the completion thread leaves).
 - `waitUntilScheduled`: until every segment started.
-- `commitAndWaitUntilSubmitted` still returns after completion (YES): the display path reads the IOSurface
-  right after it until the kernel fences swaps (K3 in docs/metal-ca-compositing.md).
+- `commitAndWaitUntilSubmitted` (YES): on API 3 once queued, else after completion; the rule is in
+  *API 3: OGPU_SUBMIT2* below.
 - Scheduled handlers are dispatched when every segment started, completed handlers at retirement, both
   to the queue's completion queue (or the driver's serial queue). They never run on the committing thread;
   on a serial queue the scheduled ones run first.
@@ -125,6 +125,83 @@ iterations and GPU progress. It checks the start order, that CPU steps run only 
 finished, every earlier command buffer retired and the post-GPU sync ran, retirement order and the
 `failed` flag, the absence of livelock, and that the IB ring never hands out bytes an unfinished submit
 uses. Mutating the ordering rules in m10core.c makes it fail.
+
+### API 3: OGPU_SUBMIT2
+
+With `OGPU_VERSION` 3 (patches 2082-2085, docs/gpu-uapi.md) every GPU range of a command buffer goes out
+with `OGPU_SUBMIT2` instead of `OGPU_SUBMIT_ASYNC` (cmdbuf.c `s_submit`). Its resource list
+(`om_reslist_build`, m10core.c) holds every **imported** resource of the command buffer's list (`cb_use`:
+IOSurface textures whose `OGPU_IMPORT` worked), each handle once (a view and its parent share one; the
+flags are ORed): `OGPU_RES_READ` always, `OGPU_RES_WRITE` too when the GPU writes it (render targets;
+they may also be read through the load action or blending). Allocated buffers and copied surfaces are
+not listed: the kernel does nothing for them, and `OGPU_SYNC` / `OGPU_WRITE` stay the driver's. Each
+range of a command buffer lists all of its imports again, because a CPU step between two ranges may
+have written one.
+
+- **Cache maintenance.** The kernel cleans a listed surface (read) or cleans and invalidates it
+  (written) before the IB runs, so the driver's own `OGPU_SYNC_CLEAN` of imported surfaces before GPU
+  work is gone on this path. The `OGPU_SYNC_INVAL` after the fence stays (`post_targets`): the kernel
+  invalidates only before the GPU work and in SwapEnd for the display's copy, and a CPU reader of the
+  surface (`getBytes:`, a CPU blit, the IOSurface's own mapping after `waitUntilCompleted`, ca-swap's
+  read-back) may otherwise see lines fetched while the GPU was writing.
+- **Surface fence.** The kernel records the submit on every listed surface, and SwapEnd waits for it
+  (100 ms at most) before the display copies the surface.
+- **Limits.** `OGPU_MAXRES` is 64, and a command buffer lists at most 64 resources (`CB_MAXTARGETS`,
+  `_Static_assert`ed), so its imports always fit one submit. Should either limit change,
+  `om_reslist_build` returns -1 and the command buffer fails with a clear reason: one IB cannot be split
+  by resource.
+- **Fallbacks.** API 2 kernels, legacy mode and the synchronous path keep `SUBMIT_ASYNC` / `SUBMIT` with
+  the driver's own cache maintenance. A kernel that answers 3 but `ENOTTY` to `OGPU_SUBMIT2` switches the
+  process to `SUBMIT_ASYNC` (the imports of that range are cleaned by the driver first). The commit log
+  line says `SUBMIT2 x` when every range of the command buffer went through it.
+
+**`commitAndWaitUntilSubmitted`** returns once every segment of the command buffer is queued (Scheduled)
+when all of these hold (`om_submit_return_early`), else after completion as before:
+1. API 3 and the asynchronous path;
+2. every GPU range of the command buffer went out with `OGPU_SUBMIT2` (none fell back to `SUBMIT_ASYNC`,
+   which arms no fence);
+3. the command buffer has not failed;
+4. every IOSurface its GPU work writes is imported. A copied surface reaches its IOSurface only at
+   retirement (`OGPU_READ`), so the display must not see it before.
+
+The display path calls it before SwapEnd, and SwapEnd now waits for the GPU itself, so with the rule the
+render thread no longer sits out the GPU time. Status, completed handlers and the IOSurface use counts
+(CoreAnimation's buffer reuse test) still follow completion. A command buffer whose GPU work is still
+behind an earlier command buffer's CPU step returns only once that step ran and its ranges were queued.
+
+`m10-host.c` runs most rounds as API 3: every submit's list must pass the kernel's checks (handles once,
+known imports only, READ always, WRITE exactly for written ones, every import present), the mock arms
+the listed surfaces' fences, and whenever the rule lets a command buffer return at Scheduled, a SwapEnd of
+each surface it wrote must find a fence at or after its last submit. API 2 rounds must never return
+early. It also checks the 64 / 65 boundary of `OGPU_MAXRES` and the rule's cases.
+
+### Imported surfaces: nothing written past the last row
+
+docs/ca-swap-test.md raised the risk that the GPU resolves whole tiles past the last row of a surface
+with no spare rows (backboardd's 720x1520 surfaces are exactly 4,669,440 bytes, 1140 pages, and the
+kernel maps an unmapped 4 KB guard page right after each VA range, so such a write would fault). What
+OceanMetal's two emitters (om_pm4.h for the M5/M6 draws and clears, tools/metalsh/ocean_a5xx_emit.c for
+M8) program:
+- sysmem **BYPASS** rendering: `CP_SET_RENDER_MODE` BYPASS, `RB_CNTL` BYPASS, `GRAS_SC_BIN_CNTL` 0,
+  `VISIBILITY_OVERRIDE`. There are no GMEM bins and no resolve blit (no `RB_BLIT_CNTL` / BLIT event is
+  emitted): the RB writes covered pixels straight to `RB_MRT[0]` through the CCU, and
+  `PC_CCU_FLUSH_COLOR_TS` writes back the dirty lines;
+- `GRAS_SC_WINDOW_SCISSOR` and `RB_RESOLVE_CNTL_1/2` = (0,0)-(w-1,h-1) of the render target, the
+  screen scissor (MTLScissorRect) and the viewport scissor clamped inside it, so no pixel outside the
+  render target is generated;
+- a linear colour target whose pitch is the surface's `bytesPerRow` (a multiple of 64, `rt_ok`) and whose
+  base is 64-byte aligned, so every 64-byte line the CCU writes lies inside one row; no depth, stencil,
+  LRZ or flag (UBWC) buffer is bound.
+
+So the last byte the GPU can write is that of row h-1, inside the surface. The whole-tile resolve (and
+SweetSurface's 64 spare rows for gpu=1 surfaces) belongs to GMEM rendering, which this driver does not
+use. To keep that true if a texture's size and the surface ever disagree, surface.c imports a surface only
+if the plane's GPU footprint, `(h - 1) * pitch + align64(w * bpp)` from the plane offset, fits the import;
+otherwise the texture takes the copy path (a GPU buffer padded to a multiple of 32 rows). Unverified on
+the hardware: whether the CCU in bypass mode writes back partial lines with byte masks (assumed, as Mesa
+relies on for linear sysmem targets); sampling reads use clamp / wrap inside the image and the same
+per-row lines. A GMEM (binning) path, if one is ever added, must clip its resolves to the surface or
+render into padded memory.
 
 ## 3. Test on the phone
 
@@ -156,12 +233,9 @@ frame approaches the GPU time of one frame. The kernel log shows nothing new (no
 ring 1024 KB mapped, resources mapped into the process`.
 
 ## Gaps
-- Kernel API 3 (patches 2082-2084: scattered IOSurface imports, `OGPU_SUBMIT2` with a buffer list, the
-  per-surface fence SwapEnd waits for) is not used yet: the driver only needs `OGPU_VERSION >= 2` and
-  treats 3 as 2 (every API 2 ioctl is unchanged). `tools/oceangpu/oceangpu.h` has no `OGPU_SUBMIT2` yet.
-  Submitting through `OGPU_SUBMIT2` with the command buffer's resource list (`c->targets`, IOSurfaces
-  marked read / write) would let the kernel do the IOSurface cache maintenance and fence the display, so
-  `commitAndWaitUntilSubmitted` could stop waiting for completion.
+- `OGPU_SUBMIT2` (API 3) is not run on the phone yet. The `OGPU_SYNC_INVAL` of every written import at
+  retirement costs about a millisecond per 4.4 MB surface on the completion thread even when no CPU reads
+  it; tracking CPU readers (or making `getBytes:` invalidate lazily) would save that.
 - Not run on the hardware: the cache maintenance choices, the write-combined IB ring and slot buffer,
   the 256-byte clear-shader slots (M5 used 4 KB pages; the M8 heap already packs code 64-byte aligned)
   and the timing numbers are all unverified.

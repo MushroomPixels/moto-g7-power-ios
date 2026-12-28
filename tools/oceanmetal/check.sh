@@ -14,8 +14,9 @@
 # - the M8 path's stream for mtl-probe's M8 test equals gen-pipe.py's M7
 #   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
 #   and build/oceangpu/m7/sh);
-# - the M10 scheduler / IB ring (m10core.c) keep their ordering rules against
-#   a mock kernel (m10-host.c, built with the host cc);
+# - the M10 scheduler / IB ring (m10core.c) keep their ordering rules, and the
+#   OGPU_SUBMIT2 resource lists and commitAndWaitUntilSubmitted's early-return
+#   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
 # - library.c's function-constant digest of CoreAnimation's constant sets finds
 #   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
 # - disassembly of the bundle's load-time constructor.
@@ -72,7 +73,7 @@ python3 -I "$here/pm4-check.py" ${OM_RE_ROOT:+"$re_root/build/mesa"} || fail=1
 echo "== M8 draw path (m8core.c + tools/metalsh emitter) against tools/oceangpu/gen-pipe.py"
 python3 -I "$here/m8-check.py" ${OM_RE_ROOT:+--build "$re_root/build"} || fail=1
 
-echo "== M10 command buffer scheduler and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / WAIT"
+echo "== M10 command buffer scheduler, SUBMIT2 lists and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT"
 m10tmp=$(mktemp -d)
 if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/m10-host.c" "$here/m10core.c" -o "$m10tmp/m10-host"; then
 	"$m10tmp/m10-host" || fail=1

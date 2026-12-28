@@ -1,7 +1,7 @@
 /*
  * Host check of m10core.c (run by check.sh): the command buffer scheduler and
  * the indirect buffer ring against a mock of the kernel's OGPU_SUBMIT_ASYNC /
- * OGPU_WAIT (docs/gpu-uapi.md): submits run in order, one at a time, the
+ * OGPU_SUBMIT2 / OGPU_WAIT (docs/gpu-uapi.md): submits run in order, one at a time, the
  * fence counter wraps (it starts just below 2^32), WAIT with a timeout lets
  * the mock GPU make progress, and an injected hang aborts every unfinished
  * submit as the kernel's recovery does.
@@ -16,7 +16,16 @@
  *   - jobs retire once each, in commit order, after their GPU work finished,
  *     with failed set exactly when a submit failed or one of theirs was aborted;
  *   - no livelock: every round ends with all jobs retired;
- *   - the ring never hands out bytes an unfinished submit still uses.
+ *   - the ring never hands out bytes an unfinished submit still uses;
+ *   - API 3 rounds (most): every GPU segment is an OGPU_SUBMIT2 whose list
+ *     (om_reslist_build over the job's resources: imported and copied
+ *     IOSurfaces, plain buffers, repeats as views make them) passes the
+ *     kernel's checks and holds each import once with the right READ / WRITE
+ *     flags; the mock arms each listed surface's fence, and whenever
+ *     om_submit_return_early lets -commitAndWaitUntilSubmitted return at
+ *     Scheduled, a SwapEnd of every surface the job wrote would wait for the
+ *     job's last submit; API 2 rounds never return early. Separately: the
+ *     OGPU_MAXRES limit (64 distinct imports fit, 65 fail) and the rule's cases.
  *
  *   m10-host [ROUNDS]       prints "m10-host: ... ok" lines, exit 1 on a failure
  * SPDX-License-Identifier: MIT
@@ -50,6 +59,17 @@ static uint32_t k_done;         /* submits finished or aborted */
 static uint8_t k_abort_at[MAXSUB];      /* injected: the GPU hangs on this submit */
 static uint8_t k_aborted[MAXSUB];
 static int k_owner[MAXSUB];     /* job index */
+
+/* API 3 (OGPU_SUBMIT2): handles 1..NSURF are IOSurfaces (1..NIMPORT imported, the rest copied),
+ * NSURF+1..NHANDLE plain buffers; the kernel's surface fence is the seq of the last SUBMIT2 that
+ * listed the import (docs/gpu-uapi.md, K3) */
+#define NIMPORT 14u
+#define NSURF   20u
+#define NHANDLE 40u
+static uint32_t k_api;                  /* this round's OGPU_VERSION: 2 or 3 */
+static uint32_t k_fence[NHANDLE + 1];
+static uint8_t k_fenced[NHANDLE + 1];
+static uint32_t k_nsubmit2, k_nlisted, k_nearly, k_nlate;
 
 static uint32_t seq_of(uint32_t i) { return k_base + i; }
 
@@ -100,6 +120,8 @@ struct tjob {
 	uint8_t started[MAXSEGS];
 	uint8_t submit_fail[MAXSEGS];   /* injected submit error */
 	uint8_t abort_seg[MAXSEGS];     /* injected hang on this GPU segment */
+	struct om_resin rin[12];        /* the command buffer's resource list (cmdbuf.c cb_resin) */
+	uint32_t nrin, nsub, nsub2;
 	int any_fail_injected, saw_abort;
 	int posted;                     /* post_gpu after the latest submit */
 	int retired, committed;
@@ -128,6 +150,40 @@ started(struct tjob *t, const struct om_seg *s)
 	t->last_started = si;
 }
 
+/* the kernel's checks of a SUBMIT2 list (EINVAL cases) plus what the driver promises: every
+ * import the command buffer uses is listed once, READ always, WRITE iff the GPU writes it,
+ * nothing else is listed */
+static void
+k_check_list(const struct tjob *t, const struct om_resent *res, int nres)
+{
+	CHECK(nres <= (int)OM_MAXRES, "job %d: %d entries > OGPU_MAXRES", t->idx, nres);
+	for (int e = 0; e < nres; e++) {
+		uint32_t h = res[e].handle, f = res[e].flags;
+		CHECK(h >= 1 && h <= NIMPORT, "job %d: listed handle %u is not an import", t->idx, h);
+		CHECK((f & ~(OM_RES_READ | OM_RES_WRITE)) == 0 && (f & OM_RES_READ), "job %d: handle %u flags %u", t->idx, h, f);
+		for (int x = 0; x < e; x++) {
+			CHECK(res[x].handle != h, "job %d: handle %u listed twice", t->idx, h);
+		}
+		int used = 0, written = 0;
+		for (uint32_t i = 0; i < t->nrin; i++) {
+			if (t->rin[i].handle == h) {
+				used = 1;
+				written |= t->rin[i].written;
+			}
+		}
+		CHECK(used, "job %d: handle %u listed but not used", t->idx, h);
+		CHECK(!!(f & OM_RES_WRITE) == written, "job %d: handle %u WRITE %u, written %d", t->idx, h, f & OM_RES_WRITE, written);
+	}
+	for (uint32_t i = 0; i < t->nrin; i++) {
+		int found = 0;
+		for (int e = 0; e < nres; e++) {
+			found |= res[e].handle == t->rin[i].handle;
+		}
+		CHECK(found == (t->rin[i].import && t->rin[i].handle), "job %d: handle %u import %u listed %d", t->idx,
+		    t->rin[i].handle, t->rin[i].import, found);
+	}
+}
+
 static int
 op_submit(void *ctx, struct om_job *j, const struct om_seg *s, uint32_t *seq)
 {
@@ -143,11 +199,28 @@ op_submit(void *ctx, struct om_job *j, const struct om_seg *s, uint32_t *seq)
 		CHECK(0, "mock: too many submits");
 		return 1;
 	}
+	struct om_resent res[OM_MAXRES];
+	int nres = 0;
+	if (k_api >= 3) {       /* as cmdbuf.c s_submit: the list, then OGPU_SUBMIT2 */
+		nres = om_reslist_build(t->rin, t->nrin, res, OM_MAXRES);
+		CHECK(nres >= 0, "job %d: resource list of %u entries refused", t->idx, t->nrin);
+		k_check_list(t, res, nres);
+	}
 	uint32_t i = k_nsub++;
 	k_owner[i] = t->idx;
 	k_abort_at[i] = t->abort_seg[si];
 	k_aborted[i] = 0;
 	*seq = seq_of(i);
+	for (int e = 0; e < nres; e++) {        /* the kernel arms each listed surface's fence */
+		k_fence[res[e].handle] = *seq;
+		k_fenced[res[e].handle] = 1;
+	}
+	t->nsub++;
+	if (k_api >= 3) {
+		t->nsub2++;
+		k_nsubmit2++;
+		k_nlisted += (uint32_t)nres;
+	}
 	t->posted = 0;
 	return 0;
 }
@@ -197,6 +270,30 @@ op_scheduled(void *ctx, struct om_job *j)
 {
 	(void)ctx;
 	CHECK(j->cur == j->nseg, "scheduled before every segment started");
+	/* -commitAndWaitUntilSubmitted returns here (cmdbuf.c) when om_submit_return_early says so */
+	struct tjob *t = T(j);
+	int copied_written = 0;
+	for (uint32_t i = 0; i < t->nrin; i++) {
+		copied_written |= t->rin[i].surf && t->rin[i].written && !t->rin[i].import;
+	}
+	int early = om_submit_return_early(k_api, t->nsub, t->nsub2, j->failed, t->rin, t->nrin);
+	int want = k_api >= 3 && !j->failed && !copied_written;
+	CHECK(early == want, "job %d: early return %d, expected %d (API %u, failed %d, copied surface written %d)", t->idx,
+	    early, want, k_api, j->failed, copied_written);
+	if (!early) {
+		k_nlate++;
+		return;
+	}
+	k_nearly++;
+	/* SwapEnd of a surface this job wrote, right now: the kernel's fence on it covers the job's GPU work */
+	for (uint32_t i = 0; i < t->nrin && j->has_gpu; i++) {
+		uint32_t h = t->rin[i].handle;
+		if (t->rin[i].written && t->rin[i].import) {
+			CHECK(k_fenced[h] && om_seq_ge(k_fence[h], j->last_seq),
+			    "job %d: SwapEnd of surface %u would not wait for its submit %u (fence %u)", t->idx, h, j->last_seq,
+			    k_fence[h]);
+		}
+	}
 }
 
 static void
@@ -261,6 +358,14 @@ make_jobs(void)
 			}
 		}
 		t->last_started = -1;
+		t->nrin = rnd(13);
+		for (uint32_t i = 0; i < t->nrin; i++) {
+			uint32_t h = 1 + rnd(NHANDLE);  /* repeats: views of one surface */
+			t->rin[i].handle = h;
+			t->rin[i].surf = h <= NSURF;
+			t->rin[i].import = h <= NIMPORT;
+			t->rin[i].written = (uint8_t)(rnd(3) == 0);
+		}
 		if (rnd(30) == 0) {     /* a command buffer that failed while encoding */
 			t->j.failed = 1;
 			t->j.err = 1;
@@ -315,6 +420,8 @@ sched_rounds(int rounds)
 	for (int r = 0; r < rounds && g_bad == 0; r++) {
 		k_base = 0xffffff00u + (uint32_t)rnd(0x200);    /* wraps inside many rounds */
 		k_nsub = k_done = 0;
+		k_api = rnd(4) ? 3 : 2;
+		memset(k_fenced, 0, sizeof(k_fenced));
 		make_jobs();
 		fix_expectations();
 		g_ncommitted = g_nretired = 0;
@@ -347,6 +454,8 @@ sched_rounds(int rounds)
 	}
 	printf("m10-host: scheduler: %d rounds, %u submits, %u CPU steps, %u failed jobs: %s\n", rounds, submits, cpus,
 	    fails, g_bad ? "FAIL" : "ok");
+	printf("m10-host: SUBMIT2: %u submits listing %u imports, %u early / %u completion waits in "
+	       "commitAndWaitUntilSubmitted: %s\n", k_nsubmit2, k_nlisted, k_nearly, k_nlate, g_bad ? "FAIL" : "ok");
 }
 
 /* ------------------------------------------------------------ ring */
@@ -409,9 +518,52 @@ ring_test(int rounds)
 	    g_bad ? "FAIL" : "ok");
 }
 
+/* ------------------------------------------------------------ SUBMIT2 list limits */
+
+static void
+reslist_test(void)
+{
+	static struct om_resin in[3 * OM_MAXRES];
+	static struct om_resent out[OM_MAXRES];
+	/* OGPU_MAXRES distinct imports fit, one more does not (the command buffer fails cleanly) */
+	for (uint32_t i = 0; i <= OM_MAXRES; i++) {
+		in[i] = (struct om_resin){ 100 + i, 1, 1, (uint8_t)(i & 1) };
+	}
+	CHECK(om_reslist_build(in, OM_MAXRES, out, OM_MAXRES) == (int)OM_MAXRES, "64 imports not listed");
+	CHECK(om_reslist_build(in, OM_MAXRES + 1, out, OM_MAXRES) == -1, "65 imports listed");
+	/* repeats (views) and non-imports do not count; flags are ORed */
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < OM_MAXRES; i++) {
+		in[n++] = (struct om_resin){ 100 + i, 1, 1, 0 };
+		in[n++] = (struct om_resin){ 500 + i, 0, (uint8_t)(i & 1), 1 };     /* buffer / copied surface */
+		in[n++] = (struct om_resin){ 100 + i, 1, 1, (uint8_t)(i == 7) };    /* a view of it */
+	}
+	in[n++] = (struct om_resin){ 0, 1, 1, 1 };      /* no GPU memory */
+	int k = om_reslist_build(in, n, out, OM_MAXRES);
+	CHECK(k == (int)OM_MAXRES, "with repeats: %d entries", k);
+	for (int e = 0; e < k; e++) {
+		uint32_t want = OM_RES_READ | (out[e].handle == 107 ? OM_RES_WRITE : 0u);
+		CHECK(out[e].handle == 100u + (uint32_t)e && out[e].flags == want, "entry %d: handle %u flags %u", e,
+		    out[e].handle, out[e].flags);
+	}
+	CHECK(om_reslist_build(in, 0, out, OM_MAXRES) == 0, "empty list");
+	/* the early-return rule */
+	struct om_resin w[2] = { { 1, 1, 1, 1 }, { 2, 0, 1, 0 } };
+	CHECK(om_submit_return_early(3, 2, 2, 0, w, 2), "SUBMIT2, imported target, copied surface only read");
+	CHECK(!om_submit_return_early(2, 2, 0, 0, w, 2), "API 2");
+	CHECK(!om_submit_return_early(3, 2, 1, 0, w, 2), "one SUBMIT_ASYNC (ENOTTY fallback)");
+	CHECK(!om_submit_return_early(3, 2, 2, 1, w, 2), "failed");
+	w[1].written = 1;
+	CHECK(!om_submit_return_early(3, 2, 2, 0, w, 2), "copied surface written");
+	w[1].surf = 0;
+	CHECK(om_submit_return_early(3, 2, 2, 0, w, 2), "written plain buffer");
+	printf("m10-host: SUBMIT2 lists: OGPU_MAXRES limit, repeats, flags, early-return rule: %s\n", g_bad ? "FAIL" : "ok");
+}
+
 int
 main(int argc, char **argv)
 {
+	reslist_test();
 	int rounds = argc > 1 ? atoi(argv[1]) : 3000;
 	sched_rounds(rounds);
 	ring_test(rounds / 30 + 1);

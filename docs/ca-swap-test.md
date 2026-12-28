@@ -203,9 +203,12 @@ What to check:
   default; about 30 with `sweetfb_hz=60`: two vsyncs per frame). `--buffers=3` or `--ignore-hold`
   show what render + GPU alone allow (with `--ignore-hold` the panel copy may catch a frame being
   drawn: tearing, harmless). `hold` in the summary is that wait;
-- with `--fence`: `kernel swap fence (own clocks): waited W, idle I, NOT waited N`. Today N = all
-  busy frames and FAIL (driver not on SUBMIT2); with a SUBMIT2 driver on 2084, N = 0, `swap` grows
-  by the GPU time, and the kernel log has the 8 `swap: surface N waited for GPU submit S` lines.
+- with `--fence`: `kernel swap fence (own clocks): waited W, idle I, NOT waited N`. The driver submits
+  through `OGPU_SUBMIT2` on API 3 (docs/metal-m10.md, *API 3: OGPU_SUBMIT2*), so on a kernel with 2084
+  expect N = 0, busy frames read `waited`, `swap` grows by the GPU time, the kernel log has the 8
+  `OCEAN GPU: swap: surface N waited for GPU submit S` lines, and the bundle's commit lines say
+  `SUBMIT2 x1`. A `NOT waited` frame means the submit went out without the list (an API 2 kernel, or
+  the `OGPU_SUBMIT2: ENOTTY` log line).
 - kernel side: `SWEET FPS: F frames in ...` (sweetfps=1) counts ours plus backboardd's swaps.
 
 Failures and their lines: `no OceanMTLDevice` (bundle missing, or loaded before the environment
@@ -221,7 +224,11 @@ M5 fallback runs), `frame N: command buffer status 5 (error: ...)`, `SwapBegin 0
   bytes). With zero-copy imports a bin resolve past row 1520 would land outside the surface (an SMMU
   fault in the VA window, or the next pages without the SMMU). The M9 IOSurface clear of the same
   size passed on boot 85, but through the copy path. Watch the kernel log for SMMU faults on the
-  first zero-copy run.
+  first zero-copy run. Analysis (docs/metal-m10.md, *Imported surfaces: nothing written past the last
+  row*): OceanMetal renders in sysmem BYPASS mode with the window scissor and `RB_RESOLVE_CNTL` set to
+  the render target, so there is no bin resolve at all and the last write is row 1519's; surface.c
+  only imports a surface whose GPU footprint fits the import (else the padded copy path). What is left
+  unverified is the CCU's partial-line write-back, hence still the SMMU fault watch.
 - **SIGSTOP of backboardd**: if both ca-swap and its guardian were killed with SIGKILL together,
   backboardd stays stopped (frozen UI) until `kill -CONT` by hand or a reboot.
 - **Interleaving with backboardd** (without the pause): a frame of backboardd's now and then; the

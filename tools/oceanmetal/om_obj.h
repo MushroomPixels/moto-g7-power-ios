@@ -130,7 +130,7 @@ void om_adopt(Class c, const char *proto);
 
 extern os_unfair_lock g_gpu_lock;
 extern int g_fd;
-extern uint32_t g_api;          /* OGPU_VERSION: 1 (no MAP/IMPORT/SUBMIT_ASYNC) or 2 */
+extern uint32_t g_api;          /* OGPU_VERSION: 1 (no MAP/IMPORT/SUBMIT_ASYNC), 2, or 3 (OGPU_SUBMIT2) */
 extern int g_legacy;            /* -oceanSetLegacyCommits:YES: the M6-M9 copy-and-block path */
 extern struct ogpu_alloc g_ctl, g_ring, g_ib;
 extern uint8_t *g_ib_cpu;       /* g_ib's write-combined mapping (NULL: OGPU_WRITE it) */
@@ -263,6 +263,7 @@ struct om_cb {
 	uint32_t ndone, nsched;
 	id label;
 	uint32_t seq, rbbm, nsubmit;
+	uint32_t nsubmit2;      /* of the nsubmit: OGPU_SUBMIT2 (kernel cache maintenance + surface fence) */
 	/* cmdbuf.c */
 	struct om_step *steps, **steps_tail;
 	uint32_t nsteps;

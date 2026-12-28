@@ -242,6 +242,50 @@ om_sched_collect(struct om_sched *s)
 	return out;
 }
 
+/* ------------------------------------------------------------ SUBMIT2 resource lists */
+
+int
+om_reslist_build(const struct om_resin *in, uint32_t n, struct om_resent *out, uint32_t max)
+{
+	uint32_t k = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		if (!in[i].import || in[i].handle == 0) {
+			continue;
+		}
+		uint32_t f = OM_RES_READ | (in[i].written ? OM_RES_WRITE : 0u);
+		uint32_t e = 0;
+		while (e < k && out[e].handle != in[i].handle) {
+			e++;
+		}
+		if (e < k) {
+			out[e].flags |= f;
+			continue;
+		}
+		if (k >= max) {
+			return -1;
+		}
+		out[k].handle = in[i].handle;
+		out[k].flags = f;
+		k++;
+	}
+	return (int)k;
+}
+
+int
+om_submit_return_early(uint32_t api, uint32_t nsubmit, uint32_t nsubmit2, int failed, const struct om_resin *in,
+                       uint32_t n)
+{
+	if (api < 3 || nsubmit2 != nsubmit || failed) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (in[i].surf && in[i].written && !in[i].import) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
 /* ------------------------------------------------------------ indirect buffer ring */
 
 void

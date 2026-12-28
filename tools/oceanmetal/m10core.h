@@ -3,13 +3,15 @@
  * do not touch the Objective-C runtime or the kernel directly, so that they
  * build both into the bundle (freestanding, sysinc/) and into the host check
  * m10-host.c (which drives them against a mock of OGPU_SUBMIT_ASYNC /
- * OGPU_WAIT):
+ * OGPU_SUBMIT2 / OGPU_WAIT):
  *   - om_sched: the device-wide, in-order queue of committed command buffers
  *     ("jobs"), each a list of segments (a GPU range of its indirect buffer,
  *     or a CPU step such as a blit), and the rules that decide when a segment
  *     may start and when a job is finished (docs/metal-m10.md section 2);
  *   - om_ibring: the ring allocator for the indirect buffers of in-flight
- *     submits (space is reused once the submit that used it has retired).
+ *     submits (space is reused once the submit that used it has retired);
+ *   - the OGPU_SUBMIT2 resource list of a command buffer and the rule for
+ *     when -commitAndWaitUntilSubmitted may return before completion.
  * Every function expects the caller's lock to be held; the callbacks run
  * with it held.
  * SPDX-License-Identifier: MIT
@@ -93,6 +95,39 @@ void om_sched_waited(struct om_sched *s, uint32_t seq, int r, uint32_t result, u
  * linked through next, or NULL */
 struct om_job *om_sched_collect(struct om_sched *s);
 int om_sched_seq_done(const struct om_sched *s, uint32_t seq);
+
+/* ---- OGPU_SUBMIT2 resource lists (API 3, docs/metal-m10.md "API 3: OGPU_SUBMIT2") */
+
+/* struct ogpu_res and its flags (tools/oceangpu/oceangpu.h; cmdbuf.c checks they match) */
+struct om_resent {
+	uint32_t handle;
+	uint32_t flags;
+};
+#define OM_RES_READ     1u
+#define OM_RES_WRITE    2u
+#define OM_MAXRES       64u     /* OGPU_MAXRES */
+
+/* one resource a command buffer uses (a view and its parent are two entries with one handle) */
+struct om_resin {
+	uint32_t handle;        /* OGPU handle, 0: no GPU memory */
+	uint8_t import;         /* an OGPU_IMPORT (IOSurface): the kernel cleans / invalidates it */
+	uint8_t surf;           /* an IOSurface (imported or copied) */
+	uint8_t written;        /* the GPU writes it */
+};
+
+/* The SUBMIT2 list for IN[0..N): every imported resource once (by handle, flags ORed),
+ * OM_RES_READ always, OM_RES_WRITE as well when the GPU writes it (a render target may also
+ * be read: load action, blending). Other buffers are not listed (the kernel does nothing for
+ * them). Returns the number of entries written to OUT, or -1 when more than MAX distinct
+ * imports are used (the caller fails the command buffer: one IB cannot be split by resource). */
+int om_reslist_build(const struct om_resin *in, uint32_t n, struct om_resent *out, uint32_t max);
+
+/* -commitAndWaitUntilSubmitted may return once the command buffer is scheduled (every GPU
+ * segment queued) instead of completed: API 3, every one of its submits was a SUBMIT2 (so the
+ * kernel's surface fence makes SwapEnd wait), it has not failed, and every IOSurface its GPU
+ * work writes is imported (a copied surface only reaches its IOSurface at retirement). */
+int om_submit_return_early(uint32_t api, uint32_t nsubmit, uint32_t nsubmit2, int failed,
+                           const struct om_resin *in, uint32_t n);
 
 /* ---- indirect buffer ring */
 

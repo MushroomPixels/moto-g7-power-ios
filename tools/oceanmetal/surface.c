@@ -18,9 +18,13 @@
  * IOSurface memory. With /dev/oceangpu API 2 the surface is imported
  * (OGPU_IMPORT by IOSurface id): the GPU renders into and samples the
  * surface's own pages, and a commit only does cache maintenance (OGPU_SYNC
- * clean before the GPU work, invalidate after GPU writes). The kernel only
- * imports physically contiguous surfaces today (ENOTSUP otherwise, EBUSY for
- * a second import of the same memory). Then, and on API 1 kernels, the
+ * clean before the GPU work, invalidate after GPU writes). API 3 with
+ * oceansmmu=1 imports scattered surfaces too (through the SMMU VA window),
+ * and cmdbuf.c lists the import in OGPU_SUBMIT2 so that the kernel does the
+ * clean before the GPU work (only the invalidate after it stays here). An
+ * API 2 kernel only imports physically contiguous surfaces (ENOTSUP
+ * otherwise, EBUSY for a second import of the same memory). Then, and on
+ * API 1 kernels, the
  * texture gets an ordinary GPU buffer and each commit copies the plane in
  * (OGPU_WRITE from the surface's CPU mapping, under IOSurfaceLock) before
  * the GPU work and back out (OGPU_READ) after the GPU wrote it. That copy
@@ -263,6 +267,28 @@ surf_destroy(struct om_res *r)
 	/* r->surf stays set: res_destroy then frees only the state, not the plane */
 }
 
+/*
+ * Bytes from the plane's start the GPU may touch in a zero-copy import
+ * (docs/metal-m10.md "Imported surfaces: nothing written past the last row"): the last row ends at (ht - 1) * pitch +
+ * w * bpp, rounded up to the 64-byte line the CCU / UCHE move. Both PM4
+ * emitters (om_pm4.h, tools/metalsh/ocean_a5xx_emit.c) render in sysmem
+ * BYPASS mode (CP_SET_RENDER_MODE BYPASS, RB_CNTL BYPASS): no GMEM bins and
+ * no resolve blits, the RB writes covered pixels straight to the MRT, and
+ * the window scissor and RB_RESOLVE_CNTL_1/2 are (0,0)-(w-1,h-1) of the
+ * render target, with screen and viewport scissors clamped inside it. So no
+ * whole-tile write past row h-1 exists on this path (the 64 spare rows
+ * SweetSurface gives gpu=1 surfaces are for the GMEM resolve of other
+ * drivers). This check keeps it that way if w/ht/pitch and the surface ever
+ * disagree: an import too small for the footprint takes the copy path (its
+ * GPU buffer is padded to a multiple of 32 rows).
+ */
+static uint64_t
+surf_footprint(const struct om_res *r)
+{
+	uint64_t last = (uint64_t)r->pitch * (r->ht - 1) + (((uint64_t)r->w * om_bpp(r) + 63) & ~63ull);
+	return last > r->len ? last : r->len;
+}
+
 int
 om_surf_gpu(struct om_res *r)
 {
@@ -277,7 +303,7 @@ om_surf_gpu(struct om_res *r)
 	if (g_api >= 2) {
 		struct ogpu_import im = { OGPU_IMPORT_SURFACE, IOSurfaceGetID(r->surf), 0, 0, 0, 0 };
 		if (ioctl(g_fd, OGPU_IMPORT, &im) == 0) {
-			if (r->hoff + r->len <= im.size) {
+			if (r->hoff + surf_footprint(r) <= im.size) {
 				r->h = im.handle;
 				r->ga = im.gpu_addr + r->hoff;
 				r->gsize = im.size;
@@ -289,7 +315,8 @@ om_surf_gpu(struct om_res *r)
 		}
 		if (!ok && !g_import_fail_logged) {
 			g_import_fail_logged = 1;
-			logf2("OGPU_IMPORT of IOSurface failed (not contiguous, or imported twice): copying it at each commit",
+			logf2("OGPU_IMPORT of IOSurface failed or too small for the GPU's footprint (API 2: not contiguous or imported "
+			      "twice; API 3: no oceansmmu=1, wrapped memory): copying it at each commit",
 			    "; surface id ", IOSurfaceGetID(r->surf), NULL, 0);
 		}
 	}

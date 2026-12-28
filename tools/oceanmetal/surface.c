@@ -1,0 +1,936 @@
+/*
+ * OceanMetal textures as CoreAnimation uses them (docs/metal-ca-compositing.md
+ * sections 1.2, 1.4, 1.7 and checklist items 1, 5, 7):
+ *   - newTextureWithDescriptor: for 1D/2D/2D-array/cube/3D textures, most
+ *     uncompressed formats and mipmaps (CPU copy laid out by om_tex_layout);
+ *   - newTextureWithDescriptor:iosurface:plane: (display surfaces and layer
+ *     contents): the texture's CPU copy IS the IOSurface plane;
+ *   - newTextureWithBytesNoCopy:length:descriptor:deallocator: (copies, and
+ *     calls the deallocator when the texture goes away);
+ *   - replaceRegion:/getBytes: with levels, slices and bytesPerImage;
+ *   - texture views (newTextureViewWithPixelFormat:...), setPurgeableState:,
+ *     setOwnerWithIdentity:, iosurface/iosurfacePlane/parentTexture/...;
+ *   - depth-stencil state objects (accepted, no depth buffer is ever used);
+ *   - the device queries CoreAnimation reads (registryID is oceanmetal.c's);
+ *   - the render encoder selectors CoreAnimation caches with
+ *     methodForSelector: (om_enc_hot, see om_obj.h).
+ *
+ * IOSurface memory. With /dev/oceangpu API 2 the surface is imported
+ * (OGPU_IMPORT by IOSurface id): the GPU renders into and samples the
+ * surface's own pages, and a commit only does cache maintenance (OGPU_SYNC
+ * clean before the GPU work, invalidate after GPU writes). The kernel only
+ * imports physically contiguous surfaces today (ENOTSUP otherwise, EBUSY for
+ * a second import of the same memory). Then, and on API 1 kernels, the
+ * texture gets an ordinary GPU buffer and each commit copies the plane in
+ * (OGPU_WRITE from the surface's CPU mapping, under IOSurfaceLock) before
+ * the GPU work and back out (OGPU_READ) after the GPU wrote it. That copy
+ * goes away once the kernel maps scattered surfaces (docs/gpu-uapi.md,
+ * "Design for CoreAnimation presentation"; K1 in metal-ca-compositing.md);
+ * nothing outside om_surf_gpu/om_surf_sync changes then.
+ *
+ * Layout of a texture's CPU copy (and GPU copy): level 0 first, then level
+ * 1, ...; inside a level its images (array layers, cube faces, 3D slices) one
+ * after another, each level_pitch[level] * level_rows[level] bytes. Each
+ * level is in fd5's linear layout, as objects.c used for 2D textures and
+ * render.c's texture descriptors expect: the pitch is the width aligned to
+ * 64 pixels, the rows are padded to a multiple of 32 (the sampler
+ * over-fetches). An IOSurface plane keeps its own bytesPerRow and height
+ * (its GPU copy is padded instead). Level 0 image 0 is what the PM4 path
+ * renders into.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "om_obj.h"
+
+/* ------------------------------------------------------------ formats, layout */
+
+uint32_t
+om_format_bpp(uint64_t f)
+{
+	if (f == 1 || (f >= 10 && f <= 14) || f == 253) {
+		return 1;       /* A8, R8*, Stencil8 */
+	}
+	if ((f >= 20 && f <= 25) || (f >= 30 && f <= 34) || (f >= 40 && f <= 43) || f == 250) {
+		return 2;       /* R16*, RG8*, 16-bit packed, Depth16 */
+	}
+	if ((f >= 53 && f <= 55) || (f >= 60 && f <= 65) || (f >= 70 && f <= 75) || f == 80 || f == 81 ||
+	    (f >= 90 && f <= 94) || f == 252 || f == 255 || f == 554 || f == 555) {
+		return 4;       /* R32*, RG16*, RGBA8*, BGRA8*, 10-bit and shared-exponent, Depth32F, D24S8, BGR10_XR */
+	}
+	if ((f >= 103 && f <= 105) || (f >= 110 && f <= 115) || f == 260 || f == 552 || f == 553) {
+		return 8;       /* RG32*, RGBA16*, D32S8, BGRA10_XR */
+	}
+	if (f >= 123 && f <= 125) {
+		return 16;      /* RGBA32* */
+	}
+	return 0;               /* compressed, YCbCr, unknown */
+}
+
+static int
+is_rgba8(uint64_t f)
+{
+	return f == MTL_PF_RGBA8UNORM || f == MTL_PF_RGBA8UNORM_SRGB || f == MTL_PF_BGRA8UNORM || f == MTL_PF_BGRA8UNORM_SRGB;
+}
+
+static void
+set_rt(struct om_res *r)
+{
+	r->swap = r->fmt == MTL_PF_BGRA8UNORM || r->fmt == MTL_PF_BGRA8UNORM_SRGB;
+	r->rt_ok = is_rgba8(r->fmt) && r->type == MTL_TEX_2D && (r->pitch & 63) == 0 && r->pitch >= r->w * 4;
+}
+
+int
+om_tex_layout(struct om_res *r, uint32_t pitch0)
+{
+	uint32_t bpp = om_format_bpp(r->fmt);
+	uint32_t levels = r->levels ? r->levels : 1;
+	if (bpp == 0 || levels > OM_MAXLEVELS || r->w == 0 || r->ht == 0) {
+		return 0;
+	}
+	r->bpp = bpp;
+	r->levels = levels;
+	uint64_t off = 0;
+	for (uint32_t l = 0; l < levels; l++) {
+		uint64_t w = om_lvl(r->w, l), h = om_lvl(r->ht, l);
+		int own = l == 0 && pitch0;     /* IOSurface plane: its bytesPerRow and height */
+		uint64_t pitch = own ? pitch0 : ((w + 63) & ~63ull) * bpp;
+		uint64_t rows = own ? h : (h + 31) & ~31ull;
+		r->level_pitch[l] = (uint32_t)pitch;
+		r->level_rows[l] = (uint32_t)rows;
+		r->level_off[l] = off;
+		off += pitch * rows * om_images(r, l);
+		if (off > OD_MAXSIZE_GUESS) {
+			return 0;
+		}
+	}
+	r->pitch = r->level_pitch[0];
+	r->len = off;
+	set_rt(r);
+	return 1;
+}
+
+uint8_t *
+om_tex_ptr(struct om_res *r, uint32_t level, uint32_t slice, uint64_t x, uint64_t y)
+{
+	if (r == NULL || r->cpu == NULL || level >= r->levels || slice >= om_images(r, level) ||
+	    x >= om_lvl(r->w, level) || y >= om_lvl(r->ht, level)) {
+		return NULL;
+	}
+	return r->cpu + r->level_off[level] + ((uint64_t)slice * r->level_rows[level] + y) * r->level_pitch[level] +
+	    x * om_bpp(r);
+}
+
+/* ------------------------------------------------------------ newTextureWithDescriptor: */
+
+struct tdesc {
+	uint64_t type, fmt, w, h, depth, mips, samples, layers, usage, options;
+};
+
+static void
+read_desc(id desc, struct tdesc *d)
+{
+	d->type = msg_u64(desc, "textureType");
+	d->fmt = msg_u64(desc, "pixelFormat");
+	d->w = msg_u64(desc, "width");
+	d->h = msg_u64(desc, "height");
+	d->depth = msg_u64(desc, "depth");
+	d->mips = msg_u64(desc, "mipmapLevelCount");
+	d->samples = msg_u64(desc, "sampleCount");
+	d->layers = msg_u64(desc, "arrayLength");
+	d->usage = msg_u64(desc, "usage");
+	d->options = msg_u64(desc, "resourceOptions");
+}
+
+static void
+put_desc(struct line *l, const char *what, const struct tdesc *d)
+{
+	put_s(l, what);
+	put_s(l, " type ");
+	put_u(l, d->type);
+	put_s(l, " format ");
+	put_u(l, d->fmt);
+	put_s(l, " ");
+	put_u(l, d->w);
+	put_s(l, "x");
+	put_u(l, d->h);
+	if (d->depth > 1 || d->layers > 1) {
+		put_s(l, "x");
+		put_u(l, d->depth > 1 ? d->depth : d->layers);
+	}
+	put_s(l, " mips ");
+	put_u(l, d->mips);
+	put_s(l, " usage ");
+	put_x(l, d->usage);
+}
+
+static uint32_t g_ntexlog;
+
+/* A texture state from a descriptor, without memory; NULL (logged) when not supported. */
+static struct om_res *
+tex_state(const struct tdesc *d, const char *what)
+{
+	uint64_t maxdim = d->w > d->h ? d->w : d->h;
+	if (d->type == MTL_TEX_3D && d->depth > maxdim) {
+		maxdim = d->depth;
+	}
+	uint32_t maxmips = 1;
+	while ((maxdim >> maxmips) != 0) {
+		maxmips++;
+	}
+	int ok = (d->type == MTL_TEX_1D || d->type == MTL_TEX_1DARRAY || d->type == MTL_TEX_2D || d->type == MTL_TEX_2DARRAY ||
+		     d->type == MTL_TEX_CUBE || d->type == MTL_TEX_3D) &&
+	    om_format_bpp(d->fmt) && d->w >= 1 && d->h >= 1 && d->w <= 16384 && d->h <= 16384 && d->samples <= 1 &&
+	    d->mips <= maxmips && (d->type == MTL_TEX_3D || d->depth <= 1) &&
+	    ((d->type != MTL_TEX_1D && d->type != MTL_TEX_1DARRAY) || d->h == 1) && d->layers <= 2048;
+	struct om_res *r = ok ? calloc(1, sizeof(*r)) : NULL;
+	if (r) {
+		r->is_tex = 1;
+		r->w = (uint32_t)d->w;
+		r->ht = (uint32_t)d->h;
+		r->fmt = d->fmt;
+		r->type = (uint32_t)d->type;
+		r->depth = d->type == MTL_TEX_3D ? (uint32_t)(d->depth ? d->depth : 1) : 1;
+		uint64_t n = d->layers ? d->layers : 1;
+		r->layers = (uint32_t)(d->type == MTL_TEX_CUBE ? 6 * n : (d->type == MTL_TEX_1DARRAY || d->type == MTL_TEX_2DARRAY) ? n : 1);
+		r->levels = (uint32_t)(d->mips ? d->mips : 1);
+		r->usage = d->usage;
+		r->options = d->options;
+		r->purgeable = 2;
+		if (!om_tex_layout(r, 0)) {
+			free(r);
+			r = NULL;
+		}
+	}
+	if (g_ntexlog < 64 || r == NULL) {
+		g_ntexlog++;
+		struct line l;
+		line_begin(&l);
+		put_desc(&l, what, d);
+		if (r == NULL) {
+			put_s(&l, ": not supported (uncompressed formats, 1 sample, <= 16 MB with all levels): nil");
+		} else {
+			put_s(&l, " pitch ");
+			put_u(&l, r->pitch);
+			put_s(&l, " bytes ");
+			put_u(&l, r->len);
+		}
+		line_emit(&l);
+	}
+	return r;
+}
+
+static id
+dev_newTextureWithDescriptor(id self, SEL _cmd, id desc)
+{
+	NOTE(self, _cmd);
+	if (desc == NULL) {
+		return NULL;
+	}
+	struct tdesc d;
+	read_desc(desc, &d);
+	struct om_res *r = tex_state(&d, "newTextureWithDescriptor:");
+	if (r == NULL) {
+		return NULL;
+	}
+	r->cpu = calloc(1, r->len);
+	if (r->cpu == NULL) {
+		free(r);
+		return NULL;
+	}
+	(void)res_gpu(r);
+	return om_create(K_TEX, r);
+}
+
+/* ------------------------------------------------------------ IOSurface textures */
+
+static uint32_t g_nsurflog, g_import_fail_logged;
+
+static void
+surf_destroy(struct om_res *r)
+{
+	if (r->h) {
+		os_unfair_lock_lock(&g_gpu_lock);
+		gpu_free(r->h);
+		os_unfair_lock_unlock(&g_gpu_lock);
+		r->h = 0;
+	}
+	if (r->surf) {
+		CFRelease(r->surf);
+	}
+	/* r->surf stays set: res_destroy then frees only the state, not the plane */
+}
+
+int
+om_surf_gpu(struct om_res *r)
+{
+	if (r->h) {
+		return 1;
+	}
+	if (!om_gpu_open(0)) {
+		return 0;
+	}
+	int ok = 0;
+	os_unfair_lock_lock(&g_gpu_lock);
+	if (g_api >= 2) {
+		struct ogpu_import im = { OGPU_IMPORT_SURFACE, IOSurfaceGetID(r->surf), 0, 0, 0, 0 };
+		if (ioctl(g_fd, OGPU_IMPORT, &im) == 0) {
+			if (r->hoff + r->len <= im.size) {
+				r->h = im.handle;
+				r->ga = im.gpu_addr + r->hoff;
+				r->gsize = im.size;
+				r->import = 1;
+				ok = 1;
+			} else {
+				gpu_free(im.handle);
+			}
+		}
+		if (!ok && !g_import_fail_logged) {
+			g_import_fail_logged = 1;
+			logf2("OGPU_IMPORT of IOSurface failed (not contiguous, or imported twice): copying it at each commit",
+			    "; surface id ", IOSurfaceGetID(r->surf), NULL, 0);
+		}
+	}
+	if (!ok) {
+		uint64_t sz = ((uint64_t)r->pitch * ((r->ht + 31) & ~31u) + 4095) & ~4095ull;
+		ok = gpu_alloc(sz, &r->h, &r->ga);
+		if (ok) {
+			r->gsize = sz;
+			r->import = 0;
+		} else {
+			r->h = 0;
+			r->ga = 0;
+			logf2("OGPU_ALLOC failed for an IOSurface copy", ", bytes ", sz, NULL, 0);
+		}
+	}
+	os_unfair_lock_unlock(&g_gpu_lock);
+	r->dirty = 1;
+	return ok;
+}
+
+int
+om_surf_sync(struct om_res *r, int to_gpu)
+{
+	if (!r->h) {
+		return 1;
+	}
+	int ok;
+	if (r->import) {
+		struct ogpu_sync sy = { r->h, to_gpu ? OGPU_SYNC_CLEAN : OGPU_SYNC_INVAL, r->hoff, r->len };
+		ok = ioctl(g_fd, OGPU_SYNC, &sy) == 0;
+	} else {
+		(void)IOSurfaceLock(r->surf, to_gpu ? kIOSurfaceLockReadOnly : 0, NULL);
+		ok = gpu_xfer(to_gpu ? OGPU_WRITE : OGPU_READ, r->h, 0, r->cpu, r->len);
+		(void)IOSurfaceUnlock(r->surf, to_gpu ? kIOSurfaceLockReadOnly : 0, NULL);
+	}
+	if (to_gpu && ok) {
+		r->dirty = 0;
+	}
+	return ok;
+}
+
+static id
+dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t plane)
+{
+	NOTE(self, _cmd);
+	if (desc == NULL || s == NULL) {
+		return NULL;
+	}
+	struct tdesc d;
+	read_desc(desc, &d);
+	size_t planes = IOSurfaceGetPlaneCount(s);
+	size_t pw = planes ? IOSurfaceGetWidthOfPlane(s, plane) : IOSurfaceGetWidth(s);
+	size_t ph = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
+	size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
+	uint8_t *base = planes ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
+	uint8_t *sbase = IOSurfaceGetBaseAddress(s);
+	uint32_t bpp = om_format_bpp(d.fmt);
+	const char *why = NULL;
+	if ((planes == 0 && plane != 0) || (planes && plane >= planes)) {
+		why = "no such plane";
+	} else if (d.type != MTL_TEX_2D || d.mips > 1 || d.samples > 1 || d.layers > 1 || d.depth > 1) {
+		why = "only plain 2D textures (1 level, 1 sample)";
+	} else if (bpp == 0) {
+		why = "pixel format not supported";
+	} else if (d.w == 0 || d.h == 0 || d.w > pw || d.h > ph || bpr < d.w * bpp || base == NULL || base < sbase) {
+		why = "descriptor larger than the plane, or no CPU mapping";
+	} else if (bpr * d.h > OD_MAXSIZE_GUESS) {
+		why = "larger than 16 MB";
+	}
+	struct om_res *r = why ? NULL : calloc(1, sizeof(*r));
+	if (r) {
+		r->is_tex = 1;
+		r->w = (uint32_t)d.w;
+		r->ht = (uint32_t)d.h;
+		r->fmt = d.fmt;
+		r->type = MTL_TEX_2D;
+		r->depth = r->layers = r->levels = 1;
+		r->usage = d.usage;
+		r->options = d.options;
+		r->purgeable = 2;
+		if (!om_tex_layout(r, (uint32_t)bpr)) {
+			free(r);
+			r = NULL;
+			why = "layout failed";
+		}
+	}
+	if (g_nsurflog < 64 || r == NULL) {
+		g_nsurflog++;
+		struct line l;
+		line_begin(&l);
+		put_desc(&l, "newTextureWithDescriptor:iosurface:plane:", &d);
+		put_s(&l, " surface ");
+		put_u(&l, IOSurfaceGetID(s));
+		put_s(&l, " '");
+		uint32_t fourcc = IOSurfaceGetPixelFormat(s);
+		char fc[5] = { (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, 0 };
+		for (int i = 0; i < 4; i++) {
+			if (fc[i] < 32 || fc[i] > 126) {
+				fc[i] = '?';
+			}
+		}
+		put_s(&l, fc);
+		put_s(&l, "' plane ");
+		put_u(&l, plane);
+		put_s(&l, " ");
+		put_u(&l, pw);
+		put_s(&l, "x");
+		put_u(&l, ph);
+		put_s(&l, " bytesPerRow ");
+		put_u(&l, bpr);
+		if (why) {
+			put_s(&l, ": ");
+			put_s(&l, why);
+			put_s(&l, ": nil");
+		}
+		line_emit(&l);
+	}
+	if (r == NULL) {
+		return NULL;
+	}
+	r->cpu = base;
+	r->hoff = (uint64_t)(base - sbase);
+	r->plane = plane;
+	r->surf = (void *)CFRetain(s);
+	r->on_destroy = surf_destroy;
+	(void)res_gpu(r);       /* import or allocate; lazily again at the first commit */
+	return om_create(K_TEX, r);
+}
+
+/* ------------------------------------------------------------ NoCopy */
+
+static void
+nocopy_destroy(struct om_res *r)
+{
+	if (r->nocopy_block) {
+		((void (*)(void *, void *, uint64_t))((struct om_block *)r->nocopy_block)->invoke)(r->nocopy_block,
+		    r->nocopy_ptr, r->nocopy_len);
+		_Block_release(r->nocopy_block);
+		r->nocopy_block = NULL;
+	}
+}
+
+static int tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice, uint8_t *user,
+    uint64_t bpr, uint64_t bpi, int to_tex);
+
+/* The bytes are copied (the GPU cannot use the caller's pages); the
+ * deallocator runs when the texture goes away, as the caller expects. */
+static id
+dev_newTextureWithBytesNoCopy(id self, SEL _cmd, void *bytes, uint64_t len, id desc, void *dealloc)
+{
+	NOTE(self, _cmd);
+	id t = bytes && desc ? ((id (*)(id, SEL, id))objc_msgSend)(self, S("newTextureWithDescriptor:"), desc) : NULL;
+	struct om_res *r = ST(t, K_TEX);
+	if (r == NULL) {
+		return t;       /* nil (the caller keeps its bytes: no deallocator call) */
+	}
+	uint64_t rows = (uint64_t)r->ht * om_images(r, 0), row = (uint64_t)r->w * om_bpp(r);
+	uint64_t bpr = rows && len % rows == 0 && len / rows >= row ? len / rows : row;
+	for (uint32_t sl = 0; sl < om_images(r, 0) && bpr * r->ht * (sl + 1) <= len; sl++) {
+		struct mtl_region rg = { { 0, 0, 0 }, { r->w, r->ht, 1 } };
+		if (r->type == MTL_TEX_3D) {
+			rg.o.z = sl;
+		}
+		(void)tex_copy(r, rg, 0, r->type == MTL_TEX_3D ? 0 : sl, (uint8_t *)bytes + bpr * r->ht * sl, bpr, 0, 1);
+	}
+	if (dealloc) {
+		r->nocopy_block = _Block_copy(dealloc);
+		r->nocopy_ptr = bytes;
+		r->nocopy_len = len;
+		r->on_destroy = nocopy_destroy;
+	}
+	return t;
+}
+
+/* ------------------------------------------------------------ texture methods */
+
+#define TEXGET(name, expr) \
+	static uint64_t tex_##name(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_TEX); return r ? (expr) : 0; }
+TEXGET(width, r->w)
+TEXGET(height, r->ht)
+TEXGET(depth, r->type == MTL_TEX_3D ? r->depth : 1)
+TEXGET(pixelFormat, r->fmt)
+TEXGET(textureType, r->type)
+TEXGET(usage, r->usage)
+TEXGET(storageMode, (r->options >> 4) & 0xf)
+TEXGET(cpuCacheMode, r->options & 0xf)
+TEXGET(resourceOptions, r->options)
+TEXGET(mipmapLevelCount, r->levels)
+TEXGET(sampleCount, 1)
+TEXGET(arrayLength, r->type == MTL_TEX_CUBE ? r->layers / 6 : r->layers)
+TEXGET(allocatedSize, (r->len + 4095) & ~4095ull)
+TEXGET(gpuAddress, res_gpu(r) ? r->ga : 0)
+TEXGET(iosurfacePlane, r->plane)
+TEXGET(protectionOptions, r->protection)
+TEXGET(zero, 0)
+static BOOL tex_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
+static BOOL tex_yes(id self, SEL _cmd) { NOTE(self, _cmd); return YES; }
+static void tex_nop(id self, SEL _cmd) { NOTE(self, _cmd); }
+static void *tex_iosurface(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_TEX); return r ? om_root(r)->surf : NULL; }
+static id tex_parentTexture(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_TEX); return r ? r->parent : NULL; }
+static uint32_t tex_swizzle(id self, SEL _cmd) { NOTE(self, _cmd); return 0x05040302u; /* R G B A */ }
+static int32_t tex_setOwnerWithIdentity(id self, SEL _cmd, uint32_t task) { (void)task; NOTE(self, _cmd); return 0; /* KERN_SUCCESS */ }
+
+static uint64_t
+tex_setPurgeableState(id self, SEL _cmd, uint64_t st)
+{
+	NOTE(self, _cmd);
+	struct om_res *r = ST(self, K_TEX);
+	uint64_t old = r && r->purgeable ? r->purgeable : 2;    /* never really purged */
+	if (r && st >= 2 && st <= 4) {
+		r->purgeable = st;
+	}
+	return old;
+}
+
+/* REGION of (LEVEL, SLICE) between the CPU copy and user memory. 3D: the
+ * region's z range are the slices (SLICE must be 0); bpi 0: tightly packed. */
+static int
+tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice, uint8_t *user, uint64_t bpr,
+    uint64_t bpi, int to_tex)
+{
+	if (r == NULL || user == NULL || level >= r->levels || rg.s.w == 0 || rg.s.h == 0) {
+		return 0;
+	}
+	uint32_t lv = (uint32_t)level, bpp = om_bpp(r);
+	uint64_t lw = om_lvl(r->w, lv), lh = om_lvl(r->ht, lv);
+	uint64_t nz = rg.s.d ? rg.s.d : 1, row = rg.s.w * bpp;
+	int is3d = r->type == MTL_TEX_3D;
+	if (rg.o.x > lw || rg.s.w > lw - rg.o.x || rg.o.y > lh || rg.s.h > lh - rg.o.y ||
+	    (is3d ? (slice != 0 || rg.o.z + nz > om_lvl(r->depth, lv)) : (rg.o.z != 0 || nz != 1 || slice >= om_images(r, lv)))) {
+		return 0;
+	}
+	if (bpr == 0) {
+		bpr = row;      /* 1D textures may pass 0 */
+	}
+	if (bpr < row) {
+		return 0;
+	}
+	if (bpi == 0) {
+		bpi = bpr * rg.s.h;
+	}
+	for (uint64_t z = 0; z < nz; z++) {
+		uint32_t img = (uint32_t)(is3d ? rg.o.z + z : slice);
+		for (uint64_t y = 0; y < rg.s.h; y++) {
+			uint8_t *t = om_tex_ptr(r, lv, img, rg.o.x, rg.o.y + y);
+			uint8_t *u = user + z * bpi + y * bpr;
+			if (t == NULL) {
+				return 0;
+			}
+			if (to_tex) {
+				om_memcpy(t, u, row);
+			} else {
+				om_memcpy(u, t, row);
+			}
+		}
+	}
+	if (to_tex) {
+		om_root(r)->dirty = 1;
+	}
+	return 1;
+}
+
+static void
+tex_replace(id self, SEL _cmd, struct mtl_region rg, uint64_t level, const void *bytes, uint64_t bpr)
+{
+	NOTE(self, _cmd);
+	if (!tex_copy(ST(self, K_TEX), rg, level, 0, (uint8_t *)(uintptr_t)bytes, bpr, 0, 1)) {
+		om_log("replaceRegion: bad region/level/bytesPerRow: ignored", NULL);
+	}
+}
+
+static void
+tex_replace_slice(id self, SEL _cmd, struct mtl_region rg, uint64_t level, uint64_t slice, const void *bytes,
+    uint64_t bpr, uint64_t bpi)
+{
+	NOTE(self, _cmd);
+	if (!tex_copy(ST(self, K_TEX), rg, level, slice, (uint8_t *)(uintptr_t)bytes, bpr, bpi, 1)) {
+		om_log("replaceRegion:..slice: bad region/level/slice/bytesPerRow: ignored", NULL);
+	}
+}
+
+static void
+tex_getbytes(id self, SEL _cmd, void *bytes, uint64_t bpr, struct mtl_region rg, uint64_t level)
+{
+	NOTE(self, _cmd);
+	if (!tex_copy(ST(self, K_TEX), rg, level, 0, bytes, bpr, 0, 0)) {
+		om_log("getBytes: bad region/level/bytesPerRow: ignored", NULL);
+	}
+}
+
+static void
+tex_getbytes_slice(id self, SEL _cmd, void *bytes, uint64_t bpr, uint64_t bpi, struct mtl_region rg, uint64_t level,
+    uint64_t slice)
+{
+	NOTE(self, _cmd);
+	if (!tex_copy(ST(self, K_TEX), rg, level, slice, bytes, bpr, bpi, 0)) {
+		om_log("getBytes:..slice: bad region/level/slice/bytesPerRow: ignored", NULL);
+	}
+}
+
+/* ------------------------------------------------------------ texture views */
+
+/* A view of LEVELS/SLICES of PARENT as FMT (same bytes per pixel). The
+ * view's state is a copy of the parent's with its own format, type and
+ * level table; memory, dirtiness and GPU copies stay the parent's (om_root). */
+static id
+make_view(id self, uint64_t fmt, uint64_t type, struct ns_range lv, struct ns_range sl)
+{
+	struct om_res *p = ST(self, K_TEX);
+	struct om_res *root = om_root(p);
+	if (p == NULL) {
+		return NULL;
+	}
+	const char *why = NULL;
+	if (om_format_bpp(fmt) != om_bpp(p)) {
+		why = "different bytes per pixel";
+	} else if (lv.len == 0 || lv.loc + lv.len > p->levels || sl.len == 0 || sl.loc + sl.len > om_images(p, 0)) {
+		why = "level/slice range outside the texture";
+	} else if (lv.len > 1 && sl.len < om_images(p, 0)) {
+		why = "a slice subset with several levels (not expressible in the layout)";
+	} else if ((type == MTL_TEX_3D) != (p->type == MTL_TEX_3D) && !(sl.len == 1 && lv.len == 1)) {
+		why = "3D <-> 2D views of more than one image";
+	}
+	struct om_res *v = why ? NULL : calloc(1, sizeof(*v));
+	if (v == NULL) {
+		if (why) {
+			logf2("newTextureViewWithPixelFormat: ", why, fmt, ": nil; format ", fmt);
+		}
+		return NULL;
+	}
+	om_memcpy(v, p, sizeof(*v));
+	v->fmt = fmt;
+	v->type = (uint32_t)type;
+	v->label = NULL;
+	v->on_destroy = NULL;
+	v->nocopy_block = NULL;
+	v->surf = NULL;
+	v->import = 0;
+	v->h = 0;
+	v->dirty = 0;
+	v->base = root;
+	v->parent = objc_retain(self);
+	uint32_t l0 = (uint32_t)lv.loc;
+	uint64_t off = p->level_off[l0] + sl.loc * (uint64_t)p->level_pitch[l0] * p->level_rows[l0];
+	v->view_off = p->view_off + off;
+	v->cpu = p->cpu + off;
+	v->w = om_lvl(p->w, l0);
+	v->ht = om_lvl(p->ht, l0);
+	v->levels = (uint32_t)lv.len;
+	for (uint32_t i = 0; i < v->levels; i++) {
+		v->level_off[i] = p->level_off[l0 + i] - p->level_off[l0];
+		v->level_pitch[i] = p->level_pitch[l0 + i];
+		v->level_rows[i] = p->level_rows[l0 + i];
+	}
+	if (type == MTL_TEX_3D) {
+		v->depth = om_lvl(p->depth, l0);
+		v->layers = 1;
+	} else {
+		v->depth = 1;
+		v->layers = p->type == MTL_TEX_3D ? 1 : (uint32_t)sl.len;
+	}
+	v->pitch = v->level_pitch[0];
+	set_rt(v);
+	if (root->h) {
+		v->ga = root->ga + v->view_off;
+	}
+	return om_create(K_TEX, v);
+}
+
+static id
+tex_view(id self, SEL _cmd, uint64_t fmt)
+{
+	NOTE(self, _cmd);
+	struct om_res *p = ST(self, K_TEX);
+	if (p == NULL) {
+		return NULL;
+	}
+	struct ns_range lv = { 0, p->levels }, sl = { 0, om_images(p, 0) };
+	return make_view(self, fmt, p->type, lv, sl);
+}
+
+static id
+tex_view4(id self, SEL _cmd, uint64_t fmt, uint64_t type, struct ns_range lv, struct ns_range sl)
+{
+	NOTE(self, _cmd);
+	return make_view(self, fmt, type, lv, sl);
+}
+
+static id
+tex_view5(id self, SEL _cmd, uint64_t fmt, uint64_t type, struct ns_range lv, struct ns_range sl, uint32_t swz)
+{
+	(void)swz;      /* swizzles are not supported: ignored */
+	NOTE(self, _cmd);
+	return make_view(self, fmt, type, lv, sl);
+}
+
+/* ------------------------------------------------------------ depth-stencil state */
+
+struct om_dss {
+	id label;               /* first member (label_slot) */
+	uint64_t compare;
+	BOOL write;
+};
+
+static id
+dev_newDepthStencilState(id self, SEL _cmd, id desc)
+{
+	NOTE(self, _cmd);
+	struct om_dss *d = calloc(1, sizeof(*d));
+	if (d == NULL) {
+		return NULL;
+	}
+	if (desc) {
+		d->compare = msg_u64(desc, "depthCompareFunction");
+		d->write = ((BOOL (*)(id, SEL))objc_msgSend)(desc, S("isDepthWriteEnabled"));
+		id label = msg_id(desc, "label");
+		if (label) {
+			d->label = objc_retain(label);
+		}
+	}
+	return om_create(K_DSS, d);
+}
+
+static BOOL dss_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
+
+static void
+dss_dealloc(id self, SEL _cmd)
+{
+	(void)_cmd;
+	struct om_dss *d = ST(self, K_DSS);
+	if (d) {
+		set_obj(&d->label, NULL);
+		free(d);
+	}
+	super_dealloc(self);
+}
+
+/* ------------------------------------------------------------ device queries */
+
+static BOOL dev_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
+static uint64_t dev_zero(id self, SEL _cmd) { NOTE(self, _cmd); return 0; }
+static uint64_t dev_64(id self, SEL _cmd) { NOTE(self, _cmd); return 64; }
+static uint64_t dev_64_fmt(id self, SEL _cmd, uint64_t fmt) { (void)fmt; NOTE(self, _cmd); return 64; }
+
+/* ------------------------------------------------------------ hot encoder selectors */
+
+struct om_enc_hot om_enc_hot;
+
+static void
+hot_missing(id self, SEL _cmd)
+{
+	om_note(ORIG_IMPL, self, _cmd, "hot encoder selector: no implementation yet (om_enc_hot): ignored", NULL);
+}
+
+static void
+hot_setFragmentTexture(id self, SEL _cmd, id t, uint64_t i)
+{
+	if (om_enc_hot.setFragmentTexture) {
+		om_enc_hot.setFragmentTexture(self, t, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setFragmentSamplerState(id self, SEL _cmd, id s, uint64_t i)
+{
+	if (om_enc_hot.setFragmentSamplerState) {
+		om_enc_hot.setFragmentSamplerState(self, s, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setVertexBuffer(id self, SEL _cmd, id b, uint64_t off, uint64_t i)
+{
+	if (om_enc_hot.setVertexBuffer) {
+		om_enc_hot.setVertexBuffer(self, b, off, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setVertexBufferOffset(id self, SEL _cmd, uint64_t off, uint64_t i)
+{
+	if (om_enc_hot.setVertexBufferOffset) {
+		om_enc_hot.setVertexBufferOffset(self, off, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setFragmentBuffer(id self, SEL _cmd, id b, uint64_t off, uint64_t i)
+{
+	if (om_enc_hot.setFragmentBuffer) {
+		om_enc_hot.setFragmentBuffer(self, b, off, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setFragmentBufferOffset(id self, SEL _cmd, uint64_t off, uint64_t i)
+{
+	if (om_enc_hot.setFragmentBufferOffset) {
+		om_enc_hot.setFragmentBufferOffset(self, off, i);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_drawIndexed(id self, SEL _cmd, uint64_t prim, uint64_t count, uint64_t type, id ib, uint64_t ioff)
+{
+	if (om_enc_hot.drawIndexed) {
+		om_enc_hot.drawIndexed(self, prim, count, type, ib, ioff);
+	} else {
+		hot_missing(self, _cmd);
+	}
+}
+
+static void
+hot_setDepthStencilState(id self, SEL _cmd, id dss)
+{
+	if (om_enc_hot.setDepthStencilState) {
+		om_enc_hot.setDepthStencilState(self, dss);
+	} else {
+		NOTE(self, _cmd);       /* accepted: no depth/stencil attachment is ever used */
+	}
+}
+
+/* class_addMethod that leaves an existing method alone (the draw code may add its own first) */
+static void
+add_soft(Class c, const char *sel, void *imp, const char *types)
+{
+	(void)class_addMethod(c, sel_registerName(sel), (IMP)imp, types);
+}
+
+/* ------------------------------------------------------------ registration */
+
+#define REGION "{?={?=QQQ}{?=QQQ}}"
+
+int
+om_surface_init(Class dev)
+{
+	int ok = 1;
+	Class c = g_cls[K_TEX];
+	ok &= om_add(c, "width", (void *)tex_width, "Q16@0:8");
+	ok &= om_add(c, "height", (void *)tex_height, "Q16@0:8");
+	ok &= om_add(c, "depth", (void *)tex_depth, "Q16@0:8");
+	ok &= om_add(c, "pixelFormat", (void *)tex_pixelFormat, "Q16@0:8");
+	ok &= om_add(c, "textureType", (void *)tex_textureType, "Q16@0:8");
+	ok &= om_add(c, "usage", (void *)tex_usage, "Q16@0:8");
+	ok &= om_add(c, "storageMode", (void *)tex_storageMode, "Q16@0:8");
+	ok &= om_add(c, "cpuCacheMode", (void *)tex_cpuCacheMode, "Q16@0:8");
+	ok &= om_add(c, "resourceOptions", (void *)tex_resourceOptions, "Q16@0:8");
+	ok &= om_add(c, "mipmapLevelCount", (void *)tex_mipmapLevelCount, "Q16@0:8");
+	ok &= om_add(c, "sampleCount", (void *)tex_sampleCount, "Q16@0:8");
+	ok &= om_add(c, "arrayLength", (void *)tex_arrayLength, "Q16@0:8");
+	ok &= om_add(c, "allocatedSize", (void *)tex_allocatedSize, "Q16@0:8");
+	ok &= om_add(c, "gpuAddress", (void *)tex_gpuAddress, "Q16@0:8");
+	ok &= om_add(c, "isFramebufferOnly", (void *)tex_no, "B16@0:8");
+	ok &= om_add(c, "iosurface", (void *)tex_iosurface, "^{__IOSurface=}16@0:8");
+	ok &= om_add(c, "iosurfacePlane", (void *)tex_iosurfacePlane, "Q16@0:8");
+	ok &= om_add(c, "parentTexture", (void *)tex_parentTexture, "@16@0:8");
+	ok &= om_add(c, "parentRelativeLevel", (void *)tex_zero, "Q16@0:8");
+	ok &= om_add(c, "parentRelativeSlice", (void *)tex_zero, "Q16@0:8");
+	ok &= om_add(c, "rotation", (void *)tex_zero, "Q16@0:8");
+	ok &= om_add(c, "protectionOptions", (void *)tex_protectionOptions, "Q16@0:8");
+	ok &= om_add(c, "swizzle", (void *)tex_swizzle, "{?=CCCC}16@0:8");
+	ok &= om_add(c, "isDrawable", (void *)tex_no, "B16@0:8");
+	ok &= om_add(c, "isCompressed", (void *)tex_no, "B16@0:8");
+	ok &= om_add(c, "isPurgeable", (void *)tex_no, "B16@0:8");
+	ok &= om_add(c, "isComplete", (void *)tex_yes, "B16@0:8");
+	ok &= om_add(c, "waitUntilComplete", (void *)tex_nop, "v16@0:8");
+	ok &= om_add(c, "allowGPUOptimizedContents", (void *)tex_no, "B16@0:8");
+	ok &= om_add(c, "setPurgeableState:", (void *)tex_setPurgeableState, "Q24@0:8Q16");
+	ok &= om_add(c, "setOwnerWithIdentity:", (void *)tex_setOwnerWithIdentity, "i20@0:8I16");
+	ok &= om_add(c, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", (void *)tex_replace,
+	    "v88@0:8" REGION "16Q64r^v72Q80");
+	ok &= om_add(c, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", (void *)tex_replace_slice,
+	    "v104@0:8" REGION "16Q64Q72r^v80Q88Q96");
+	ok &= om_add(c, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", (void *)tex_getbytes,
+	    "v88@0:8^v16Q24" REGION "32Q80");
+	ok &= om_add(c, "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", (void *)tex_getbytes_slice,
+	    "v104@0:8^v16Q24Q32" REGION "40Q88Q96");
+	ok &= om_add(c, "newTextureViewWithPixelFormat:", (void *)tex_view, "@24@0:8Q16");
+	ok &= om_add(c, "newTextureViewWithPixelFormat:textureType:levels:slices:", (void *)tex_view4,
+	    "@64@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48");
+	ok &= om_add(c, "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", (void *)tex_view5,
+	    "@68@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48{?=CCCC}64");
+	ok &= om_add(c, "dealloc", (void *)res_dealloc, "v16@0:8");
+	om_adopt(c, "MTLTexture");
+	om_adopt(c, "MTLTextureImplementation");
+
+	/* buffers: the purgeable/owner SPI CoreAnimation's pools use */
+	ok &= om_add(g_cls[K_BUF], "setOwnerWithIdentity:", (void *)tex_setOwnerWithIdentity, "i20@0:8I16");
+	ok &= om_add(g_cls[K_BUF], "protectionOptions", (void *)tex_zero, "Q16@0:8");
+	ok &= om_add(g_cls[K_BUF], "isPurgeable", (void *)tex_no, "B16@0:8");
+
+	c = g_cls[K_DSS];
+	ok &= om_add(c, "readsDepth", (void *)dss_no, "B16@0:8");
+	ok &= om_add(c, "writesDepth", (void *)dss_no, "B16@0:8");
+	ok &= om_add(c, "readsStencil", (void *)dss_no, "B16@0:8");
+	ok &= om_add(c, "writesStencil", (void *)dss_no, "B16@0:8");
+	ok &= om_add(c, "dealloc", (void *)dss_dealloc, "v16@0:8");
+	om_adopt(c, "MTLDepthStencilState");
+
+	c = g_cls[K_RENC];
+	add_soft(c, "setFragmentTexture:atIndex:", (void *)hot_setFragmentTexture, "v32@0:8@16Q24");
+	add_soft(c, "setFragmentSamplerState:atIndex:", (void *)hot_setFragmentSamplerState, "v32@0:8@16Q24");
+	add_soft(c, "setVertexBuffer:offset:atIndex:", (void *)hot_setVertexBuffer, "v40@0:8@16Q24Q32");
+	add_soft(c, "setVertexBufferOffset:atIndex:", (void *)hot_setVertexBufferOffset, "v32@0:8Q16Q24");
+	add_soft(c, "setFragmentBuffer:offset:atIndex:", (void *)hot_setFragmentBuffer, "v40@0:8@16Q24Q32");
+	add_soft(c, "setFragmentBufferOffset:atIndex:", (void *)hot_setFragmentBufferOffset, "v32@0:8Q16Q24");
+	add_soft(c, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", (void *)hot_drawIndexed,
+	    "v56@0:8Q16Q24Q32@40Q48");
+	add_soft(c, "setDepthStencilState:", (void *)hot_setDepthStencilState, "v24@0:8@16");
+
+	ok &= om_add(dev, "newTextureWithDescriptor:", (void *)dev_newTextureWithDescriptor, "@24@0:8@16");
+	ok &= om_add(dev, "newTextureWithDescriptor:iosurface:plane:", (void *)dev_newTextureWithIOSurface,
+	    "@40@0:8@16^{__IOSurface=}24Q32");
+	ok &= om_add(dev, "newTextureWithBytesNoCopy:length:descriptor:deallocator:", (void *)dev_newTextureWithBytesNoCopy,
+	    "@48@0:8^v16Q24@32@?40");
+	ok &= om_add(dev, "newDepthStencilStateWithDescriptor:", (void *)dev_newDepthStencilState, "@24@0:8@16");
+	/* respondsToSelector:-checked by CoreAnimation; NO: no 12-bit packed YCbCr */
+	ok &= om_add(dev, "supportsYCBCRPackedFormats12", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRFormats", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRFormats12", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRFormatsPQ", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRFormatsXR", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRPackedFormatsPQ", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsYCBCRPackedFormatsXR", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsExtendedXR10Formats", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsTileShaders", (void *)dev_no, "B16@0:8");
+	ok &= om_add(dev, "supportsMemorylessRenderTargets", (void *)dev_no, "B16@0:8");
+	/* 0 keeps CoreAnimation's zero-copy linear texture path (copy_image_to_texture) off */
+	ok &= om_add(dev, "deviceLinearReadOnlyTextureAlignmentBytes", (void *)dev_zero, "Q16@0:8");
+	/* is_viable_texture_from_iosurface: the kernel's 64-byte surface row alignment */
+	ok &= om_add(dev, "iosurfaceReadOnlyTextureAlignmentBytes", (void *)dev_64, "Q16@0:8");
+	ok &= om_add(dev, "minimumLinearTextureAlignmentForPixelFormat:", (void *)dev_64_fmt, "Q24@0:8Q16");
+	ok &= om_add(dev, "minimumTextureBufferAlignmentForPixelFormat:", (void *)dev_64_fmt, "Q24@0:8Q16");
+	return ok;
+}

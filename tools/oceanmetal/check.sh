@@ -71,9 +71,9 @@ else
 fi
 
 echo "== constructor (__init_offsets -> function)"
-off=$(llvm-objdump --macho --full-contents -j __init_offsets "$bundle" | awk '/^[0-9a-f]+\t/{print $2; exit}')
+off=$(llvm-objdump --macho --full-contents -j __init_offsets "$bundle" | awk '/^[0-9a-f]+\t/ && !d {print $2; d=1}')
 addr=$(printf '%x' $((0x$off)))
-sym=$(llvm-nm -m "$bundle" | awk -v a="$(printf '%016x' $((0x$off)))" '$1==a && /__text/ {print $NF; exit}')
+sym=$(llvm-nm -m "$bundle" | awk -v a="$(printf '%016x' $((0x$off)))" '$1==a && /__text/ && !d {print $NF; d=1}')
 echo "  init offset 0x$addr = $sym"
 llvm-objdump --macho -d --no-show-raw-insn "$bundle" | awk -v s="$sym:" '$0==s{p=1} p&&/^_/&&$0!=s{exit} p' | head -40 || true
 echo "  ..."

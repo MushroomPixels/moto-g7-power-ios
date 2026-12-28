@@ -23,19 +23,21 @@ run on the phone. Boot 83 ran the step-1 skeleton: the direct path works there
 - `-[_MTLDevice newCommandQueue]` forwards to `newCommandQueueWithDescriptor:`, which is a nil
   stub in `_MTLDevice`. We override all three queue constructors.
 
-## Objects (tools/oceanmetal/objects.c)
+## Objects (tools/oceanmetal/objects.c, cmdbuf.c, surface.c, blit.c)
 These are plain NSObject subclasses created at load time. Each has one `_om` ivar that points to
 a C struct, and each adopts the matching Metal protocol. A selector a class does not implement is
 logged once and forwarded to the null sink, which returns 0 or nil.
 
 | class | implemented |
 |---|---|
-| OceanMTLDevice (added) | newCommandQueue, newCommandQueueWithMaxCommandBufferCount:, newCommandQueueWithDescriptor:, newBufferWithLength:options:, newBufferWithBytes:length:options:, newTextureWithDescriptor:, newRenderPipelineStateWithDescriptor:error:, private `oceanOpenGPUWithTimeout:` |
-| OceanMTLCommandQueue | commandBuffer, commandBufferWithUnretainedReferences, commandBufferWithDescriptor: |
-| OceanMTLCommandBuffer | renderCommandEncoderWithDescriptor:, commit, enqueue, waitUntilCompleted, waitUntilScheduled, addCompletedHandler:, addScheduledHandler:, status, error (nil), commandQueue, retainedReferences |
-| OceanMTLRenderCommandEncoder | setRenderPipelineState:, drawPrimitives:vertexStart:vertexCount:(instanceCount:), endEncoding, push/popDebugGroup, insertDebugSignpost: |
+| OceanMTLDevice (added) | newCommandQueue, newCommandQueueWithMaxCommandBufferCount:, newCommandQueueWithDescriptor:, newBufferWithLength:options:, newBufferWithBytes:length:options:, newTextureWithDescriptor:, newTextureWithDescriptor:iosurface:plane:, newTextureWithBytesNoCopy:length:descriptor:deallocator:, newDepthStencilStateWithDescriptor:, newRenderPipelineStateWithDescriptor:error:, the YCbCr/tile/memoryless/XR supports* queries (NO), deviceLinearReadOnlyTextureAlignmentBytes (0), iosurfaceReadOnlyTextureAlignmentBytes (64), private `oceanOpenGPUWithTimeout:` |
+| OceanMTLCommandQueue | commandBuffer, commandBufferWithUnretainedReferences, commandBufferWithDescriptor:, (set)GPUPriority, (set)BackgroundGPUPriority, (set)CompletionQueue, (set)SubmissionQueue, insertDebugCaptureBoundary, finish |
+| OceanMTLCommandBuffer | renderCommandEncoderWithDescriptor:, blitCommandEncoder(WithDescriptor:), commit, commitAndWaitUntilSubmitted, enqueue, waitUntilCompleted, waitUntilScheduled, addCompletedHandler:, addScheduledHandler:, status, error, errorOptions, logs, commandQueue, retainedReferences, (set)ProtectionOptions, kernelStartTime, kernelEndTime, GPUStartTime, GPUEndTime, push/popDebugGroup, presentDrawable: (no-op), encodeSignalEvent/WaitForEvent (no-op) |
+| OceanMTLBlitCommandEncoder | copyFromTexture: (3 forms), copyFromBuffer:...toBuffer:, buffer <-> texture copies, generateMipmapsForTexture:, fillBuffer:range:value:, synchronize*/optimize*/fences (no-ops), endEncoding (all CPU, at commit in encoding order) |
+| OceanMTLDepthStencilState | readsDepth/writesDepth/readsStencil/writesStencil (NO); from newDepthStencilStateWithDescriptor: |
+| OceanMTLRenderCommandEncoder | setRenderPipelineState:, drawPrimitives:vertexStart:vertexCount:(instanceCount:), endEncoding, push/popDebugGroup, insertDebugSignpost:; CoreAnimation's IMP-cached selectors and setDepthStencilState: as methods that call the `om_enc_hot` table (surface.c) |
 | OceanMTLBuffer | contents, length, gpuAddress, resourceOptions, storageMode, cpuCacheMode, allocatedSize, didModifyRange:, setPurgeableState: |
-| OceanMTLTexture | width, height, depth, pixelFormat, textureType, usage, storageMode, mipmapLevelCount, sampleCount, arrayLength, gpuAddress, replaceRegion:mipmapLevel:(slice:)withBytes:..., getBytes:...fromRegion:mipmapLevel:(slice:), isFramebufferOnly |
+| OceanMTLTexture | width, height, depth, pixelFormat, textureType, usage, storageMode, mipmapLevelCount, sampleCount, arrayLength, gpuAddress, replaceRegion:mipmapLevel:(slice:)withBytes:..., getBytes:...fromRegion:mipmapLevel:(slice:), isFramebufferOnly, iosurface, iosurfacePlane, parentTexture, newTextureViewWithPixelFormat: (3 forms), setPurgeableState:, setOwnerWithIdentity:, protectionOptions, rotation, swizzle, waitUntilComplete |
 | OceanMTLRenderPipelineState | (holds the built-in pipeline) |
 | all of them | label, setLabel:, device, dealloc |
 
@@ -47,9 +49,16 @@ logged once and forwarded to the null sink, which returns 0 or nil.
   the planned kernel mmap: map in `res_gpu()`, point `r->cpu` at the mapping and set `r->mapped`.
   Both sync functions then become no-ops or cache maintenance; nothing else changes.
 - **Execution.** `OGPU_SUBMIT` waits for the GPU, so `commit` runs the whole command buffer on the
-  calling thread (2 s timeout), sets the status to Completed (4) or Error (5), and calls the
-  scheduled and then the completed handlers before it returns. `waitUntilCompleted` returns
-  immediately. Submits are serialised by one lock.
+  calling thread (2 s timeout per GPU range) and sets the status to Completed (4) or Error (5)
+  before it returns. A command buffer is a list of GPU ranges (the IB the render encoder fills) and
+  CPU steps (blits), run in encoding order. The scheduled and then the completed handlers run in one
+  work item on the queue's completion queue (or the driver's serial queue), after `commit` changed
+  the status. `waitUntilCompleted` waits only if another thread is committing. Submits are
+  serialised by one lock. Details: the comment at the top of cmdbuf.c.
+- **Textures** (surface.c): 1D/2D/array/cube/3D, mipmaps, uncompressed formats. Layout: levels one
+  after another, the images of a level one after another, rows 64-byte aligned. IOSurface textures
+  use the surface's memory (API 2 import, else a GPU copy refreshed at each commit); see the comment
+  at the top of surface.c.
 - **GPU memory.** The ctl buffer (3 pages) holds the scratch page, the M5 VS and the M5 FS. The
   ring (256 KB) holds 16 one-page clear-color FS slots and the IB at 0x10000 (48 K dwords, about
   85 draws per command buffer).
@@ -84,7 +93,23 @@ mtl-probe: M6 clear: status 4, completed handler calls 1, 65536/65536 pixels 0xf
 oceanmetal[.. mtl-probe]: commit: 2 draws, 1150 dwords, SUBMIT ok ...: Completed
 mtl-probe: M6 triangle: status 4, 32768/32768 triangle pixels 0xffff8000 (+-1), 32768/32768 background 0xff000000, wrong 0, apex row 0 pixel[128] 0x...: PASS
 mtl-probe: M6 PASS
+mtl-probe: M9 command buffer: enqueue status 1, commitAndWaitUntilSubmitted YES, status 4, error nil, handlers scheduled,completed,completed in order, late handler ran, kernel/GPU times ordered, GPU priority 1: PASS
+mtl-probe: M9 device: newDepthStencilStateWithDescriptor: = 0x... (OceanMTLDepthStencilState), registryID 0x..., deviceLinearReadOnlyTextureAlignmentBytes 0, iosurfaceReadOnlyTextureAlignmentBytes 64, supportsYCBCRPackedFormats12 NO: PASS
+mtl-probe: M9 IOSurface: id N bytesPerRow 3072 allocSize 4669440
+oceanmetal[.. mtl-probe]: newTextureWithDescriptor:iosurface:plane: type 2 format 80 720x1520 mips 1 usage 0x5 surface N 'BGRA' plane 0 720x1520 bytesPerRow 3072
+oceanmetal[.. mtl-probe]: OGPU_IMPORT of IOSurface failed (not contiguous, or imported twice): copying it at each commit; surface id 0x...
+mtl-probe: M9 IOSurface: newTextureWithDescriptor:iosurface:plane: = 0x... (OceanMTLTexture), sRGB view 0x... (OceanMTLTexture)
+oceanmetal[.. mtl-probe]: commit: 1 draws, 575 dwords, SUBMIT ok seq N rbbm 0x...: Completed
+mtl-probe: M9 IOSurface clear: status 4, 1094400/1094400 surface pixels 0xff3366cc (+-1), untouched 0, pixel[0] 0xff3366cc, width/height/iosurface/view ok: PASS
+mtl-probe: M9 blit texture->texture: status 4, 65536/65536 pixels 0xff3366cc: PASS
+mtl-probe: M9 blit buffers/mipmaps: status 4, copy+fill ok, mipmapLevelCount 3, level 2 pixel 0x80808080: PASS
+mtl-probe: M9 PASS
 ```
+
+The OGPU_IMPORT line appears only with an API 2 kernel and a surface that is not physically
+contiguous (the usual case). With the dev payload (docs/dev-payload.md) mtl-probe loads the bundle
+from `$OCEANMETAL_BUNDLE` when that is set (the payload sets it), else from
+`/System/Library/Extensions/OceanMetal.bundle`.
 
 ## Known gaps
 - No shader compiler: the only pipeline is the built-in M5 triangle. Vertex buffers, textures,
@@ -94,8 +119,8 @@ mtl-probe: M6 PASS
   stores). Only color attachment 0 is used; depth and stencil are ignored.
 - Data goes through copies instead of mmap: every live buffer is uploaded at every commit, and
   targets are read back after it.
-- Command buffers are synchronous and have no fences or events. `error` is always nil;
-  `presentDrawable:` and drawables are not implemented.
-- Not exercised: concurrency (one lock), more than 64 live buffers, and the logging path in
+- Command buffers are synchronous (handlers asynchronous) and have no fences or events;
+  `presentDrawable:` and drawables are not implemented. Blits run on the CPU.
+- Not exercised: concurrency (one lock), more than 256 live buffers, and the logging path in
   sandboxed clients. The cover-viewport clear and the on-GPU result have not been checked on the
   hardware yet.

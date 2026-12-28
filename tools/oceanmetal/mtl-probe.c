@@ -6,8 +6,8 @@
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
  * 2. If that is nil (the kernel does not publish the property yet) and
- *    --no-direct is not given: dlopen the bundle from
- *    /System/Library/Extensions/OceanMetal.bundle, do by hand what Metal's
+ *    --no-direct is not given: dlopen the bundle from $OCEANMETAL_BUNDLE
+ *    (if set) or /System/Library/Extensions/OceanMetal.bundle, do by hand what Metal's
  *    MTLRegisterDevices() does ([[OceanMTLDevice alloc]
  *    initWithAcceleratorPort:<IOAcceleratorES service or 0>], then
  *    MTLAddDevice(), which runs initLimits/initFeatureQueries), and call
@@ -34,8 +34,14 @@
  *    textured) from default.pipelinelib through newLibraryWithData:,
  *    newFunctionWithName:, newRenderPipelineStateWithDescriptor:error: and the
  *    render encoder's buffer/bytes/texture/sampler/viewport calls, compared with
- *    the M7 CPU reference; "mtl-probe: M8 PASS" or "M8 FAIL". The exit status
- *    follows M6 and M8.
+ *    the M7 CPU reference; "mtl-probe: M8 PASS" or "M8 FAIL".
+ * 6. M9 (with M6; docs/metal-ca-compositing.md): CoreAnimation's contract: queue SPI
+ *    and command buffer handlers/status/times on a completion queue; device
+ *    queries and a depth-stencil state; a 720x1520 BGRA IOSurface texture
+ *    (newTextureWithDescriptor:iosurface:plane:, sRGB view) cleared by the GPU
+ *    and read back through the IOSurface, then blitted into a texture; blit
+ *    buffer copy/fill and generateMipmapsForTexture:. "mtl-probe: M9 PASS" or
+ *    "M9 FAIL"; the exit status follows M6, M8 and M9.
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -157,11 +163,34 @@ say_obj(const char *label, id o)
 	say(")");
 }
 
+/* The bundle executable: $OCEANMETAL_BUNDLE/OceanMetal (the dev payload sets
+ * it, docs/dev-payload.md), else the fixed path under /System/Library/Extensions. */
+static const char *
+bundle_exe(void)
+{
+	static char buf[512];
+	const char *dir = getenv("OCEANMETAL_BUNDLE");  /* e.g. /private/var/ocean/dev/Extensions/OceanMetal.bundle */
+	size_t i = 0;
+	if (dir == NULL || dir[0] != '/') {
+		return BUNDLE_EXE;
+	}
+	for (const char *s = dir; *s && i < sizeof(buf) - 12; s++) {
+		buf[i++] = *s;
+	}
+	for (const char *s = "/OceanMetal"; *s; s++) {
+		buf[i++] = *s;
+	}
+	buf[i] = 0;
+	return buf;
+}
+
 static id
 direct_device(void)
 {
-	say("mtl-probe: direct: dlopen " BUNDLE_EXE "\n");
-	if (dlopen(BUNDLE_EXE, RTLD_NOW) == NULL) {
+	say("mtl-probe: direct: dlopen ");
+	say(bundle_exe());
+	say("\n");
+	if (dlopen(bundle_exe(), RTLD_NOW) == NULL) {
 		say("mtl-probe: dlopen failed: ");
 		say(dlerror());
 		say("\n");
@@ -268,6 +297,16 @@ struct mtl_clear_color {
 
 static uint32_t pix[T_W * T_H];
 static volatile int g_handler_calls;
+
+/* Completion handlers run on a dispatch queue after the status changed:
+ * give them up to 2 s to arrive. */
+static void
+wait_handlers(volatile int *counter, int want)
+{
+	for (int i = 0; i < 200 && *counter < want; i++) {
+		(void)usleep(10000);
+	}
+}
 
 static void sayu(const char *label, uint64_t v)
 {
@@ -380,6 +419,7 @@ test_clear(id dev, id q)
 	struct mtl_clear_color cc = { 0.2, 0.4, 0.8, 1.0 };
 	int h0 = g_handler_calls;
 	uint64_t st = run_pass(q, tex, cc, NULL);
+	wait_handlers(&g_handler_calls, h0 + 1);
 	tex_read(tex);
 	uint32_t want = 0xff3366ccu, good = 0, untouched = 0;
 	for (int i = 0; i < T_W * T_H; i++) {
@@ -480,6 +520,305 @@ test_buffers(id dev)
 	}
 }
 
+/* ------------------------------------------------------------ M9 tests (CoreAnimation's Metal contract) */
+
+#define S_W 720
+#define S_H 1520
+#define MTL_PF_BGRA8UNORM_SRGB 81
+#define MTL_PF_RGBA8UNORM 70
+
+struct ns_range {
+	uint64_t loc, len;
+};
+
+static volatile int g_order[8];
+static volatile int g_norder;
+
+static double msg_d(id o, const char *s) { return ((double (*)(id, SEL))objc_msgSend)(o, S(s)); }
+static BOOL msg_b(id o, const char *s) { return ((BOOL (*)(id, SEL))objc_msgSend)(o, S(s)); }
+
+/* Queue SPI, command buffer contract: handler order, status, error, times. */
+static int
+test_cb_contract(id dev)
+{
+	id q = msg_id(dev, "newCommandQueue");
+	dispatch_queue_t cq = dispatch_queue_create("mtl-probe.completion", NULL);
+	msg_v_u64(q, "setGPUPriority:", 1);
+	msg_v_u64(q, "setBackgroundGPUPriority:", 2);
+	msg_v_id(q, "setCompletionQueue:", (id)cq);
+	msg_v_id(q, "setLabel:", OCEAN_CFSTR("mtl-probe.queue"));
+	id cb = msg_id(q, "commandBufferWithUnretainedReferences");
+	msg_v_id(cb, "setLabel:", OCEAN_CFSTR("com.apple.coreanimation.command-buffer"));
+	msg_v_u64(cb, "setProtectionOptions:", 0);
+	msg_v(cb, "enqueue");
+	uint64_t st_enq = msg_u64(cb, "status");
+	g_norder = 0;
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(cb, S("addScheduledHandler:"), ^(id b) {
+		(void)b;
+		g_order[g_norder++ & 7] = 1;
+	});
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(cb, S("addCompletedHandler:"), ^(id b) {
+		(void)b;
+		g_order[g_norder++ & 7] = 2;
+	});
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(cb, S("addCompletedHandler:"), ^(id b) {
+		(void)b;
+		g_order[g_norder++ & 7] = 3;
+	});
+	BOOL sub = ((BOOL (*)(id, SEL))objc_msgSend)(cb, S("commitAndWaitUntilSubmitted"));
+	uint64_t st = msg_u64(cb, "status");
+	msg_v(cb, "waitUntilScheduled");
+	msg_v(cb, "waitUntilCompleted");
+	wait_handlers(&g_norder, 3);
+	double ks = msg_d(cb, "kernelStartTime"), ke = msg_d(cb, "kernelEndTime");
+	double gs = msg_d(cb, "GPUStartTime"), ge = msg_d(cb, "GPUEndTime");
+	id err = msg_id(cb, "error");
+	int order_ok = g_norder == 3 && g_order[0] == 1 && g_order[1] == 2 && g_order[2] == 3;
+	int times_ok = ks > 0 && ks <= ke && ke <= gs && gs <= ge;
+	/* a handler added after completion still runs */
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(cb, S("addCompletedHandler:"), ^(id b) {
+		(void)b;
+		g_order[g_norder++ & 7] = 4;
+	});
+	wait_handlers(&g_norder, 4);
+	int late_ok = g_norder == 4 && g_order[3] == 4;
+	sayu("mtl-probe: M9 command buffer: enqueue status ", st_enq);
+	say(", commitAndWaitUntilSubmitted ");
+	say(sub ? "YES" : "NO");
+	sayu(", status ", st);
+	say(err ? ", error set" : ", error nil");
+	say(order_ok ? ", handlers scheduled,completed,completed in order" : ", handler order WRONG");
+	say(late_ok ? ", late handler ran" : ", late handler MISSING");
+	say(times_ok ? ", kernel/GPU times ordered" : ", times WRONG");
+	sayu(", GPU priority ", msg_u64(q, "GPUPriority"));
+	int pass = st_enq == 1 && sub && st == MTL_CB_COMPLETED && err == NULL && order_ok && late_ok && times_ok &&
+	    msg_u64(q, "GPUPriority") == 1;
+	say(pass ? ": PASS\n" : ": FAIL\n");
+	msg_v(q, "release");
+	dispatch_release(cq);
+	return pass;
+}
+
+/* Device answers CoreAnimation reads, depth-stencil state. */
+static int
+test_device_queries(id dev)
+{
+	id dsd = msg_id(msg_id((id)objc_getClass("MTLDepthStencilDescriptor"), "alloc"), "init");
+	id dss = msg_id_id(dev, "newDepthStencilStateWithDescriptor:", dsd);
+	msg_v(dsd, "release");
+	uint64_t rid = msg_u64(dev, "registryID");
+	uint64_t lin = msg_u64(dev, "deviceLinearReadOnlyTextureAlignmentBytes");
+	uint64_t ios = msg_u64(dev, "iosurfaceReadOnlyTextureAlignmentBytes");
+	BOOL ycc_r = msg_b_sel(dev, "respondsToSelector:", S("supportsYCBCRPackedFormats12"));
+	BOOL ycc = msg_b(dev, "supportsYCBCRPackedFormats12");
+	say_obj("mtl-probe: M9 device: newDepthStencilStateWithDescriptor: = ", dss);
+	sayx(", registryID ", rid);
+	sayu(", deviceLinearReadOnlyTextureAlignmentBytes ", lin);
+	sayu(", iosurfaceReadOnlyTextureAlignmentBytes ", ios);
+	say(", supportsYCBCRPackedFormats12 ");
+	say(ycc_r ? (ycc ? "YES" : "NO") : "(not implemented)");
+	int pass = dss && rid && lin == 0 && ios == 64 && ycc_r && !ycc;
+	say(pass ? ": PASS\n" : ": FAIL\n");
+	if (dss) {
+		msg_v(dss, "release");
+	}
+	return pass;
+}
+
+static void
+dict_set_u32(id d, const char *key, uint32_t v)
+{
+	id n = ((id (*)(id, SEL, uint32_t))objc_msgSend)((id)objc_getClass("NSNumber"), S("numberWithUnsignedInt:"), v);
+	id k = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), S("stringWithUTF8String:"), key);
+	((void (*)(id, SEL, id, id))objc_msgSend)(d, S("setObject:forKey:"), n, k);
+}
+
+/*
+ * A 720x1520 BGRA IOSurface (like backboardd's swap surfaces): texture
+ * through newTextureWithDescriptor:iosurface:plane:, an sRGB view, a clear
+ * to (0.2, 0.4, 0.8, 1) read back through the IOSurface's own memory, then a
+ * blit of a 256x256 corner into an ordinary texture read back by getBytes:.
+ */
+static int
+test_iosurface(id dev, id q)
+{
+	id props = msg_id((id)objc_getClass("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", S_W);
+	dict_set_u32(props, "IOSurfaceHeight", S_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", 3072);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+	IOSurfaceRef s = props ? IOSurfaceCreate((CFTypeRef)props) : NULL;
+	if (s == NULL) {
+		say("mtl-probe: M9 IOSurface: IOSurfaceCreate 720x1520 BGRA failed: FAIL\n");
+		return 0;
+	}
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	sayu("mtl-probe: M9 IOSurface: id ", IOSurfaceGetID(s));
+	sayu(" bytesPerRow ", bpr);
+	sayu(" allocSize ", IOSurfaceGetAllocSize(s));
+	say("\n");
+	(void)IOSurfaceLock(s, 0, NULL);
+	for (size_t y = 0; y < S_H; y++) {
+		uint32_t *row = (uint32_t *)(void *)(base + y * bpr);
+		for (size_t x = 0; x < S_W; x++) {
+			row[x] = 0x55555555u;
+		}
+	}
+	(void)IOSurfaceUnlock(s, 0, NULL);
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)((id)objc_getClass("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), MTL_PF_BGRA8UNORM, S_W, S_H, NO);
+	msg_v_u64(td, "setUsage:", MTL_USAGE_SHADERREAD_RENDERTARGET);
+	id tex = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev, S("newTextureWithDescriptor:iosurface:plane:"),
+	    td, s, 0);
+	id view = tex ? msg_id_u64(tex, "newTextureViewWithPixelFormat:", MTL_PF_BGRA8UNORM_SRGB) : NULL;
+	say_obj("mtl-probe: M9 IOSurface: newTextureWithDescriptor:iosurface:plane: = ", tex);
+	say_obj(", sRGB view ", view);
+	say("\n");
+	if (tex == NULL) {
+		say("mtl-probe: M9 IOSurface: FAIL (no texture)\n");
+		CFRelease(s);
+		return 0;
+	}
+	int props_ok = msg_u64(tex, "width") == S_W && msg_u64(tex, "height") == S_H &&
+	    (IOSurfaceRef)msg_id(tex, "iosurface") == s && msg_u64(tex, "iosurfacePlane") == 0 &&
+	    view && msg_u64(view, "pixelFormat") == MTL_PF_BGRA8UNORM_SRGB;
+	struct mtl_clear_color cc = { 0.2, 0.4, 0.8, 1.0 };
+	uint64_t st = run_pass(q, tex, cc, NULL);
+	uint32_t want = 0xff3366ccu, good = 0, untouched = 0;
+	(void)IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+	for (size_t y = 0; y < S_H; y++) {
+		const uint32_t *row = (const uint32_t *)(const void *)(base + y * bpr);
+		for (size_t x = 0; x < S_W; x++) {
+			good += near(row[x], want);
+			untouched += row[x] == 0x55555555u;
+		}
+	}
+	uint32_t p0 = *(const uint32_t *)(const void *)base;
+	(void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	sayu("mtl-probe: M9 IOSurface clear: status ", st);
+	sayu(", ", good);
+	sayu("/", (uint64_t)S_W * S_H);
+	sayx(" surface pixels ", want);
+	sayu(" (+-1), untouched ", untouched);
+	sayx(", pixel[0] ", p0);
+	say(props_ok ? ", width/height/iosurface/view ok" : ", texture properties WRONG");
+	int pass = st == MTL_CB_COMPLETED && good == (uint32_t)S_W * S_H && props_ok;
+	say(pass ? ": PASS\n" : ": FAIL\n");
+
+	/* blit: the surface's top-left 256x256 into an ordinary texture (rendered pixels must arrive) */
+	id dst = new_target(dev);
+	tex_fill(dst, 0x11111111u);
+	id cb = msg_id(q, "commandBuffer");
+	id be = msg_id(cb, "blitCommandEncoder");
+	struct mtl_origin0 {
+		uint64_t x, y, z;
+	} o = { 0, 0, 0 };
+	struct mtl_size sz = { T_W, T_H, 1 };
+	((void (*)(id, SEL, id, uint64_t, uint64_t, struct mtl_origin0, struct mtl_size, id, uint64_t, uint64_t, struct mtl_origin0))
+		objc_msgSend)(be, S("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+	    tex, 0, 0, o, sz, dst, 0, 0, o);
+	msg_v(be, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	uint64_t bst = msg_u64(cb, "status");
+	tex_read(dst);
+	uint32_t bgood = 0;
+	for (int i = 0; i < T_W * T_H; i++) {
+		bgood += near(pix[i], want);
+	}
+	sayu("mtl-probe: M9 blit texture->texture: status ", bst);
+	sayu(", ", bgood);
+	sayu("/", T_W * T_H);
+	sayx(" pixels ", want);
+	int bpass = bst == MTL_CB_COMPLETED && bgood == T_W * T_H;
+	say(bpass ? ": PASS\n" : ": FAIL\n");
+	msg_v(dst, "release");
+	if (view) {
+		msg_v(view, "release");
+	}
+	msg_v(tex, "release");
+	CFRelease(s);
+	return pass && bpass;
+}
+
+/* Blit buffer copies and fill, mipmap generation, a 2D-array slice upload. */
+static int
+test_blit_misc(id dev, id q)
+{
+	id a = msg_id_u64_u64(dev, "newBufferWithLength:options:", 4096, 0);
+	id b = msg_id_u64_u64(dev, "newBufferWithLength:options:", 4096, 0);
+	uint8_t *ca = a ? ((uint8_t * (*)(id, SEL))objc_msgSend)(a, S("contents")) : NULL;
+	uint8_t *cbuf = b ? ((uint8_t * (*)(id, SEL))objc_msgSend)(b, S("contents")) : NULL;
+	if (ca == NULL || cbuf == NULL) {
+		say("mtl-probe: M9 blit buffers: FAIL (no buffers)\n");
+		return 0;
+	}
+	for (int i = 0; i < 4096; i++) {
+		ca[i] = (uint8_t)i;
+	}
+	/* 4x4 RGBA8 with 3 levels: level 0 left half 0x00, right half 0xff -> level 2 = 0x80 */
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)((id)objc_getClass("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), MTL_PF_RGBA8UNORM, 4, 4, YES);
+	id mt = msg_id_id(dev, "newTextureWithDescriptor:", td);
+	uint64_t nlev = mt ? msg_u64(mt, "mipmapLevelCount") : 0;
+	uint32_t px[16];
+	for (int i = 0; i < 16; i++) {
+		px[i] = (i & 3) < 2 ? 0x00000000u : 0xffffffffu;
+	}
+	struct mtl_region rg = { 0, 0, 0, 4, 4, 1 };
+	if (mt) {
+		((void (*)(id, SEL, struct mtl_region, uint64_t, const void *, uint64_t))objc_msgSend)(mt,
+		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), rg, 0, px, 16);
+	}
+	id cb = msg_id(q, "commandBuffer");
+	id be = msg_id(cb, "blitCommandEncoder");
+	((void (*)(id, SEL, id, uint64_t, id, uint64_t, uint64_t))objc_msgSend)(be,
+	    S("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), a, 16, b, 0, 1024);
+	struct ns_range fr = { 2048, 16 };
+	((void (*)(id, SEL, id, struct ns_range, uint8_t))objc_msgSend)(be, S("fillBuffer:range:value:"), b, fr, 0xab);
+	if (mt) {
+		msg_v_id(be, "generateMipmapsForTexture:", mt);
+	}
+	msg_v(be, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	uint64_t st = msg_u64(cb, "status");
+	int copy_ok = cbuf[0] == 16 && cbuf[1023] == (uint8_t)(16 + 1023) && cbuf[1024] == 0 && cbuf[2048] == 0xab &&
+	    cbuf[2063] == 0xab && cbuf[2064] == 0;
+	uint32_t l2 = 0xdeadbeefu;
+	struct mtl_region r1 = { 0, 0, 0, 1, 1, 1 };
+	if (mt) {
+		((void (*)(id, SEL, void *, uint64_t, struct mtl_region, uint64_t))objc_msgSend)(mt,
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), &l2, 4, r1, 2);
+	}
+	int mip_ok = nlev == 3 && near(l2, 0x80808080u);
+	sayu("mtl-probe: M9 blit buffers/mipmaps: status ", st);
+	say(copy_ok ? ", copy+fill ok" : ", copy/fill WRONG");
+	sayu(", mipmapLevelCount ", nlev);
+	sayx(", level 2 pixel ", l2);
+	int pass = st == MTL_CB_COMPLETED && copy_ok && mip_ok;
+	say(pass ? ": PASS\n" : ": FAIL\n");
+	msg_v(a, "release");
+	msg_v(b, "release");
+	if (mt) {
+		msg_v(mt, "release");
+	}
+	return pass;
+}
+
+static int
+m9(id dev, id q)
+{
+	int ok = test_cb_contract(dev);
+	ok &= test_device_queries(dev);
+	ok &= test_iosurface(dev, q);
+	ok &= test_blit_misc(dev, q);
+	say(ok ? "mtl-probe: M9 PASS\n" : "mtl-probe: M9 FAIL\n");
+	return ok;
+}
+
 /* M6: queue, command buffer, buffers, texture, render pass clear, triangle. */
 static int
 m6(id dev, unsigned gpu_wait)
@@ -500,10 +839,11 @@ m6(id dev, unsigned gpu_wait)
 	int ok = q != NULL;
 	ok &= test_clear(dev, q);
 	ok &= test_triangle(dev, q);
+	say(ok ? "mtl-probe: M6 PASS\n" : "mtl-probe: M6 FAIL\n");
 	if (q) {
+		ok &= m9(dev, q);
 		msg_v(q, "release");
 	}
-	say(ok ? "mtl-probe: M6 PASS\n" : "mtl-probe: M6 FAIL\n");
 	return ok;
 }
 

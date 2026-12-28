@@ -6,5 +6,5 @@ current-version:       1979.1.102
 compatibility-version: 150
 exports:
   - targets:           [ arm64-ios ]
-    symbols:           [ ___CFConstantStringClassReference, _CFStringGetCString ]
+    symbols:           [ ___CFConstantStringClassReference, _CFStringGetCString, _CFRetain, _CFRelease ]
 ...

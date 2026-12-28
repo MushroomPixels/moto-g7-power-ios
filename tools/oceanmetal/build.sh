@@ -31,19 +31,21 @@ cflags=(-target arm64-apple-ios16.0 -ffreestanding -fno-builtin -fno-stack-prote
 	-fno-common -fvisibility=hidden -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 	-nostdlib -nostdinc -O2 -g0 -Wall -Wextra -Werror)
 ldflags=(-arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign)
-# objects.c includes tools/oceangpu/oceangpu.h (the /dev/oceangpu ABI) as is,
-# the M8 files tools/metalsh's cache reader and A5xx emitter (read only);
+# objects.c, cmdbuf.c, blit.c and surface.c include tools/oceangpu/oceangpu.h
+# (the /dev/oceangpu ABI) as is, the M8 files tools/metalsh's cache reader and A5xx emitter (read only);
 # sysinc/ stands in for their <stdint.h>, <string.h>, <stdio.h>, ...
 inc=(-isystem "$here/sysinc" -I "$here/../oceangpu" -I "$here/../metalsh")
 
 clang "${cflags[@]}" -c "$here/oceanmetal.c" -o "$tmp/oceanmetal.o"
-for f in objects library render m8core; do
+objs=("$tmp/oceanmetal.o")
+for f in objects cmdbuf blit surface library render m8core; do
 	clang "${cflags[@]}" "${inc[@]}" -c "$here/$f.c" -o "$tmp/$f.o"
+	objs+=("$tmp/$f.o")
 done
 clang "${cflags[@]}" "${inc[@]}" -c "$here/../metalsh/ocean_a5xx_emit.c" -o "$tmp/ocean_a5xx_emit.o"
-ld64.lld "${ldflags[@]}" -bundle -o "$out/OceanMetal.bundle/OceanMetal" "$tmp/oceanmetal.o" "$tmp/objects.o" \
-	"$tmp/library.o" "$tmp/render.o" "$tmp/m8core.o" "$tmp/ocean_a5xx_emit.o" \
-	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd"
+objs+=("$tmp/ocean_a5xx_emit.o")
+ld64.lld "${ldflags[@]}" -bundle -o "$out/OceanMetal.bundle/OceanMetal" "${objs[@]}" \
+	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
 cp "$here/Info.plist" "$out/OceanMetal.bundle/Info.plist"
 if [ -f "$cache" ]; then
 	cp "$cache" "$out/OceanMetal.bundle/ocean-shaders.cache"
@@ -62,6 +64,6 @@ fi
 clang "${cflags[@]}" -fblocks -c "$here/mtl-probe.c" -o "$tmp/mtl-probe.o"
 clang "${cflags[@]}" ${pflags[@]+"${pflags[@]}"} -c "$here/mtl-probe-m8.c" -o "$tmp/mtl-probe-m8.o"
 ld64.lld "${ldflags[@]}" -o "$out/mtl-probe" "$tmp/mtl-probe.o" "$tmp/mtl-probe-m8.o" \
-	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd"
+	"$tbd/libSystem.tbd" "$tbd/libobjc.tbd" "$tbd/CoreFoundation.tbd" "$tbd/IOKit.tbd" "$tbd/Metal.tbd" "$tbd/IOSurface.tbd"
 echo "$out/OceanMetal.bundle"
 echo "$out/mtl-probe"

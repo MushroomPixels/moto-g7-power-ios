@@ -18,7 +18,9 @@ docs/metal-m7-validation.md (the two reference pipelines).
 objects.c changes (small, marked M8): `PIPE_M8` pipelines, `drawPrimitives:` with an M8 pipeline goes to
 render.c, a per-encoder state slot, the `m8.h` hooks (`om_res_view`, `om_enc_pass`, `om_cb_append`,
 `om_cb_fail`, `om_cb_use_texture`, `om_gpu_scratch`, ...), and textures now use fd5's linear layout (pitch
-aligned to 64 pixels, rows padded to 32), which the texture descriptors assume.
+aligned to 64 pixels, rows padded to 32), which the texture descriptors assume (textures now live in
+surface.c's `om_tex_layout`, which keeps that layout per mip level; IOSurface planes keep their own
+bytes per row).
 
 ## Libraries and functions
 - A library is the metallib's function list: NAME, TYPE, HASH (SHA-256 of the wrapped bitcode) and the
@@ -100,7 +102,7 @@ Objective-C glue (bindings, uploads) rather than the GPU state.
 - Not run on hardware. Function-constant specialisations need `mkcache.py --variants` entries (CA's FC sets
   are not decoded), so CA's QuartzCore uber shaders only bind without constants.
 - Only colour attachment 0 is rendered (objects.c's pass); no depth/stencil, MSAA, wireframe, compute, tile
-  shaders; border colours other than transparent black; textures are 2D, one level, BGRA8/RGBA8 (objects.c).
+  shaders; border colours other than transparent black; render.c's texture descriptors cover 2D, level 0 (surface.c can create more types, levels and formats).
 - Pushed constants are captured at encode time, not at execution.
 - Limits inherited from M6: 64 live buffers (each encoder using `set*Bytes:` adds a 64 KB arena, the code
   heap one per 512 KB), 16 render targets + sampled textures per command buffer, about 60 M8 draws per

@@ -862,7 +862,9 @@ om_registryID(id self, SEL _cmd)
 	if (dev_port(self)) {
 		(void)IORegistryEntryGetRegistryEntryID(dev_port(self), &rid);
 	}
-	return rid;
+	/* stable and non-zero also without a service (mtl-probe's port 0):
+	 * CoreAnimation and HDRProcessing compare it to spot a device change */
+	return rid ? rid : 0x6f6365616e4d544cull;      /* "oceanMTL" */
 }
 
 static uint32_t

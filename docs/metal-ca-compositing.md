@@ -374,6 +374,42 @@ clients would also land on our device [inf].
 10. Later / NO: tile pipelines, compute (APL), heaps (protected only), MPS, `CAMetalLayer` drawables and
    `MTLSharedEvent` (apps, M10+).
 
+### Driver status (2026-12-27, offline: builds and passes check.sh, not yet run on the phone)
+Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the internal interface):
+- **1 IOSurface textures**: `newTextureWithDescriptor:iosurface:plane:` for any uncompressed format
+  (BGRA8 + sRGB views, R8/RG8/A8, RGBA16Float, ...), the surface's bytes per row as the pitch,
+  `iosurface`/`iosurfacePlane`/`rotation` 0, `iosurfaceReadOnlyTextureAlignmentBytes` 64. With API 2 the
+  surface is imported (`OGPU_IMPORT`, zero copy, `OGPU_SYNC` around GPU work). The kernel imports only
+  contiguous surfaces, so CoreAnimation's ordinary surfaces fall back to a GPU copy that every commit
+  refreshes from the surface's CPU mapping and writes back after the GPU wrote it. Scattered-page
+  imports (K1) remove the copy without driver changes outside `om_surf_gpu`/`om_surf_sync`.
+  Surfaces a command buffer uses get `IOSurfaceIncrementUseCount` until it completes.
+- **2 + 3 command buffer contract**: everything listed in item 2. `commit` and
+  `commitAndWaitUntilSubmitted` (YES) return after the GPU finished. Handlers run in order
+  (scheduled, then completed) in one work item on the queue's completion queue, or on the driver's own
+  serial queue. `error` is an NSError (MTLCommandBufferErrorDomain 1 Internal / 2 Timeout). Times are
+  host seconds. A command buffer is a list of GPU ranges and CPU steps run in encoding order.
+- **5**: `newDepthStencilStateWithDescriptor:` (object, ignored), `registryID` non-zero without a
+  service, `supportsYCBCRPackedFormats12` (and the other YCbCr queries) NO, `deviceLinearReadOnlyTextureAlignmentBytes` 0,
+  `setOwnerWithIdentity:` (KERN_SUCCESS). The 8 IMP-cached encoder selectors (7 plus `setDepthStencilState:`)
+  are real methods that call `om_enc_hot` function pointers, which the draw code fills.
+- **6 blit encoder** (CPU, in command buffer order): texture/texture (3 variants), buffer/buffer,
+  buffer/texture both ways, `generateMipmapsForTexture:` (box filter for 8-bit, half and float
+  formats), `fillBuffer:range:value:`; synchronize/optimize/fences are no-ops.
+- **7 images**: textures 1D/2D/array/cube/3D with mipmaps, `replaceRegion`/`getBytes` with levels,
+  slices and bytesPerImage, `newTextureWithBytesNoCopy:...` (copies; the deallocator runs when the
+  texture is released), texture views, `setPurgeableState:` returns the old state and never purges.
+- **9 HDRProcessing**: `-[HDRProcessor initWithDevice:config:]` sends `newCommandQueue`, then
+  `allocateResources`, which builds `HDRBackwardDisplayManagement`/`DolbyVisionComposer`/`DolbyVisionDisplayManagement`:
+  `newLibraryWithFile:error:`/`newDefaultLibrary`, pipelines from them, `newSamplerStateWithDescriptor:`,
+  LUT textures (`setTextureType:`/`setDepth:`/`setArrayLength:` + `replaceRegion:...slice:...bytesPerImage:`),
+  `newBufferWithLength:`/`Bytes:` + `contents` (written), `texture2DDescriptor...` + `newTextureWithDescriptor:`,
+  `iosurfaceReadOnlyTextureAlignmentBytes`, `registryID` (`hasMetalDeviceChanged:`) [obs, HDRProcessing call
+  sites]. The device side of all of these now returns real objects; nil libraries/pipelines/samplers
+  only make the later sends go to nil. The live buffer limit is 256 (was 64), because a nil buffer
+  would crash at `contents`.
+- Test: `mtl-probe` M9 section (`mtl-probe: M9 PASS`), see docs/metal-m6.md.
+
 ### Kernel (refs/xnu-8796)
 1. **K1 GPU-visible IOSurfaces**: an import by IOSurface id that returns a GPU address. Either
    allocate GPU-used surfaces contiguous below 4 GiB (ocean version of `sweet_gpu_pool_eligible`; the

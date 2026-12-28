@@ -28,6 +28,7 @@ IMAGES = {
     'CoreFoundation': ['/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'],
     'IOKit': ['/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'],
     'Metal': ['/System/Library/Frameworks/Metal.framework/Metal'],
+    'IOSurface': ['/System/Library/Frameworks/IOSurface.framework/IOSurface'],
     'libSystem': ['/usr/lib/system/' + n for n in (
         'libdyld.dylib', 'libsystem_kernel.dylib', 'libsystem_c.dylib', 'libsystem_trace.dylib',
         'libsystem_platform.dylib', 'libsystem_pthread.dylib', 'libsystem_malloc.dylib',

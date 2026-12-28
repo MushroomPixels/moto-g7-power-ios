@@ -233,6 +233,11 @@ int res_flush(struct om_res *r);        /* CPU -> GPU: copy, or clean the cache 
 int res_invalidate(struct om_res *r);   /* GPU -> CPU: copy back, or invalidate the cache */
 void res_destroy(struct om_res *r);
 void res_dealloc(id self, SEL _cmd);   /* -dealloc of buffers and textures */
+/* omperf.c: timing wrappers on the allocating / compiling methods (after every class is set up);
+ * the frame line's "frame CPU:" line for a window of N frames (encode ENC ticks on average), then
+ * the next window's start (N 0: only that; cmdbuf.c's frame-line lock held) */
+int om_perf_hooks(Class dev);
+void om_perf_window(uint64_t n, uint64_t enc);
 /* IOSurface textures (surface.c) */
 int om_surf_gpu(struct om_res *r);      /* import, or allocate the copy */
 int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */

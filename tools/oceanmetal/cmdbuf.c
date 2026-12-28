@@ -1130,6 +1130,8 @@ fl_emit(uint64_t now)
 		}
 		line_emit(&l);
 	}
+	/* omperf.c: the window's per-frame CPU breakdown (frame CPU: ...), the next window's start */
+	om_perf_window(g_fl.frames, g_fl.nenc ? g_fl.enc / g_fl.nenc : 0);
 	uint64_t every = g_fl.every;
 	om_memset(&g_fl, 0, sizeof(g_fl));
 	g_fl.every = every;
@@ -1152,6 +1154,7 @@ fl_on(uint64_t now)
 		}
 		g_fl.every = v * ticks_per_s();
 		g_fl.t0 = now;
+		om_perf_window(0, 0);
 	}
 	if (g_fl.every && now - g_fl.t0 >= g_fl.every) {
 		fl_emit(now);
@@ -1347,12 +1350,32 @@ health_probe(void *ctx, const struct om_health *h)
 	return 1;
 }
 
+/* the committing thread takes the scheduler lock: waits for it (the completion thread holds it
+ * across OGPU_SUBMIT2 and the post-GPU sync) counted in om_perf (sched_waits: those over 5 us) */
+static uint64_t g_wait_min;
+
+static void
+sched_lock_commit(void)
+{
+	uint64_t t0 = mach_absolute_time();
+	os_unfair_lock_lock(&g_sched_lock);
+	uint64_t dt = mach_absolute_time() - t0;
+	if (g_wait_min == 0) {
+		const struct om_perf *p = om_perf_counters();
+		g_wait_min = (uint64_t)(5000.0 * p->tb_denom / p->tb_numer) + 1;
+	}
+	if (dt >= g_wait_min) {
+		OM_PERF_ADD(sched_waits, 1);
+		OM_PERF_ADD(sched_wait_ticks, dt);
+	}
+}
+
 /* before a commit: 1 when it must fail at once (the device is lost) */
 static int
 health_commit_check(void)
 {
 	int back = 0, fast;
-	os_unfair_lock_lock(&g_sched_lock);
+	sched_lock_commit();
 	uint64_t since = g_health.since_ms;
 	uint32_t nfast = g_health.nfast;
 	fast = om_health_check(&g_health, om_now_ms(), health_probe, NULL, &back);
@@ -1924,7 +1947,7 @@ commit_async(id self, struct om_cb *c, int fast)
 	if (!(cb_dw_pos(c) == 0 || fast || om_gpu_open(0)) || !om_async_ok()) {
 		return 0;
 	}
-	os_unfair_lock_lock(&g_sched_lock);
+	sched_lock_commit();
 	int ok = start_thread();
 	os_unfair_lock_unlock(&g_sched_lock);
 	if (!ok) {
@@ -1951,7 +1974,7 @@ commit_async(id self, struct om_cb *c, int fast)
 		}
 	}
 	objc_retain(self);      /* released by the completion thread at retirement */
-	os_unfair_lock_lock(&g_sched_lock);
+	sched_lock_commit();
 	om_sched_add(&g_sched, &c->job);
 	int wake = g_ct_idle;
 	g_ct_idle = 0;
@@ -1976,9 +1999,10 @@ wait_room(void)
 {
 	uint64_t t0 = 0;
 	for (;;) {
-		os_unfair_lock_lock(&g_sched_lock);
-		uint32_t n = g_thread_state > 0 ? g_sched.njobs : 0;
-		os_unfair_lock_unlock(&g_sched_lock);
+		/* no scheduler lock: the completion thread holds it across OGPU_SUBMIT2 and the post-GPU
+		 * sync (ms), and this is a soft limit (a stale count only shifts the wait by a frame) */
+		uint32_t n = __atomic_load_n(&g_thread_state, __ATOMIC_RELAXED) > 0 ?
+		    __atomic_load_n(&g_sched.njobs, __ATOMIC_RELAXED) : 0;
 		if (n < OM_MAX_QUEUED) {
 			return n;
 		}
@@ -2008,9 +2032,11 @@ cb_commit(id self, SEL _cmd)
 		return;
 	}
 	/* life.c: the import cache's clock, the usage line, OCEANMETAL_TEST_HANG_AT (appends to the stream) */
+	uint64_t tp = mach_absolute_time();
 	om_life_commit(c, wait_room());
 	c->self = self;
 	uint64_t t0 = c->t_kernel_start = mach_absolute_time();
+	OM_PERF_ADD(precommit_ticks, t0 - tp);
 	c->group = dispatch_group_create();
 	if (c->group) {
 		dispatch_group_enter(c->group);

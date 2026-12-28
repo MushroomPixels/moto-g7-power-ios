@@ -29,8 +29,9 @@
  * stream when the draw is encoded (so a buffer written after the draw is
  * encoded but before commit is not seen there: differs from Metal); vertex
  * buffers, index buffers, ldc/SSBO buffers and textures are read by the GPU
- * at execution. set*Bytes: data lives in a per-encoder arena buffer kept
- * alive by the command buffer.
+ * at execution. set*Bytes: data lives in an arena buffer shared by every
+ * encoder of the process (bump allocated, see arena_alloc_aligned), kept
+ * alive by each command buffer that uses it.
  *
  * Default state is Mesa-faithful except one choice of tools/oceangpu/
  * gen-pipe.py (M7: VPC_VAR_DISABLE with the position locations). The FS
@@ -440,10 +441,32 @@ samp_forward(id self, SEL _cmd, SEL sel)
 #define DRAW_MAXDW      (24u << 10)     /* stream room one draw may need */
 #define KEEP_MAX        64u
 
+/*
+ * A cached copy of an arena's set*Bytes data (malloc'ed, reference counted: the current arena
+ * holds one reference, each slot whose bytes are in it one). The arena is write-combined, and the
+ * emitter copies a draw's pushed constant ranges out of its buffers 4 bytes at a time
+ * (ocean_a5xx_emit.c emit_consts): from the arena each of those was an uncached load, for every
+ * draw. The draw now reads this copy, and so does bind_bytes' unchanged-bytes test.
+ */
+struct arena_sh {
+	uint32_t refs;
+	uint8_t b[OM_ARENA_SIZE];
+};
+
+static void
+sh_unref(struct arena_sh *sh)
+{
+	if (sh && __atomic_sub_fetch(&sh->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+		free(sh);
+	}
+}
+
 struct m8_bind {
 	id obj;                 /* retained */
 	uint64_t off;
 	uint64_t len;           /* 0: to the end of the buffer (set*Buffer); set*Bytes: the length */
+	const uint8_t *cpu;     /* set*Bytes: the bytes' cached copy (in SH), NULL otherwise */
+	struct arena_sh *sh;    /* set*Bytes: the copy's block, one reference */
 };
 
 struct m8_enc {
@@ -457,9 +480,6 @@ struct m8_enc {
 	uint8_t cull;
 	uint64_t winding;               /* MTLWinding: 0 clockwise, 1 counter-clockwise */
 	float blend[4];
-	id arena;                       /* current set*Bytes arena, retained */
-	uint8_t *arena_cpu;
-	uint32_t arena_used;
 	uint32_t ndraws;
 	int fill_logged;
 	/* bound slots (bit i: buf / tex / samp [stage][i] is not nil): a draw visits only those */
@@ -475,10 +495,17 @@ struct m8_enc {
 
 /*
  * Arena buffers (set*Bytes data, border colours, texture tables) are reused:
- * an encoder's arena goes back to this pool when the encoder state is freed,
- * and is handed out again once the pool holds its only reference (every
- * command buffer that used it has been released, which is after its GPU work
- * finished: cmdbuf.c retains command buffers while they are in flight).
+ * the full arena goes back to this pool, and is handed out again once the
+ * pool holds its only reference (every command buffer that used it has been
+ * released, which is after its GPU work finished: cmdbuf.c retains command
+ * buffers while they are in flight). One arena is current for the whole
+ * process (g_cur_arena): every encoder bump-allocates from it, so a frame of
+ * CoreAnimation's (several render passes, an encoder each) fills one 64 KB
+ * arena after the other instead of taking one per encoder (boot 115: up to
+ * 248 of the kernel's 256 handles in use, most of them 64 KB buffers, and an
+ * OGPU_ALLOC + OGPU_MAP + OGPU_FREE per encoder and frame once the 8-entry
+ * pool overflowed). Bytes handed out are never written again: an arena
+ * restarts at 0 only when nothing but the pool holds it.
  */
 #define ARENA_POOL 8
 static os_unfair_lock g_arena_lock;
@@ -502,6 +529,7 @@ arena_get(id dev)
 		}
 	}
 	os_unfair_lock_unlock(&g_arena_lock);
+	OM_PERF_ADD(arena_new, 1);
 	/* write-combined: the CPU only writes it (and the emitter reads a few constants back) */
 	id b = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S_("newBufferWithLength:options:"), ARENA_SIZE, 1);
 	if (b) {
@@ -574,14 +602,13 @@ om_m8_enc_free(void *p)
 	for (int s = 0; s < 2; s++) {
 		for (int i = 0; i < 31; i++) {
 			m_set(&st->buf[s][i].obj, NULL);
+			sh_unref(st->buf[s][i].sh);
 			m_set(&st->tex[s][i], NULL);
 		}
 		for (int i = 0; i < 16; i++) {
 			m_set(&st->samp[s][i], NULL);
 		}
 	}
-	arena_put(st->arena);
-	st->arena = NULL;
 	free(st);
 }
 
@@ -616,34 +643,82 @@ keep(id cb, struct m8_enc *st, id obj, int tex)
 	return 1;
 }
 
-/* LEN bytes of the arena (16-byte aligned): buffer object and offset */
+/* the process' current arena (g_arena_lock): arena_get's +1, its mapping, the bytes handed out,
+ * and its cached copy (one reference; NULL if malloc failed: the bytes are then read from the
+ * arena itself, as before) */
+static id g_cur_arena;
+static uint8_t *g_cur_cpu;
+static uint32_t g_cur_used;
+static struct arena_sh *g_cur_sh;
+
+/* LEN bytes of the current arena (ALIGN: a power of two >= 16): buffer object, offset and CPU
+ * address; with SH also the cached copy's block (+1 reference, or NULL: none). The caller has the
+ * command buffer keep OBJ (a slot's retain, then keep()), so the arena fails the pool's reuse
+ * test until that command buffer is gone (before that retain, only another thread filling the
+ * whole 64 KB arena and taking it again could reuse it: CoreAnimation encodes on one thread). */
 static int
-arena_alloc_aligned(id enc, struct m8_enc *st, uint32_t len, uint32_t align, id *obj, uint64_t *off, uint8_t **cpu)
+arena_alloc_sh(id enc, uint32_t len, uint32_t align, id *obj, uint64_t *off, uint8_t **cpu, struct arena_sh **sh)
 {
 	if (len == 0 || len > ARENA_SIZE) {
 		return 0;
 	}
-	st->arena_used = (st->arena_used + align - 1) & ~(align - 1);    /* align: a power of two >= 16 */
-	if (st->arena == NULL || st->arena_used + len > ARENA_SIZE) {
-		id b = arena_get(m_id(enc, "device"));
-		if (b == NULL) {
+	for (int tries = 0; tries < 2; tries++) {
+		os_unfair_lock_lock(&g_arena_lock);
+		uint32_t at = (g_cur_used + align - 1) & ~(align - 1);
+		if (g_cur_arena && at + len <= ARENA_SIZE) {
+			*obj = g_cur_arena;
+			*off = at;
+			*cpu = g_cur_cpu + at;
+			g_cur_used = (at + len + 15u) & ~15u;
+			if (sh) {
+				*sh = g_cur_sh;
+				if (g_cur_sh) {
+					__atomic_add_fetch(&g_cur_sh->refs, 1, __ATOMIC_RELAXED);
+				}
+			}
+			os_unfair_lock_unlock(&g_arena_lock);
+			return 1;
+		}
+		id full = g_cur_arena;  /* none yet, or full: reused once its command buffers are gone */
+		struct arena_sh *old = g_cur_sh;
+		g_cur_arena = NULL;
+		g_cur_cpu = NULL;
+		g_cur_used = 0;
+		g_cur_sh = NULL;
+		os_unfair_lock_unlock(&g_arena_lock);
+		arena_put(full);
+		sh_unref(old);
+		id b = arena_get(m_id(enc, "device"));  /* +1 */
+		uint8_t *p = b ? ((uint8_t *(*)(id, SEL))objc_msgSend)(b, S_("contents")) : NULL;
+		if (p == NULL) {
+			arena_put(b);
 			return 0;
 		}
-		arena_put(st->arena);   /* the full one: reused once its command buffers are gone */
-		st->arena = b;          /* the +1 from arena_get */
-		st->arena_cpu = ((uint8_t *(*)(id, SEL))objc_msgSend)(b, S_("contents"));
-		st->arena_used = 0;
-		if (st->arena_cpu == NULL) {
-			arena_put(st->arena);
-			st->arena = NULL;
-			return 0;
+		struct arena_sh *ns = malloc(sizeof(*ns));
+		if (ns) {
+			ns->refs = 1;
 		}
+		os_unfair_lock_lock(&g_arena_lock);
+		if (g_cur_arena == NULL) {
+			g_cur_arena = b;
+			g_cur_cpu = p;
+			g_cur_used = 0;
+			g_cur_sh = ns;
+			b = NULL;
+			ns = NULL;
+		}
+		os_unfair_lock_unlock(&g_arena_lock);
+		arena_put(b);   /* another thread installed one meanwhile: ours goes to the pool */
+		free(ns);
 	}
-	*obj = st->arena;
-	*off = st->arena_used;
-	*cpu = st->arena_cpu + st->arena_used;
-	st->arena_used = (st->arena_used + len + 15u) & ~15u;
-	return 1;
+	return 0;
+}
+
+static int
+arena_alloc_aligned(id enc, struct m8_enc *st, uint32_t len, uint32_t align, id *obj, uint64_t *off, uint8_t **cpu)
+{
+	(void)st;
+	return arena_alloc_sh(enc, len, align, obj, off, cpu, NULL);
 }
 
 /* descriptor tables and border colours: the texture unit reads them at a 64-byte stride from a base
@@ -660,6 +735,7 @@ arena_alloc(id enc, struct m8_enc *st, uint32_t len, id *obj, uint64_t *off, uin
 static void
 bind_buffer(id enc, int stage, id buf, uint64_t off, uint64_t idx)
 {
+	uint64_t t0 = mach_absolute_time();
 	struct m8_enc *st = enc_state(enc);
 	if (st == NULL || idx >= 31) {
 		return;
@@ -672,33 +748,62 @@ bind_buffer(id enc, int stage, id buf, uint64_t off, uint64_t idx)
 	}
 	st->buf[stage][idx].off = off;
 	st->buf[stage][idx].len = 0;
+	st->buf[stage][idx].cpu = NULL;
+	sh_unref(st->buf[stage][idx].sh);
+	st->buf[stage][idx].sh = NULL;
 	st->bufm[stage] = buf ? st->bufm[stage] | 1u << idx : st->bufm[stage] & ~(1u << idx);
+	OM_PERF_ADD(set_ticks, mach_absolute_time() - t0);
 }
 
+/* set*Bytes: copied into the arena, unless the slot already holds the same bytes from an earlier
+ * set*Bytes (CoreAnimation sets its per-layer constants before every draw, many unchanged): the
+ * slot then keeps that copy (arena bytes are never rewritten while anything holds the arena) */
 static void
 bind_bytes(id enc, int stage, const void *bytes, uint64_t len, uint64_t idx)
 {
+	uint64_t t0 = mach_absolute_time();
 	struct m8_enc *st = enc_state(enc);
 	if (st == NULL || idx >= 31) {
+		return;
+	}
+	OM_PERF_ADD(bytes_calls, 1);
+	OM_PERF_ADD(bytes_bytes, len);
+	struct m8_bind *sb = &st->buf[stage][idx];
+	if (bytes && sb->cpu && sb->obj && sb->len == len && len <= 4096 && memcmp(sb->cpu, bytes, len) == 0) {
+		OM_PERF_ADD(set_calls, 1);
+		OM_PERF_ADD(bytes_same, 1);
+		OM_PERF_ADD(set_ticks, mach_absolute_time() - t0);
 		return;
 	}
 	id obj = NULL;
 	uint64_t off = 0;
 	uint8_t *cpu = NULL;
-	if (bytes == NULL || !arena_alloc(enc, st, (uint32_t)(len > ARENA_SIZE ? 0 : len), &obj, &off, &cpu)) {
+	struct arena_sh *sh = NULL;
+	if (bytes == NULL ||
+	    !arena_alloc_sh(enc, (uint32_t)(len > ARENA_SIZE ? 0 : len), 16, &obj, &off, &cpu, &sh)) {
 		om_log("set*Bytes:length:atIndex: no arena memory (length 0 or > 64 KB): ", "slot cleared");
-		m_set(&st->buf[stage][idx].obj, NULL);
+		m_set(&sb->obj, NULL);
+		sb->cpu = NULL;
+		sh_unref(sb->sh);
+		sb->sh = NULL;
 		st->bufm[stage] &= ~(1u << idx);
 		return;
 	}
 	OM_PERF_ADD(set_calls, 1);
-	memcpy(cpu, bytes, len);
-	if (st->buf[stage][idx].obj != obj) {
-		m_set(&st->buf[stage][idx].obj, obj);
+	memcpy(cpu, bytes, len);        /* the GPU's (write-combined) */
+	if (sh) {
+		memcpy(sh->b + off, bytes, len);        /* the CPU's: pushed constants, the unchanged test */
+	}
+	if (sb->obj != obj) {
+		m_set(&sb->obj, obj);
 	}
 	st->bufm[stage] |= 1u << idx;
-	st->buf[stage][idx].off = off;
-	st->buf[stage][idx].len = len;
+	sb->off = off;
+	sb->len = len;
+	sh_unref(sb->sh);       /* the new reference replaces the old one (often the same block) */
+	sb->sh = sh;
+	sb->cpu = sh ? sh->b + off : NULL;
+	OM_PERF_ADD(set_ticks, mach_absolute_time() - t0);
 }
 
 static void enc_setVertexBuffer(id self, SEL _cmd, id b, uint64_t off, uint64_t i) { NOTE(self, _cmd); bind_buffer(self, 0, b, off, i); }
@@ -711,7 +816,7 @@ buffer_offset(id enc, int stage, uint64_t off, uint64_t idx)
 {
 	struct m8_enc *st = enc_state(enc);
 	if (st && idx < 31 && st->buf[stage][idx].len == 0) {
-		st->buf[stage][idx].off = off;
+		st->buf[stage][idx].off = off;  /* a set*Buffer slot (set*Bytes slots keep their offset, as before) */
 	}
 }
 
@@ -736,21 +841,24 @@ static void enc_setFragmentBuffers(id self, SEL _cmd, const id *b, const uint64_
 static void
 bind_texture(id enc, int stage, id tex, uint64_t idx)
 {
+	uint64_t t0 = mach_absolute_time();
 	struct m8_enc *st = enc_state(enc);
 	if (st && idx < 31) {
 		OM_PERF_ADD(set_calls, 1);
 		if (st->tex[stage][idx] == tex) {
 			OM_PERF_ADD(set_same, 1);
-			return;
+		} else {
+			m_set(&st->tex[stage][idx], tex);
+			st->texm[stage] = tex ? st->texm[stage] | 1u << idx : st->texm[stage] & ~(1u << idx);
 		}
-		m_set(&st->tex[stage][idx], tex);
-		st->texm[stage] = tex ? st->texm[stage] | 1u << idx : st->texm[stage] & ~(1u << idx);
+		OM_PERF_ADD(set_ticks, mach_absolute_time() - t0);
 	}
 }
 
 static void
 bind_sampler(id enc, int stage, id s, uint64_t idx)
 {
+	uint64_t t0 = mach_absolute_time();
 	struct m8_enc *st = enc_state(enc);
 	if (st && idx < 16) {
 		if (s && SAMP(s) == NULL) {
@@ -760,10 +868,11 @@ bind_sampler(id enc, int stage, id s, uint64_t idx)
 		OM_PERF_ADD(set_calls, 1);
 		if (st->samp[stage][idx] == s) {
 			OM_PERF_ADD(set_same, 1);
-			return;
+		} else {
+			m_set(&st->samp[stage][idx], s);
+			st->sampm[stage] = s ? st->sampm[stage] | 1u << idx : st->sampm[stage] & ~(1u << idx);
 		}
-		m_set(&st->samp[stage][idx], s);
-		st->sampm[stage] = s ? st->sampm[stage] | 1u << idx : st->sampm[stage] & ~(1u << idx);
+		OM_PERF_ADD(set_ticks, mach_absolute_time() - t0);
 	}
 }
 
@@ -880,7 +989,7 @@ buffer_view(id cb, struct m8_enc *st, const struct m8_bind *b, struct oa5_buffer
 		return 0;
 	}
 	out->gpu = ga_addr(v.ga + b->off);
-	out->cpu = v.cpu + b->off;
+	out->cpu = b->cpu ? b->cpu : v.cpu + b->off;   /* set*Bytes: the cached copy (struct arena_sh) */
 	uint64_t n = b->len ? b->len : v.len - b->off;
 	out->size = (uint32_t)(n > 0xffffffffu ? 0xffffffffu : n);
 	return keep(cb, st, b->obj, 0);
@@ -1218,7 +1327,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	}
 	struct oa5_draw dd = *d;
 	if (ibuf) {
-		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0 };
+		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0, NULL, NULL };
 		struct oa5_buffer v;
 		if (!buffer_view(cb, st, &ib, &v)) {
 			fail = "the index buffer has no GPU memory or the offset is past its end";

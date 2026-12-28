@@ -43,7 +43,7 @@ inc=(-isystem "$here/sysinc" -I "$here/../oceangpu" -I "$here/../metalsh")
 
 clang "${cflags[@]}" -c "$here/oceanmetal.c" -o "$tmp/oceanmetal.o"
 objs=("$tmp/oceanmetal.o")
-for f in objects cmdbuf blit surface library render m8core m10core omlife life compute compute_emit tile events evcore drawable om_guard transport om_gate gputime; do
+for f in objects cmdbuf blit surface library render m8core m10core omlife life omperf compute compute_emit tile events evcore drawable om_guard transport om_gate gputime; do
 	clang "${cflags[@]}" "${inc[@]}" -c "$here/$f.c" -o "$tmp/$f.o"
 	objs+=("$tmp/$f.o")
 done

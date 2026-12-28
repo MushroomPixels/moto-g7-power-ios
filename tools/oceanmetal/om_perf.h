@@ -10,7 +10,7 @@
 #ifndef OM_PERF_H
 #define OM_PERF_H
 
-#define OM_PERF_VERSION 2u
+#define OM_PERF_VERSION 3u
 
 struct om_perf {
 	uint32_t version, size;
@@ -42,6 +42,25 @@ struct om_perf {
 	/* growable streams (cmdbuf.c cb_stream_chain): chunks started because one was full; imports
 	 * a SUBMIT2 list had no room for (OGPU_MAXRES), cleaned by the driver instead */
 	uint64_t stream_chains, res_unlisted;
+	/* version 3: what else CoreAnimation's frames cost in the driver (the frame line's "frame CPU:"
+	 * line, cmdbuf.c fl_emit + omperf.c). Setters: time in the bind code (render.c, without
+	 * om_note); set*Bytes calls, bytes, and calls whose bytes equalled what the slot held (no copy) */
+	uint64_t set_ticks, bytes_calls, bytes_bytes, bytes_same;
+	/* arena buffers (set*Bytes data, border colours, texture tables) newly allocated (pool empty) */
+	uint64_t arena_new;
+	/* device / texture methods (omperf.c times them around the implementation, om_note included):
+	 * newTextureWithDescriptor:, newTextureWithDescriptor:iosurface:plane: (with its OGPU_IMPORT),
+	 * newBuffer*, newRenderPipelineState*, newFunction*, replaceRegion: */
+	uint64_t tex_new, tex_new_ticks, tex_surf, tex_surf_ticks, buf_new, buf_new_ticks;
+	uint64_t pso_new, pso_ticks, fn_new, fn_ticks, upload_calls, upload_ticks;
+	/* IOSurface imports (OGPU_IMPORT ioctls, life.c) and their frees (OGPU_FREE of an import) */
+	uint64_t imports, import_ticks, import_frees, import_free_ticks;
+	/* commit before the GPU work is queued (the import cache tick, the queue-room check), and the
+	 * committing thread's waits for the scheduler lock (held by the completion thread across
+	 * OGPU_SUBMIT2 / the post-GPU sync) */
+	uint64_t precommit_ticks, sched_waits, sched_wait_ticks;
+	/* log lines written (line_emit: /dev/console or os_log) and the time in the write */
+	uint64_t log_lines, log_ticks;
 };
 
 #endif

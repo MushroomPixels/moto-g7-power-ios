@@ -58,6 +58,10 @@
  *       completion thread: post-GPU sync .., finish ..; waitUntilCompleted ..
  *  8. "Control Center frame" (unless --no-ca-timing, mtl-probe-cc.c): CA's
  *     blur shaders and image layers in a Control Center-like frame, timed.
+ *  9. "CoreAnimation pattern" (after 7's blending-off run, ca_pattern_run):
+ *     boot 115 backboardd's frame shape, 75 draws in 2 passes, a new IOSurface
+ *     texture per frame, 4 set*Bytes and texture+sampler per draw, pipeline
+ *     switches; encode against the 3 ms target, the breakdown (om_perf v3).
  * "mtl-probe: CA frame PASS" or "CA frame FAIL".
  *
  * SPDX-License-Identifier: MIT
@@ -733,6 +737,38 @@ perf_report(const char *what, const struct om_perf *a, const struct om_perf *b, 
 	say_per(", OGPU_WAITs ", d.ct_kwaits, frames);
 	say_stage(&d, "; waitUntilCompleted", d.wait_ticks, frames);
 	say("\n");
+	/* om_perf version 3: what the driver's frame line splits out (omperf.c "frame CPU:") */
+	say("mtl-probe: CA frame timing (");
+	say(what);
+	say("): also per frame:");
+	say_stage(&d, " setters", d.set_ticks, frames);
+	say_per(" (set*Bytes x", d.bytes_calls, frames);
+	say_per(", KB ", d.bytes_bytes / 1024, frames);
+	say_per(", unchanged x", d.bytes_same, frames);
+	say(")");
+	say_stage(&d, ", textures", d.tex_new_ticks, frames);
+	say_per(" x", d.tex_new, frames);
+	say_stage(&d, ", IOSurface textures", d.tex_surf_ticks, frames);
+	say_per(" x", d.tex_surf, frames);
+	say_stage(&d, " (OGPU_IMPORT", d.import_ticks, frames);
+	say_per(" x", d.imports, frames);
+	say_stage(&d, "), import frees", d.import_free_ticks, frames);
+	say_per(" x", d.import_frees, frames);
+	say_stage(&d, ", buffers", d.buf_new_ticks, frames);
+	say_per(" x", d.buf_new, frames);
+	say_per(" (arenas x", d.arena_new, frames);
+	say_stage(&d, "), pipelines", d.pso_ticks, frames);
+	say_per(" x", d.pso_new, frames);
+	say_stage(&d, ", functions", d.fn_ticks, frames);
+	say_per(" x", d.fn_new, frames);
+	say_stage(&d, ", uploads", d.upload_ticks, frames);
+	say_per(" x", d.upload_calls, frames);
+	say_stage(&d, ", pre-commit", d.precommit_ticks, frames);
+	say_stage(&d, ", scheduler lock waits", d.sched_wait_ticks, frames);
+	say_per(" x", d.sched_waits, frames);
+	say_stage(&d, ", log", d.log_ticks, frames);
+	say_per(" x", d.log_lines, frames);
+	say(" lines\n");
 }
 
 static int
@@ -1089,6 +1125,166 @@ big_frame(id dev, id q)
 	return ok;
 }
 
+/*
+ * CoreAnimation's real pattern (boot 115's backboardd frames: 45-79 draws, a new swap IOSurface
+ * nearly every frame): per frame a NEW 720x1520 BGRA IOSurface (made before the timed part, as
+ * CA's swap pool does), wrapped by newTextureWithDescriptor:iosurface:plane: (timed: CA does it
+ * in its frame), two render passes into it (clear + 40 draws, load + 35 draws), the blending and
+ * the opaque image-layer pipelines switched every 15 draws, and per draw what CA sets: vertex
+ * bytes (the mvp and texture matrix, unchanged, and 64 per-layer bytes that change), fragment
+ * bytes, the texture and sampler through setFragmentTexture:atTextureIndex:samplerState:
+ * atSamplerIndex:, drawIndexedPrimitives. Encode: texture creation to the last endEncoding.
+ * Target (docs/metal-m10.md "CPU per frame"): encode <= 3 ms.
+ */
+#define CP_DRAWS 75
+#define CP_TARGET_MS 3.0
+
+static id
+cp_frame(id dev, id q, IOSurfaceRef s, id ps_blend, id ps_opaque, const struct ct_scene *sc, double *enc_ms, id *tex_out)
+{
+	uint64_t t0 = mach_absolute_time();
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, CT_W, CT_H, NO);
+	msg_v_u64(td, "setUsage:", USAGE_RT_READ);
+	id tex = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev,
+	    S("newTextureWithDescriptor:iosurface:plane:"), td, s, 0);
+	*tex_out = tex;
+	if (tex == NULL) {
+		return NULL;
+	}
+	id cb = msg_id(q, "commandBuffer");
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_ts)(id, SEL, id, uint64_t, id, uint64_t) = (void (*)(id, SEL, id, uint64_t, id, uint64_t))objc_msgSend;
+	void (*draw)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t) =
+	    (void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend;
+	SEL s_vb = S("setVertexBytes:length:atIndex:"), s_fb = S("setFragmentBytes:length:atIndex:");
+	SEL s_ts = S("setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:");
+	SEL s_draw = S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:");
+	float layer[16];
+	for (int pass = 0, d = 0; pass < 2; pass++) {
+		id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+		id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+		msg_v_id(ca, "setTexture:", tex);
+		msg_v_u64(ca, "setLoadAction:", pass ? 1 /* Load */ : LOAD_CLEAR);
+		msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+		struct cc4 black = { 0, 0, 0, 1 };
+		((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), black);
+		id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+		struct vp6 vp = { 0, 0, CT_W, CT_H, 0, 1 };
+		((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+		set_buf(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+		id cur = NULL;
+		for (int end = pass ? CP_DRAWS : 40; d < end; d++) {
+			id want = (d / 15) & 1 ? ps_opaque : ps_blend;  /* opaque layers: the same picture */
+			if (want != cur) {
+				msg_v_id(enc, "setRenderPipelineState:", want);
+				cur = want;
+			}
+			/* quads 0..49 of ct_scene (0 the wallpaper), then the icons 1..25 again */
+			uint32_t quad = d < CT_DRAWS ? (uint32_t)d : 1u + (uint32_t)(d - CT_DRAWS) % (CT_DRAWS - 1);
+			for (int i = 0; i < 16; i++) {
+				layer[i] = (float)(d * 16 + i);         /* per-layer data the shader does not read */
+			}
+			set_bytes(enc, s_vb, sc->mvp, sizeof(sc->mvp), 2);
+			set_bytes(enc, s_vb, sc->texmat, sizeof(sc->texmat), 3);
+			set_bytes(enc, s_vb, layer, sizeof(layer), 4);
+			set_bytes(enc, s_fb, &sc->lod, sizeof(sc->lod), 2);
+			set_ts(enc, s_ts, quad ? sc->icon[quad & 3] : sc->wall, 3, sc->samp, 0);
+			draw(enc, s_draw, PRIM_TRIANGLE, 6, IDX_UINT16, sc->ib, quad * 12);
+		}
+		msg_v(enc, "endEncoding");
+	}
+	*enc_ms = ct_ms(mach_absolute_time() - t0);
+	return cb;
+}
+
+static IOSurfaceRef
+cp_surface(void)
+{
+	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", CT_W);
+	dict_set_u32(props, "IOSurfaceHeight", CT_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", CT_W * 4);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+	return IOSurfaceCreate((CFTypeRef)props);
+}
+
+static int
+ca_pattern_run(id dev, id q, id ps_blend, id ps_opaque, const struct ct_scene *sc, int frames)
+{
+	const struct om_perf *perf = perf_live(dev);
+	struct om_perf pf0, pf1;
+	double enc = 0, com = 0, gpu = 0, enc_max = 0, e1 = 0;
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	uint64_t st_all = CB_COMPLETED;
+	int pic = 1;
+	uint32_t icon0 = 0, wall = 0;
+	for (int f = -1; f < frames; f++) {     /* -1: warm-up, not counted */
+		IOSurfaceRef s = cp_surface();
+		if (s == NULL) {
+			return result("CoreAnimation pattern (no IOSurface)", 0);
+		}
+		if (f == 0) {
+			perf_snap(perf, &pf0);
+		}
+		void *pool = objc_autoreleasePoolPush();
+		id tex = NULL;
+		id cb = cp_frame(dev, q, s, ps_blend, ps_opaque, sc, &e1, &tex);
+		if (cb == NULL) {
+			objc_autoreleasePoolPop(pool);
+			CFRelease(s);
+			return result("CoreAnimation pattern (no IOSurface texture)", 0);
+		}
+		uint64_t t1 = mach_absolute_time();
+		msg_v(cb, "commit");
+		uint64_t t2 = mach_absolute_time();
+		msg_v(cb, "waitUntilCompleted");
+		if (f >= 0) {
+			enc += e1;
+			enc_max = e1 > enc_max ? e1 : enc_max;
+			com += ct_ms(t2 - t1);
+			gpu += (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+		}
+		if (msg_u64(cb, "status") != CB_COMPLETED) {
+			st_all = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+		if (f == frames - 1) {
+			perf_snap(perf, &pf1);
+			uint8_t *base = IOSurfaceGetBaseAddress(s);
+			size_t bpr = IOSurfaceGetBytesPerRow(s);
+			(void)IOSurfaceLock(s, 1, NULL);
+			icon0 = ((const uint32_t *)(const void *)(base + (size_t)(16 + 64) * bpr))[16 + 64];
+			wall = ((const uint32_t *)(const void *)(base + (size_t)(CT_H - 8) * bpr))[CT_W - 8];
+			(void)IOSurfaceUnlock(s, 1, NULL);
+			pic = icon0 == 0xff20e080u && wall == 0xff604020u;
+		}
+		msg_v(tex, "release");  /* CA drops the texture, and later the surface */
+		CFRelease(s);
+	}
+	int met = enc / frames <= CP_TARGET_MS;
+	say("mtl-probe: CA frame timing (CoreAnimation pattern): ");
+	sayu("", CP_DRAWS);
+	say(" draws in 2 passes per frame, a new IOSurface texture per frame, set*Bytes x4 and texture+sampler per "
+	    "draw, a pipeline switch every 15 draws:");
+	say_ms3(" encode ", enc / frames);
+	say_ms3(" ms (max ", enc_max);
+	say_ms3("), commit ", com / frames);
+	say_ms3(" ms, GPU ", gpu / frames);
+	sayu(" ms over ", frames);
+	say(met ? " frames (target <= 3 ms: met)" : " frames (target <= 3 ms: NOT met)");
+	sayx("; pixels ", icon0);
+	sayx(" ", wall);
+	say(pic && st_all == CB_COMPLETED ? ": ok\n" : ": WRONG\n");
+	if (perf) {
+		perf_report("CoreAnimation pattern", &pf0, &pf1, frames, enc / frames, com / frames);
+	}
+	return result("CoreAnimation pattern", pic && st_all == CB_COMPLETED);
+}
+
 int g_ca_timing = 1;    /* mtl-probe.c --no-ca-timing */
 
 static int
@@ -1155,6 +1351,11 @@ ca_timing(id dev, id q)
 		id nb = image_layer_pipeline(dev, 0, 0);
 		if (nb) {
 			ok &= ca_timing_run(dev, q, "specialised, blending off", nb, &sc, 3);
+			id pb = image_layer_pipeline(dev, 0, 1);
+			if (pb) {
+				ok &= ca_pattern_run(dev, q, pb, nb, &sc, 30);
+				msg_v(pb, "release");
+			}
 			msg_v(nb, "release");
 		}
 	}

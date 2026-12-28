@@ -281,6 +281,49 @@ dladdr, setters, commit: pre-GPU sync and its ioctls, IB copy or referenced, sub
 wake-ups; completion thread: post-GPU sync, finish, loops, OGPU_WAITs; waitUntilCompleted) for the
 one-at-a-time and the pipelined frames. Every process also logs the `frames:` line (docs/m9-bringup.md).
 
+#### backboardd's frames (boot 115) and the per-frame breakdown
+
+mtl-probe's frame encodes at ~20 us/draw (1.16 ms for 50 draws), but boot 115's backboardd
+(device-info/logs/live-20261228-072639.txt) logged `encode avg 8.3-16.3 ms` at 45-79 draws/frame,
+130-200 us/draw. The frame line's encode is first render encoder to `-commit`, so it contains
+CoreAnimation's own CPU work between the calls as well as ours; the log alone cannot split the two.
+What it does show about CA's pattern, per frame: a new swap IOSurface (`imports created 1266
+reused 17` over 1267 commits: one OGPU_IMPORT inside `newTextureWithDescriptor:iosurface:plane:`,
+and the previous one's OGPU_FREE in the import cache's commit tick); several render passes (blur /
+downsample pipelines); no pipeline or function creation in steady state (85 pipelines, ~100
+functions in the whole run); `handles 248 (peak 256)` with `allocs 246 17.9 MB` (~73 KB each, the
+size of the set*Bytes arenas) and frames failing with "no memory for the texture table" /
+OGPU_ALLOC ENOSPC.
+
+Changes (render.c, cmdbuf.c, omperf.c):
+- **one arena for the process**, not one per render encoder: every encoder bump-allocates from the
+  current 64 KB arena, a full one goes back to the pool. Before, each encoder started its own arena,
+  so a CA frame with E passes held E arenas per frame in flight and, beyond the 8-entry pool, paid an
+  OGPU_ALLOC + OGPU_MAP (+ OGPU_FREE later) per encoder and frame, and used up the kernel's handles;
+- **a cached copy of set*Bytes data** (`struct arena_sh`): the arena is write-combined, and the emitter
+  copies each draw's pushed constant ranges out of the bound buffers 4 bytes at a time
+  (emit_consts), i.e. an uncached load per word, every draw; it now reads the copy;
+- **unchanged set*Bytes are not copied again**: CA sets its per-layer constants before every draw;
+  bytes equal to the slot's (compared against the cached copy) keep the slot's arena range;
+- **the commit's queue-room check takes no lock**: it took the scheduler lock, which the completion
+  thread holds across OGPU_SUBMIT2 (`submit ioctl avg 2.5 ms` on boot 115) and the post-GPU sync, so
+  `-commit` could wait milliseconds before its own work; the remaining waits are counted;
+- **always-on breakdown**: after every `frames:` line two `frame CPU (ms per frame): encode E =
+  driver D + rest R; driver: ...` lines (omperf.c): time and calls per frame in encoders,
+  setters (set*Bytes calls, KB, unchanged), draws (emitter), om_note, newTexture* (IOSurface ones
+  with their import), newBuffer* (arenas), pipelines, functions, replaceRegion:, pre-commit, and
+  of them OGPU_IMPORT / import OGPU_FREE ioctls, scheduler-lock waits, log lines. `rest` = encode
+  minus the driver's timed code: CoreAnimation itself plus driver methods that are not timed (their
+  om_note calls are in the count). Process-wide counters, so an estimate.
+
+Target: **encode <= 3 ms for a 75-draw CA frame** in the driver's share. mtl-probe's "CoreAnimation
+pattern" case (mtl-probe-ca.c `ca_pattern_run`) is that frame: a new IOSurface texture per frame, 2
+passes, 75 draws with 4 set*Bytes (3 unchanged, 1 changing) and setFragmentTexture:atTextureIndex:
+samplerState:atSamplerIndex: per draw, a pipeline switch every 15 draws; it prints encode / commit /
+GPU, "target <= 3 ms: met / NOT met" and the same breakdown. Not run on the phone yet (no phone in
+this change). If backboardd's `rest` stays near its encode time after this, the time is CA's own
+(and the core it runs on), not the driver's.
+
 ### Imported surfaces: nothing written past the last row
 
 docs/ca-swap-test.md raised the risk that the GPU resolves whole tiles past the last row of a surface

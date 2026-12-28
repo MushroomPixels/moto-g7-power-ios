@@ -43,7 +43,11 @@ op_import(void *ctx, uint32_t sid, uint32_t *handle, uint64_t *ga, uint64_t *siz
 	if (g_fd < 0) {
 		return OM_ENXIO;
 	}
-	if (ioctl(g_fd, OGPU_IMPORT, &im) != 0) {
+	uint64_t t0 = mach_absolute_time();
+	int r = ioctl(g_fd, OGPU_IMPORT, &im);
+	OM_PERF_ADD(imports, 1);
+	OM_PERF_ADD(import_ticks, mach_absolute_time() - t0);
+	if (r != 0) {
 		int e = *__error();
 		return e ? e : OM_EINVAL;
 	}
@@ -54,7 +58,15 @@ op_import(void *ctx, uint32_t sid, uint32_t *handle, uint64_t *ga, uint64_t *siz
 	return 0;
 }
 
-static void op_free(void *ctx, uint32_t h) { (void)ctx; gpu_free(h); }
+static void
+op_free(void *ctx, uint32_t h)
+{
+	(void)ctx;
+	uint64_t t0 = mach_absolute_time();
+	gpu_free(h);
+	OM_PERF_ADD(import_frees, 1);
+	OM_PERF_ADD(import_free_ticks, mach_absolute_time() - t0);
+}
 static void op_retain(void *ctx, void *s) { (void)ctx; (void)CFRetain(s); }
 static void op_release(void *ctx, void *s) { (void)ctx; CFRelease(s); }
 static int op_orphan(void *ctx, void *s) { (void)ctx; return CFGetRetainCount(s) <= 1; }

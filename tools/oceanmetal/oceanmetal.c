@@ -162,6 +162,7 @@ line_begin(struct line *l)
 void
 line_emit(struct line *l)
 {
+	uint64_t t0 = mach_absolute_time();     /* om_perf log_ticks: what the frame paths' lines cost */
 	l->b[l->n++] = '\n';
 	l->b[l->n] = 0;
 	os_unfair_lock_lock(&g_log_lock);
@@ -187,6 +188,8 @@ line_emit(struct line *l)
 		l->b[l->n - 1] = 0;
 		_os_log_impl(__dso_handle, (os_log_t)&_os_log_default, 0, om_oslog_fmt, buf, sizeof(buf));
 	}
+	OM_PERF_ADD(log_lines, 1);
+	OM_PERF_ADD(log_ticks, mach_absolute_time() - t0);
 }
 
 void

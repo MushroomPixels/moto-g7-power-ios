@@ -1450,6 +1450,7 @@ om_objects_init(Class dev)
 	ok &= om_compute_init(dev);     /* M11: compute pipelines and encoder (compute.c) */
 	ok &= om_tile_init(dev);        /* tile shaders: explicit "not supported" answers (tile.c) */
 	ok &= om_surface_init(dev);
+	(void)om_perf_hooks(dev);       /* omperf.c: times the allocating / compiling methods above */
 	return ok;
 }
 

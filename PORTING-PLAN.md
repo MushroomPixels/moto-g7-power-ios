@@ -579,3 +579,17 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   - UI still oversized (720 px panel at @3x = 240 pt). docs/display-scaling.md: ADT display-scale 2
     (360x760 pt, 1:1), MobileGestalt cache moved aside once (root change, awaiting OK), status bar
     override `_UIStatusBarVisualProvider_Split1125` (payload `--uikit-prefs`).
+
+## Boots 97-102 (2026-12-28): backboardd composites on the GPU without crashing; @2x; sweep 453/458
+- **Boot 97:** the crash guard counted boot 94's failures (kern.boottime is the same every boot: no RTC);
+  now keyed on kern.bootsessionuuid (cd135ba).
+- **Boot 98:** CA's generic pipeline builds (flag 0x100000 fix, 54f9767); next abort: nil from the null
+  sink for -formattedDescription: inside an NSArray literal (CA logs pipeline descriptors) - fixed dad697b.
+- **Boot 99:** ocean-putfile wrote the split status bar preference and moved the MobileGestalt cache aside.
+- **Boot 100:** backboardd runs CoreAnimation on OceanMetal: generic pipelines, frames of 4 draws completed,
+  "guard: cleared after 30 commits" - but the panel stayed black: commitAndWaitUntilSubmitted returned
+  early, SwapEnd's 100 ms wait ran out on >100 ms generic-shader frames and showed empty, fresh surfaces;
+  plus 620 SMMU faults from the fb-fetch barrier's timestamp write to address 0. Fixed 21c6d7c.
+- **Boot 101:** UI at @2x (360x760 pt, 1:1 pixels), iPhone X split status bar around the notch.
+  mtl-probe aborted on its first retire: completion thread free()d an inline segment list (fixed a9e4cb3).
+- **Boot 102:** shader sweep 453 PASS / 5 FAIL / 0 HANG of 458 (round 3: sweep input/reference bugs).

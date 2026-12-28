@@ -877,7 +877,8 @@ static struct {
 	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
 	uint32_t frames, errors;
 	uint64_t draws, gpu, gpu_max, enc, enc_max, nenc, ioctl, wait, wait_max, nwait, fb0;
-} g_fl = { 0, ~0ull, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	uint64_t gx, gx_max, ngx, gpass, gpx;   /* OCEANMETAL_GPU_TIME (gputime.c): 19.2 MHz ticks, passes, pixels */
+} g_fl = { 0, ~0ull, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 static uint64_t
 ticks_per_s(void)
@@ -941,6 +942,20 @@ fl_emit(uint64_t now)
 		put_u(&l, fb - g_fl.fb0);
 		put_s(&l, "; errors ");
 		put_u(&l, g_fl.errors);
+		if (om_gt_enabled()) {
+			/* gputime.c: GPU execution (pass timestamps, 19.2 MHz) of the frames that have it */
+			uint64_t k = g_fl.ngx ? g_fl.ngx : 1;
+			put_s(&l, "; GPU exec avg ");
+			put_ms(&l, g_fl.gx / k * ticks_per_s() / 19200000u);
+			put_s(&l, " max ");
+			put_ms(&l, g_fl.gx_max * ticks_per_s() / 19200000u);
+			put_s(&l, " ms (");
+			put_u(&l, g_fl.ngx);
+			put_s(&l, " timed), passes/frame ");
+			put_u(&l, (g_fl.gpass + k / 2) / k);
+			put_s(&l, ", target kpx/frame ");
+			put_u(&l, (g_fl.gpx / k + 500) / 1000);
+		}
 		line_emit(&l);
 	}
 	uint64_t every = g_fl.every;
@@ -995,6 +1010,13 @@ fl_frame(struct om_cb *c, int ok)
 			g_fl.enc_max = enc > g_fl.enc_max ? enc : g_fl.enc_max;
 		}
 		g_fl.ioctl += c->t_ioctl;
+		if (c->gt_exec) {
+			g_fl.gx += c->gt_exec;
+			g_fl.gx_max = c->gt_exec > g_fl.gx_max ? c->gt_exec : g_fl.gx_max;
+			g_fl.ngx++;
+			g_fl.gpass += c->ngt;
+			g_fl.gpx += c->gt_px;
+		}
 	}
 	os_unfair_lock_unlock(&g_fl_lock);
 }
@@ -1045,6 +1067,7 @@ cb_finish(struct om_cb *c, int ok, int async)
 		step_drop(st);
 	}
 	log_commit(c, ok, async);
+	om_gt_finish(c, ok);    /* gputime.c: the passes' GPU time, before the frame line and the handlers */
 	fl_frame(c, ok);
 	om_life_cb_done(c, ok);                 /* life.c: OCEANMETAL_TEST_HANG_AT's report */
 	om_ev_cb_done(c, completion_queue(c));  /* events.c: encodeSignalEvent:, presentDrawable: */
@@ -2174,6 +2197,7 @@ om_cmdbuf_init(Class dev)
 	ok &= om_add(c, "pushDebugGroup:", (void *)cb_nop_id, "v24@0:8@16");
 	ok &= om_add(c, "popDebugGroup", (void *)cb_nop, "v16@0:8");
 	ok &= om_add(c, "dealloc", (void *)cb_dealloc, "v16@0:8");
+	ok &= om_gt_init(c, dev);    /* gputime.c: oceanGPUExecTime */
 	om_adopt(c, "MTLCommandBuffer");
 
 	ok &= om_add(dev, "newCommandQueue", (void *)dev_newCommandQueue, "@16@0:8");

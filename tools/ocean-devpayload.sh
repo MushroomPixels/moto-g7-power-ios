@@ -82,7 +82,8 @@ metal_apps=()
 M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
 	CA_DISABLE_INPLACE_SHADERS=1 CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 CA_FORCE_RESOURCE_SYNC=1
 	CA_DISABLE_DIRTY_REGIONS=1 CA_DISABLE_ACCELERATED_HDR=1 CA_DISABLE_HDR_PREWARM=1
-	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10 OCEANMETAL_DUMP=1)
+	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10 OCEANMETAL_DUMP=1
+	OCEANMETAL_GPU_TIME=1)
 # inject / caenv / kickstart / watch lines go to m9.conf, which the payload's own copy of
 # ocean-devload runs ("wait bin/ocean-devload --conf m9.conf" where the first of them was
 # given), so a root with an older one-time loader works too
@@ -146,6 +147,8 @@ while [ $# -gt 0 ]; do
 		# CA reuses its swap surfaces (docs/m9-bringup.md section 13): a fresh surface is redrawn whole
 		caenv=("${M9_CAENV[@]}")
 		[ "${M9_DIRTY_REGIONS:-0}" = 1 ] && caenv=("${caenv[@]/CA_DISABLE_DIRTY_REGIONS=1/}")
+		# M9_GPU_TIME=0: no render pass timestamps (OCEANMETAL_GPU_TIME, docs/metal-ca-gpu-cost.md section 2)
+		[ "${M9_GPU_TIME:-1}" = 0 ] && caenv=("${caenv[@]/OCEANMETAL_GPU_TIME=1/}")
 		for v in OCEANMETAL_ALLPROCS=1 "$shader_env" "${caenv[@]}"; do
 			[ -n "$v" ] || continue
 			m9line "caenv backboardd $v"

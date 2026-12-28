@@ -8,7 +8,7 @@ counts only.
 
 Related: `docs/metal-shader-path.md` (air2ir3), `docs/metal-shader-cache.md` (cache format and flags),
 `docs/metal-ca-variants.md` (which sets CA draws with), `docs/metal-m7-validation.md`,
-`docs/metal-shader-sweep.md`.
+`docs/metal-shader-sweep.md`, `docs/metal-ca-gpu-cost.md` (whole-frame cost: bandwidth, GPU timestamps, GMEM).
 
 ## 1. Tool
 

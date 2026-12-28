@@ -902,6 +902,7 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			cb_fail(c, "more than 32 resources in one command buffer");
 			return 0;
 		}
+		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
 		if (e->load == MTL_LOAD_CLEAR) {
 			uint32_t fs[32];
 			for (int i = 0; i < 32; i++) {
@@ -983,6 +984,9 @@ enc_endEncoding(id self, SEL _cmd)
 		return;
 	}
 	(void)enc_begin(e, c);  /* a pass with no draws still clears */
+	if (e->started) {
+		om_gt_pass_end(c);      /* OCEANMETAL_GPU_TIME: its end timestamp */
+	}
 	e->ended = 1;
 }
 

@@ -49,6 +49,8 @@
  *       setters, draws, holds; commit C ms = in -commit .. (submit ..: pre-GPU
  *       sync .. xN, IB copy .. KB or referenced, ioctl ..), ring full, wakes;
  *       completion thread: post-GPU sync .., finish ..; waitUntilCompleted ..
+ *  8. "Control Center frame" (unless --no-ca-timing, mtl-probe-cc.c): CA's
+ *     blur shaders and image layers in a Control Center-like frame, timed.
  * "mtl-probe: CA frame PASS" or "CA frame FAIL".
  *
  * SPDX-License-Identifier: MIT
@@ -59,6 +61,8 @@
 extern int g_ca_timing;
 
 int mtl_probe_ca(id dev, void (*say)(const char *));
+id mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend);
+int mtl_probe_cc(id dev, id q, void (*say)(const char *));     /* mtl-probe-cc.c */
 
 static void (*g_say)(const char *);
 static void say(const char *s) { g_say(s); }
@@ -472,6 +476,13 @@ say_ms3(const char *label, double v)
  * NOISE_WIDTH != 0 makes a set the cache does not have: the generic fallback (section 8) */
 static id
 image_layer_pipeline(id dev, uint8_t noise_width, int blend)
+{
+	return mtl_probe_image_layer_pipeline(dev, noise_width, blend);
+}
+
+/* also mtl-probe-cc.c's (the Control Center-like frame) */
+id
+mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend)
 {
 	id url = ((id (*)(id, SEL, id))objc_msgSend)(cls("NSURL"), S("fileURLWithPath:"),
 	    str("/System/Library/Frameworks/QuartzCore.framework/default.metallib"));
@@ -955,6 +966,7 @@ mtl_probe_ca(id dev, void (*say_fn)(const char *))
 		ok &= nil_attachment(dev, q);
 		if (g_ca_timing) {
 			ok &= ca_timing(dev, q);
+			ok &= mtl_probe_cc(dev, q, say_fn);
 		}
 		msg_v(q, "release");
 	}

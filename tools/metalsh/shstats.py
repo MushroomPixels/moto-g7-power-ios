@@ -55,6 +55,22 @@ UI = [
     ('plain', 'upsample_frag_lph', 'blur upsample'),
     ('plain', 'narrow_blur_11_frag_lph', 'blur 11 tap'),
     ('plain', 'variable_blur_frag_lph', 'variable blur'),
+    # the rest of what backboardd compiled on boot 115 (device-info/logs/live-20261228-072639.txt
+    # newFunction lines; docs/metal-ca-gpu-cost.md section 1)
+    ('plain', 'downsample_4_frag_lph', 'blur x4 step'),
+    ('plain', 'downsample_8_frag_lph', 'blur x8 step'),
+    ('plain', 'narrow_blur_7_frag_lph', 'blur 7 tap'),
+    ('plain', 'narrow_blur_15_frag_lph', 'blur 15 tap'),
+    ('plain', 'narrow_blur_19_frag_lph', 'blur 19 tap'),
+    ('plain', 'narrow_blur_23_frag_lph', 'blur 23 tap'),
+    ('plain', 'narrow_blur_27_frag_lph', 'blur 27 tap'),
+    ('plain', 'single_pass_blur_3_lph', 'small blur'),
+    ('plain', 'p3_clamp_lph', 'P3 clamp'),
+    ('plain', 'luma_boost_lph', 'luma boost'),
+    ('plain', 'home_affordance_base_lph', 'home indicator'),
+    ('plain', 'std_vert0_lph', 'std VS'),
+    ('plain', 'std_vert1_lph', 'std VS 1 texcoord'),
+    ('plain', 'path_blit_vert_lph', 'path blit VS'),
 ]
 
 RPT = re.compile(r'\(rpt(\d)\)')

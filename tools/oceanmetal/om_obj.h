@@ -279,6 +279,7 @@ struct om_step {
 	uint64_t a[16];
 };
 
+#define OM_GT_PASSES 48u     /* render passes timed per command buffer */
 struct om_cb {
 	int status;
 	id queue;               /* retained */
@@ -328,9 +329,22 @@ struct om_cb {
 	uint32_t nkeep, keep_cap;
 	/* frame statistics (cmdbuf.c frame line): first render encoder, submit ioctl time */
 	uint64_t t_enc0, t_ioctl;
+	/* gputime.c (OCEANMETAL_GPU_TIME): the passes' timestamp slots, open pass, a pass that could
+	 * not be timed, the slot buffer's open generation, target pixels, GPU ticks (19.2 MHz) */
+	uint16_t gt_slot[OM_GT_PASSES];
+	uint32_t ngt, gt_gen;
+	int gt_open, gt_lost;
+	uint64_t gt_px, gt_exec;
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
+
+/* gputime.c: GPU-side render pass timing (OCEANMETAL_GPU_TIME=1) */
+int om_gt_enabled(void);
+void om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h);
+void om_gt_pass_end(struct om_cb *c);
+void om_gt_finish(struct om_cb *c, int ok);
+int om_gt_init(Class cb, Class dev);
 
 /* objects.c's encoder and other users */
 void cb_fail(struct om_cb *c, const char *why);

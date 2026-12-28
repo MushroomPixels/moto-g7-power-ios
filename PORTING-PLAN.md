@@ -491,3 +491,19 @@ Kernel 2076-2080 (CI run 52193080329), boot-args `oceangpu=6 oceansmmu=3 oceanre
 - **2080:** API 2 self-test: 4 async submits + fence waits work; ogpu-pipe (old ABI) still passes M7
   and its client close frees cleanly. Framebuffer import self-test returned 45 (ENOTSUP): open.
 - SMMU fault test and M5 panel triangle unchanged (pass).
+
+## Boot 85 (2026-12-27): dev payload works; Metal M6, M8 and M9 tests pass on the GPU
+Kernel 2081, boot-args `oceangpu=6 oceansmmu=1 oceanmetal=1`, root with the one-time loader
+(tools/ocean-devload-install.sh), boot image with a dev payload (driver e7989f0, shader cache,
+mtl-probe, ogpu-pipe, ogpu-api2). From now on a driver change needs only a new boot image.
+- **Dev payload:** md0 mounted read-only on /private/var/ocean/dev; backboardd and SpringBoard load
+  OceanMetal.bundle through the Extensions symlink and back off (device gated to mtl-probe).
+- **2081:** framebuffer import works (0x90001000 + 0x42d000); ogpu-api2's client-close lines match its
+  leak test (3 buffers freed), but its own PASS line did not appear in the log.
+- **M6:** clear 65536/65536, triangle 32768/32768 through Metal objects: PASS.
+- **M8:** QuartzCore default.metallib (141 functions) and pipelinelib entries load through
+  newLibraryWithURL:/newLibraryWithData:; grad 1590/1590 and tex 1779/1779 through
+  newRenderPipelineState + encoder state, 0 mismatches against the M7 reference: PASS.
+- **M9:** command-buffer contract (handlers in order, commitAndWaitUntilSubmitted), depth-stencil state,
+  IOSurface texture clear 1094400/1094400 (copy path: scattered surface not importable on 2081),
+  texture and buffer blits, mipmaps: PASS.

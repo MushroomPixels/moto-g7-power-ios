@@ -120,11 +120,44 @@ slen(const char *s)
 	return n;
 }
 
+static int out_console;	/* 1: out_fd is /dev/console: write whole lines, reopen per line */
+static char out_line[512];
+static size_t out_len;
+
+static void
+out_flush(void)
+{
+	if (out_len == 0) {
+		return;
+	}
+	if (out_console) {
+		/*
+		 * /dev/console can be revoked during boot: a descriptor opened early then
+		 * loses every later write (seen in boots 85, 89, 90). Open it per line, as
+		 * the bundle's om_log does.
+		 */
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		if (fd >= 0) {
+			(void)write(fd, out_line, out_len);
+			(void)close(fd);
+		}
+	} else if (out_fd >= 0) {
+		(void)write(out_fd, out_line, out_len);
+	}
+	out_len = 0;
+}
+
 static void
 say(const char *s)
 {
-	if (out_fd >= 0 && s) {
-		(void)write(out_fd, s, slen(s));
+	if (!s || (out_fd < 0 && !out_console)) {
+		return;
+	}
+	for (; *s; s++) {
+		out_line[out_len++] = *s;
+		if (*s == '\n' || out_len == sizeof(out_line)) {
+			out_flush();
+		}
 	}
 }
 
@@ -825,6 +858,7 @@ main(int argc, char **argv)
 		}
 	}
 	out_fd = to_stdout ? 1 : open("/dev/console", O_WRONLY | O_NOCTTY);
+	out_console = !to_stdout && out_fd >= 0;
 	if (out_fd < 0) {
 		out_fd = 1;
 	}

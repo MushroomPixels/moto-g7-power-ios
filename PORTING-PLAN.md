@@ -629,3 +629,16 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   live: the lock screen clock advances (4:04 -> 4:05). The 2093 leak fix works: "census: 12 surfaces
   alive (134 made, 122 freed), 47 MB" flat (boot 108: +1.2 GB). Frame stats: GPU 11.8 ms avg (max 33),
   encode 6.6 ms, submit 2.7 ms, 7 draws per frame. CA still makes a new surface for most frames.
+
+## Boot 115 (2026-12-28): GPU isolation on; UI scenario finds the lag sources
+Kernel 2082-2101 (2100 page-table free fix, 2101 build fix), default oceangpuiso, oceangpuallow=1,
+measurement payload (no per-frame dump/wait, stats every 2 s).
+- 2100 works: the loader's client gets its own GPU page table and "client table 1 freed"; backboardd
+  opens through the hardened allowlist (platform binary at /usr/libexec/backboardd).
+- 2098: the KTD3136 at I2C 0x36 did not answer (no writes): display sleep falls back to a black frame.
+- tools/ocean-ui.py run (device-info/ui-runs/20261228-073022): lock screen, unlock and home screen render on
+  the GPU (25-37 fps, GPU 11-19 ms/frame avg); Control Center, Notification Center, Settings and the
+  keyboard stay BLACK: every frame fails with "command buffer full" (~75 draws/frame overflow the fixed
+  per-command-buffer stream). Kernel SWEET FPS: most frames late, gaps of 250-466 ms. CA still creates a
+  new swap surface for most frames (freed now). Agents on: growable command buffers, frame pacing,
+  blur/material GPU cost, surface reuse.

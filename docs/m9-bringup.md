@@ -168,6 +168,7 @@ What to expect on the USB log (`/dev/console`), in order:
 | driver, first calls | every selector's first call and up to four callers (`om_note`): the Metal surface CA uses |
 | driver, per commit | the first 16 commits of the process (`commit: D draws, W dwords, SUBMIT2 x n seq S: Completed`) and every failed one (`: Error: why`); `commitAndWaitUntilSubmitted: returns once queued ...` once |
 | driver, rate-limited | `guard: frames: N commits, +d in 10 s` (every `OCEANMETAL_FRAMELOG_S` s while frames come), `guard: cleared after 30 commits, T s` |
+| driver, steady state | `frames: N in T s (F fps); GPU avg A max M ms; encode avg A max M ms; submit ioctl avg A ms; draws/frame D; wait avg A max M ms (K waits); fallback draws X; errors E`, every `OCEANMETAL_FRAMELOG_S` s (0 off) in which frames retired (cmdbuf.c `fl_emit`: GPU = first submit to retirement, encode = first render encoder to commit, wait = `commitAndWaitUntilSubmitted` calls that blocked until completion, fallback = M8 draws through a generic fc fallback) |
 | driver, shader misses | `oceanmetal[Q backboardd]: fc-miss: <variants line>  # fc-miss digest=... proc=backboardd`, once per set, also appended to `/private/var/tmp/oceanmetal-fc-misses.txt` (docs/metal-ca-variants.md §8.1) |
 | kernel display | `SWEET FB: N swaps so far (+d)`, `SWEET FPS:` (with `sweetfps=1`) |
 | failure | `guard: the previous start (pid P) ended before ...`, `guard: DISABLED: ...`, `watch: ... payload libraries removed` |

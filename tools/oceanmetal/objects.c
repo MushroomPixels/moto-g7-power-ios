@@ -127,6 +127,8 @@ uint8_t *g_ib_cpu;
 static struct ogpu_alloc g_fsbuf;
 static uint8_t *g_fs_cpu;
 
+uint64_t g_gpu_ioctls;          /* OGPU_SYNC / WRITE / READ issued (perf counters; not atomic) */
+
 int
 gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga)
 {
@@ -144,6 +146,7 @@ int
 gpu_xfer(unsigned long req, uint32_t h, uint64_t off, const void *p, uint64_t len)
 {
 	struct ogpu_xfer x = { h, 0, off, (uint64_t)(uintptr_t)p, len };
+	g_gpu_ioctls++;
 	return g_fd >= 0 && len && ioctl(g_fd, req, &x) == 0;
 }
 
@@ -169,6 +172,7 @@ int
 gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op)
 {
 	struct ogpu_sync sy = { h, op, off, len };
+	g_gpu_ioctls += len != 0;
 	return g_fd >= 0 && (len == 0 || ioctl(g_fd, OGPU_SYNC, &sy) == 0);
 }
 
@@ -764,12 +768,16 @@ enc_target(struct om_enc *e, uint64_t level, uint64_t slice)
 static id
 cb_renderCommandEncoderWithDescriptor(id self, SEL _cmd, id rpd)
 {
+	uint64_t t0 = mach_absolute_time();
 	NOTE(self, _cmd);
 	struct om_cb *c = ST(self, K_CB);
 	struct om_enc *e = calloc(1, sizeof(*e));
 	if (c == NULL || e == NULL) {
 		free(e);
 		return NULL;
+	}
+	if (c->t_enc0 == 0) {
+		c->t_enc0 = t0;         /* the frame line's encode time starts here */
 	}
 	e->cb = objc_retain(self);
 	if (c->status >= CB_COMMITTED) {
@@ -807,7 +815,10 @@ cb_renderCommandEncoderWithDescriptor(id self, SEL _cmd, id rpd)
 	if (da && msg_id(da, "texture")) {
 		om_log("render pass: the depth attachment is ignored", NULL);
 	}
-	return objc_autorelease(om_create(K_RENC, e));
+	id o = objc_autorelease(om_create(K_RENC, e));
+	OM_PERF_ADD(renc_new, 1);
+	OM_PERF_ADD(renc_new_ticks, mach_absolute_time() - t0);
+	return o;
 }
 
 static void
@@ -1127,6 +1138,25 @@ om_cb_use_buffer(id cb, id buf)
 	return 1;
 }
 
+int
+om_cb_hold(id cb, id obj)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	struct om_res *r = ST(obj, K_TEX);
+	if (r == NULL) {
+		r = ST(obj, K_BUF);
+	}
+	if (c == NULL || r == NULL) {
+		return 0;
+	}
+	if (!res_gpu(r) || !cb_hold(c, obj, r)) {
+		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
+		return 0;
+	}
+	OM_PERF_ADD(holds, 1);
+	return 1;
+}
+
 void **
 om_enc_m8(id enc)
 {
@@ -1255,6 +1285,8 @@ static BOOL dev_oceanOpenGPU(id self, SEL _cmd, uint32_t seconds) { NOTE(self, _
  * -oceanAsyncCommits says whether command buffers go asynchronously now. */
 static void dev_oceanSetLegacyCommits(id self, SEL _cmd, BOOL on) { NOTE(self, _cmd); g_legacy = on ? 1 : 0; }
 static BOOL dev_oceanAsyncCommits(id self, SEL _cmd) { NOTE(self, _cmd); return om_gpu_open(0) && om_async_ok() ? YES : NO; }
+/* -[OceanMTLDevice oceanPerfCounters] (private, for mtl-probe): the live CPU counters (om_perf.h) */
+static const void *dev_oceanPerfCounters(id self, SEL _cmd) { NOTE(self, _cmd); return om_perf_counters(); }
 
 /* ------------------------------------------------------------ registration */
 
@@ -1386,6 +1418,7 @@ om_objects_init(Class dev)
 	ok &= om_add(dev, "oceanOpenGPUWithTimeout:", (void *)dev_oceanOpenGPU, "B20@0:8I16");
 	ok &= om_add(dev, "oceanSetLegacyCommits:", (void *)dev_oceanSetLegacyCommits, "v20@0:8B16");
 	ok &= om_add(dev, "oceanAsyncCommits", (void *)dev_oceanAsyncCommits, "B16@0:8");
+	ok &= om_add(dev, "oceanPerfCounters", (void *)dev_oceanPerfCounters, "^v16@0:8");
 	/* M8: libraries/functions, pipelines from the shader cache, samplers,
 	 * render encoder state and draws (library.c, render.c) */
 	ok &= om_m8_init(dev, g_cls[K_RENC]);

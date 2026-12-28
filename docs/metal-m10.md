@@ -189,6 +189,40 @@ early. It also checks the 64 / 65 boundary of `OGPU_MAXRES` and the rule's cases
   with SUBMIT2 the kernel's clean + invalidate of each imported IOSurface (4.4 MB for backboardd's render
   target) inside the submit ioctl.
 
+### CPU per frame (2026-12-28)
+
+Boot 103, mtl-probe's CA frame (50 textured, blended draws into 720x1520): encode 3.9 ms, commit 1.87 ms,
+while the emitter is ~0.37 us/draw on the PC. What the Objective-C side did per draw, counted offline
+(the frame calls `setFragmentTexture:atIndex:` + `drawIndexedPrimitives:...` per layer):
+
+| per draw, before | now |
+|---|---|
+| 2 `om_note` calls, each a linear search of the selector table under a global lock and a frame walk calling `dladdr` on ~3 return addresses (dyld's lock + nearest-symbol search): ~6 `dladdr` per draw, 300 per frame | hash lookup; an entry with its four callers known only counts (no walk); the walk's plumbing test cached per return address (`notecore.h`, `note-host.c`: identical log decisions, 3.1 -> 0.0015 classifier calls per note) |
+| `objc_setAssociatedObject` per resource and encoder (`m_keep`: global association lock, a map node) | `cb_hold`: retained in the command buffer's own list (inline 16), released at retirement (arenas become reusable then, not at dealloc) |
+| retain/release on every setter, even rebinding the same object | skipped for the same object (`set_same`) |
+| a 4 KB memset and a 2 x 31 slot scan of the draw state | a copy of an empty template; only bound slots (bit masks) visited |
+| a console `write` for the first draw of every encoder (every frame) | the first 16 encoders of the process |
+
+Commit: the stream is now GPU memory (`cb_stream`, up to 12 OGPU_ALLOCs mapped write-combined, pooled 8):
+its ranges are submitted from the stream itself (`OGPU_SUBMIT2` with the stream's handle and offset),
+so commit no longer copies ~55 KB into the IB ring (the ring stays for malloc'ed streams: more command
+buffers in flight than 12, no mapping, the synchronous path). One SUBMIT2 per GPU range as before; the
+default-cache vertex / index buffers still cost an `OGPU_SYNC` clean each, and the kernel's ~1 ms
+clean + invalidate of the 4.4 MB render target inside SUBMIT2 is unchanged (kernel). The completion thread is
+signalled only when it sleeps (it was signalled at every commit). The post-GPU `OGPU_SYNC_INVAL` of
+the render target (~1 ms, completion thread) stays: it delays retirement, not the committing thread.
+
+Overlap: no lock is held across a GPU wait on the commit path except `om_ibring_alloc`'s wait for a
+full IB ring (sched lock), which referenced streams no longer reach while at most 12 are in flight.
+`CA_FORCE_RESOURCE_SYNC=1` (the --m9 payload) makes CA's `finish_image` wait for completion, which
+serialises CPU and GPU per image upload; drop it once uploads are trusted.
+
+Counters: `om_perf.h` (always on), `-[OceanMTLDevice oceanPerfCounters]`; mtl-probe's CA frame timing
+prints the per-stage breakdown (cb / encoder creation, draws and the emitter, om_note calls / walks /
+dladdr, setters, commit: pre-GPU sync and its ioctls, IB copy or referenced, submit ioctl, ring full,
+wake-ups; completion thread: post-GPU sync, finish, loops, OGPU_WAITs; waitUntilCompleted) for the
+one-at-a-time and the pipelined frames. Every process also logs the `frames:` line (docs/m9-bringup.md).
+
 ### Imported surfaces: nothing written past the last row
 
 docs/ca-swap-test.md raised the risk that the GPU resolves whole tiles past the last row of a surface

@@ -46,6 +46,8 @@
 #   tools/metalsh/fc-misses.py turning that log into a variants file whose
 #   digests mkcache.py's own parser reproduces;
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
+# - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
+#   once per return address instead of on every call (note-host.c);
 # - disassembly of the bundle's load-time constructor.
 # SPDX-License-Identifier: MIT
 set -euo pipefail
@@ -180,6 +182,16 @@ else
 	fail=1
 fi
 rm -rf "$gtmp"
+
+echo "== om_note bookkeeping (notecore.h) against the old om_note: same log decisions, dladdr once per return address (note-host.c)"
+ntmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/note-host.c" -o "$ntmp/note-host"; then
+	"$ntmp/note-host" || fail=1
+else
+	echo "  note-host did not build"
+	fail=1
+fi
+rm -rf "$ntmp"
 
 echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
 fccache=${OM_SHADER_CACHE:-$re_root/build/metalsh/ocean-shaders.cache}

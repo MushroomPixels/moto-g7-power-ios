@@ -461,6 +461,8 @@ struct m8_enc {
 	uint32_t arena_used;
 	uint32_t ndraws;
 	int fill_logged;
+	/* bound slots (bit i: buf / tex / samp [stage][i] is not nil): a draw visits only those */
+	uint32_t bufm[2], texm[2], sampm[2];
 	/* the render pass so far: the stream length and CPU step count after this encoder's last M8
 	 * draw, and its pipeline (a draw continues the pass when nothing came in between) */
 	uint32_t cont_end, cont_steps;
@@ -485,10 +487,14 @@ static uint32_t g_narena;
 static id
 arena_get(id dev)
 {
+	static SEL rc;
+	if (rc == NULL) {
+		rc = S_("retainCount");
+	}
 	os_unfair_lock_lock(&g_arena_lock);
 	for (uint32_t i = 0; i < g_narena; i++) {
 		id b = g_arena_pool[i];
-		if (((uint64_t (*)(id, SEL))objc_msgSend)(b, S_("retainCount")) == 1) {
+		if (((uint64_t (*)(id, SEL))objc_msgSend)(b, rc) == 1) {
 			g_arena_pool[i] = g_arena_pool[--g_narena];
 			os_unfair_lock_unlock(&g_arena_lock);
 			return b;
@@ -560,8 +566,9 @@ om_m8_enc_free(void *p)
 
 static int g_draw_full;         /* OCEANMETAL_DRAW_FULL=1: the complete sequence for every draw */
 
-/* OBJ (a buffer, or a texture when TEX) stays alive with CB and is in its resource list: once
- * per encoder (the encoder belongs to one command buffer); 0 if the list is full */
+/* OBJ (a buffer, or a texture when TEX) stays alive with CB until it retired and is in its
+ * resource list if it needs sync (om_cb_hold): once per encoder (the encoder belongs to one
+ * command buffer); 0 if the list is full */
 static int
 keep(id cb, struct m8_enc *st, id obj, int tex)
 {
@@ -570,8 +577,8 @@ keep(id cb, struct m8_enc *st, id obj, int tex)
 			return 1;
 		}
 	}
-	m_keep(cb, obj);
-	if (!(tex ? om_cb_use_texture(cb, obj) : om_cb_use_buffer(cb, obj))) {
+	(void)tex;
+	if (!om_cb_hold(cb, obj)) {     /* retained until the command buffer retired, listed if it needs sync */
 		return 0;
 	}
 	if (st->nkept < KEEP_MAX) {
@@ -616,9 +623,15 @@ bind_buffer(id enc, int stage, id buf, uint64_t off, uint64_t idx)
 	if (st == NULL || idx >= 31) {
 		return;
 	}
-	m_set(&st->buf[stage][idx].obj, buf);
+	OM_PERF_ADD(set_calls, 1);
+	if (st->buf[stage][idx].obj == buf) {
+		OM_PERF_ADD(set_same, 1);       /* the same buffer: no retain / release */
+	} else {
+		m_set(&st->buf[stage][idx].obj, buf);
+	}
 	st->buf[stage][idx].off = off;
 	st->buf[stage][idx].len = 0;
+	st->bufm[stage] = buf ? st->bufm[stage] | 1u << idx : st->bufm[stage] & ~(1u << idx);
 }
 
 static void
@@ -634,10 +647,15 @@ bind_bytes(id enc, int stage, const void *bytes, uint64_t len, uint64_t idx)
 	if (bytes == NULL || !arena_alloc(enc, st, (uint32_t)(len > ARENA_SIZE ? 0 : len), &obj, &off, &cpu)) {
 		om_log("set*Bytes:length:atIndex: no arena memory (length 0 or > 64 KB): ", "slot cleared");
 		m_set(&st->buf[stage][idx].obj, NULL);
+		st->bufm[stage] &= ~(1u << idx);
 		return;
 	}
+	OM_PERF_ADD(set_calls, 1);
 	memcpy(cpu, bytes, len);
-	m_set(&st->buf[stage][idx].obj, obj);
+	if (st->buf[stage][idx].obj != obj) {
+		m_set(&st->buf[stage][idx].obj, obj);
+	}
+	st->bufm[stage] |= 1u << idx;
 	st->buf[stage][idx].off = off;
 	st->buf[stage][idx].len = len;
 }
@@ -679,7 +697,13 @@ bind_texture(id enc, int stage, id tex, uint64_t idx)
 {
 	struct m8_enc *st = enc_state(enc);
 	if (st && idx < 31) {
+		OM_PERF_ADD(set_calls, 1);
+		if (st->tex[stage][idx] == tex) {
+			OM_PERF_ADD(set_same, 1);
+			return;
+		}
 		m_set(&st->tex[stage][idx], tex);
+		st->texm[stage] = tex ? st->texm[stage] | 1u << idx : st->texm[stage] & ~(1u << idx);
 	}
 }
 
@@ -692,7 +716,13 @@ bind_sampler(id enc, int stage, id s, uint64_t idx)
 			om_log("set*SamplerState:atIndex: not an OceanMTLSamplerState: ", "ignored");
 			s = NULL;
 		}
+		OM_PERF_ADD(set_calls, 1);
+		if (st->samp[stage][idx] == s) {
+			OM_PERF_ADD(set_same, 1);
+			return;
+		}
 		m_set(&st->samp[stage][idx], s);
+		st->sampm[stage] = s ? st->sampm[stage] | 1u << idx : st->sampm[stage] & ~(1u << idx);
 	}
 }
 
@@ -992,8 +1022,26 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 	}
 }
 
+/* a draw state with nothing bound (every buffer address "no buffer"): copied, not rebuilt, per draw */
+static struct oa5_draw_state g_ds0;
+static int g_ds0_ok;
+
+static void m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf);
+
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
+{
+	uint64_t t0 = mach_absolute_time();
+	m8_draw_body(enc, P, d, ibuf);
+	OM_PERF_ADD(draws, 1);
+	OM_PERF_ADD(draw_ticks, mach_absolute_time() - t0);
+	if (P->has_fb) {
+		OM_PERF_ADD(fallback_draws, 1);
+	}
+}
+
+static void
+m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
 	id cb = NULL;
 	struct om_res_view rt;
@@ -1038,7 +1086,14 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	static struct oa5_texture texs[2][31];
 	static os_unfair_lock lock;
 	os_unfair_lock_lock(&lock);
-	memset(&ds, 0, sizeof(ds));
+	if (!g_ds0_ok) {
+		memset(&g_ds0, 0, sizeof(g_ds0));
+		for (int i = 0; i < 31; i++) {
+			g_ds0.vs.buffers[i].gpu = g_ds0.fs.buffers[i].gpu = g_ds0.vertex_buffers[i].gpu = ga_addr(0);
+		}
+		g_ds0_ok = 1;
+	}
+	memcpy(&ds, &g_ds0, sizeof(ds));
 	if (st->vp_set) {
 		oa5_viewport_from_metal(&ds, st->vp[0], st->vp[1], st->vp[2], st->vp[3], st->vp[4], st->vp[5]);
 	} else {
@@ -1061,8 +1116,9 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	}
 	for (int s = 0; s < 2; s++) {
 		struct oa5_stage_bindings *b = s ? &ds.fs : &ds.vs;
-		for (int i = 0; i < 31; i++) {
-			b->buffers[i].gpu = ga_addr(0);
+		/* the bound slots only (the rest stays as g_ds0 has it), in slot order as before */
+		for (uint32_t m = st->bufm[s] | st->texm[s]; m; m &= m - 1u) {
+			int i = __builtin_ctz(m);
 			if (st->buf[s][i].obj && !buffer_view(cb, st, &st->buf[s][i], &b->buffers[i])) {
 				fail = "a bound buffer has no GPU memory or the offset is past its end";
 			}
@@ -1077,7 +1133,8 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 				}
 			}
 		}
-		for (int i = 0; i < 16; i++) {
+		for (uint32_t m = st->sampm[s]; m; m &= m - 1u) {
+			int i = __builtin_ctz(m);
 			struct m8_samp *S = SAMP(st->samp[s][i]);
 			if (S) {
 				b->samplers[i] = &S->s;
@@ -1164,10 +1221,12 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		uint32_t room = cap - start;
 		oa5_ring_init(&r, dw + start, room < DRAW_MAXDW + fini ? room : DRAW_MAXDW + fini, NULL, 0);
 		r.markers = true;
+		uint64_t e0 = mach_absolute_time();
 		if (om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, cont, st->cont_pipe == P->serial, &ds,
 		        &dd, ga_addr(scratch)) != 0) {
 			fail = r.msg;
 		}
+		OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
 	}
 	os_unfair_lock_unlock(&lock);
 	if (fail) {
@@ -1181,10 +1240,11 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	st->cont_steps = nsteps;
 	st->cont_pipe = P->serial;
 	m8_dump(st, P, &p, &rt, &dd, r.n);
-	if (st->ndraws++ == 0) {
+	static uint32_t g_nfirst;
+	if (st->ndraws++ == 0 && __atomic_fetch_add(&g_nfirst, 1, __ATOMIC_RELAXED) < 16) {
 		struct line l;
 		line_begin(&l);
-		put_s(&l, "draw: first M8 draw of the encoder: prim ");
+		put_s(&l, "draw: first M8 draw of the encoder (the first 16 encoders are logged): prim ");
 		put_u(&l, d->primitive);
 		put_s(&l, ", ");
 		put_u(&l, d->vertex_count);

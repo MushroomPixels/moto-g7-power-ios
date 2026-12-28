@@ -63,6 +63,7 @@
  */
 #include "runtime.h"
 #include "om.h"
+#include "notecore.h"
 
 #define OM_CLASS        "OceanMTLDevice"
 #define OM_SINK         "OceanMTLNullSink"
@@ -214,9 +215,10 @@ om_basename(const char *p)
 
 /* Frames in these images are plumbing (msgSend, forwarding, ourselves). */
 static int
-om_plumbing(uintptr_t pc)
+om_plumbing_dladdr(uintptr_t pc)
 {
 	Dl_info di;
+	OM_PERF_ADD(note_dladdr, 1);
 	if (!dladdr((const void *)pc, &di) || di.dli_fname == NULL) {
 		return 0;
 	}
@@ -224,12 +226,21 @@ om_plumbing(uintptr_t pc)
 	return om_streq(b, "libobjc.A.dylib") || om_streq(b, "CoreFoundation") || om_streq(b, "OceanMetal");
 }
 
-/* Return addresses of the first MAX frames outside the plumbing images,
- * found by walking the frame-pointer chain (always kept on Darwin arm64). */
+/* the answer per return address, cached (notecore.h): dladdr once per address */
+static struct onc_pcache g_pcache;
+
 static int
-om_callers(uintptr_t *out, int max)
+om_plumbing(uintptr_t pc)
 {
-	uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+	return onc_plumbing(&g_pcache, pc, om_plumbing_dladdr);
+}
+
+/* Return addresses of the first MAX frames outside the plumbing images,
+ * found by walking the frame-pointer chain (always kept on Darwin arm64)
+ * from frame FP (om_note's own). */
+static int
+om_callers(uintptr_t fp, uintptr_t *out, int max)
+{
 	int n = 0;
 	for (int depth = 0; depth < 32 && n < max; depth++) {
 		if (fp == 0 || (fp & 7)) {
@@ -500,51 +511,15 @@ static const char *const orig_name[] = {
 	"?", "impl", "STUB", "FORWARDED", "ABSTRACT", "resolve", "class-resolve",
 };
 
-#define OM_CALLERS 4
-#define OM_MAX_ENT 2048
-
-struct ent {
-	SEL sel;
-	uint8_t orig;
-	uint8_t kind;
-	uint32_t size;
-	uint32_t calls;
-	uintptr_t callers[OM_CALLERS];
-};
-
-static struct ent g_ent[OM_MAX_ENT];
-static uint32_t g_nent;
+/* the entries (notecore.h: hashed by selector and kind; g_tab_lock) */
+static struct onc_tab g_tab;
 static os_unfair_lock g_tab_lock;
-
-/* Lock held. */
-static struct ent *
-ent_find(SEL sel, int orig, int create)
-{
-	for (uint32_t i = 0; i < g_nent; i++) {
-		if (g_ent[i].sel == sel && g_ent[i].orig == orig) {
-			return &g_ent[i];
-		}
-	}
-	if (!create || g_nent >= OM_MAX_ENT) {
-		return NULL;
-	}
-	struct ent *e = &g_ent[g_nent++];
-	e->sel = sel;
-	e->orig = (uint8_t)orig;
-	e->kind = RET_REGS;
-	e->size = 0;
-	e->calls = 0;
-	for (int i = 0; i < OM_CALLERS; i++) {
-		e->callers[i] = 0;
-	}
-	return e;
-}
 
 static void
 ent_set_kind(SEL sel, int orig, int kind, uint32_t size)
 {
 	os_unfair_lock_lock(&g_tab_lock);
-	struct ent *e = ent_find(sel, orig, 1);
+	struct onc_ent *e = onc_find(&g_tab, sel, orig, 1);
 	if (e) {
 		e->kind = (uint8_t)kind;
 		e->size = size;
@@ -552,50 +527,73 @@ ent_set_kind(SEL sel, int orig, int kind, uint32_t size)
 	os_unfair_lock_unlock(&g_tab_lock);
 }
 
+/* CPU counters (om_perf.h, -[OceanMTLDevice oceanPerfCounters]) */
+struct om_perf g_perf = { .version = OM_PERF_VERSION, .size = sizeof(struct om_perf) };
+
+const struct om_perf *
+om_perf_counters(void)
+{
+	if (g_perf.tb_denom == 0) {
+		struct mach_timebase_info tb = { 0, 0 };
+		(void)mach_timebase_info(&tb);
+		g_perf.tb_numer = tb.numer ? tb.numer : 1;
+		g_perf.tb_denom = tb.denom ? tb.denom : 1;
+	}
+	return &g_perf;
+}
+
 /*
  * Count a call; log it when it is the first one for this selector or comes
- * from a new caller. Returns the return-kind of the entry (and its size).
+ * from a new caller (the first frame outside libobjc, CoreFoundation and
+ * OceanMetal; four per selector). Returns the return-kind of the entry (and
+ * its size). Every OceanMetal method calls this, so the usual call (a
+ * selector whose four callers are known) is one hash lookup, and the frame
+ * walk classifies each return address with dladdr only once (notecore.h).
  */
 int
 om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 {
+	uint64_t t0 = mach_absolute_time();
+	uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
 	uintptr_t who[2] = { 0, 0 };
-	int nwho = om_callers(who, 2);
 	int first = 0, newcaller = 0, kind = RET_REGS;
 	uint32_t calls = 0, sz = 0;
 
 	os_unfair_lock_lock(&g_tab_lock);
-	struct ent *e = ent_find(sel, orig, 1);
-	if (e) {
-		calls = ++e->calls;
-		first = calls == 1;
+	struct onc_ent *e = onc_find(&g_tab, sel, orig, 1);
+	if (e && onc_full(e)) {         /* nothing left to log for it: count only */
+		e->calls++;
 		kind = e->kind;
 		sz = e->size;
-		if (nwho > 0) {
-			int known = 0, slot = -1;
-			for (int i = 0; i < OM_CALLERS; i++) {
-				if (e->callers[i] == who[0]) {
-					known = 1;
-				} else if (e->callers[i] == 0 && slot < 0) {
-					slot = i;
-				}
-			}
-			if (!known && slot >= 0) {
-				e->callers[slot] = who[0];
-				newcaller = !first;
-			}
+		os_unfair_lock_unlock(&g_tab_lock);
+		if (size) {
+			*size = sz;
 		}
-	} else {
-		first = 1;              /* table full: log everything */
+		OM_PERF_ADD(note_calls, 1);
+		OM_PERF_ADD(note_ticks, mach_absolute_time() - t0);
+		return kind;
 	}
 	os_unfair_lock_unlock(&g_tab_lock);
+	int nwho = om_callers(fp, who, 1);      /* the decision needs the first caller only */
+	os_unfair_lock_lock(&g_tab_lock);
+	e = onc_find(&g_tab, sel, orig, 1);
+	calls = onc_count(e, nwho > 0 ? who[0] : 0, &first, &newcaller);
+	if (e) {
+		kind = e->kind;
+		sz = e->size;
+	}
+	os_unfair_lock_unlock(&g_tab_lock);
+	OM_PERF_ADD(note_calls, 1);
+	OM_PERF_ADD(note_walks, 1);
 
 	if (size) {
 		*size = sz;
 	}
 	if (!first && !newcaller) {
+		OM_PERF_ADD(note_ticks, mach_absolute_time() - t0);
 		return kind;
 	}
+	nwho = om_callers(fp, who, 2);
 	struct line l;
 	line_begin(&l);
 	put_s(&l, orig_name[orig]);
@@ -625,6 +623,7 @@ om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 		put_pc(&l, who[i]);
 	}
 	line_emit(&l);
+	OM_PERF_ADD(note_ticks, mach_absolute_time() - t0);
 	return kind;
 }
 

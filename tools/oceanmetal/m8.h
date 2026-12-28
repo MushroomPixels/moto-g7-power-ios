@@ -45,6 +45,10 @@ int om_cb_use_texture(id cb, id tex);
  * its GPU work when it needs it; write-combined mapped buffers need nothing);
  * 0 (and the command buffer fails) when its resource list is full */
 int om_cb_use_buffer(id cb, id buf);
+/* a buffer or texture the GPU reads in this command buffer, kept alive until it retired (listed
+ * and synced as om_cb_use_* do; write-combined buffers only retained); 0 (the command buffer
+ * fails) when its resource list is full */
+int om_cb_hold(id cb, id obj);
 /* render.c's per-encoder state slot (freed with om_m8_enc_free) */
 void **om_enc_m8(id enc);
 /* the M8 pipeline bound to the encoder, NULL if none or the built-in one */

@@ -42,11 +42,19 @@
  *       mtl-probe: CA frame timing (specialised TimgA2Xhf_Isrc/A1): 50 image layers
  *       per frame ...: encode E ms, commit C ms, GPU G ms, frame F ms (one at a
  *       time); pipelined P ms/frame over 30 frames; pixels ...: ok
+ *     followed (with the driver's -oceanPerfCounters, om_perf.h) by the CPU
+ *     per frame by stage, for the one-at-a-time and the pipelined frames:
+ *       mtl-probe: CA frame timing (...): CPU per frame: encode E ms = cb ..,
+ *       encoder .., draws .. (emitter ..), om_note .. (calls, walks, dladdr),
+ *       setters, draws, holds; commit C ms = in -commit .. (submit ..: pre-GPU
+ *       sync .. xN, IB copy .. KB or referenced, ioctl ..), ring full, wakes;
+ *       completion thread: post-GPU sync .., finish ..; waitUntilCompleted ..
  * "mtl-probe: CA frame PASS" or "CA frame FAIL".
  *
  * SPDX-License-Identifier: MIT
  */
 #include "runtime.h"
+#include "om_perf.h"
 
 extern int g_ca_timing;
 
@@ -614,9 +622,105 @@ ct_frame(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms)
 	return cb;
 }
 
+/* the driver's CPU counters (om_perf.h, -oceanPerfCounters), NULL if the device has none */
+static const struct om_perf *
+perf_live(id dev)
+{
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanPerfCounters"))) {
+		return NULL;
+	}
+	const struct om_perf *p = ((const struct om_perf *(*)(id, SEL))objc_msgSend)(dev, S("oceanPerfCounters"));
+	return p && p->version == OM_PERF_VERSION && p->size == sizeof(struct om_perf) && p->tb_denom ? p : NULL;
+}
+
+static void
+perf_snap(const struct om_perf *live, struct om_perf *out)
+{
+	if (live) {
+		*out = *live;   /* relaxed: the frames are done (waitUntilCompleted), nothing changes it now */
+	}
+}
+
+/* ticks of the counters' time base per frame, as " NAME x.xxx ms" */
+static void
+say_stage(const struct om_perf *p, const char *name, uint64_t ticks, int frames)
+{
+	say(name);
+	say_ms3(" ", (double)ticks * p->tb_numer / p->tb_denom / 1e6 / frames);
+	say(" ms");
+}
+
+static void
+say_per(const char *name, uint64_t v, int frames)
+{
+	uint64_t x10 = (v * 10 + (uint64_t)frames / 2) / (uint64_t)frames;
+	sayu(name, x10 / 10);
+	char b[3] = { '.', (char)('0' + x10 % 10), 0 };
+	say(b);
+}
+
+/* the per-stage CPU breakdown of FRAMES frames: counters A (before) .. B (after) */
+static void
+perf_report(const char *what, const struct om_perf *a, const struct om_perf *b, int frames, double enc_ms,
+            double com_ms)
+{
+	struct om_perf d;
+	const uint64_t *pa = (const uint64_t *)(const void *)&a->note_calls;
+	const uint64_t *pb = (const uint64_t *)(const void *)&b->note_calls;
+	uint64_t *pd = (uint64_t *)(void *)&d.note_calls;
+	unsigned n = (unsigned)((sizeof(struct om_perf) - __builtin_offsetof(struct om_perf, note_calls)) / 8);
+	for (unsigned i = 0; i < n; i++) {
+		pd[i] = pb[i] - pa[i];
+	}
+	d.tb_numer = b->tb_numer;
+	d.tb_denom = b->tb_denom;
+	say("mtl-probe: CA frame timing (");
+	say(what);
+	say("): CPU per frame: encode");
+	say_ms3(" ", enc_ms);
+	say(" ms =");
+	say_stage(&d, " cb", d.cb_new_ticks, frames);
+	say_stage(&d, ", encoder", d.renc_new_ticks, frames);
+	say_stage(&d, ", draws", d.draw_ticks, frames);
+	say_stage(&d, " (emitter", d.emit_ticks, frames);
+	say(")");
+	say_stage(&d, ", om_note", d.note_ticks, frames);
+	say_per(" (calls ", d.note_calls, frames);
+	say_per(", walks ", d.note_walks, frames);
+	say_per(", dladdr ", d.note_dladdr, frames);
+	say_per("), setters ", d.set_calls, frames);
+	say_per(" (same ", d.set_same, frames);
+	say_per("), draws ", d.draws, frames);
+	say_per(", holds ", d.holds, frames);
+	say("; commit");
+	say_ms3(" ", com_ms);
+	say(" ms =");
+	say_stage(&d, " in -commit", d.commit_ticks, frames);
+	say_stage(&d, " (submit", d.submit_ticks, frames);
+	say_stage(&d, ": pre-GPU sync", d.flush_ticks, frames);
+	say_per(" x", d.flush_ioctls, frames);
+	say_stage(&d, ", IB copy", d.copy_ticks, frames);
+	say_per(" KB ", d.copy_bytes / 1024, frames);
+	say_per(", referenced ", d.zero_copy, frames);
+	say_stage(&d, ", ioctl", d.ioctl_ticks, frames);
+	say_per(" x", d.submits, frames);
+	say_per("), ring full ", d.ring_full, frames);
+	say_per(", wakes ", d.wake_signals, frames);
+	say("; completion thread:");
+	say_stage(&d, " post-GPU sync", d.post_ticks, frames);
+	say_per(" x", d.post_ioctls, frames);
+	say_stage(&d, ", finish", d.finish_ticks, frames);
+	say_per(", loops ", d.ct_loops, frames);
+	say_per(", OGPU_WAITs ", d.ct_kwaits, frames);
+	say_stage(&d, "; waitUntilCompleted", d.wait_ticks, frames);
+	say("\n");
+}
+
 static int
 ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, int frames)
 {
+	const struct om_perf *perf = perf_live(dev);
+	struct om_perf pf0, pf1, pf2;
 	/* the target: a 720x1520 BGRA IOSurface as CA's (bytesPerRow 2880) */
 	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
 	dict_set_u32(props, "IOSurfaceWidth", CT_W);
@@ -638,13 +742,14 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 	}
 	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
 	/* one frame at a time: encode, commit, GPU (GPUStartTime..GPUEndTime), frame */
-	double enc = 0, com = 0, gpu = 0, frame = 0, e1;
+	double enc = 0, com = 0, gpu = 0, frame = 0, e1, penc = 0;
 	uint64_t st_all = CB_COMPLETED;
 	void *pool = objc_autoreleasePoolPush();
 	id warm = ct_frame(q, tex, ps, sc, &e1);
 	msg_v(warm, "commit");
 	msg_v(warm, "waitUntilCompleted");
 	objc_autoreleasePoolPop(pool);
+	perf_snap(perf, &pf0);
 	for (int f = 0; f < frames; f++) {
 		pool = objc_autoreleasePoolPush();
 		uint64_t t0 = mach_absolute_time();
@@ -663,17 +768,20 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 		}
 		objc_autoreleasePoolPop(pool);
 	}
+	perf_snap(perf, &pf1);
 	/* pipelined: frames commits back to back, then wait for the last */
 	pool = objc_autoreleasePoolPush();
 	uint64_t p0 = mach_absolute_time();
 	id last = NULL;
 	for (int f = 0; f < frames; f++) {
 		id cb = ct_frame(q, tex, ps, sc, &e1);
+		penc += e1;
 		msg_v(cb, "commit");
 		last = cb;
 	}
 	msg_v(last, "waitUntilCompleted");
 	double piped = ct_ms(mach_absolute_time() - p0) / frames;
+	perf_snap(perf, &pf2);
 	if (msg_u64(last, "status") != CB_COMPLETED) {
 		st_all = msg_u64(last, "status");
 	}
@@ -699,6 +807,11 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 	sayx(" frames; pixels ", icon0);
 	sayx(" ", wall);
 	say(pic && st_all == CB_COMPLETED ? ": ok\n" : ": WRONG\n");
+	if (perf) {
+		perf_report(what, &pf0, &pf1, frames, enc / frames, com / frames);
+		say("mtl-probe: CA frame timing: pipelined, ");
+		perf_report(what, &pf1, &pf2, frames, penc / frames, 0);
+	}
 	if (!pic) {
 		/* which part: the source texels (CPU upload / readback), the expected values, and where
 		 * the output equals the clear colour (nothing drawn, or a transparent / black source) */

@@ -141,6 +141,7 @@ void gpu_free(uint32_t h);
 /* OGPU_MAP: the process address of the whole buffer, NULL if it cannot be mapped */
 void *gpu_map(uint32_t h, int cached);
 int gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op);
+extern uint64_t g_gpu_ioctls;   /* gpu_sync / gpu_xfer calls (om_perf deltas) */
 int om_gpu_open(unsigned timeout_s);
 /* /dev/oceangpu died (EBADF): forget it and open a new client (gpu lock taken; nothing may be in
  * flight). Every handle of the old client is gone: g_gpu_gen counts the opens, res_stale. */
@@ -303,7 +304,21 @@ struct om_cb {
 	int bad_fail;           /* enum om_fail of an encode-time failure (bad), 0: Internal */
 	int fail;               /* enum om_fail the command buffer ended with (-error's code) */
 	struct om_seg seg_inline[CB_INLINE_SEGS];       /* job.seg when it fits (build_segs) */
+	/* the stream's memory (cb_stream): an OGPU_ALLOC mapped write-combined (DW_H, its GPU address and
+	 * open generation; submits reference it, nothing is copied) or malloc'ed (DW_H 0: copied into
+	 * the IB ring at submit) */
+	uint32_t dw_h, dw_gen;
+	uint64_t dw_ga;
+	/* objects the GPU work uses that need no sync (write-combined buffers: arenas, code heap):
+	 * retained until the command buffer retired (cb_hold) */
+	id keep_inline[16];
+	id *keep;
+	uint32_t nkeep, keep_cap;
+	/* frame statistics (cmdbuf.c frame line): first render encoder, submit ioctl time */
+	uint64_t t_enc0, t_ioctl;
 };
+/* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
+int cb_hold(struct om_cb *c, id obj, struct om_res *r);
 
 /* objects.c's encoder and other users */
 void cb_fail(struct om_cb *c, const char *why);

@@ -207,6 +207,7 @@ static void queue_nop(id self, SEL _cmd) { NOTE(self, _cmd); }
 static id
 queue_commandBuffer(id self, SEL _cmd)
 {
+	uint64_t t0 = mach_absolute_time();
 	NOTE(self, _cmd);
 	struct om_queue *q = ST(self, K_QUEUE);
 	struct om_cb *c = calloc(1, sizeof(*c));
@@ -217,7 +218,10 @@ queue_commandBuffer(id self, SEL _cmd)
 	q->ncb++;
 	c->queue = objc_retain(self);
 	c->steps_tail = &c->steps;
-	return objc_autorelease(om_create(K_CB, c));
+	id o = objc_autorelease(om_create(K_CB, c));
+	OM_PERF_ADD(cb_new, 1);
+	OM_PERF_ADD(cb_new_ticks, mach_absolute_time() - t0);
+	return o;
 }
 
 static id queue_commandBufferWithDescriptor(id self, SEL _cmd, id d) { (void)d; return queue_commandBuffer(self, _cmd); }
@@ -280,17 +284,81 @@ cb_use_read(struct om_cb *c, id obj, struct om_res *r)
 
 int cb_add_target(struct om_cb *c, id tex, struct om_res *r) { return cb_use(c, tex, r, 1); }
 
+/* OBJ stays alive (retained) until C retired: cb_finish / cb_dealloc release it. Each object once
+ * per command buffer. Before, render.c kept these with objc_setAssociatedObject (the runtime's
+ * global association lock and a hash map node per object and encoder). */
+static int
+cb_keep(struct om_cb *c, id obj)
+{
+	id *k = c->keep ? c->keep : c->keep_inline;
+	for (uint32_t i = 0; i < c->nkeep; i++) {
+		if (k[i] == obj) {
+			return 1;
+		}
+	}
+	uint32_t cap = c->keep ? c->keep_cap : (uint32_t)(sizeof(c->keep_inline) / sizeof(c->keep_inline[0]));
+	if (c->nkeep == cap) {
+		id *n = malloc((size_t)cap * 2u * sizeof(id));
+		if (n == NULL) {
+			return 0;
+		}
+		for (uint32_t i = 0; i < c->nkeep; i++) {
+			n[i] = k[i];
+		}
+		free(c->keep);
+		c->keep = k = n;
+		c->keep_cap = cap * 2u;
+	}
+	k[c->nkeep++] = objc_retain(obj);
+	return 1;
+}
+
+/* release what cb_keep holds (the GPU is done with it, or never ran) */
+static void
+cb_keep_release(struct om_cb *c)
+{
+	id *k = c->keep ? c->keep : c->keep_inline;
+	uint32_t n = c->nkeep;
+	c->nkeep = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		objc_release(k[i]);
+	}
+}
+
+int
+cb_hold(struct om_cb *c, id obj, struct om_res *r)
+{
+	struct om_res *root = om_root(r);
+	if (root->mapped && !root->cached && !root->surf) {
+		return cb_keep(c, obj);         /* nothing to sync: only kept alive */
+	}
+	return cb_use(c, obj, r, 0);    /* listed: retained in target_objs, synced before the GPU */
+}
+
 /*
  * Command streams (IB_MAX_DW dwords, 192 KB) are reused: a command buffer
  * takes one at its first draw and gives it back at dealloc (after its GPU
- * work, whose IB the commit copied out anyway), so a frame costs no large
- * malloc (on iOS a fresh mapping each time, zero-filled page faults as the
- * draws touch it) and no free.
+ * work), so a frame costs no large malloc (on iOS a fresh mapping each time,
+ * zero-filled page faults as the draws touch it) and no free.
+ * On the asynchronous path the stream is GPU memory (OGPU_ALLOC, mapped
+ * write-combined: the emitters only write it): its GPU ranges are submitted
+ * from the stream itself, so commit copies nothing into the IB ring. Such a
+ * stream is reused only after dealloc, which comes after the command buffer
+ * retired (commit retains it until then). At most IB_GPU_MAX exist; beyond
+ * that (many command buffers in flight), when the GPU is not open, on the
+ * synchronous path, or when OGPU_MAP fails, the stream is malloc'ed and
+ * copied into the IB ring at submit as before.
  */
 #define IB_POOL 8
+#define IB_GPU_MAX 12
+struct ib_stream {
+	uint32_t *dw;
+	uint32_t h, gen;        /* h 0: malloc'ed */
+	uint64_t ga;
+};
 static os_unfair_lock g_ibpool_lock;
-static uint32_t *g_ibpool[IB_POOL];
-static uint32_t g_nibpool;
+static struct ib_stream g_ibpool[IB_POOL];
+static uint32_t g_nibpool, g_nibgpu;    /* pooled; GPU streams that exist (pooled or in use) */
 
 int
 cb_stream(struct om_cb *c)
@@ -298,19 +366,61 @@ cb_stream(struct om_cb *c)
 	if (c->dw) {
 		return 1;
 	}
-	uint32_t *dw = NULL;
+	struct ib_stream e = { NULL, 0, 0, 0 };
+	int gpu_ok = om_async_ok();
 	os_unfair_lock_lock(&g_ibpool_lock);
-	if (g_nibpool) {
-		dw = g_ibpool[--g_nibpool];
+	/* a GPU stream when the asynchronous path will take it, else (or none pooled) a malloc'ed one */
+	for (uint32_t i = g_nibpool; i-- > 0;) {
+		if (g_ibpool[i].h && g_ibpool[i].gen != g_gpu_gen) {
+			g_ibpool[i] = g_ibpool[--g_nibpool];    /* went with an old /dev/oceangpu open */
+			g_nibgpu--;
+			continue;
+		}
+		if ((g_ibpool[i].h != 0) == (gpu_ok != 0)) {
+			e = g_ibpool[i];
+			g_ibpool[i] = g_ibpool[--g_nibpool];
+			break;
+		}
+	}
+	int make_gpu = e.dw == NULL && gpu_ok && g_nibgpu < IB_GPU_MAX;
+	if (make_gpu) {
+		g_nibgpu++;
+	}
+	for (uint32_t i = 0; e.dw == NULL && !make_gpu && i < g_nibpool; i++) {
+		if (g_ibpool[i].h == 0) {       /* no GPU stream to be had: a pooled malloc'ed one */
+			e = g_ibpool[i];
+			g_ibpool[i] = g_ibpool[--g_nibpool];
+		}
 	}
 	os_unfair_lock_unlock(&g_ibpool_lock);
-	if (dw == NULL) {
-		dw = malloc(IB_MAX_DW * 4u);
-		if (dw == NULL) {
+	if (make_gpu) {
+		os_unfair_lock_lock(&g_gpu_lock);
+		if (gpu_alloc(IB_MAX_DW * 4u, &e.h, &e.ga)) {
+			e.dw = gpu_map(e.h, 0);
+			if (e.dw == NULL) {
+				gpu_free(e.h);
+				e.h = 0;
+			}
+			e.gen = g_gpu_gen;
+		}
+		os_unfair_lock_unlock(&g_gpu_lock);
+		if (e.dw == NULL) {
+			e.h = 0;
+			os_unfair_lock_lock(&g_ibpool_lock);
+			g_nibgpu--;
+			os_unfair_lock_unlock(&g_ibpool_lock);
+		}
+	}
+	if (e.dw == NULL) {
+		e.dw = malloc(IB_MAX_DW * 4u);
+		if (e.dw == NULL) {
 			return 0;
 		}
 	}
-	c->dw = dw;
+	c->dw = e.dw;
+	c->dw_h = e.h;
+	c->dw_gen = e.gen;
+	c->dw_ga = e.ga;
 	c->s.dw = c->dw;
 	c->s.n = 0;
 	c->s.cap = IB_MAX_DW;
@@ -319,18 +429,32 @@ cb_stream(struct om_cb *c)
 }
 
 static void
-cb_stream_put(uint32_t *dw)
+cb_stream_put(struct om_cb *c)
 {
-	if (dw == NULL) {
+	struct ib_stream e = { c->dw, c->dw_h, c->dw_gen, c->dw_ga };
+	c->dw = NULL;
+	c->dw_h = 0;
+	if (e.dw == NULL) {
 		return;
 	}
+	int stale = e.h && e.gen != g_gpu_gen;  /* its /dev/oceangpu open is gone: so is the memory */
 	os_unfair_lock_lock(&g_ibpool_lock);
-	if (g_nibpool < IB_POOL) {
-		g_ibpool[g_nibpool++] = dw;
-		dw = NULL;
+	if (!stale && g_nibpool < IB_POOL) {
+		g_ibpool[g_nibpool++] = e;
+		e.dw = NULL;
+	} else if (e.h) {
+		g_nibgpu--;
 	}
 	os_unfair_lock_unlock(&g_ibpool_lock);
-	free(dw);
+	if (e.dw && e.h) {
+		if (!stale) {
+			os_unfair_lock_lock(&g_gpu_lock);
+			gpu_free(e.h);  /* also removes the mapping */
+			os_unfair_lock_unlock(&g_gpu_lock);
+		}
+	} else if (e.dw) {
+		free(e.dw);
+	}
 }
 
 /* the segment list build_segs made: c->seg_inline (part of the command buffer) or malloc'ed.
@@ -706,6 +830,159 @@ dump_targets(struct om_cb *c, int ok)
 	}
 }
 
+/*
+ * The frame line (OCEANMETAL_FRAMELOG_S seconds, default 10, 0 off), one per
+ * window in which command buffers with GPU work retired:
+ *   frames: N in T s (F fps); GPU avg A max M ms; encode avg A max M ms;
+ *   submit ioctl avg A ms; draws/frame D; wait avg A max M ms (K waits);
+ *   fallback draws X; errors E
+ * GPU: first submit to retirement (fence seen, post-GPU sync done). Encode:
+ * the first render encoder to commit. Submit ioctl: OGPU_SUBMIT2 / SUBMIT_ASYNC
+ * per frame (with SUBMIT2 the kernel's cache maintenance of the listed
+ * IOSurfaces is inside it). Wait: commitAndWaitUntilSubmitted calls that
+ * blocked until completion (no early return). Fallback: M8 draws through a
+ * generic function-constant fallback pipeline (slower shaders).
+ */
+static os_unfair_lock g_fl_lock;
+static struct {
+	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
+	uint32_t frames, errors;
+	uint64_t draws, gpu, gpu_max, enc, enc_max, nenc, ioctl, wait, wait_max, nwait, fb0;
+} g_fl = { 0, ~0ull, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+static uint64_t
+ticks_per_s(void)
+{
+	if (g_tb.denom == 0) {
+		(void)host_seconds(0);
+	}
+	return (uint64_t)(1e9 * (double)g_tb.denom / (double)g_tb.numer);
+}
+
+/* TICKS as milliseconds with two decimals */
+static void
+put_ms(struct line *l, uint64_t ticks)
+{
+	uint64_t us = (uint64_t)(host_seconds(ticks) * 1e6 + 0.5);
+	char b[4] = { '.', (char)('0' + us % 1000 / 100), (char)('0' + us % 100 / 10), 0 };
+	put_u(l, us / 1000);
+	put_s(l, b);
+}
+
+/* lock held: the line for the window ending NOW, and a new window */
+static void
+fl_emit(uint64_t now)
+{
+	if (g_fl.frames) {
+		uint64_t n = g_fl.frames, win = now - g_fl.t0;
+		double secs = host_seconds(win);
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "frames: ");
+		put_u(&l, n);
+		put_s(&l, " in ");
+		put_u(&l, (uint64_t)(secs + 0.5));
+		put_s(&l, " s (");
+		uint64_t fps10 = secs > 0 ? (uint64_t)(n * 10.0 / secs + 0.5) : 0;
+		put_u(&l, fps10 / 10);
+		put_s(&l, fps10 % 10 ? "." : "");
+		if (fps10 % 10) {
+			put_u(&l, fps10 % 10);
+		}
+		put_s(&l, " fps); GPU avg ");
+		put_ms(&l, g_fl.gpu / n);
+		put_s(&l, " max ");
+		put_ms(&l, g_fl.gpu_max);
+		put_s(&l, " ms; encode avg ");
+		put_ms(&l, g_fl.nenc ? g_fl.enc / g_fl.nenc : 0);
+		put_s(&l, " max ");
+		put_ms(&l, g_fl.enc_max);
+		put_s(&l, " ms; submit ioctl avg ");
+		put_ms(&l, g_fl.ioctl / n);
+		put_s(&l, " ms; draws/frame ");
+		put_u(&l, (g_fl.draws + n / 2) / n);
+		put_s(&l, "; wait avg ");
+		put_ms(&l, g_fl.nwait ? g_fl.wait / g_fl.nwait : 0);
+		put_s(&l, " max ");
+		put_ms(&l, g_fl.wait_max);
+		put_s(&l, " ms (");
+		put_u(&l, g_fl.nwait);
+		put_s(&l, " waits); fallback draws ");
+		uint64_t fb = __atomic_load_n(&g_perf.fallback_draws, __ATOMIC_RELAXED);
+		put_u(&l, fb - g_fl.fb0);
+		put_s(&l, "; errors ");
+		put_u(&l, g_fl.errors);
+		line_emit(&l);
+	}
+	uint64_t every = g_fl.every;
+	om_memset(&g_fl, 0, sizeof(g_fl));
+	g_fl.every = every;
+	g_fl.t0 = now;
+	g_fl.fb0 = __atomic_load_n(&g_perf.fallback_draws, __ATOMIC_RELAXED);
+}
+
+/* lock held: is the window over (and the line due)? */
+static int
+fl_on(uint64_t now)
+{
+	if (g_fl.every == ~0ull) {
+		const char *e = getenv("OCEANMETAL_FRAMELOG_S");
+		uint64_t v = 10;
+		if (e && *e) {
+			v = 0;
+			for (; *e >= '0' && *e <= '9' && v < 100000; e++) {
+				v = v * 10 + (uint64_t)(*e - '0');
+			}
+		}
+		g_fl.every = v * ticks_per_s();
+		g_fl.t0 = now;
+	}
+	if (g_fl.every && now - g_fl.t0 >= g_fl.every) {
+		fl_emit(now);
+	}
+	return g_fl.every != 0;
+}
+
+/* a command buffer retired (C's GPU work, if any, is done) */
+static void
+fl_frame(struct om_cb *c, int ok)
+{
+	if (c->s.n == 0 && c->ndraws == 0) {
+		return;         /* blits / empty command buffers are not frames */
+	}
+	uint64_t now = mach_absolute_time();
+	os_unfair_lock_lock(&g_fl_lock);
+	if (fl_on(now)) {
+		uint64_t gpu = c->t_gpu_start && c->t_gpu_end > c->t_gpu_start ? c->t_gpu_end - c->t_gpu_start : 0;
+		g_fl.frames++;
+		g_fl.errors += !ok;
+		g_fl.draws += c->ndraws;
+		g_fl.gpu += gpu;
+		g_fl.gpu_max = gpu > g_fl.gpu_max ? gpu : g_fl.gpu_max;
+		if (c->t_enc0 && c->t_kernel_start > c->t_enc0) {
+			uint64_t enc = c->t_kernel_start - c->t_enc0;
+			g_fl.enc += enc;
+			g_fl.nenc++;
+			g_fl.enc_max = enc > g_fl.enc_max ? enc : g_fl.enc_max;
+		}
+		g_fl.ioctl += c->t_ioctl;
+	}
+	os_unfair_lock_unlock(&g_fl_lock);
+}
+
+/* commitAndWaitUntilSubmitted blocked for TICKS until completion */
+static void
+fl_wait(uint64_t ticks)
+{
+	os_unfair_lock_lock(&g_fl_lock);
+	if (fl_on(mach_absolute_time())) {
+		g_fl.wait += ticks;
+		g_fl.nwait++;
+		g_fl.wait_max = ticks > g_fl.wait_max ? ticks : g_fl.wait_max;
+	}
+	os_unfair_lock_unlock(&g_fl_lock);
+}
+
 /* Completed or Error: IOSurface use counts, the resources (released now, as Metal does at
  * completion: a texture the client already dropped goes at once, and with it its OGPU_IMPORT
  * handle, of which the kernel has only 256 for everyone), log, waiters, completed handlers. */
@@ -733,11 +1010,13 @@ cb_finish(struct om_cb *c, int ok, int async)
 	for (uint32_t i = 0; i < n; i++) {
 		objc_release(objs[i]);
 	}
+	cb_keep_release(c);     /* arenas go back to their pool's reach now, not at dealloc */
 	for (struct om_step *st = steps, *nx; st; st = nx) {
 		nx = st->next;
 		step_drop(st);
 	}
 	log_commit(c, ok, async);
+	fl_frame(c, ok);
 	om_ev_cb_done(c, completion_queue(c));  /* events.c: encodeSignalEvent:, presentDrawable: */
 	if (c->group) {
 		dispatch_group_leave(c->group);
@@ -765,6 +1044,7 @@ static struct om_sched g_sched;
 static struct om_ibring g_ibr;
 static dispatch_semaphore_t g_wake;
 static int g_thread_state;              /* 0 not started, 1 running, -1 could not start */
+static int g_ct_idle;                   /* sched lock: the completion thread sleeps on g_wake (commit signals) */
 static struct om_health g_health;       /* sched lock */
 static uint64_t g_progress_ms;          /* the completion thread's last progress (atomic) */
 
@@ -975,6 +1255,9 @@ ring_wait(void *ctx, uint32_t seq, int block)
 	if (om_sched_seq_done(&g_sched, seq)) {
 		return 1;
 	}
+	if (block) {
+		OM_PERF_ADD(ring_full, 1);      /* the IB ring is full: commit waits for an older submit */
+	}
 	uint64_t t0 = om_now_ms(), lim = watchdog_ms();
 	for (;;) {
 		uint32_t res = OGPU_WAIT_BUSY, done = 0;
@@ -1027,9 +1310,9 @@ cb_resin(struct om_cb *c, struct om_resin *in)
 
 /* SUBMIT2 of 4N bytes at OFF in g_ib listing RES[0..NRES): 0 and *seq, or the errno */
 static int
-submit2(uint64_t off, uint32_t n, const struct om_resent *res, int nres, uint32_t *seq)
+submit2(uint32_t h, uint64_t off, uint32_t n, const struct om_resent *res, int nres, uint32_t *seq)
 {
-	struct ogpu_submit2 s2 = { g_ib.handle, n, off, om_gpu_timeout_ms(), 0, (uint32_t)nres, 0, (uint64_t)(uintptr_t)res };
+	struct ogpu_submit2 s2 = { h, n, off, om_gpu_timeout_ms(), 0, (uint32_t)nres, 0, (uint64_t)(uintptr_t)res };
 	if (ioctl(g_fd, OGPU_SUBMIT2, &s2) != 0) {
 		int e = *errno_ptr();
 		return e ? e : 1;
@@ -1057,24 +1340,41 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		c->why = "more imported IOSurfaces in one command buffer than OGPU_SUBMIT2 can list (OGPU_MAXRES)";
 		return 1;
 	}
-	if (!flush_targets(c, k2)) {
+	uint64_t t0 = mach_absolute_time(), io0 = g_gpu_ioctls;
+	int flushed = flush_targets(c, k2);
+	uint64_t t1 = mach_absolute_time();
+	OM_PERF_ADD(flush_ticks, t1 - t0);
+	OM_PERF_ADD(flush_ioctls, g_gpu_ioctls - io0);
+	if (!flushed) {
 		c->why = "copying data to the GPU failed";
 		return 1;
 	}
-	int64_t off = om_ibring_alloc(&g_ibr, (uint64_t)n * 4u, ring_wait, NULL);
-	if (off < 0) {
-		c->why = g_health.lost ? "no room in the IB ring: the GPU did not finish an earlier submit (watchdog)"
-				       : "no room for the command stream in the IB ring (or a fence wait failed)";
-		return g_health.lost ? OM_EIO : OM_ENOMEM;
+	/* the stream is GPU memory (cb_stream): the IB is the stream itself, nothing copied; else a
+	 * copy in the IB ring */
+	int ref = c->dw_h && c->dw_gen == g_gpu_gen;
+	uint32_t ibh = ref ? c->dw_h : g_ib.handle;
+	int64_t off = (int64_t)sg->from * 4;
+	if (!ref) {
+		off = om_ibring_alloc(&g_ibr, (uint64_t)n * 4u, ring_wait, NULL);
+		if (off < 0) {
+			c->why = g_health.lost ? "no room in the IB ring: the GPU did not finish an earlier submit (watchdog)"
+					       : "no room for the command stream in the IB ring (or a fence wait failed)";
+			return g_health.lost ? OM_EIO : OM_ENOMEM;
+		}
+		if (g_ib_cpu) {
+			om_memcpy(g_ib_cpu + off, c->dw + sg->from, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
+		} else if (!gpu_xfer(OGPU_WRITE, g_ib.handle, (uint64_t)off, c->dw + sg->from, (uint64_t)n * 4u)) {
+			c->why = "copying the command stream to the GPU failed";
+			return 1;
+		}
+		OM_PERF_ADD(copy_bytes, (uint64_t)n * 4u);
+	} else {
+		OM_PERF_ADD(zero_copy, 1);
 	}
-	if (g_ib_cpu) {
-		om_memcpy(g_ib_cpu + off, c->dw + sg->from, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
-	} else if (!gpu_xfer(OGPU_WRITE, g_ib.handle, (uint64_t)off, c->dw + sg->from, (uint64_t)n * 4u)) {
-		c->why = "copying the command stream to the GPU failed";
-		return 1;
-	}
+	uint64_t t2 = mach_absolute_time();
+	OM_PERF_ADD(copy_ticks, t2 - t1);
 	uint32_t s = 0;
-	int e = k2 ? submit2((uint64_t)off, n, res, nres, &s) : -1;
+	int e = k2 ? submit2(ibh, (uint64_t)off, n, res, nres, &s) : -1;
 	if (e == OM_ENOTTY /* a kernel that answers 3 but has no SUBMIT2 */) {
 		g_submit2_off = 1;
 		om_log("OGPU_SUBMIT2: ENOTTY: SUBMIT_ASYNC and the driver's own IOSurface cache maintenance from now on", NULL);
@@ -1093,7 +1393,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		return e;
 	}
 	if (e != 0) {
-		struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, om_gpu_timeout_ms(), 0, 0, 0 };
+		struct ogpu_submit sb = { ibh, n, (uint64_t)off, om_gpu_timeout_ms(), 0, 0, 0 };
 		if (ioctl(g_fd, OGPU_SUBMIT_ASYNC, &sb) != 0) {
 			e = *errno_ptr();
 			c->why = om_errno_lost(e) ? "OGPU_SUBMIT_ASYNC refused: the GPU is hung (EIO), not ready (ENXIO) or /dev/oceangpu is gone"
@@ -1105,7 +1405,14 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	} else {
 		c->nsubmit2++;
 	}
-	om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);
+	if (!ref) {
+		om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);
+	}
+	uint64_t t3 = mach_absolute_time();
+	OM_PERF_ADD(ioctl_ticks, t3 - t2);
+	OM_PERF_ADD(submits, 1);
+	OM_PERF_ADD(submit_ticks, t3 - t0);
+	c->t_ioctl += t3 - t2;
 	c->nsubmit++;
 	c->seq = s;
 	/* copied resources this GPU work writes: later command buffers that use them wait for our retirement */
@@ -1136,7 +1443,11 @@ s_post(void *ctx, struct om_job *j)
 {
 	(void)ctx;
 	struct om_cb *c = j->owner;
-	if (!post_targets(c) && !j->failed) {
+	uint64_t t0 = mach_absolute_time(), io0 = g_gpu_ioctls;
+	int ok = post_targets(c);
+	OM_PERF_ADD(post_ticks, mach_absolute_time() - t0);
+	OM_PERF_ADD(post_ioctls, g_gpu_ioctls - io0);
+	if (!ok && !j->failed) {
 		j->failed = 1;
 		j->err = 1;
 		c->why = "copying data from the GPU failed";
@@ -1218,6 +1529,9 @@ completion_main(void *arg)
 		uint32_t seq = 0;
 		os_unfair_lock_lock(&g_sched_lock);
 		int t = om_sched_wait_target(&g_sched, &seq);
+		if (t < 0) {
+			g_ct_idle = 1;  /* the next commit signals g_wake (only then: no wake-ups while busy) */
+		}
 		/* while the GPU is stuck (the watchdog fired) nothing queued behind it can finish: give up on
 		 * each at once instead of a full limit apiece */
 		uint64_t lim = g_health.lost && g_health.why == OM_LOST_STUCK ? 0 : watchdog_ms();
@@ -1229,6 +1543,8 @@ completion_main(void *arg)
 			continue;
 		}
 		uint32_t res = OGPU_WAIT_BUSY, done = 0;
+		OM_PERF_ADD(ct_loops, 1);
+		OM_PERF_ADD(ct_kwaits, t > 0);
 		/* bounded steps: the kernel ends every submit itself (its time limit), the watchdog covers
 		 * a kernel that does not */
 		int r = t > 0 ? kwait(seq, lim ? 1000u : 0u, &res, &done) : 0;
@@ -1265,7 +1581,10 @@ completion_main(void *arg)
 			struct om_cb *c = fin->owner;
 			id self = c->self;
 			cb_segs_free(c);
+			uint64_t f0 = mach_absolute_time();
 			cb_finish(c, !fin->failed, 1);
+			OM_PERF_ADD(finish_ticks, mach_absolute_time() - f0);
+			OM_PERF_ADD(retired, 1);
 			objc_release(self);     /* commit's retain */
 			fin = next;
 		}
@@ -1376,8 +1695,13 @@ commit_async(id self, struct om_cb *c, int fast)
 	objc_retain(self);      /* released by the completion thread at retirement */
 	os_unfair_lock_lock(&g_sched_lock);
 	om_sched_add(&g_sched, &c->job);
+	int wake = g_ct_idle;
+	g_ct_idle = 0;
 	os_unfair_lock_unlock(&g_sched_lock);
-	(void)dispatch_semaphore_signal(g_wake);
+	if (wake) {
+		OM_PERF_ADD(wake_signals, 1);
+		(void)dispatch_semaphore_signal(g_wake);
+	}
 	return 1;
 }
 
@@ -1396,7 +1720,7 @@ cb_commit(id self, SEL _cmd)
 		return;
 	}
 	c->self = self;
-	c->t_kernel_start = mach_absolute_time();
+	uint64_t t0 = c->t_kernel_start = mach_absolute_time();
 	c->group = dispatch_group_create();
 	if (c->group) {
 		dispatch_group_enter(c->group);
@@ -1406,10 +1730,11 @@ cb_commit(id self, SEL _cmd)
 		dispatch_group_enter(c->sgroup);
 	}
 	cb_status_set(c, CB_COMMITTED);
-	if (om_ev_commit_hook(self, c)) {
-		return;         /* events.c: held until its encodeWaitForEvent: values, then om_cb_commit_now */
+	if (!om_ev_commit_hook(self, c)) {     /* else held until its encodeWaitForEvent: values (events.c) */
+		om_cb_commit_now(self);
 	}
-	om_cb_commit_now(self);
+	OM_PERF_ADD(commits, 1);
+	OM_PERF_ADD(commit_ticks, mach_absolute_time() - t0);
 }
 
 void
@@ -1477,6 +1802,7 @@ cb_wait(id self, SEL _cmd)
 	}
 	/* the fence first (the kernel wakes us at its interrupt; at most the watchdog limit), then the
 	 * completion thread's retirement */
+	uint64_t w0 = mach_absolute_time();
 	os_unfair_lock_lock(&g_sched_lock);
 	int fence = c->job.full && c->job.has_gpu && !c->job.failed;
 	uint32_t seq = c->job.seq;
@@ -1491,6 +1817,8 @@ cb_wait(id self, SEL _cmd)
 	if (c->group) {
 		(void)bounded_group_wait(c, c->group, "waitUntilCompleted");
 	}
+	OM_PERF_ADD(wait_calls, 1);
+	OM_PERF_ADD(wait_ticks, mach_absolute_time() - w0);
 }
 
 static void
@@ -1587,7 +1915,9 @@ cb_commitAndWait(id self, SEL _cmd)
 			return YES;
 		}
 	}
+	uint64_t w0 = mach_absolute_time();
 	cb_wait(self, _cmd);
+	fl_wait(mach_absolute_time() - w0);
 	if (measure) {
 		uint64_t ms = om_now_ms() - t0;
 		__atomic_store_n(&g_swap_last_ms, ms > 0xfffffffeu ? 0xfffffffeu : (uint32_t)ms, __ATOMIC_RELAXED);
@@ -1660,7 +1990,9 @@ cb_dealloc(id self, SEL _cmd)
 		set_obj(&c->queue, NULL);
 		set_obj(&c->label, NULL);
 		set_obj(&c->error, NULL);
-		cb_stream_put(c->dw);
+		cb_keep_release(c);
+		free(c->keep);
+		cb_stream_put(c);
 		free(c);
 	}
 	super_dealloc(self);

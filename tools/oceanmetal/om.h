@@ -32,6 +32,12 @@ int om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size);
 
 extern id g_sink;               /* null sink: answers every selector with 0 */
 
+/* CPU counters (om_perf.h; oceanmetal.c): relaxed atomic adds */
+#include "om_perf.h"
+extern struct om_perf g_perf;
+const struct om_perf *om_perf_counters(void);   /* fills the timebase */
+#define OM_PERF_ADD(f, v) ((void)__atomic_fetch_add(&g_perf.f, (uint64_t)(v), __ATOMIC_RELAXED))
+
 /* objects.c */
 int om_objects_init(Class device_class);
 int om_is_own_class(Class c);

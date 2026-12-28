@@ -1,4 +1,4 @@
-# /dev/oceangpu user API (version 2)
+# /dev/oceangpu user API (version 3)
 
 This is the kernel interface the OceanMetal driver (docs/metal-driver-plan.md) builds on. Kernel side:
 `refs/xnu-8796/bsd/dev/ocean_gpudev.c` (the device), `bsd/dev/ocean_gpu.c` (ring, fences, SMMU) and
@@ -79,7 +79,8 @@ All structures are in `tools/oceangpu/oceangpu.h`. The numbers are BSD `_IO*('g'
 | 9 | `OGPU_SUBMIT_ASYNC` | `ogpu_submit` | **new**: queue an IB and return its fence number at once |
 | 10 | `OGPU_WAIT` | `ogpu_wait` | **new**: sleep until a fence number is reached, with a timeout |
 | 11 | `OGPU_IMPORT` | `ogpu_import` | **new**: an IOSurface or the framebuffer as a GPU buffer |
-| 12 | `OGPU_VERSION` | `uint32_t` (out) | **new**: 2. Version 1 kernels answer ENOTTY |
+| 12 | `OGPU_VERSION` | `uint32_t` (out) | 3 since patch 2083 (2 for patches 2080-2082). Version 1 kernels answer ENOTTY |
+| 13 | `OGPU_SUBMIT2` | `ogpu_submit2` | **version 3**: SUBMIT_ASYNC plus the buffers the IB reads / writes (cache maintenance, surface fence) |
 
 ### OGPU_MAP (7)
 
@@ -159,7 +160,7 @@ until FREE plus retirement, like an allocated buffer. MAP, SYNC and FREE work on
 GPU can render into them or sample them. WRITE, READ and use as an IB buffer do not work on imports,
 because they have no kernel mapping (EINVAL).
 
-Limits of the identity map, and what is still missing:
+Limits of the identity map (without `oceansmmu=1`; with it, see *Version 3*), and what is still missing:
 - The surface must be one physically contiguous range aligned to 4 KB, the SMMU's page size (patch 2081: xnu's pages are 16 KB, and the boot framebuffer starts at 0x90001000). Mapping such an import into a process maps the whole 16 KB pages around it, and the returned `addr` includes the offset. Today that covers the framebuffer
   surface (`sweet_surface_create_physical`), surfaces from the topaz GPU scanout pool (`gpuPool`) and
   contiguous IOBufferMemoryDescriptor surfaces. Anything else returns ENOTSUP: ordinary pageable
@@ -167,7 +168,9 @@ Limits of the identity map, and what is still missing:
 - Two imports of overlapping memory return EBUSY, because the identity map has one page-table entry per
   page and the first FREE would unmap the second import. For example, a process cannot import the
   framebuffer twice.
-- **Design for CoreAnimation presentation (next step).** (1) Give the SMMU code a VA allocator above the
+- **Design for CoreAnimation presentation.** (1) is done in version 3 (patches 2082-2084, see below; the
+  window is 0x10000000-0x3fffffff, below DRAM, not L1 slots 2..3, which hold RAM), and SwapEnd waits for
+  the surface's last SUBMIT2 itself. Original notes: (1) Give the SMMU code a VA allocator above the
   identity range: L1 slots 2..3, `ocean_gpu_smmu_map_pages(gva, pa[], n)`. Imports of scattered
   surfaces then get a contiguous GPU VA over their page list (`IOMemoryDescriptor::prepare` +
   `getPhysicalSegment` per page), and the import's `gpu_addr` becomes that VA. The ABI does not change,
@@ -177,6 +180,92 @@ Limits of the identity map, and what is still missing:
   server's render targets can be imported and scanned out directly by AppleCLCD's direct-present path.
   (3) Presentation itself stays AppleCLCD's SwapEnd. The driver renders into the imported surface,
   WAITs (or later passes `seq` in the swap record so the framebuffer waits), and then SwapEnd shows it.
+
+## Version 3 (patches 2082-2085): scattered surfaces, SUBMIT2, the surface fence
+
+Version 3 is additive: every version 2 ioctl keeps its number, layout and behaviour, except that
+`gpu_addr` of a surface import is no longer its physical address when the SMMU translates (it was
+always documented as opaque).
+
+### K1: scattered IOSurface imports (patch 2082, needs `oceansmmu=1`)
+
+- **GPU VA window: 0x10000000-0x3fffffff** (L1 slot 0 of the 32-bit LPAE table, 768 MB). The phone's
+  DRAM is 0x40000000-0xffffffff (`device-info/iomem.txt`, nothing above 4 GB), so the identity map of
+  RAM can never collide with it; `ocean_gpu_smmu_map` refuses an identity range inside the window.
+  It starts at 256 MB so a small bad pointer still faults. First fit over a sorted list of at most
+  256 ranges, each followed by one unmapped 4 KB guard page.
+- With translation on, **every** `OGPU_IMPORT_SURFACE` (scattered or contiguous) is mapped this way:
+  the surface's descriptor is prepared (wired), its 4 KB physical pages are collected with
+  `getPhysicalSegment`, mapped one by one at consecutive GPU addresses, and `gpu_addr` is the start of
+  the range. `size` is the descriptor length rounded to 4 KB. The overlap rule (EBUSY) no longer
+  applies to surfaces: the same surface can be imported twice and gets two ranges. Limit 64 MB per
+  import (EFBIG); a segment that does not start on a 4 KB boundary is ENOTSUP. Wrapped task memory
+  (`IOSurfaceWrapClient*`) stays ENOTSUP.
+- `OGPU_IMPORT_FRAMEBUFFER` is unchanged (identity, EBUSY on overlap).
+- Without `oceansmmu=1` (or if the SMMU did not turn on) a contiguous surface is imported at its
+  physical address as before and a scattered one is **ENOTSUP**.
+- FREE: the handle goes at once; the range is unmapped, the TLB invalidated (TLBIALL + TLBSYNC) and the
+  VA given back only once the GPU retired every submit queued before the FREE (the deferred free of
+  version 2).
+- MAP of a surface import maps the surface through its own descriptor (scattered or not). SYNC works
+  page by page on VA-mapped imports. SYNC skips memory xnu does not manage (the boot framebuffer has
+  no cached alias; a SYNC on it would have panicked in `phystokv`).
+- Log: `OCEAN GPU: client N imported IOSurface I: P pages in R physical runs (first PA) at GPU address
+  GVA + SIZE as handle H`.
+
+### OGPU_SUBMIT2 (13) and K5 cache maintenance (patch 2083)
+
+`struct ogpu_submit2`: `handle`, `ndw`, `offset`, `timeout_ms` as in `ogpu_submit`; `seq` out;
+`nres` (0..64) entries of `struct ogpu_res {handle, flags}` at the user pointer `res`; `flags` must be
+0. `OGPU_RES_READ` (1): the GPU reads it, `OGPU_RES_WRITE` (2): the GPU writes it (both may be set).
+Every handle must be a live buffer of the client and each entry needs a flag (EINVAL). The submit is
+asynchronous (it returns `seq`; use WAIT).
+
+Cache scheme (the simplest correct one): ordinary IOSurfaces are mapped write-back into their users
+(`kIOMapDefaultCache`), so for every **imported surface** listed:
+- before the IB is queued, READ only: clean the CPU caches over it to memory (CPU writes reach the GPU);
+- before the IB is queued, WRITE: clean + invalidate, so no dirty CPU line can later be evicted over
+  what the GPU writes;
+- after the fence, a CPU reader with a cached mapping calls `OGPU_SYNC_INVAL` (after WAIT). The display
+  does this itself in SwapEnd (K3 below), because its copy reads surfaces through their cached kernel
+  mapping.
+
+Allocated buffers and the framebuffer import get no maintenance in SUBMIT2 (their user mappings are
+write-combined by default; `OGPU_SYNC` as before). A 4.4 MB screen surface costs about a millisecond
+of cache maintenance per listing. SUBMIT and SUBMIT_ASYNC do no maintenance (as in version 2).
+IOSurfaceLock / Unlock (traps 2/3) still do none.
+
+### K3: the surface fence (patch 2084)
+
+SUBMIT2 records its `seq` on every imported surface it lists (and separately when the GPU writes it).
+`AppleCLCD::swap`, i.e. IOMobileFramebuffer SwapEnd (selector 5), waits for that submit on every
+enabled layer's surface before the frame is recorded for the vsync copy, **100 ms at most**. Then, if
+the GPU wrote the surface, it invalidates the CPU caches over it. The vsync copy itself only checks
+(no wait). An aborted submit (hang / recovery) counts as finished. So a driver can SUBMIT2 a frame
+into a surface and SwapEnd it at once, without WAIT. Surfaces never listed cost one load.
+
+Log lines:
+- `OCEAN GPU: swap: surface N waited for GPU submit S: done after U us (done D), CPU caches invalidated
+  (the GPU wrote it)` for the first 8 waits.
+- `OCEAN GPU: swap: surface N still in use by GPU submit S after 100 ms (done D), shown anyway (K times
+  so far)` when the bound runs out (the first 16 times, then every 100th).
+
+### Boot self-test (patch 2085, `oceangpu>=5` and `oceansmmu=1`)
+
+After the API 2 self-test, an IOSurface made in the kernel like CoreAnimation's (1024x64 BGRA, 256 KB
+of ordinary wired pages, cached) is filled with 0x5a5a5a5a and left dirty in the CPU caches, imported
+(64 SMMU pages; every PTE is checked), and one SUBMIT2 listing it as written `CP_MEM_WRITE`s 4 words
+across each of its 63 page boundaries through the GPU address. Then the SwapEnd wait, SYNC_INVAL, a
+CPU read of all 65536 words, FREE and a check that no PTE is left. Expected:
+
+`OCEAN GPU: import self-test: IOSurface I (256 KB, 64 pages in R physical runs) import 0 at GPU
+0x10000000 + 0x40000 (VA window), 0 PTEs wrong; SUBMIT2 0 (seq S), swap wait 0 after U us, SYNC 0; 252 of
+252 words across 63 page boundaries right, 0 wrong (first at word 0: 0), 0 other words changed; free
+0, 0 PTEs left: PASS: scattered IOSurface import, cache maintenance and surface fence work`
+
+`R` is the number of physically contiguous runs (more than 1 = really scattered; `, contiguous by
+chance` is added when it is 1). The GPU address may be higher than 0x10000000 if something else holds
+the start of the window.
 
 ## Kernel log lines
 

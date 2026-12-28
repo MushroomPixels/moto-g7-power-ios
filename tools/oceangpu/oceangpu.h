@@ -96,6 +96,35 @@ struct ogpu_import {
 #define OGPU_IMPORT_FRAMEBUFFER 2u
 #define OGPU_ENTITLEMENT        "com.ocean.gpu"
 
+/*
+ * API 3 (patches 2082-2085, docs/gpu-uapi.md): OGPU_VERSION answers 3.
+ * With oceansmmu=1 an IOSurface import (scattered or not) gets a GPU address
+ * in the VA window 0x10000000-0x3fffffff, not its physical address.
+ * OGPU_SUBMIT2 = SUBMIT_ASYNC + the buffers the IB uses: imported surfaces
+ * are cache-cleaned (read) or cleaned + invalidated (written) before the IB,
+ * and the display's SwapEnd waits for the submit before showing them.
+ */
+struct ogpu_res {
+	uint32_t handle;
+	uint32_t flags;         /* OGPU_RES_READ | OGPU_RES_WRITE */
+};
+struct ogpu_submit2 {
+	uint32_t handle;        /* as struct ogpu_submit */
+	uint32_t ndw;
+	uint64_t offset;
+	uint32_t timeout_ms;
+	uint32_t seq;           /* out */
+	uint32_t nres;          /* 0..OGPU_MAXRES */
+	uint32_t flags;         /* 0 */
+	uint64_t res;           /* pointer to struct ogpu_res[nres] */
+};
+#define OGPU_SUBMIT2    OGPU_IOC(OGPU_IN | OGPU_OUT, 13, sizeof(struct ogpu_submit2))
+#define OGPU_RES_READ           1u
+#define OGPU_RES_WRITE          2u
+#define OGPU_MAXRES             64u
+#define OGPU_VA_BASE            0x10000000ull
+#define OGPU_VA_END             0x40000000ull
+
 /* PM4 packet headers (odd parity per field) */
 static inline uint32_t
 ogpu_parity(uint32_t v)

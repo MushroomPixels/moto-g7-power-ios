@@ -1,0 +1,235 @@
+ocean: GPU: boot self-test for scattered imports, SUBMIT2 cache maintenance and the surface fence
+
+With oceangpu>=5 and oceansmmu=1, after the API 2 self-test: an IOSurface
+made in the kernel the way CoreAnimation's are (1024x64 BGRA, 256 KB of
+ordinary wired pages, cached) is filled with 0x5a5a5a5a by the CPU and
+left dirty in the caches, imported with OGPU_IMPORT (64 SMMU pages in the
+GPU VA window; every PTE checked against the page list), and one
+OGPU_SUBMIT2 listing it as written CP_MEM_WRITEs 4 words across each of
+its 63 4 KB page boundaries through the GPU address. Then the wait
+SwapEnd does (it also invalidates the CPU caches), OGPU_SYNC_INVAL, a CPU
+read of every word through the kernel mapping, FREE (unmapped at once,
+the GPU being done) and a check that no PTE is left. One line ends in
+"PASS: scattered IOSurface import, cache maintenance and surface fence
+work" or "FAIL".
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 5918927..299c59a 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -194,6 +194,8 @@ extern void *ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr);
+ extern void ocean_gpu_surface_release(void *ref);
+ extern void ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote);
+ extern int ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds);
++extern void *ocean_gpu_test_surface(uint32_t width, uint32_t height, uint32_t *id, uintptr_t *kva);
++extern void ocean_gpu_test_surface_destroy(void *ref);
+ 
+ #define OD_MAXBUF       256
+ #define OD_MAXSIZE      (32u << 20)     /* per buffer */
+@@ -996,6 +998,134 @@ od_asynctest(void)
+ 	    err == 0 && err2 == EBUSY && ferr == 0 ? ": framebuffer import works" : "");
+ }
+ 
++static uint32_t
++od_pkt7(uint32_t op, uint32_t cnt)
++{
++	uint32_t pc = (0x9669u >> (0xfu & (cnt ^ cnt >> 4 ^ cnt >> 8 ^ cnt >> 12))) & 1u;
++	uint32_t po = (0x9669u >> (0xfu & (op ^ op >> 4))) & 1u;
++	return 0x70000000u | cnt | pc << 15 | (op & 0x7fu) << 16 | po << 23;
++}
++
++/*
++ * K1/K3/K5 self-test (patch 2085; oceangpu>=5 with oceansmmu=1): an IOSurface
++ * made in the kernel the way CoreAnimation's are (256 KB of ordinary pages,
++ * cached), filled with 0x5a5a5a5a by the CPU without cache maintenance, is
++ * imported (OGPU_IMPORT: mapped page by page into the GPU VA window). One
++ * OGPU_SUBMIT2 listing it as written CP_MEM_WRITEs 4 words across every 4 KB
++ * page boundary through its GPU address (the last 2 words of page k-1, the
++ * first 2 of page k). Then the wait the display's SwapEnd does (it also
++ * invalidates the CPU caches), the CPU reads all of it back through its
++ * kernel mapping, and every page table entry and its removal after FREE are
++ * checked.
++ */
++#define OI_W            1024u
++#define OI_H            64u             /* 1024 x 64 x 4 = 256 KB, 64 SMMU pages */
++
++static void
++od_importtest(void)
++{
++	uint32_t sid = 0;
++	uintptr_t kva = 0;
++	void *surf = ocean_gpu_test_surface(OI_W, OI_H, &sid, &kva);
++	if (surf == NULL || kva == 0) {
++		printf("OCEAN GPU: import self-test: no test IOSurface\n");
++		return;
++	}
++	const uint32_t bytes = OI_W * OI_H * 4u, words = bytes / 4u, npg = bytes / 0x1000u;
++	volatile uint32_t *px = (volatile uint32_t *)kva;
++	for (uint32_t i = 0; i < words; i++) {
++		px[i] = 0x5a5a5a5au;                    /* left dirty in the CPU caches: K5 must clean it */
++	}
++	struct ogpu_import im = { .kind = OGPU_IMPORT_SURFACE, .id = sid };
++	int ierr = od_ioctl_locked(OGPU_IMPORT, (caddr_t)&im, OD_KERNEL);
++	struct ogpu_alloc a = { .size = 4096 };
++	int aerr = ierr == 0 ? od_ioctl_locked(OGPU_ALLOC, (caddr_t)&a, OD_KERNEL) : -1;
++	int serr = -1, werr = -1, yerr = -1;
++	uint32_t runs = 0, pte_bad = 0, right = 0, wrong = 0, other = 0, seq = 0, first_wrong = 0, wrong_val = 0;
++	uint64_t wus = 0;
++	bool in_window = false;
++	if (ierr == 0 && aerr == 0) {
++		unsigned hi = im.handle - 1;
++		runs = od_buf[hi].pages != NULL ? od_runs(od_buf[hi].pages, od_buf[hi].npages) : 0;
++		in_window = od_buf[hi].pages != NULL && im.gpu_addr >= 0x10000000ull && im.gpu_addr + im.size <= 0x40000000ull;
++		for (uint32_t k = 0; k < npg && od_buf[hi].pages != NULL; k++) {
++			uint64_t e = ocean_gpu_smmu_pte(im.gpu_addr + 0x1000ull * k);
++			pte_bad += (e & 0xfffffff000ull) != od_buf[hi].pages[k] || (e & 3u) != 3u;
++		}
++		static uint32_t ib[(OI_H * 4u) * 7u];   /* (od_lock held: one caller) */
++		uint32_t n = 0;
++		for (uint32_t k = 1; k < npg; k++) {
++			uint64_t dst = im.gpu_addr + 0x1000ull * k - 8u;
++			ib[n++] = od_pkt7(0x3d, 6);     /* CP_MEM_WRITE: address, 4 words */
++			ib[n++] = (uint32_t)dst;
++			ib[n++] = (uint32_t)(dst >> 32);
++			for (uint32_t j = 0; j < 4; j++) {
++				ib[n++] = 0xc0de0000u | k << 4 | j;
++			}
++		}
++		struct ogpu_xfer w = { .handle = a.handle, .offset = 0, .user_ptr = (uint64_t)(uintptr_t)ib, .len = n * 4u };
++		serr = od_ioctl_locked(OGPU_WRITE, (caddr_t)&w, OD_KERNEL);
++		struct ogpu_res res = { .handle = im.handle, .flags = OGPU_RES_WRITE };
++		struct ogpu_submit2 s2 = { .handle = a.handle, .offset = 0, .ndw = n, .timeout_ms = 1000, .nres = 1,
++			                   .res = (uint64_t)(uintptr_t)&res };
++		if (serr == 0) {
++			serr = od_ioctl_locked(OGPU_SUBMIT2, (caddr_t)&s2, OD_KERNEL);
++		}
++		seq = s2.seq;
++		if (serr == 0) {
++			uint64_t t0 = mach_absolute_time(), ns = 0;
++			werr = ocean_gpu_surface_wait_ref(surf, 1000);  /* what SwapEnd does: wait + invalidate */
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			wus = ns / 1000;
++			struct ogpu_sync y = { .handle = im.handle, .op = OGPU_SYNC_INVAL, .offset = 0, .len = im.size };
++			yerr = od_ioctl_locked(OGPU_SYNC, (caddr_t)&y, OD_KERNEL);
++		}
++		for (uint32_t i = 0; i < words && serr == 0; i++) {
++			uint32_t k = (i + 2u) / 1024u, j = (i + 2u) % 1024u;        /* word i is word j of a write into page k */
++			uint32_t want = 0x5a5a5a5au;
++			if (k >= 1 && k < npg && j < 4u) {
++				want = 0xc0de0000u | k << 4 | j;
++			}
++			uint32_t got = px[i];
++			if (want != 0x5a5a5a5au) {
++				if (got == want) {
++					right++;
++				} else if (wrong++ == 0) {
++					first_wrong = i;
++					wrong_val = got;
++				}
++			} else if (got != want) {
++				other++;
++			}
++		}
++	}
++	uint64_t gva = im.gpu_addr;
++	uint32_t h = a.handle;
++	if (aerr == 0) {
++		(void)od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);
++	}
++	int ferr = -1;
++	uint32_t left = 0;
++	if (ierr == 0) {
++		h = im.handle;
++		ferr = od_ioctl_locked(OGPU_FREE, (caddr_t)&h, OD_KERNEL);       /* GPU done: unmapped and reaped at once */
++		for (uint32_t k = 0; k < npg; k++) {
++			left += ocean_gpu_smmu_pte(gva + 0x1000ull * k) != 0;
++		}
++	}
++	ocean_gpu_test_surface_destroy(surf);
++	uint32_t expect = 4u * (npg - 1u);
++	bool pass = ierr == 0 && in_window && pte_bad == 0 && serr == 0 && werr == 0 && yerr == 0 && right == expect &&
++	    wrong == 0 && other == 0 && ferr == 0 && left == 0;
++	printf("OCEAN GPU: import self-test: IOSurface %u (%u KB, %u pages in %u physical runs%s) import %d at GPU %#llx + %#llx "
++	    "(%s), %u PTEs wrong; SUBMIT2 %d (seq %u), swap wait %d after %llu us, SYNC %d; %u of %u words across %u page "
++	    "boundaries right, %u wrong (first at word %u: %#x), %u other words changed; free %d, %u PTEs left: %s\n",
++	    sid, bytes / 1024u, npg, runs, runs == 1 ? ", contiguous by chance" : "", ierr, gva, im.size,
++	    in_window ? "VA window" : "NOT in the VA window", pte_bad, serr, seq, werr, wus, yerr, right, expect, npg - 1u,
++	    wrong, first_wrong, wrong_val, other, ferr, left,
++	    pass ? "PASS: scattered IOSurface import, cache maintenance and surface fence work" : "FAIL");
++}
++
+ /*
+  * M5: one triangle. The stream (ocean_tri_stream.h, generated from Mesa's
+  * a5xx register database and freedreno a5xx driver sequence, MIT) renders
+@@ -1303,6 +1433,9 @@ ocean_gpudev_init(void)
+ 	if (ocean_gpu_ready()) {
+ 		od_asynctest();
+ 	}
++	if (ocean_gpu_ready() && ocean_gpu_smmu_on()) {
++		od_importtest();
++	}
+ 	if (stage >= 6 && ocean_gpu_ready()) {
+ 		od_tritest();
+ 		if (ocean_gpu_ready()) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 6c2cbb7..4274864 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1916,6 +1916,56 @@ ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds)
+ 	return ocean_gpu_surface_wait((SweetSurface *)ref, milliseconds) ? 0 : ETIMEDOUT;
+ }
+ 
++/*
++ * Kernel self-test (ocean_gpudev.c, patch 2085): an IOSurface made like an
++ * ordinary one CoreAnimation asks for (BGRA, wired pageable-kind kernel
++ * pages, no contiguity asked for, mapped cached), published in the id table.
++ * Returns the retained surface, its id and kernel address; destroy drops the
++ * table's user and the reference.
++ */
++extern "C" void *ocean_gpu_test_surface(uint32_t width, uint32_t height, uint32_t *id, uintptr_t *kva);
++extern "C" void ocean_gpu_test_surface_destroy(void *ref);
++
++void *
++ocean_gpu_test_surface(uint32_t width, uint32_t height, uint32_t *id, uintptr_t *kva)
++{
++	SweetSurface *s = sweet_surface_alloc();
++	if (s == NULL) {
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = width * 4;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = 0x42475241;    /* 'BGRA' */
++	s->allocSize = (uint32_t)sweet_round_upage((uint64_t)s->bytesPerRow * height);
++	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, SWEET_UPAGE);
++	if (mem == NULL) {
++		s->release();
++		return NULL;
++	}
++	OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);      /* (free() takes it off) */
++	s->memory = mem;
++	s->mapCache = kIOMapDefaultCache;
++	if (!sweet_surface_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	*id = s->id;
++	*kva = (uintptr_t)mem->getBytesNoCopy();
++	return s;
++}
++
++void
++ocean_gpu_test_surface_destroy(void *ref)
++{
++	SweetSurface *s = (SweetSurface *)ref;
++	sweet_surface_put(s);
++	s->release();
++}
++
+ void
+ ocean_gpu_surface_release(void *ref)
+ {

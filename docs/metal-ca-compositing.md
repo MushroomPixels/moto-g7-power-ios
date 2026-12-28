@@ -415,7 +415,7 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
 - Test: `mtl-probe` M9 section (`mtl-probe: M9 PASS`), see docs/metal-m6.md.
 
 ### Kernel (refs/xnu-8796)
-1. **K1 GPU-visible IOSurfaces**: an import by IOSurface id that returns a GPU address. Either
+1. **K1 GPU-visible IOSurfaces** (done for `oceansmmu=1`, patch 2082: scattered surfaces in the GPU VA window, docs/gpu-uapi.md): an import by IOSurface id that returns a GPU address. Either
    allocate GPU-used surfaces contiguous below 4 GiB (ocean version of `sweet_gpu_pool_eligible`; the
    720x1520 swap pair is 2 × 4.7 MB plus tile overrun room) or map scattered pages through real SMMU
    page tables (docs/gpu-smmu-notes.md; 32-bit GPU VA). App surfaces need the same (a general IOVA
@@ -424,13 +424,13 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
    mappable into the task (no CPU shadows), submit with a resource list (surface ids). That is the
    IOAcceleratorES user client of the plan, or as a stopgap `/dev/oceangpu` with mode 0666 and
    multi-open.
-3. **K3 GPU -> display fence**: record the last submission's fence on each surface the GPU writes
+3. **K3 GPU -> display fence** (done, patch 2084: SUBMIT2 records it, SwapEnd waits 100 ms at most): record the last submission's fence on each surface the GPU writes
    (ocean `drawn`). `AppleCLCD::swap` and the vsync copy wait for it (bounded, like
    `topaz_surface_drawn(s, 100)`).
 4. **K4 completion notification** to user space (IRQ fences are on by default since 2078; the
    asynchronous queue/wait is in progress): an IODataQueue or async mach message per command buffer
    carrying start/end ticks and an error.
-5. **K5 cache maintenance for shared surfaces**: clean CPU-written surfaces before the GPU reads them
+5. **K5 cache maintenance for shared surfaces** (done at SUBMIT2, patch 2083; lock/unlock traps still do none): clean CPU-written surfaces before the GPU reads them
    (at submit for the resource list, or on IOSurface unlock, trap 3), invalidate after GPU writes
    before cached CPU reads (lock, trap 2). The swap copy reads through the write-combined kernel
    mapping and needs no invalidate.

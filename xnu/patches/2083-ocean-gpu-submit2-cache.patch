@@ -1,0 +1,299 @@
+ocean: GPU K5: OGPU_SUBMIT2 with a buffer list, cache maintenance for imported surfaces
+
+API version 3. OGPU_SUBMIT2 (13) is SUBMIT_ASYNC plus up to 64
+{handle, flags} entries naming the buffers the IB uses, OGPU_RES_READ
+and/or OGPU_RES_WRITE. Ordinary IOSurfaces are mapped write-back into
+their users, so before the IB is queued the kernel cleans every listed
+imported surface the GPU reads to memory, and cleans and invalidates one
+it writes, so no dirty CPU line can later be evicted over what the GPU
+wrote. After the fence, a CPU reader with a cached mapping invalidates
+with OGPU_SYNC_INVAL; the display's swap path does that itself (next
+patch). Allocated buffers and the framebuffer import get no maintenance
+here (write-combined user mappings; OGPU_SYNC as before). Every existing
+ioctl keeps its number, layout and behaviour.
+
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index cbd4caa..65a5ca2 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -27,7 +27,10 @@
+  *                     oceansmmu=1 a surface (scattered or not) is mapped page
+  *                     by page into the GPU VA window (patch 2082), without
+  *                     it only physically contiguous surfaces work
+- *   OGPU_VERSION      2
++ *   OGPU_VERSION      3 (2 before patch 2083)
++ *   OGPU_SUBMIT2      SUBMIT_ASYNC with the list of buffers the IB reads /
++ *                     writes: imported IOSurfaces get their CPU caches
++ *                     cleaned (and invalidated if written) first (K5)
+  * A freed buffer stays allocated and GPU-mapped until the GPU has retired
+  * every submit queued before the free.
+  * Buffers left at close are freed. With oceansmmu=1 the GPU SMMU translates
+@@ -145,6 +148,25 @@ struct ogpu_import {
+ #define OGPU_WAIT       _IOWR('g', 10, struct ogpu_wait)
+ #define OGPU_IMPORT     _IOWR('g', 11, struct ogpu_import)
+ #define OGPU_VERSION    _IOR('g', 12, uint32_t)
++/* version 3 (patch 2083): docs/gpu-uapi.md */
++struct ogpu_res {
++	uint32_t handle;        /* a buffer of the client's: allocated or imported */
++	uint32_t flags;         /* OGPU_RES_READ | OGPU_RES_WRITE: what the GPU does with it */
++};
++struct ogpu_submit2 {
++	uint32_t handle;        /* as struct ogpu_submit */
++	uint32_t ndw;
++	uint64_t offset;
++	uint32_t timeout_ms;
++	uint32_t seq;           /* out */
++	uint32_t nres;          /* entries at res, 0..OGPU_MAXRES */
++	uint32_t flags;         /* 0 */
++	uint64_t res;           /* user pointer to struct ogpu_res[nres] */
++};
++#define OGPU_SUBMIT2    _IOWR('g', 13, struct ogpu_submit2)
++#define OGPU_RES_READ           1u
++#define OGPU_RES_WRITE          2u
++#define OGPU_MAXRES             64u
+ #define OGPU_MAP_CACHED         1u
+ #define OGPU_SYNC_CLEAN         1u
+ #define OGPU_SYNC_INVAL         2u
+@@ -153,7 +175,7 @@ struct ogpu_import {
+ #define OGPU_WAIT_ABORTED       2u
+ #define OGPU_IMPORT_SURFACE     1u
+ #define OGPU_IMPORT_FRAMEBUFFER 2u
+-#define OGPU_API_VERSION        2u
++#define OGPU_API_VERSION        3u
+ #define OGPU_ENTITLEMENT        "com.ocean.gpu"
+ 
+ extern uint32_t ocean_gpu_last_seq(void);
+@@ -380,6 +402,62 @@ od_submit(struct ogpu_submit *s, unsigned owner)
+ 	return ocean_gpu_queue(pa, s->ndw, s->timeout_ms, &s->seq);
+ }
+ 
++/*
++ * SUBMIT2 (patch 2083): SUBMIT_ASYNC plus the list of buffers the IB uses.
++ * K5, cache maintenance for imported IOSurfaces (CPU-cached memory: every
++ * ordinary surface is mapped write-back into its users): before the IB is
++ * queued, an IOSurface the GPU reads is cleaned to memory, one it writes is
++ * cleaned and invalidated, so no dirty CPU line can later be evicted over
++ * what the GPU wrote. After the fence, a CPU reader with a cached mapping
++ * invalidates (OGPU_SYNC_INVAL); the display's swap path does that itself
++ * (patch 2084). Allocated buffers and the framebuffer import get no
++ * maintenance here (write-combined, OGPU_SYNC as before).
++ */
++static void od_cache(unsigned h, uint64_t off, uint64_t len, bool inval);
++
++static int
++od_submit2(struct ogpu_submit2 *s2, unsigned owner)
++{
++	if (s2->flags != 0 || s2->nres > OGPU_MAXRES) {
++		return EINVAL;
++	}
++	struct ogpu_res res[OGPU_MAXRES];
++	int err = 0;
++	if (s2->nres != 0) {
++		size_t len = (size_t)s2->nres * sizeof(res[0]);
++		if (owner == OD_KERNEL) {
++			memcpy(res, (const void *)(uintptr_t)s2->res, len);
++		} else {
++			err = copyin((user_addr_t)s2->res, res, len);
++		}
++		if (err != 0) {
++			return err;
++		}
++	}
++	for (uint32_t i = 0; i < s2->nres; i++) {
++		if (od_find(res[i].handle, owner) < 0 || res[i].flags == 0 ||
++		    (res[i].flags & ~(OGPU_RES_READ | OGPU_RES_WRITE)) != 0) {
++			return EINVAL;
++		}
++	}
++	struct ogpu_submit s = { .handle = s2->handle, .ndw = s2->ndw, .offset = s2->offset, .timeout_ms = s2->timeout_ms };
++	vm_offset_t va;
++	uint64_t pa;
++	if ((s.offset & 3u) != 0 || s.ndw == 0 || s.timeout_ms == 0 || s.timeout_ms > 10000 ||
++	    !od_range(s.handle, owner, s.offset, (uint64_t)s.ndw * 4u, &va, &pa)) {
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < s2->nres; i++) {
++		unsigned h = res[i].handle - 1;
++		if (od_buf[h].kind == OD_SURFACE) {
++			od_cache(h, 0, od_buf[h].size, (res[i].flags & OGPU_RES_WRITE) != 0);
++		}
++	}
++	err = od_submit(&s, owner);
++	s2->seq = s.seq;
++	return err;
++}
++
+ /* map a buffer (whole) into the calling process; once per buffer, the same address again after that */
+ static int
+ od_map(struct ogpu_map *m, unsigned owner)
+@@ -661,6 +739,8 @@ od_ioctl_locked(u_long cmd, caddr_t data, unsigned owner)
+ 	}
+ 	case OGPU_SUBMIT_ASYNC:
+ 		return od_submit((struct ogpu_submit *)data, owner);
++	case OGPU_SUBMIT2:
++		return od_submit2((struct ogpu_submit2 *)data, owner);
+ 	case OGPU_MAP:
+ 		return owner == OD_KERNEL ? EINVAL : od_map((struct ogpu_map *)data, owner);
+ 	case OGPU_SYNC:
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index acd36a5..83cab67 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -889,6 +889,16 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			}
+ 		}
+ 	}
++	/*
++	 * ocean K3 (patch 2084): a surface the GPU still renders into
++	 * (/dev/oceangpu SUBMIT2) is not shown before that submit finished:
++	 * SwapEnd waits for it here, 100 ms at most (logged when it runs out).
++	 */
++	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
++		if (held[i] != NULL) {
++			(void)ocean_gpu_surface_wait(held[i], 100);
++		}
++	}
+ 	/*
+ 	 * topaz GPU: a frame that is one GPU-pool surface (the window server's, drawn by the GPU, scanned
+ 	 * by the MDP itself) is shown at once rather than at the next tick of our timer, and the frame
+@@ -1459,6 +1469,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			continue;
+ 		}
+ 		(void)topaz_surface_drawn(s, 100);
++		(void)ocean_gpu_surface_wait(s, 0);     /* (SwapEnd waited; a later submit is not waited for here) */
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index fafdb63..6c2cbb7 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -46,6 +46,7 @@
+ #include <libkern/c++/OSSerialize.h>
+ #include <sys/proc.h>
+ #include <sys/errno.h>
++#include <kern/clock.h>
+ 
+ /* topaz GPU (TopazAdreno.cpp): the GPU pool below 4 GiB */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+@@ -1833,6 +1834,88 @@ ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr)
+ 	return m;
+ }
+ 
++/*
++ * K3 (patch 2084): SUBMIT2 records, on every imported surface it lists, its
++ * sequence number (and separately if the GPU writes it); the swap path waits
++ * for it before showing the surface (ocean_gpu_surface_wait).
++ */
++extern "C" void ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote);
++extern "C" int ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds);
++extern "C" int ocean_gpu_wait(uint32_t seq, uint32_t timeout_ms, uint32_t *done_out);   /* bsd/dev/ocean_gpu.c */
++extern "C" void ocean_gpu_cache(uint64_t pa, uint64_t len, bool inval);
++
++void
++ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote)
++{
++	SweetSurface *s = (SweetSurface *)ref;
++	if (seq == 0) {
++		return;
++	}
++	if (wrote) {
++		__atomic_store_n(&s->oceanWriteSeq, seq, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&s->oceanSeq, seq, __ATOMIC_RELEASE);
++}
++
++static uint32_t ocean_swap_waits_logged, ocean_swap_busy;
++
++bool
++ocean_gpu_surface_wait(SweetSurface *s, uint32_t milliseconds)
++{
++	uint32_t seq = __atomic_load_n(&s->oceanSeq, __ATOMIC_ACQUIRE);
++	if (seq == 0) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	uint32_t done = 0;
++	int err = ocean_gpu_wait(seq, milliseconds, &done);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (err == ETIMEDOUT) {
++		if (milliseconds != 0) {
++			uint32_t n = ++ocean_swap_busy;
++			if (n <= 16 || (n % 100) == 0) {
++				IOLog("OCEAN GPU: swap: surface %u still in use by GPU submit %u after %u ms (done %u), shown anyway "
++				    "(%u times so far)\n", s->id, seq, milliseconds, done, n);
++			}
++		}
++		return false;
++	}
++	/* 0 done, EIO aborted by a hang / recovery, EINVAL never queued: nothing left to wait for */
++	uint32_t w = __atomic_load_n(&s->oceanWriteSeq, __ATOMIC_ACQUIRE);
++	bool inval = w != 0 && (int32_t)(w - done) <= 0 && OSCompareAndSwap(w, 0, &s->oceanWriteSeq);
++	if (inval && s->memory != NULL) {
++		/* the swap copy reads through a cached kernel mapping: drop lines from before the GPU wrote */
++		IOByteCount len = s->memory->getLength(), off = 0;
++		while (off < len) {
++			IOByteCount seg = 0;
++			addr64_t p = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++			if (p == 0 || seg == 0) {
++				break;
++			}
++			if (seg > len - off) {
++				seg = len - off;
++			}
++			ocean_gpu_cache(p, seg, true);
++			off += seg;
++		}
++	}
++	(void)OSCompareAndSwap(seq, 0, &s->oceanSeq);
++	if (milliseconds != 0 && ocean_swap_waits_logged < 8) {
++		ocean_swap_waits_logged++;
++		IOLog("OCEAN GPU: swap: surface %u waited for GPU submit %u: %s after %llu us (done %u)%s\n", s->id, seq,
++		    err == 0 ? "done" : err == EIO ? "aborted" : "not queued", ns / 1000, done,
++		    inval ? ", CPU caches invalidated (the GPU wrote it)" : "");
++	}
++	return true;
++}
++
++/* for the kernel self-test (ocean_gpudev.c): the wait the swap path does, 0 done, ETIMEDOUT busy */
++int
++ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds)
++{
++	return ocean_gpu_surface_wait((SweetSurface *)ref, milliseconds) ? 0 : ETIMEDOUT;
++}
++
+ void
+ ocean_gpu_surface_release(void *ref)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 5b74320..5aa7ee2 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -48,8 +48,10 @@ public:
+ 	bool                      gpuPool;      /* topaz GPU: memory from the GPU pool below 4 GiB (scanoutPhys = its address) */
+ 	uint64_t                  poolSize;     /* bytes taken from the GPU pool (allocSize and a guard) */
+ 	uint32_t                  drawn;        /* topaz GPU: last submission naming this surface (RedwoodGPU.cpp) */
++	uint32_t                  oceanSeq;     /* ocean /dev/oceangpu: last SUBMIT2 that used it (0: none pending) */
++	uint32_t                  oceanWriteSeq; /* ocean: last SUBMIT2 that wrote it, CPU caches not yet invalidated */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -74,6 +76,14 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+  */
+ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2);
+ 
++/*
++ * ocean: before the display shows a surface, wait (up to milliseconds; 0 =
++ * just look) for the last /dev/oceangpu SUBMIT2 that used it, then
++ * invalidate the CPU caches over it if the GPU wrote it (patch 2084). false:
++ * the GPU is still busy with it (logged when milliseconds != 0).
++ */
++bool ocean_gpu_surface_wait(SweetSurface *surface, uint32_t milliseconds);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 

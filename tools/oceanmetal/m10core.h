@@ -11,7 +11,9 @@
  *   - om_ibring: the ring allocator for the indirect buffers of in-flight
  *     submits (space is reused once the submit that used it has retired);
  *   - the OGPU_SUBMIT2 resource list of a command buffer and the rule for
- *     when -commitAndWaitUntilSubmitted may return before completion.
+ *     when -commitAndWaitUntilSubmitted may return before completion;
+ *   - the growable command stream: GPU ranges cut at chunk ends, and where a
+ *     draw goes (continuing the pass, or again in a new chunk); cs-host.c.
  * Every function expects the caller's lock to be held; the callbacks run
  * with it held.
  * SPDX-License-Identifier: MIT
@@ -211,8 +213,17 @@ struct om_resin {
  * OM_RES_READ always, OM_RES_WRITE as well when the GPU writes it (a render target may also
  * be read: load action, blending). Other buffers are not listed (the kernel does nothing for
  * them). Returns the number of entries written to OUT, or -1 when more than MAX distinct
- * imports are used (the caller fails the command buffer: one IB cannot be split by resource). */
+ * imports are used (om_reslist_split handles that case). */
 int om_reslist_build(const struct om_resin *in, uint32_t n, struct om_resent *out, uint32_t max);
+
+/* The list for any number of imports (what the submit path uses): at most MAX entries, the
+ * written imports first (they need the kernel's clean + invalidate and its surface fence),
+ * then the read ones in order. DRV[i] is set to 1 for each import IN[i] whose handle is left
+ * out (else 0): the caller cleans those itself before the submit (OGPU_SYNC_CLEAN, as API 2
+ * did). *UNFENCED is set when a written import is left out: no surface fence for it, so
+ * -commitAndWaitUntilSubmitted must wait for completion. Returns the entries in OUT. */
+int om_reslist_split(const struct om_resin *in, uint32_t n, struct om_resent *out, uint32_t max, uint8_t *drv,
+                     int *unfenced);
 
 /* -commitAndWaitUntilSubmitted may return once the command buffer is scheduled (every GPU
  * segment queued) instead of completed: API 3, every one of its submits was a SUBMIT2 (so the
@@ -220,6 +231,48 @@ int om_reslist_build(const struct om_resin *in, uint32_t n, struct om_resent *ou
  * work writes is imported (a copied surface only reaches its IOSurface at retirement). */
 int om_submit_return_early(uint32_t api, uint32_t nsubmit, uint32_t nsubmit2, int failed,
                            const struct om_resin *in, uint32_t n);
+
+/* ---- growable command streams (docs/metal-m10.md "Growable command streams")
+ *
+ * A command buffer's stream is a list of chunks (GPU buffers, or malloc'ed ones copied into the
+ * IB ring). Positions count over the whole stream: a chunk holds [base, base + n), the next one
+ * starts at base + n. The command buffer writes into its last chunk; when that is full it
+ * starts another (cmdbuf.c cb_stream_chain). Each GPU range is submitted from one chunk, so the
+ * segment list cuts the ranges between CPU steps at chunk ends: a full chunk costs one more
+ * submit, in order, with the same resource list. Every chunk ends after a complete draw. */
+struct om_chunk {
+	uint32_t *dw;
+	uint64_t ga;            /* GPU address (h != 0) */
+	uint32_t h, gen;        /* OGPU handle and the /dev/oceangpu open it belongs to; h 0: malloc'ed */
+	uint32_t cap;           /* dwords */
+	uint32_t base, n;       /* stream position of dw[0], dwords used */
+};
+
+/* GPU segments for stream positions [FROM, TO) cut at the ends of the full chunks
+ * OLD[0..NOLD) (in stream order; the chunk being written comes after them), appended to OUT
+ * (room for NOLD + 1). Returns how many. */
+uint32_t om_stream_cut(const struct om_chunk *old, uint32_t nold, uint32_t from, uint32_t to, struct om_seg *out);
+/* which chunk holds [FROM, TO): K < NOLD for OLD[K], NOLD for the chunk being written (from
+ * the end of OLD on), -1 when the range is empty or crosses a chunk end */
+int om_stream_find(const struct om_chunk *old, uint32_t nold, uint32_t from, uint32_t to);
+
+/* Where a draw goes in the chunk being written (render.c's M8 draws): N dwords used of CAP,
+ * EPOCH a count that changes with every CPU step and every new chunk. The draw continues the
+ * render pass (CONT) when MAY_CONT and the encoder's previous draw is the last thing in this
+ * chunk (it ended at CONT_END in CONT_EPOCH) and its fini (FINI dwords) can be taken back:
+ * it is then written over that fini. ROOM is what the emitter may use from START: the rest
+ * of the chunk, at most MAXDW + FINI. */
+struct om_place {
+	uint32_t start, room;
+	int cont;
+};
+void om_place_draw(uint32_t n, uint32_t cap, uint32_t epoch, int may_cont, uint32_t cont_end, uint32_t cont_epoch,
+                   uint32_t fini, uint32_t maxdw, struct om_place *p);
+/* The emission at P failed: 1 when that may be for want of room in a chunk that holds earlier
+ * work (N used): the draw is then emitted again, complete, into a new chunk (om_place_draw
+ * there). With P->cont the failed emission overwrote the previous draw's fini at P->start:
+ * the caller writes it back first, so the old chunk ends after a complete draw. */
+int om_place_retry(const struct om_place *p, uint32_t n, uint32_t fini, uint32_t maxdw);
 
 /* ---- indirect buffer ring */
 

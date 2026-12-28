@@ -264,7 +264,11 @@ struct om_queue {
 	dispatch_queue_t submission;    /* retained, unused (cmdbuf.c's own order is the submission order) */
 };
 
-#define CB_MAXTARGETS 64
+/* resources a command buffer lists (those that need sync: IOSurfaces, cached buffers); more than
+ * OGPU_MAXRES imports are split between the SUBMIT2 list and the driver's own cleaning
+ * (om_reslist_split) */
+#define CB_MAXTARGETS 512
+#define CB_MAXCHUNKS 64     /* stream chunks per command buffer (cb_stream_chain) */
 #define CB_MAXBLOCKS 16
 #define CB_INLINE_SEGS 3
 
@@ -322,6 +326,12 @@ struct om_cb {
 	 * the IB ring at submit) */
 	uint32_t dw_h, dw_gen;
 	uint64_t dw_ga;
+	/* growable stream (docs/metal-m10.md "Growable command streams"): c->dw / c->s are the chunk
+	 * being written, at stream position DW_BASE; the full chunks before it (malloc'ed array) */
+	uint32_t dw_base;
+	struct om_chunk *chunks;
+	uint32_t nchunks, chunks_cap;
+	int unfenced;           /* a written import was left out of a SUBMIT2 list (om_reslist_split) */
 	/* objects the GPU work uses that need no sync (write-combined buffers: arenas, code heap):
 	 * retained until the command buffer retired (cb_hold) */
 	id keep_inline[16];
@@ -355,6 +365,13 @@ int cb_use_read(struct om_cb *c, id obj, struct om_res *r);
 int cb_emit(struct om_cb *c, const struct om_draw *d);
 /* the command buffer's stream (c->dw, c->s), from a pool (cmdbuf.c); 0: out of memory */
 int cb_stream(struct om_cb *c);
+/* the stream's length so far (every chunk) */
+static inline uint32_t cb_dw_pos(const struct om_cb *c) { return c->dw_base + c->s.n; }
+/* the chunk being written is full: end it (a complete draw is its last) and start another;
+ * 0: out of memory, the chunk is empty, or CB_MAXCHUNKS reached */
+int cb_stream_chain(struct om_cb *c);
+/* at least NEED dwords free in the chunk being written (a new chunk when not); 0: none */
+int cb_stream_room(struct om_cb *c, uint32_t need);
 /* append a CPU step (blit.c); takes ownership of ST (malloc'd), 0 if the CB is not open */
 int cb_add_step(struct om_cb *c, struct om_step *st);
 

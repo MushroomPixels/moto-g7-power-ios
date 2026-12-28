@@ -414,7 +414,7 @@ om_life_commit(struct om_cb *c, uint32_t queued)
 		}
 		os_unfair_lock_unlock(&g_hang_lock);
 	}
-	if (g_hang.at == 0 || c == NULL || c->ndraws == 0 || c->s.n == 0) {
+	if (g_hang.at == 0 || c == NULL || c->ndraws == 0 || cb_dw_pos(c) == 0) {
 		return;
 	}
 	uint64_t k = __atomic_add_fetch(&g_ngpu_commits, 1, __ATOMIC_RELAXED);

@@ -10,7 +10,7 @@
 #ifndef OM_PERF_H
 #define OM_PERF_H
 
-#define OM_PERF_VERSION 1u
+#define OM_PERF_VERSION 2u
 
 struct om_perf {
 	uint32_t version, size;
@@ -39,6 +39,9 @@ struct om_perf {
 	uint64_t wait_calls, wait_ticks;
 	/* M8 draws whose pipeline's FS is a generic function-constant fallback (library.c om_fc_fallback) */
 	uint64_t fallback_draws;
+	/* growable streams (cmdbuf.c cb_stream_chain): chunks started because one was full; imports
+	 * a SUBMIT2 list had no room for (OGPU_MAXRES), cleaned by the driver instead */
+	uint64_t stream_chains, res_unlisted;
 };
 
 #endif

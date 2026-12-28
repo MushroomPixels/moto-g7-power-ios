@@ -31,11 +31,16 @@ int om_res_view(id obj, struct om_res_view *v);
 int om_enc_pass(id enc, id *cb, struct om_res_view *rt);
 /* append a finished draw's dwords to the command buffer's IB */
 int om_cb_append(id cb, const uint32_t *dw, uint32_t n);
-/* render.c writes its draws straight into the command buffer's IB: the stream
- * (allocated if needed), its dword count *N, capacity *CAP and the number of
- * CPU steps so far (*NSTEPS: a step between two draws ends a GPU range); NULL
- * if CB is not a command buffer or there is no memory */
+/* render.c writes its draws straight into the command buffer's IB: the chunk of
+ * the stream being written (allocated if needed), its dword count *N, capacity
+ * *CAP and an epoch (*NSTEPS) that changes with every CPU step and every new
+ * chunk (either ends a GPU range: a draw after it cannot continue the pass);
+ * NULL if CB is not a command buffer or there is no memory */
 uint32_t *om_cb_stream(id cb, uint32_t *n, uint32_t *cap, uint32_t *nsteps);
+/* the chunk being written is full: start another (its last draw is complete);
+ * 0 if out of memory or the chunk is empty (docs/metal-m10.md "Growable
+ * command streams") */
+int om_cb_stream_next(id cb);
 /* the stream now holds N dwords (the last ones a new draw) */
 void om_cb_stream_done(id cb, uint32_t n);
 void om_cb_fail(id cb, const char *why);

@@ -899,7 +899,7 @@ enc_begin(struct om_enc *e, struct om_cb *c)
 			return 0;
 		}
 		if (!cb_add_target(c, e->tex, e->rt)) {
-			cb_fail(c, "more than 32 resources in one command buffer");
+			cb_fail(c, "more than 512 resources that need sync in one command buffer");
 			return 0;
 		}
 		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
@@ -1076,10 +1076,7 @@ int
 om_cb_append(id cb, const uint32_t *dw, uint32_t n)
 {
 	struct om_cb *c = ST(cb, K_CB);
-	if (c == NULL || !cb_stream(c)) {
-		return 0;
-	}
-	if (n > c->s.cap - c->s.n) {
+	if (c == NULL || !cb_stream_room(c, n)) {
 		return 0;
 	}
 	om_memcpy(c->dw + c->s.n, dw, (uint64_t)n * 4u);
@@ -1097,8 +1094,15 @@ om_cb_stream(id cb, uint32_t *n, uint32_t *cap, uint32_t *nsteps)
 	}
 	*n = c->s.n;
 	*cap = c->s.cap;
-	*nsteps = c->nsteps;
+	*nsteps = c->nsteps + (c->nchunks << 16);       /* CPU steps: < 4096 (cb_add_step) */
 	return c->dw;
+}
+
+int
+om_cb_stream_next(id cb)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	return c != NULL && cb_stream_chain(c);
 }
 
 void
@@ -1131,7 +1135,7 @@ om_cb_use_texture(id cb, id tex)
 	/* in the command buffer's resource list: synced before the GPU work
 	 * if the CPU changed it (IOSurfaces: always), not read back */
 	if (!res_gpu(r) || !cb_use_read(c, tex, r)) {
-		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
+		cb_fail(c, "more than 512 textures/buffers/render targets that need sync in one command buffer (or no GPU memory)");
 		return 0;
 	}
 	return 1;
@@ -1148,7 +1152,7 @@ om_cb_use_buffer(id cb, id buf)
 	/* write-combined mapped buffers need nothing (the IB references them, render.c retains them);
 	 * cached ones are cleaned and shadows copied before each GPU range */
 	if (!res_gpu(r) || !cb_use_read(c, buf, r)) {
-		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
+		cb_fail(c, "more than 512 textures/buffers/render targets that need sync in one command buffer (or no GPU memory)");
 		return 0;
 	}
 	return 1;
@@ -1166,7 +1170,7 @@ om_cb_hold(id cb, id obj)
 		return 0;
 	}
 	if (!res_gpu(r) || !cb_hold(c, obj, r)) {
-		cb_fail(c, "more than 64 textures/buffers/render targets in one command buffer (or no GPU memory)");
+		cb_fail(c, "more than 512 textures/buffers/render targets that need sync in one command buffer (or no GPU memory)");
 		return 0;
 	}
 	OM_PERF_ADD(holds, 1);

@@ -518,6 +518,49 @@ om_reslist_build(const struct om_resin *in, uint32_t n, struct om_resent *out, u
 	return (int)k;
 }
 
+static int
+res_listed(const struct om_resent *out, int k, uint32_t h)
+{
+	for (int e = 0; e < k; e++) {
+		if (out[e].handle == h) {
+			return e;
+		}
+	}
+	return -1;
+}
+
+int
+om_reslist_split(const struct om_resin *in, uint32_t n, struct om_resent *out, uint32_t max, uint8_t *drv,
+                 int *unfenced)
+{
+	int k = 0;
+	*unfenced = 0;
+	/* pass 0: the written imports, pass 1: the read ones */
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32_t i = 0; i < n; i++) {
+			if (!in[i].import || in[i].handle == 0 || (pass == 0) != (in[i].written != 0)) {
+				continue;
+			}
+			uint32_t f = OM_RES_READ | (in[i].written ? OM_RES_WRITE : 0u);
+			int e = res_listed(out, k, in[i].handle);
+			if (e >= 0) {
+				out[e].flags |= f;
+			} else if ((uint32_t)k < max) {
+				out[k].handle = in[i].handle;
+				out[k].flags = f;
+				k++;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		drv[i] = (uint8_t)(in[i].import && in[i].handle && res_listed(out, k, in[i].handle) < 0);
+		if (drv[i] && in[i].written) {
+			*unfenced = 1;
+		}
+	}
+	return k;
+}
+
 int
 om_submit_return_early(uint32_t api, uint32_t nsubmit, uint32_t nsubmit2, int failed, const struct om_resin *in,
                        uint32_t n)
@@ -531,6 +574,62 @@ om_submit_return_early(uint32_t api, uint32_t nsubmit, uint32_t nsubmit2, int fa
 		}
 	}
 	return 1;
+}
+
+/* ------------------------------------------------------------ growable command streams */
+
+uint32_t
+om_stream_cut(const struct om_chunk *old, uint32_t nold, uint32_t from, uint32_t to, struct om_seg *out)
+{
+	uint32_t k = 0;
+	for (uint32_t i = 0; i <= nold && from < to; i++) {
+		uint32_t end = i < nold ? old[i].base + old[i].n : to;
+		if (from >= end) {
+			continue;
+		}
+		uint32_t e = to < end ? to : end;
+		out[k++] = (struct om_seg){ OM_SEG_GPU, from, e, 0, 0, 0 };
+		from = e;
+	}
+	return k;
+}
+
+int
+om_stream_find(const struct om_chunk *old, uint32_t nold, uint32_t from, uint32_t to)
+{
+	if (from >= to) {
+		return -1;
+	}
+	/* binary search: the first chunk whose end is past FROM */
+	uint32_t lo = 0, hi = nold;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (old[mid].base + old[mid].n <= from) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	if (lo == nold) {
+		return (int)nold;
+	}
+	return from >= old[lo].base && to <= old[lo].base + old[lo].n ? (int)lo : -1;
+}
+
+void
+om_place_draw(uint32_t n, uint32_t cap, uint32_t epoch, int may_cont, uint32_t cont_end, uint32_t cont_epoch,
+              uint32_t fini, uint32_t maxdw, struct om_place *p)
+{
+	p->cont = may_cont && cont_end == n && cont_epoch == epoch && n >= fini;
+	p->start = p->cont ? n - fini : n;
+	uint32_t room = cap > p->start ? cap - p->start : 0;
+	p->room = room < maxdw + fini ? room : maxdw + fini;
+}
+
+int
+om_place_retry(const struct om_place *p, uint32_t n, uint32_t fini, uint32_t maxdw)
+{
+	return p->room < maxdw + fini && n > 0;
 }
 
 /* ------------------------------------------------------------ indirect buffer ring */

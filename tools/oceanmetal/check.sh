@@ -35,6 +35,9 @@
 #   with it the robustness rules (docs/metal-m10.md "Robustness"): kernel aborts,
 #   submit errors (ENOMEM, ...) and the watchdog as Metal's error codes, a GPU
 #   that stops or stays hung (device lost, fail fast, recovery), the nil rule;
+# - growable command streams (cs-host.c with m10core.c): frames of 500+ draws and 200+ textures
+#   recorded into chunks as cmdbuf.c / render.c do, run by a mock GPU: every range complete,
+#   passes continued only inside a range, draws once each in order, SUBMIT2 lists beyond 64;
 # - a long run (life-host.c: omlife.c's import cache and usage table with m10core.c, docs/metal-m10.md
 #   section 5): 100000 CoreAnimation-like frames against a mock kernel with its limits (256 handles,
 #   128 MB shared with another client, the VA window, deferred frees), surface churn, hangs, memory
@@ -175,6 +178,16 @@ else
 	fail=1
 fi
 rm -rf "$m10tmp"
+
+echo "== growable command streams (m10core.c, cs-host.c): frames of 80 / 500 / 1500 draws and 200+ imported textures in chunks, passes across chunk ends, SUBMIT2 lists beyond OGPU_MAXRES"
+cstmp=$(mktemp -d)
+if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/cs-host.c" "$here/m10core.c" -o "$cstmp/cs-host"; then
+	"$cstmp/cs-host" || fail=1
+else
+	echo "  cs-host did not build"
+	fail=1
+fi
+rm -rf "$cstmp"
 
 echo "== long run (omlife.c + m10core.c, life-host.c): 100000 CoreAnimation-like frames against a mock kernel with its limits (256 handles, 128 MB, VA window, deferred frees), surface churn, hangs, memory warnings, re-opens"
 lhtmp=$(mktemp -d)

@@ -137,5 +137,8 @@ int om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const st
                   const struct oa5_draw *d, struct oa5_addr scratch16);
 /* dwords of the fini every om_m8_emit / om_m8_emit_ex draw ends with */
 uint32_t om_m8_fini_dwords(int markers);
+/* that fini again at DW (render.c: a continued draw that did not fit overwrote the previous
+ * draw's fini, and the chunk ends after that draw); returns its dwords */
+uint32_t om_m8_write_fini(uint32_t *dw, int markers, struct oa5_addr scratch16);
 
 #endif

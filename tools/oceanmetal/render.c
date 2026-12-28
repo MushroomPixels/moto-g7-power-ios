@@ -48,6 +48,7 @@
 #include "m8.h"
 #include "om_objc.h"
 #include "m8core.h"
+#include "m10core.h"    /* om_place_draw: a draw's place in the growable stream */
 
 #define NOTE(self, cmd) om_note(ORIG_IMPL, (self), (cmd), NULL, NULL)
 
@@ -1253,18 +1254,28 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (!fail && dw == NULL) {
 		fail = "out of memory (command stream)";
 	}
-	int cont = !fail && !g_draw_full && P->baked && st->cont_pipe && st->cont_end == n &&
-	    st->cont_steps == nsteps && n >= fini;
-	uint32_t start = cont ? n - fini : n;
+	/* the draw continues the pass if it can (om_place_draw); a chunk too full for it ends with
+	 * the previous draw, and the draw goes, complete, into a new chunk (one more GPU range) */
+	struct om_place pl = { 0, 0, 0 };
+	uint32_t start = 0;
 	struct oa5_ring r;
-	if (!fail) {
-		uint32_t room = cap - start;
-		oa5_ring_init(&r, dw + start, room < DRAW_MAXDW + fini ? room : DRAW_MAXDW + fini, NULL, 0);
+	for (int again = !fail; again;) {
+		again = 0;
+		om_place_draw(n, cap, nsteps, !g_draw_full && P->baked && st->cont_pipe != 0, st->cont_end, st->cont_steps,
+		    fini, DRAW_MAXDW, &pl);
+		start = pl.start;
+		oa5_ring_init(&r, dw + start, pl.room, NULL, 0);
 		r.markers = true;
 		uint64_t e0 = mach_absolute_time();
-		if (om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, cont, st->cont_pipe == P->serial, &ds,
-		        &dd, ga_addr(scratch)) != 0) {
-			fail = r.msg;
+		if (om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, pl.cont,
+		        st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch)) != 0) {
+			if (om_place_retry(&pl, n, fini, DRAW_MAXDW) &&
+			    (!pl.cont || om_m8_write_fini(dw + start, 1, ga_addr(scratch)) == fini) && om_cb_stream_next(cb) &&
+			    (dw = om_cb_stream(cb, &n, &cap, &nsteps)) != NULL) {
+				again = 1;
+			} else {
+				fail = r.msg;
+			}
 		}
 		OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
 	}

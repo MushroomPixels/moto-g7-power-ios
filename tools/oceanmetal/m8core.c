@@ -350,6 +350,16 @@ om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
 }
 
 uint32_t
+om_m8_write_fini(uint32_t *dw, int markers, struct oa5_addr scratch16)
+{
+	struct oa5_ring r;
+	oa5_ring_init(&r, dw, 64, NULL, 0);
+	r.markers = markers != 0;
+	oa5_emit_sysmem_fini(&r, scratch16);
+	return r.error ? 0 : r.n;
+}
+
+uint32_t
 om_m8_fini_dwords(int markers)
 {
 	uint32_t dw[64];

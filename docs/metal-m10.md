@@ -18,7 +18,7 @@ which mtl-probe uses for the comparison).
 ## Files
 | file | what |
 |---|---|
-| `m10core.[ch]` | no Objective-C, no ioctls: `om_sched` (the in-order queue of committed command buffers and its rules), `om_ibring` (IB space of in-flight submits), the `OGPU_SUBMIT2` resource list and the `commitAndWaitUntilSubmitted` rule |
+| `m10core.[ch]` | no Objective-C, no ioctls: `om_sched` (the in-order queue of committed command buffers and its rules), `om_ibring` (IB space of in-flight submits), the `OGPU_SUBMIT2` resource list (and its split beyond 64 imports), the `commitAndWaitUntilSubmitted` rule, the growable stream's chunk cutting and draw placement |
 | `m10-host.c` | host check: drives m10core against a mock kernel (in-order GPU, wrapping fences, injected submit errors and hangs, a GPU that stops or stays hung) and checks the ordering rules, the failure kinds, the watchdog and the device-lost state; built and run by `check.sh` |
 | `cmdbuf.c` | rewritten commit: segments, the `om_sched` callbacks (submit, wait, post-GPU sync, CPU steps, retire), the completion thread, the synchronous fallback |
 | `objects.c` | `res_backing` (mapped GPU memory or shadow), cache-aware `res_flush` / `res_invalidate`, the clear-colour shader slots, `om_cb_use_buffer`, the IB ring and slot buffers at open, the private `oceanSetLegacyCommits:` / `oceanAsyncCommits` |
@@ -26,6 +26,7 @@ which mtl-probe uses for the comparison).
 | `surface.c` | `newTextureWithDescriptor:` gets mapped memory |
 | `mtl-probe.c`, `mtl-probe-m8.c` | the M10 timing tests |
 | `omlife.[ch]`, `life.c` | section 5: the IOSurface import cache, the process's handle / byte usage, memory warnings, `OCEANMETAL_TEST_HANG_AT` |
+| `cs-host.c` | host check of the growable command streams (section 2, *Growable command streams*): 500+-draw frames in chunks, run by a mock GPU; built and run by `check.sh` |
 | `life-host.c`, `mtl-probe-soak.c` | section 5.5: 100000 frames against a mock kernel with its limits (`check.sh`), `mtl-probe --soak N` on the phone |
 
 ## 1. Memory
@@ -148,10 +149,13 @@ have written one.
   read-back) may otherwise see lines fetched while the GPU was writing.
 - **Surface fence.** The kernel records the submit on every listed surface, and SwapEnd waits for it
   (100 ms at most) before the display copies the surface.
-- **Limits.** `OGPU_MAXRES` is 64, and a command buffer lists at most 64 resources (`CB_MAXTARGETS`,
-  `_Static_assert`ed), so its imports always fit one submit. Should either limit change,
-  `om_reslist_build` returns -1 and the command buffer fails with a clear reason: one IB cannot be split
-  by resource.
+- **Limits.** `OGPU_MAXRES` is 64. A command buffer lists up to 512 resources that need sync
+  (`CB_MAXTARGETS`; textures and buffers in write-combined GPU memory are only retained, without a
+  limit). When more than 64 distinct imports are used, `om_reslist_split` (m10core.c) lists the written
+  ones first (they need the kernel's clean + invalidate and the surface fence), then read ones in order
+  up to 64; the read imports left out are cleaned by the driver before the submit (`OGPU_SYNC_CLEAN`, as
+  on API 2, `res_unlisted` in `om_perf.h`). Should more than 64 written imports ever be left out, the
+  command buffer still runs but `-commitAndWaitUntilSubmitted` waits for completion (`c->unfenced`).
 - **Fallbacks.** API 2 kernels, legacy mode and the synchronous path keep `SUBMIT_ASYNC` / `SUBMIT` with
   the driver's own cache maintenance. A kernel that answers 3 but `ENOTTY` to `OGPU_SUBMIT2` switches the
   process to `SUBMIT_ASYNC` (the imports of that range are cleaned by the driver first). The commit log
@@ -177,10 +181,62 @@ the listed surfaces' fences, and whenever the rule lets a command buffer return 
 each surface it wrote must find a fence at or after its last submit. API 2 rounds must never return
 early. It also checks the 64 / 65 boundary of `OGPU_MAXRES` and the rule's cases.
 
+### Growable command streams (2026-12-28)
+
+Boot 115: on busy screens (Control Center, Notification Center, Settings, the keyboard) every frame
+failed with `draw: command buffer full (561 dwords)` and those screens stayed black: 75 draws of a
+frame whose passes rarely continue need ~50000 dwords, and the stream was one 192 KB buffer
+(`IB_MAX_DW`, 49152 dwords). Now the stream is a list of chunks (`struct om_chunk`, m10core.h):
+
+- The command buffer writes into its last chunk (`c->dw`, `c->s`); positions count over the whole
+  stream (`cb_dw_pos`), the full chunks are `c->chunks` with their base and length.
+- A full chunk ends after a complete draw and the command buffer takes another (`cb_stream_chain`):
+  a big one (768 KB, `IB_BIG_DW`, GPU memory; at most 4 exist, 2 pooled), else one of 192 KB (GPU, or
+  malloc'ed and copied into the IB ring). Up to 64 chunks (`CB_MAXCHUNKS`, 12+ MB); past that the
+  command buffer fails cleanly. After a command buffer longer than 192 KB, the next 8 start with a big
+  chunk, so a run of busy frames needs no second chunk.
+- An M8 draw (render.c) goes where `om_place_draw` says: over the previous draw's fini when it
+  continues the pass, else after it. If the emitter runs out of room in a chunk that holds earlier work
+  (`om_place_retry`), the previous draw's fini is written back (`om_m8_write_fini`: a continued draw
+  overwrote it), a new chunk starts and the draw is emitted again there, complete (restore, sysmem
+  prep, program packets): the pass continues in the next chunk, and the draws after it continue from
+  there as usual. `om_cb_stream`'s epoch changes with every new chunk, so no draw continues across a
+  chunk end. M5 / M6 draws and clears (`cb_emit`), compute dispatches (`om_cb_append`) and the hang test
+  do the same with `cb_stream_room`.
+- `build_segs` cuts the GPU ranges between CPU steps at chunk ends (`om_stream_cut`); each range is
+  submitted from its chunk (`om_stream_find`, `cb_chunk_of`: referenced, or copied when malloc'ed), in
+  order, with the command buffer's full resource list, so a second chunk is one more `OGPU_SUBMIT2` in
+  the same command buffer, exactly like a range after a CPU step. The synchronous path submits a range
+  longer than its 192 KB ring space straight from its (GPU) chunk.
+
+Cost: nothing for a command buffer that fits 192 KB (the common case: the same single submit, one
+chunk). A command buffer that needs a second chunk pays one more submit: the ioctl and the kernel's
+clean + invalidate of the listed imports again (~1 ms for the 4.4 MB render target), and one complete
+draw (~650 dwords instead of ~280) where the pass is broken. Busy frames that follow start with a big
+chunk and pay neither until a frame exceeds 768 KB (~1100 non-continued draws). Memory: up to 4 more
+GPU buffers (3 MB, a handle each) while busy frames are in flight. Imports beyond 64 cost one
+`OGPU_SYNC` ioctl each per range (the kernel would have done the same cleaning). `cs-host.c`
+(check.sh) measures it on its frames: 80-draw frames +0.03 submits per frame, 500-draw frames (245
+textures) +0.86, 1500-draw frames +3.2, at most 0.11% more dwords; with 100 KB chunks 600-draw frames
+take 13 chunks and stay correct.
+
+Tests: `cs-host.c` records CoreAnimation-like frames of 80, 500 and 1500 draws over 200+ imported
+textures (views, cached buffers, imported and copied render targets, lazy clears, M5 draws, pipeline
+changes, large push-constant blocks, blits between passes) the way cmdbuf.c / render.c do, with
+m10core.c's placement, cutting and list functions and a mock emitter that fails mid-draw when its room
+runs out, and runs the submits on a mock GPU: every range starts with a complete draw and ends with a
+fini, a draw continues only a draw of its own pass in the same range, every dword is a packet, the
+draws run once each in encode order with the CPU steps between the right ones, and every SUBMIT2 list
+passes the kernel's checks with every written import listed. Breaking `om_place_retry`,
+`om_stream_cut`, the continuation rule or the written-first order makes it fail. `m10-host.c` checks
+`om_reslist_split` on its own. `mtl-probe`'s CA frame test "300 draws" (on the phone) draws 300 image
+layers over 80 IOSurface textures, as one pass without continuation (~210000 dwords) and as 60 passes,
+and checks the pixels; it prints the chunks added, the submits and the driver-cleaned imports.
+
 ### Per-commit costs
 
 - A command buffer's stream (`IB_MAX_DW`, 192 KB) comes from a pool of 8 (`cb_stream`, cmdbuf.c) and goes
-  back at dealloc. Before, each command buffer malloc'ed it: on iOS an allocation that size is a fresh
+  back at dealloc; it grows by chunks when full (above). Before, each command buffer malloc'ed it: on iOS an allocation that size is a fresh
   mapping, so every frame paid the `vm_allocate` / `vm_deallocate` and a zero-fill fault per page touched.
 - The segment list of a command buffer with at most one CPU step lives in the command buffer
   (`seg_inline`): no malloc per commit for render-only command buffers.
@@ -505,7 +561,7 @@ then the guard's frame lines keep counting and the panel updates again. Failure 
 | what | bound | released on a memory warning |
 |---|---|---|
 | idle IOSurface imports | 8 entries / 48 MB, 240 commits / 3 s, orphans at the next commit | all |
-| command streams (`cb_stream`, 192 KB each: GPU buffers, at most 12, else malloc) | pool of 8 | the pool (GPU ones freed, a handle each) |
+| command streams (`cb_stream`, 192 KB each: GPU buffers, at most 12, else malloc; 768 KB chunks of busy frames, at most 4) | pool of 8 (2 big) | the pool (GPU ones freed, a handle each) |
 | `set*Bytes` arenas (64 KB GPU buffers) | pool of 8 | the pool (busy ones go when their command buffer does) |
 | shader code heap | 8 x 512 KB chunks, one copy per cache entry | no (pipelines point into it) |
 | queued command buffers (and what they retain) | 64 (`OM_MAX_QUEUED`) | - |
@@ -569,6 +625,11 @@ orphan rule never fires on the phone (harmless: idle imports then go after 3 s o
 - Not run on the hardware: the cache maintenance choices, the write-combined IB ring and slot buffer,
   the 256-byte clear-shader slots (M5 used 4 KB pages; the M8 heap already packs code 64-byte aligned)
   and the timing numbers are all unverified.
+- Growable streams (section 2) are checked offline (`cs-host.c`) and by mtl-probe's "300 draws" test,
+  not yet on the phone. A second chunk is a second submit with the full resource list (the kernel cleans
+  the render target again); chaining chunks inside one submit with `CP_INDIRECT_BUFFER` would avoid that,
+  but the streams use IB2-level packets (`CP_SKIP_IB2_ENABLE_GLOBAL`) and A5xx has no IB3, so it was
+  left out until it can be tried on the GPU.
 - Default-cache buffers are cleaned on every range that references them (one `OGPU_SYNC` each); a
   write-combined default for buffers, or dirty tracking via `didModifyRange:`, would save that.
 - The GPU never writes buffers here (no compute, blits run on the CPU), so buffers are never invalidated.

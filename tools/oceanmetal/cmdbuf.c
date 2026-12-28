@@ -349,67 +349,98 @@ cb_hold(struct om_cb *c, id obj, struct om_res *r)
  * that (many command buffers in flight), when the GPU is not open, on the
  * synchronous path, or when OGPU_MAP fails, the stream is malloc'ed and
  * copied into the IB ring at submit as before.
+ * A stream grows by chunks (cb_stream_chain, docs/metal-m10.md "Growable
+ * command streams"): when the chunk being written is full, the command
+ * buffer takes another, a big one (IB_BIG_DW, GPU memory, at most
+ * IB_BIG_MAX exist) when it can, else one of IB_MAX_DW. After a command
+ * buffer whose stream was longer than IB_MAX_DW, the next IB_BIG_HINT ones start
+ * with a big chunk, so a run of busy frames costs no extra submit.
  */
 #define IB_POOL 8
 #define IB_GPU_MAX 12
+#define IB_BIG_DW (4u * IB_MAX_DW)      /* 768 KB */
+#define IB_BIG_MAX 4
+#define IB_BIG_POOL 2
+#define IB_BIG_HINT 8u
 struct ib_stream {
 	uint32_t *dw;
 	uint32_t h, gen;        /* h 0: malloc'ed */
+	uint32_t cap;           /* dwords: IB_MAX_DW, or IB_BIG_DW (GPU only) */
 	uint64_t ga;
 };
 static os_unfair_lock g_ibpool_lock;
 static struct ib_stream g_ibpool[IB_POOL];
-static uint32_t g_nibpool, g_nibgpu;    /* pooled; GPU streams that exist (pooled or in use) */
+static uint32_t g_nibpool, g_nibgpu;    /* pooled; GPU streams of IB_MAX_DW that exist (pooled or in use) */
+static uint32_t g_nibbig;               /* big GPU streams that exist (pooled or in use) */
+static uint32_t g_big_hint;             /* command buffers that still start with a big chunk (relaxed) */
 
-int
-cb_stream(struct om_cb *c)
+/* a stream of IB_BIG_DW (BIG, GPU memory only) or IB_MAX_DW dwords: pooled, else made; 0: none */
+static int
+stream_get(int big, struct ib_stream *out)
 {
-	if (c->dw) {
-		return 1;
-	}
-	struct ib_stream e = { NULL, 0, 0, 0 };
+	struct ib_stream e = { NULL, 0, 0, 0, 0 };
 	int gpu_ok = om_async_ok();
+	big = big && gpu_ok;
 	os_unfair_lock_lock(&g_ibpool_lock);
-	/* a GPU stream when the asynchronous path will take it, else (or none pooled) a malloc'ed one */
 	for (uint32_t i = g_nibpool; i-- > 0;) {
-		if (g_ibpool[i].h && g_ibpool[i].gen != g_gpu_gen) {
-			g_ibpool[i] = g_ibpool[--g_nibpool];    /* went with an old /dev/oceangpu open */
-			g_nibgpu--;
+		if (g_ibpool[i].h && g_ibpool[i].gen != g_gpu_gen) {    /* went with an old /dev/oceangpu open */
+			if (g_ibpool[i].cap == IB_BIG_DW) {
+				g_nibbig--;
+			} else {
+				g_nibgpu--;
+			}
+			g_ibpool[i] = g_ibpool[--g_nibpool];
+		}
+	}
+	/* a pooled one of the kind wanted (2 big, 1 GPU when the asynchronous path will take it, 0
+	 * malloc'ed), else one made of that kind while fewer than the limit exist, else the next kind */
+	int make = 0;
+	for (int want = big ? 2 : 1; want >= 0 && e.dw == NULL && !make; want--) {
+		if (want > 0 && !gpu_ok) {
 			continue;
 		}
-		if ((g_ibpool[i].h != 0) == (gpu_ok != 0)) {
-			e = g_ibpool[i];
-			g_ibpool[i] = g_ibpool[--g_nibpool];
-			break;
+		uint32_t cap = want == 2 ? IB_BIG_DW : IB_MAX_DW;
+		for (uint32_t i = 0; i < g_nibpool; i++) {
+			if ((g_ibpool[i].h != 0) == (want > 0) && g_ibpool[i].cap == cap) {
+				e = g_ibpool[i];
+				g_ibpool[i] = g_ibpool[--g_nibpool];
+				break;
+			}
 		}
-	}
-	int make_gpu = e.dw == NULL && gpu_ok && g_nibgpu < IB_GPU_MAX;
-	if (make_gpu) {
-		g_nibgpu++;
-	}
-	for (uint32_t i = 0; e.dw == NULL && !make_gpu && i < g_nibpool; i++) {
-		if (g_ibpool[i].h == 0) {       /* no GPU stream to be had: a pooled malloc'ed one */
-			e = g_ibpool[i];
-			g_ibpool[i] = g_ibpool[--g_nibpool];
+		if (e.dw == NULL && want == 2 && g_nibbig < IB_BIG_MAX) {
+			make = 2;
+			g_nibbig++;
+		} else if (e.dw == NULL && want == 1 && g_nibgpu < IB_GPU_MAX) {
+			make = 1;
+			g_nibgpu++;
 		}
 	}
 	os_unfair_lock_unlock(&g_ibpool_lock);
-	if (make_gpu) {
+	if (make) {
+		uint32_t cap = make == 2 ? IB_BIG_DW : IB_MAX_DW;
 		os_unfair_lock_lock(&g_gpu_lock);
-		if (gpu_alloc(IB_MAX_DW * 4u, &e.h, &e.ga)) {
+		if (gpu_alloc(cap * 4u, &e.h, &e.ga)) {
 			e.dw = gpu_map(e.h, 0);
 			if (e.dw == NULL) {
 				gpu_free(e.h);
 				e.h = 0;
 			}
 			e.gen = g_gpu_gen;
+			e.cap = cap;
 		}
 		os_unfair_lock_unlock(&g_gpu_lock);
 		if (e.dw == NULL) {
 			e.h = 0;
 			os_unfair_lock_lock(&g_ibpool_lock);
-			g_nibgpu--;
+			if (make == 2) {
+				g_nibbig--;
+			} else {
+				g_nibgpu--;
+			}
 			os_unfair_lock_unlock(&g_ibpool_lock);
+			if (make == 2) {
+				return stream_get(0, out);      /* no big one to be had: one of IB_MAX_DW */
+			}
 		}
 	}
 	if (e.dw == NULL) {
@@ -417,32 +448,31 @@ cb_stream(struct om_cb *c)
 		if (e.dw == NULL) {
 			return 0;
 		}
+		e.h = 0;
+		e.cap = IB_MAX_DW;
 	}
-	c->dw = e.dw;
-	c->dw_h = e.h;
-	c->dw_gen = e.gen;
-	c->dw_ga = e.ga;
-	c->s.dw = c->dw;
-	c->s.n = 0;
-	c->s.cap = IB_MAX_DW;
-	c->s.overflow = 0;
+	*out = e;
 	return 1;
 }
 
 static void
-cb_stream_put(struct om_cb *c)
+stream_put(struct ib_stream e)
 {
-	struct ib_stream e = { c->dw, c->dw_h, c->dw_gen, c->dw_ga };
-	c->dw = NULL;
-	c->dw_h = 0;
 	if (e.dw == NULL) {
 		return;
 	}
+	int big = e.h && e.cap == IB_BIG_DW;
 	int stale = e.h && e.gen != g_gpu_gen;  /* its /dev/oceangpu open is gone: so is the memory */
 	os_unfair_lock_lock(&g_ibpool_lock);
-	if (!stale && g_nibpool < IB_POOL) {
+	uint32_t nbig = 0;
+	for (uint32_t i = 0; big && i < g_nibpool; i++) {
+		nbig += g_ibpool[i].h && g_ibpool[i].cap == IB_BIG_DW;
+	}
+	if (!stale && g_nibpool < IB_POOL && (!big || nbig < IB_BIG_POOL)) {
 		g_ibpool[g_nibpool++] = e;
 		e.dw = NULL;
+	} else if (big) {
+		g_nibbig--;
 	} else if (e.h) {
 		g_nibgpu--;
 	}
@@ -458,6 +488,129 @@ cb_stream_put(struct om_cb *c)
 	}
 }
 
+static void
+cb_set_chunk(struct om_cb *c, const struct ib_stream *e)
+{
+	c->dw = e->dw;
+	c->dw_h = e->h;
+	c->dw_gen = e->gen;
+	c->dw_ga = e->ga;
+	c->s.dw = c->dw;
+	c->s.n = 0;
+	c->s.cap = e->cap;
+	c->s.overflow = 0;
+}
+
+int
+cb_stream(struct om_cb *c)
+{
+	if (c->dw) {
+		return 1;
+	}
+	struct ib_stream e;
+	uint32_t hint = __atomic_load_n(&g_big_hint, __ATOMIC_RELAXED);
+	if (!stream_get(hint != 0, &e)) {
+		return 0;
+	}
+	if (hint) {
+		__atomic_store_n(&g_big_hint, hint - 1, __ATOMIC_RELAXED);
+	}
+	cb_set_chunk(c, &e);
+	return 1;
+}
+
+int
+cb_stream_chain(struct om_cb *c)
+{
+	if (c->dw == NULL) {
+		return cb_stream(c);
+	}
+	if (c->s.n == 0 || c->nchunks + 1 >= CB_MAXCHUNKS) {
+		return 0;       /* an empty chunk: a new one has no more room */
+	}
+	if (c->nchunks == c->chunks_cap) {
+		uint32_t cap = c->chunks_cap ? 2u * c->chunks_cap : 4u;
+		struct om_chunk *n = malloc((size_t)cap * sizeof(*n));
+		if (n == NULL) {
+			return 0;
+		}
+		for (uint32_t i = 0; i < c->nchunks; i++) {
+			n[i] = c->chunks[i];
+		}
+		free(c->chunks);
+		c->chunks = n;
+		c->chunks_cap = cap;
+	}
+	struct ib_stream e;
+	if (!stream_get(1, &e)) {
+		return 0;
+	}
+	c->chunks[c->nchunks++] = (struct om_chunk){ c->dw, c->dw_ga, c->dw_h, c->dw_gen, c->s.cap, c->dw_base, c->s.n };
+	c->dw_base += c->s.n;
+	cb_set_chunk(c, &e);
+	OM_PERF_ADD(stream_chains, 1);
+	return 1;
+}
+
+int
+cb_stream_room(struct om_cb *c, uint32_t need)
+{
+	if (!cb_stream(c)) {
+		return 0;
+	}
+	if (c->s.cap - c->s.n >= need) {
+		return 1;
+	}
+	return cb_stream_chain(c) && c->s.cap - c->s.n >= need;
+}
+
+static void
+cb_stream_put(struct om_cb *c)
+{
+	if (c->dw == NULL) {
+		return;
+	}
+	if (cb_dw_pos(c) > IB_MAX_DW) {        /* a busy frame: the next ones start with a big chunk */
+		__atomic_store_n(&g_big_hint, IB_BIG_HINT, __ATOMIC_RELAXED);
+	}
+	for (uint32_t i = 0; i < c->nchunks; i++) {
+		const struct om_chunk *k = &c->chunks[i];
+		stream_put((struct ib_stream){ k->dw, k->h, k->gen, k->cap, k->ga });
+	}
+	free(c->chunks);
+	c->chunks = NULL;
+	c->nchunks = c->chunks_cap = 0;
+	c->dw_base = 0;
+	stream_put((struct ib_stream){ c->dw, c->dw_h, c->dw_gen, c->s.cap, c->dw_ga });
+	c->dw = NULL;
+	c->dw_h = 0;
+}
+
+/* the chunk holding stream positions [FROM, TO) of C: its dwords at FROM, handle, open and the
+ * dword offset of FROM in it; 0 when the range is not inside one chunk */
+static int
+cb_chunk_of(const struct om_cb *c, uint32_t from, uint32_t to, uint32_t **dw, uint32_t *h, uint32_t *gen,
+            uint32_t *off)
+{
+	int k = om_stream_find(c->chunks, c->nchunks, from, to);
+	if (k < 0 || (k == (int)c->nchunks && (from < c->dw_base || to > cb_dw_pos(c)))) {
+		return 0;
+	}
+	if (k < (int)c->nchunks) {
+		const struct om_chunk *ch = &c->chunks[k];
+		*off = from - ch->base;
+		*dw = ch->dw + *off;
+		*h = ch->h;
+		*gen = ch->gen;
+	} else {
+		*off = from - c->dw_base;
+		*dw = c->dw + *off;
+		*h = c->dw_h;
+		*gen = c->dw_gen;
+	}
+	return 1;
+}
+
 /* memory warning (life.c): the pooled streams go, GPU ones (a handle each) and malloc'ed ones; the
  * next command buffers make theirs again */
 uint32_t
@@ -468,7 +621,11 @@ om_cmdbuf_trim(void)
 	uint32_t n = g_nibpool;
 	for (uint32_t i = 0; i < n; i++) {
 		spare[i] = g_ibpool[i];
-		g_nibgpu -= spare[i].h != 0;
+		if (spare[i].h && spare[i].cap == IB_BIG_DW) {
+			g_nibbig--;
+		} else if (spare[i].h) {
+			g_nibgpu--;
+		}
 	}
 	g_nibpool = 0;
 	os_unfair_lock_unlock(&g_ibpool_lock);
@@ -504,8 +661,18 @@ cb_emit(struct om_cb *c, const struct om_draw *d)
 	if (!cb_stream(c)) {
 		return 0;
 	}
-	if (om_emit_draw(&c->s, d) != 0 || c->s.overflow) {
+	uint32_t n0 = c->s.n;
+	if (om_emit_draw(&c->s, d) != 0) {
 		return 0;
+	}
+	if (c->s.overflow) {
+		/* the chunk is full: it ends before this draw, which goes into a new one */
+		c->s.n = n0;
+		c->s.overflow = 0;
+		if (!cb_stream_chain(c) || om_emit_draw(&c->s, d) != 0 || c->s.overflow) {
+			c->s.overflow = 0;
+			return 0;
+		}
 	}
 	c->ndraws++;
 	return 1;
@@ -536,7 +703,7 @@ cb_add_step(struct om_cb *c, struct om_step *st)
 		return 0;
 	}
 	st->next = NULL;
-	st->dw_end = c->s.n;
+	st->dw_end = cb_dw_pos(c);
 	*c->steps_tail = st;
 	c->steps_tail = &st->next;
 	c->nsteps++;
@@ -760,8 +927,13 @@ log_commit(struct om_cb *c, int ok, int async)
 	put_s(&l, "commit: ");
 	put_u(&l, c->ndraws);
 	put_s(&l, " draws, ");
-	put_u(&l, c->s.n);
+	put_u(&l, cb_dw_pos(c));
 	put_s(&l, " dwords");
+	if (c->nchunks) {
+		put_s(&l, " in ");
+		put_u(&l, c->nchunks + 1);
+		put_s(&l, " stream chunks");
+	}
 	if (c->nsteps) {
 		put_s(&l, ", ");
 		put_u(&l, c->nsteps);
@@ -991,7 +1163,7 @@ fl_on(uint64_t now)
 static void
 fl_frame(struct om_cb *c, int ok)
 {
-	if (c->s.n == 0 && c->ndraws == 0) {
+	if (cb_dw_pos(c) == 0 && c->ndraws == 0) {
 		return;         /* blits / empty command buffers are not frames */
 	}
 	uint64_t now = mach_absolute_time();
@@ -1210,19 +1382,31 @@ health_after_abort(void)
 
 /* ------------------------------------------------------------ synchronous path (API 1, legacy) */
 
-/* GPU range [from, to) of the IB through g_ring and OGPU_SUBMIT (gpu lock held). */
+/* GPU range [from, to) of the stream (inside one chunk) through g_ring and OGPU_SUBMIT (gpu lock
+ * held); a range longer than g_ring's IB space (a big chunk) is submitted from its chunk */
 static int
 run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 {
+	uint32_t *src, h, gen, off;
+	if (!cb_chunk_of(c, from, to, &src, &h, &gen, &off)) {
+		c->why = "a GPU range crosses a command stream chunk (driver bug)";
+		return 0;
+	}
+	int ref = to - from > IB_MAX_DW;
+	if (ref && (h == 0 || gen != g_gpu_gen)) {
+		c->why = "the command stream's GPU memory went with an old /dev/oceangpu open";
+		return 0;
+	}
 	if (!flush_targets(c, 0)) {
 		c->why = "copying data to the GPU failed";
 		return 0;
 	}
-	if (!gpu_xfer(OGPU_WRITE, g_ring.handle, RING_IB, c->dw + from, (uint64_t)(to - from) * 4u)) {
+	if (!ref && !gpu_xfer(OGPU_WRITE, g_ring.handle, RING_IB, src, (uint64_t)(to - from) * 4u)) {
 		c->why = "copying the command stream to the GPU failed";
 		return 0;
 	}
-	struct ogpu_submit sb = { g_ring.handle, to - from, RING_IB, om_gpu_timeout_ms(), 0, 0, 0 };
+	struct ogpu_submit sb = { ref ? h : g_ring.handle, to - from, ref ? (uint64_t)off * 4u : RING_IB,
+		om_gpu_timeout_ms(), 0, 0, 0 };
 	int r = ioctl(g_fd, OGPU_SUBMIT, &sb);
 	*err = r ? *errno_ptr() : 0;
 	c->nsubmit++;
@@ -1255,7 +1439,7 @@ commit_sync(struct om_cb *c, int fast)
 	} else if (!ok) {
 		c->why = "the command buffer used something the driver does not support (see the log)";
 		fail = c->bad_fail ? c->bad_fail : OM_FAIL_INTERNAL;
-	} else if (c->s.n && !om_gpu_open(0)) {
+	} else if (cb_dw_pos(c) && !om_gpu_open(0)) {
 		ok = 0;
 		c->why = "no GPU (/dev/oceangpu not open, or the GPU not ready)";
 		fail = OM_FAIL_DEVLOST;
@@ -1265,17 +1449,22 @@ commit_sync(struct om_cb *c, int fast)
 	cb_scheduled(c);
 	if (ok) {
 		uint32_t pos = 0;
-		for (struct om_step *st = c->steps; ok && st; st = st->next) {
-			if (st->dw_end > pos) {
-				ok = run_gpu_sync(c, pos, st->dw_end, &err);
-				pos = st->dw_end;
+		struct om_seg cut[CB_MAXCHUNKS];
+		for (struct om_step *st = c->steps;; st = st->next) {
+			uint32_t end = st ? st->dw_end : cb_dw_pos(c);
+			if (end > pos) {
+				uint32_t k = om_stream_cut(c->chunks, c->nchunks, pos, end, cut);
+				for (uint32_t i = 0; ok && i < k; i++) {
+					ok = run_gpu_sync(c, cut[i].from, cut[i].to, &err);
+				}
+				pos = end;
 			}
-			if (ok && st->run) {
+			if (!ok || st == NULL) {
+				break;
+			}
+			if (st->run) {
 				st->run(st);
 			}
-		}
-		if (ok && c->s.n > pos) {
-			ok = run_gpu_sync(c, pos, c->s.n, &err);
 		}
 		if (!ok && err) {
 			fail = om_fail_from_errno(err);
@@ -1338,9 +1527,8 @@ ring_wait(void *ctx, uint32_t seq, int block)
 
 _Static_assert(sizeof(struct om_resent) == sizeof(struct ogpu_res) && OM_RES_READ == OGPU_RES_READ &&
     OM_RES_WRITE == OGPU_RES_WRITE && OM_MAXRES == OGPU_MAXRES, "m10core.h's SUBMIT2 list is struct ogpu_res");
-/* a command buffer lists at most CB_MAXTARGETS resources, so its imports always fit one SUBMIT2;
- * om_reslist_build's -1 (the command buffer fails) guards against either limit changing */
-_Static_assert(CB_MAXTARGETS <= OGPU_MAXRES, "more resources per command buffer than OGPU_MAXRES");
+/* a command buffer lists up to CB_MAXTARGETS resources; a SUBMIT2 at most OGPU_MAXRES imports
+ * (om_reslist_split: the written ones first, the driver cleans the read ones left out) */
 
 static int g_submit2_off;       /* the kernel answered ENOTTY to OGPU_SUBMIT2: SUBMIT_ASYNC from then on */
 
@@ -1384,17 +1572,33 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
 	}
 	/* API 3: every import the command buffer uses, on each of its GPU ranges (a CPU step between
-	 * two ranges may have written one: the kernel cleans it again) */
+	 * two ranges may have written one: the kernel cleans it again); beyond OGPU_MAXRES the written
+	 * ones first, the read ones left out are cleaned here (flush_targets, as on API 2) */
 	int k2 = use_submit2();
-	struct om_resin in[CB_MAXTARGETS];
+	static struct om_resin in[CB_MAXTARGETS];       /* sched lock held */
+	static uint8_t drv[CB_MAXTARGETS];
 	struct om_resent res[OM_MAXRES];
-	int nres = k2 ? om_reslist_build(in, cb_resin(c, in), res, OM_MAXRES) : 0;
-	if (nres < 0) {
-		c->why = "more imported IOSurfaces in one command buffer than OGPU_SUBMIT2 can list (OGPU_MAXRES)";
+	int unfenced = 0;
+	uint32_t nin = k2 ? cb_resin(c, in) : 0;
+	int nres = k2 ? om_reslist_split(in, nin, res, OM_MAXRES, drv, &unfenced) : 0;
+	uint32_t *src, ch_h, ch_gen, ch_off;
+	if (!cb_chunk_of(c, sg->from, sg->to, &src, &ch_h, &ch_gen, &ch_off)) {
+		c->why = "a GPU range crosses a command stream chunk (driver bug)";
 		return 1;
 	}
 	uint64_t t0 = mach_absolute_time(), io0 = g_gpu_ioctls;
 	int flushed = flush_targets(c, k2);
+	for (uint32_t i = 0; flushed && i < nin; i++) {
+		uint32_t j = 0;
+		while (drv[i] && j < i && !(drv[j] && in[j].handle == in[i].handle)) {
+			j++;
+		}
+		if (drv[i] && j == i) {         /* each handle once */
+			flushed = res_flush(om_root(c->targets[i]));    /* not listed: the kernel does not clean it */
+			OM_PERF_ADD(res_unlisted, 1);
+		}
+	}
+	c->unfenced |= unfenced;
 	uint64_t t1 = mach_absolute_time();
 	OM_PERF_ADD(flush_ticks, t1 - t0);
 	OM_PERF_ADD(flush_ioctls, g_gpu_ioctls - io0);
@@ -1404,9 +1608,9 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	}
 	/* the stream is GPU memory (cb_stream): the IB is the stream itself, nothing copied; else a
 	 * copy in the IB ring */
-	int ref = c->dw_h && c->dw_gen == g_gpu_gen;
-	uint32_t ibh = ref ? c->dw_h : g_ib.handle;
-	int64_t off = (int64_t)sg->from * 4;
+	int ref = ch_h && ch_gen == g_gpu_gen;
+	uint32_t ibh = ref ? ch_h : g_ib.handle;
+	int64_t off = (int64_t)ch_off * 4;
 	if (!ref) {
 		off = om_ibring_alloc(&g_ibr, (uint64_t)n * 4u, ring_wait, NULL);
 		if (off < 0) {
@@ -1415,8 +1619,8 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 			return g_health.lost ? OM_EIO : OM_ENOMEM;
 		}
 		if (g_ib_cpu) {
-			om_memcpy(g_ib_cpu + off, c->dw + sg->from, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
-		} else if (!gpu_xfer(OGPU_WRITE, g_ib.handle, (uint64_t)off, c->dw + sg->from, (uint64_t)n * 4u)) {
+			om_memcpy(g_ib_cpu + off, src, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
+		} else if (!gpu_xfer(OGPU_WRITE, g_ib.handle, (uint64_t)off, src, (uint64_t)n * 4u)) {
 			c->why = "copying the command stream to the GPU failed";
 			return 1;
 		}
@@ -1690,21 +1894,22 @@ async_drain(void)
 static int
 build_segs(struct om_cb *c)
 {
-	uint32_t cap = 2 * c->nsteps + 1, n = 0, pos = 0;
+	uint32_t cap = 2 * c->nsteps + 1 + c->nchunks, n = 0, pos = 0;
 	/* the usual command buffer (render passes, no blits) needs one: no malloc per commit */
 	struct om_seg *sg = cap <= CB_INLINE_SEGS ? c->seg_inline : malloc(cap * sizeof(*sg));
 	if (sg == NULL) {
 		return 0;
 	}
+	/* each GPU range from one chunk (a full chunk ended it: one more submit) */
 	for (struct om_step *st = c->steps; st; st = st->next) {
 		if (st->dw_end > pos) {
-			sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, st->dw_end, NULL, 0, 0 };
+			n += om_stream_cut(c->chunks, c->nchunks, pos, st->dw_end, sg + n);
 			pos = st->dw_end;
 		}
 		sg[n++] = (struct om_seg){ OM_SEG_CPU, 0, 0, st, 0, 0 };
 	}
-	if (c->s.n > pos) {
-		sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, c->s.n, NULL, 0, 0 };
+	if (cb_dw_pos(c) > pos) {
+		n += om_stream_cut(c->chunks, c->nchunks, pos, cb_dw_pos(c), sg + n);
 	}
 	c->job.seg = sg;
 	c->job.nseg = n;
@@ -1716,7 +1921,7 @@ build_segs(struct om_cb *c)
 static int
 commit_async(id self, struct om_cb *c, int fast)
 {
-	if (!(c->s.n == 0 || fast || om_gpu_open(0)) || !om_async_ok()) {
+	if (!(cb_dw_pos(c) == 0 || fast || om_gpu_open(0)) || !om_async_ok()) {
 		return 0;
 	}
 	os_unfair_lock_lock(&g_sched_lock);
@@ -1969,7 +2174,8 @@ cb_commitAndWait(id self, SEL _cmd)
 		cb_waitScheduled(self, _cmd);
 		struct om_resin in[CB_MAXTARGETS];
 		os_unfair_lock_lock(&g_sched_lock);
-		int early = om_submit_return_early(g_api, c->nsubmit, c->nsubmit2, c->job.failed, in, cb_resin(c, in));
+		int early = om_submit_return_early(g_api, c->nsubmit, c->nsubmit2, c->job.failed, in, cb_resin(c, in)) &&
+		    !c->unfenced;       /* a written import left out of a SUBMIT2 list has no surface fence */
 		os_unfair_lock_unlock(&g_sched_lock);
 		if (early) {
 			int mode = swap_early_mode();
@@ -2104,7 +2310,7 @@ dev_oceanEncodeGPUHang(id self, SEL _cmd, id cb)
 int
 om_cb_encode_hang(struct om_cb *c)
 {
-	if (!om_gpu_open(0) || g_ctl.gpu_addr == 0 || !cb_stream(c)) {
+	if (!om_gpu_open(0) || g_ctl.gpu_addr == 0 || !cb_stream_room(c, 8)) {
 		return 0;
 	}
 	uint64_t poll = g_ctl.gpu_addr + CTL_SCR + 0x800u;

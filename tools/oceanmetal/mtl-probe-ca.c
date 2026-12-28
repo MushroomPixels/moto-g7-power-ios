@@ -28,6 +28,13 @@
  *  6. "nil attachment": a render pass whose colour attachment has no texture
  *     (CA's warmup passes for the formats we refuse) must not fail the command
  *     buffer it is in.
+ *  8. "300 draws" (before 7): a busy screen's command buffer (boot 115's Control Center,
+ *     Notification Center and Settings frames all failed with "command buffer full"): 300
+ *     image-layer draws (32x32 cells) over 80 IOSurface textures (more imports than one
+ *     OGPU_SUBMIT2 lists) into a 720x1520 BGRA IOSurface, once as one pass with
+ *     OCEANMETAL_DRAW_FULL (no draw continues the pass: ~210000 dwords, several stream chunks)
+ *     and once as 60 passes of 5 draws: Completed, four cells and a gap right, with the stream
+ *     chunks added, the submits and the imports the driver cleaned itself (-oceanPerfCounters).
  *  7. "timing" (unless --no-ca-timing): a CoreAnimation-like frame, timed: 50
  *     image layers (a full-screen wallpaper, then 49 128x128 icons; BGRA8
  *     textures, source-over blending, drawIndexedPrimitives of one quad each,
@@ -847,6 +854,241 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 	return result(what, pic && st_all == CB_COMPLETED);
 }
 
+/* ------------------------------------------------------------ 8. a 300-draw frame */
+
+#define BF_DRAWS 300
+#define BF_TEX 80               /* IOSurface textures: more imports than one SUBMIT2 lists (64) */
+#define BF_ICON 32
+#define BF_COLS 20
+#define LOAD_LOAD 1
+
+struct bf_scene {
+	id vb, ib, samp, tex[BF_TEX];
+	IOSurfaceRef surf[BF_TEX];
+	float mvp[16], texmat[16], lod;
+};
+
+static uint32_t
+bf_color(uint32_t t)
+{
+	return 0xff000000u | (40u + 2u * t) << 16 | (200u - 2u * t) << 8 | ((3u * t) & 0xffu);
+}
+
+/* draw D's cell: column D % BF_COLS, row D / BF_COLS, 36 pixels apart */
+static void
+bf_cell(uint32_t d, uint32_t *x, uint32_t *y)
+{
+	*x = 4 + (d % BF_COLS) * 36;
+	*y = 4 + (d / BF_COLS) * 36;
+}
+
+/* one command buffer: the BF_DRAWS draws in PASSES render passes (the first clears, the others
+ * load), texture D % BF_TEX for draw D; its status */
+static uint64_t
+bf_frame(id q, id tex, id ps, const struct bf_scene *sc, uint32_t passes)
+{
+	id cb = msg_id(q, "commandBuffer");
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_tex)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	void (*draw)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t) =
+	    (void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend;
+	uint32_t per = BF_DRAWS / passes;
+	for (uint32_t p = 0; p < passes; p++) {
+		id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+		id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+		msg_v_id(ca, "setTexture:", tex);
+		msg_v_u64(ca, "setLoadAction:", p ? LOAD_LOAD : LOAD_CLEAR);
+		msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+		struct cc4 black = { 0, 0, 0, 1 };
+		((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), black);
+		id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+		struct vp6 vp = { 0, 0, CT_W, CT_H, 0, 1 };
+		((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+		msg_v_id(enc, "setRenderPipelineState:", ps);
+		set_buf(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+		set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+		set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+		set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+		set_tex(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+		for (uint32_t d = p * per; d < (p + 1 == passes ? BF_DRAWS : (p + 1) * per); d++) {
+			set_tex(enc, S("setFragmentTexture:atIndex:"), sc->tex[d % BF_TEX], 3);
+			draw(enc, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6,
+			    IDX_UINT16, sc->ib, (uint64_t)d * 12u);
+		}
+		msg_v(enc, "endEncoding");
+	}
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	return msg_u64(cb, "status");
+}
+
+static int
+bf_run(id dev, id q, id ps, const struct bf_scene *sc, IOSurfaceRef s, id tex, uint32_t passes, int full)
+{
+	const struct om_perf *perf = perf_live(dev);
+	struct om_perf a, b;
+	BOOL can_full = msg_b_sel(dev, "respondsToSelector:", S("oceanSetDrawFull:"));
+	if (full && can_full) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetDrawFull:"), YES);
+	}
+	perf_snap(perf, &a);
+	void *pool = objc_autoreleasePoolPush();
+	uint64_t st = bf_frame(q, tex, ps, sc, passes);
+	objc_autoreleasePoolPop(pool);
+	perf_snap(perf, &b);
+	if (full && can_full) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetDrawFull:"), NO);
+	}
+	/* draws 0, 1, the middle one and the last: their texture's colour; between cells: the clear */
+	static const uint32_t probe[4] = { 0, 1, BF_DRAWS / 2, BF_DRAWS - 1 };
+	uint32_t px[5];
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	(void)IOSurfaceLock(s, 1, NULL);
+	int pic = 1;
+	for (int i = 0; i < 4; i++) {
+		uint32_t x, y;
+		bf_cell(probe[i], &x, &y);
+		px[i] = ((const uint32_t *)(const void *)(base + (size_t)(y + BF_ICON / 2) * bpr))[x + BF_ICON / 2];
+		pic &= px[i] == bf_color(probe[i] % BF_TEX);
+	}
+	px[4] = ((const uint32_t *)(const void *)(base + (size_t)(4 + BF_ICON + 2) * bpr))[4 + BF_ICON + 2];
+	pic &= px[4] == 0xff000000u;
+	(void)IOSurfaceUnlock(s, 1, NULL);
+	say("mtl-probe: CA frame: ");
+	sayu("", BF_DRAWS);
+	sayu(" draws, ", BF_TEX);
+	sayu(" IOSurface textures, ", passes);
+	say(passes == 1 ? " render pass" : " render passes");
+	say(full ? " (OCEANMETAL_DRAW_FULL: no draw continues the pass)" : "");
+	sayu(": status ", st);
+	if (perf) {
+		sayu(", stream chunks added ", b.stream_chains - a.stream_chains);
+		sayu(", submits ", b.submits - a.submits);
+		sayu(", imports cleaned by the driver (beyond OGPU_MAXRES) ", b.res_unlisted - a.res_unlisted);
+	}
+	for (int i = 0; i < 5; i++) {
+		sayx(i ? " " : "; pixels ", px[i]);
+	}
+	say(pic && st == CB_COMPLETED ? ": ok\n" : ": WRONG\n");
+	return pic && st == CB_COMPLETED;
+}
+
+/* a busy screen's command buffer (boot 115: Control Center, Notification Center, Settings failed
+ * every frame with "command buffer full"): 300 image-layer draws over 80 IOSurface textures, as one
+ * pass whose draws do not continue it (the largest stream: several chunks) and as 60 passes of 5
+ * draws (continued passes, a new pass every 5 draws) */
+static int
+big_frame(id dev, id q)
+{
+	static struct bf_scene sc;
+	static struct ct_vtx v[BF_DRAWS * 4];
+	static uint16_t ix[BF_DRAWS * 6];
+	for (uint32_t d = 0; d < BF_DRAWS; d++) {
+		uint32_t cx, cy;
+		bf_cell(d, &cx, &cy);
+		float x0 = (float)cx, y0 = (float)cy, x1 = x0 + BF_ICON, y1 = y0 + BF_ICON;
+		for (uint32_t k = 0; k < 4; k++) {
+			struct ct_vtx *p = &v[d * 4 + k];
+			float x = (k & 1) ? x1 : x0, y = (k & 2) ? y1 : y0;
+			p->pos[0] = x / CT_W * 2 - 1;
+			p->pos[1] = 1 - y / CT_H * 2;
+			p->pos[2] = 0;
+			p->pos[3] = 1;
+			p->uv[0] = (k & 1) ? 1.0f : 0.0f;
+			p->uv[1] = (k & 2) ? 1.0f : 0.0f;
+			p->color[0] = p->color[1] = p->color[2] = p->color[3] = 0x3c00;
+		}
+		static const uint16_t q6[6] = { 0, 1, 2, 2, 1, 3 };
+		for (uint32_t k = 0; k < 6; k++) {
+			ix[d * 6 + k] = (uint16_t)(d * 4 + q6[k]);
+		}
+	}
+	id (*newbuf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	sc.vb = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
+	sc.ib = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+	id sd = msg_id(msg_id(cls("MTLSamplerDescriptor"), "alloc"), "init");
+	sc.samp = ((id (*)(id, SEL, id))objc_msgSend)(dev, S("newSamplerStateWithDescriptor:"), sd);
+	msg_v(sd, "release");
+	for (int i = 0; i < 16; i++) {
+		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+	}
+	int ok = sc.vb && sc.ib && sc.samp;
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, BF_ICON, BF_ICON, NO);
+	msg_v_u64(td, "setUsage:", USAGE_RT_READ);
+	for (uint32_t t = 0; ok && t < BF_TEX; t++) {
+		id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+		dict_set_u32(props, "IOSurfaceWidth", BF_ICON);
+		dict_set_u32(props, "IOSurfaceHeight", BF_ICON);
+		dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+		dict_set_u32(props, "IOSurfaceBytesPerRow", BF_ICON * 4);
+		dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+		sc.surf[t] = IOSurfaceCreate((CFTypeRef)props);
+		if (sc.surf[t] == NULL) {
+			ok = 0;
+			break;
+		}
+		(void)IOSurfaceLock(sc.surf[t], 0, NULL);
+		uint8_t *b = IOSurfaceGetBaseAddress(sc.surf[t]);
+		size_t bpr = IOSurfaceGetBytesPerRow(sc.surf[t]);
+		for (uint32_t y = 0; y < BF_ICON; y++) {
+			for (uint32_t x = 0; x < BF_ICON; x++) {
+				((uint32_t *)(void *)(b + y * bpr))[x] = bf_color(t);
+			}
+		}
+		(void)IOSurfaceUnlock(sc.surf[t], 0, NULL);
+		sc.tex[t] = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev,
+		    S("newTextureWithDescriptor:iosurface:plane:"), td, sc.surf[t], 0);
+		ok &= sc.tex[t] != NULL;
+	}
+	/* the target: 720x1520 BGRA IOSurface as CA's */
+	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", CT_W);
+	dict_set_u32(props, "IOSurfaceHeight", CT_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", CT_W * 4);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);
+	IOSurfaceRef s = IOSurfaceCreate((CFTypeRef)props);
+	id ttd = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, CT_W, CT_H, NO);
+	msg_v_u64(ttd, "setUsage:", USAGE_RT_READ);
+	id tex = s ? ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev,
+	    S("newTextureWithDescriptor:iosurface:plane:"), ttd, s, 0) : NULL;
+	id ps = ok && tex ? image_layer_pipeline(dev, 0, 1) : NULL;
+	if (ps == NULL) {
+		ok = result("300 draws (no image-layer pipeline, IOSurface or buffers)", 0);
+	} else {
+		ok &= bf_run(dev, q, ps, &sc, s, tex, 1, 1);
+		ok &= bf_run(dev, q, ps, &sc, s, tex, 60, 0);
+		ok = result("300 draws", ok);
+		msg_v(ps, "release");
+	}
+	if (tex) {
+		msg_v(tex, "release");
+	}
+	if (s) {
+		CFRelease(s);
+	}
+	for (uint32_t t = 0; t < BF_TEX; t++) {
+		if (sc.tex[t]) {
+			msg_v(sc.tex[t], "release");
+		}
+		if (sc.surf[t]) {
+			CFRelease(sc.surf[t]);
+		}
+	}
+	id objs[] = { sc.vb, sc.ib, sc.samp };
+	for (unsigned i = 0; i < 3; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return ok;
+}
+
 int g_ca_timing = 1;    /* mtl-probe.c --no-ca-timing */
 
 static int
@@ -964,6 +1206,7 @@ mtl_probe_ca(id dev, void (*say_fn)(const char *))
 		ok &= rgba16f_level(dev, q);
 		ok &= bgr5a1(dev, q);
 		ok &= nil_attachment(dev, q);
+		ok &= big_frame(dev, q);
 		if (g_ca_timing) {
 			ok &= ca_timing(dev, q);
 			ok &= mtl_probe_cc(dev, q, say_fn);

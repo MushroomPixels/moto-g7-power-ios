@@ -25,7 +25,9 @@
  *     om_submit_return_early lets -commitAndWaitUntilSubmitted return at
  *     Scheduled, a SwapEnd of every surface the job wrote would wait for the
  *     job's last submit; API 2 rounds never return early. Separately: the
- *     OGPU_MAXRES limit (64 distinct imports fit, 65 fail) and the rule's cases.
+ *     OGPU_MAXRES limit (64 distinct imports fit, 65 do not; om_reslist_split
+ *     lists the written ones first and leaves the rest to the driver) and the
+ *     rule's cases.
  *   - failures as Metal errors (om_job_fail): submit errors (ENOMEM, ENOSPC,
  *     EINVAL, ETIMEDOUT, other) give their kinds, an abort gives Timeout to the
  *     job holding the hung submit and Internal (victim) to the ones the
@@ -754,6 +756,40 @@ reslist_test(void)
 		    out[e].handle, out[e].flags);
 	}
 	CHECK(om_reslist_build(in, 0, out, OM_MAXRES) == 0, "empty list");
+	/* om_reslist_split: what fits is om_reslist_build's list, nothing for the driver */
+	static uint8_t drv[3 * OM_MAXRES + 8];
+	int unf = 1;
+	CHECK(om_reslist_split(in, n, out, OM_MAXRES, drv, &unf) == (int)OM_MAXRES && !unf, "split of 64");
+	for (uint32_t i = 0; i < n; i++) {
+		CHECK(!drv[i], "split of 64: entry %u for the driver", i);
+	}
+	/* beyond OGPU_MAXRES: every written import listed first (WRITE), then reads in order, the rest
+	 * for the driver; written ones left out only when they alone are more than 64 */
+	for (uint32_t nw = 10; nw <= 70; nw += 60) {
+		static struct om_resin big[200];
+		for (uint32_t i = 0; i < 200; i++) {    /* 10 written spread out, or 70 */
+			big[i] = (struct om_resin){ 1000 + i, 1, 1, (uint8_t)(nw == 10 ? i % 20 == 3 : i % 2 == 0 && i < 140) };
+		}
+		uint32_t nwr = 0;
+		for (uint32_t i = 0; i < 200; i++) {
+			nwr += big[i].written;
+		}
+		int kk = om_reslist_split(big, 200, out, OM_MAXRES, drv, &unf);
+		CHECK(kk == (int)OM_MAXRES, "split of 200: %d entries", kk);
+		uint32_t listed_w = 0, ndrv = 0;
+		for (uint32_t i = 0; i < 200; i++) {
+			int at = -1;
+			for (int e = 0; e < kk; e++) {
+				at = out[e].handle == big[i].handle ? e : at;
+			}
+			CHECK((at >= 0) != (drv[i] != 0), "split of 200: entry %u listed %d and for the driver %u", i, at, drv[i]);
+			CHECK(at < 0 || out[at].flags == (OM_RES_READ | (big[i].written ? OM_RES_WRITE : 0u)), "split flags %u", i);
+			listed_w += at >= 0 && big[i].written;
+			ndrv += drv[i];
+		}
+		CHECK(listed_w == (nwr < OM_MAXRES ? nwr : OM_MAXRES), "split: %u of %u written listed", listed_w, nwr);
+		CHECK(ndrv == 200 - OM_MAXRES && unf == (nwr > OM_MAXRES), "split: %u for the driver, unfenced %d", ndrv, unf);
+	}
 	/* the early-return rule */
 	struct om_resin w[2] = { { 1, 1, 1, 1 }, { 2, 0, 1, 0 } };
 	CHECK(om_submit_return_early(3, 2, 2, 0, w, 2), "SUBMIT2, imported target, copied surface only read");
@@ -764,7 +800,7 @@ reslist_test(void)
 	CHECK(!om_submit_return_early(3, 2, 2, 0, w, 2), "copied surface written");
 	w[1].surf = 0;
 	CHECK(om_submit_return_early(3, 2, 2, 0, w, 2), "written plain buffer");
-	printf("m10-host: SUBMIT2 lists: OGPU_MAXRES limit, repeats, flags, early-return rule: %s\n", g_bad ? "FAIL" : "ok");
+	printf("m10-host: SUBMIT2 lists: OGPU_MAXRES limit and the split beyond it, repeats, flags, early-return rule: %s\n", g_bad ? "FAIL" : "ok");
 }
 
 /* ------------------------------------------------------------ errors, health */

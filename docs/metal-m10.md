@@ -175,6 +175,20 @@ the listed surfaces' fences, and whenever the rule lets a command buffer return 
 each surface it wrote must find a fence at or after its last submit. API 2 rounds must never return
 early. It also checks the 64 / 65 boundary of `OGPU_MAXRES` and the rule's cases.
 
+### Per-commit costs
+
+- A command buffer's stream (`IB_MAX_DW`, 192 KB) comes from a pool of 8 (`cb_stream`, cmdbuf.c) and goes
+  back at dealloc. Before, each command buffer malloc'ed it: on iOS an allocation that size is a fresh
+  mapping, so every frame paid the `vm_allocate` / `vm_deallocate` and a zero-fill fault per page touched.
+- The segment list of a command buffer with at most one CPU step lives in the command buffer
+  (`seg_inline`): no malloc per commit for render-only command buffers.
+- The M8 draws write straight into that stream (render.c), so the per-encoder 96 KB draw buffer and 32 KB
+  relocation table are gone, and continued render passes make a 50-draw frame's stream 55 KB instead of
+  148 KB: that is what the commit copies into the IB ring (docs/metal-m8.md).
+- Not changed: the `OGPU_SYNC` clean of each cached (default cache mode) buffer a command buffer uses, and
+  with SUBMIT2 the kernel's clean + invalidate of each imported IOSurface (4.4 MB for backboardd's render
+  target) inside the submit ioctl.
+
 ### Imported surfaces: nothing written past the last row
 
 docs/ca-swap-test.md raised the risk that the GPU resolves whole tiles past the last row of a surface

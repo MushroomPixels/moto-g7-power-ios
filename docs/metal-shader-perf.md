@@ -1,6 +1,8 @@
 # CoreAnimation shader performance on the A506 (air2ir3 + shader cache)
 
-Status 2026-12-28: measured and changed offline on the PC. **Nothing has run on the phone.** Numbers
+Status 2026-12-28: measured and changed offline on the PC. **Nothing has run on the phone.** Update: the
+driver-side changes of §4 and §5 are applied (FOUR_QUADS, zero-filled / clamped pushes) and mkcache
+compiles with `-ubo-speculate-all` by default (§7). Numbers
 come from air2ir3's disassembly of Apple's shaders, so per-shader dumps stay in `build/`. This file has
 counts only.
 
@@ -197,8 +199,8 @@ loss.
   512 for the image layer, colour fill, corners and clear.
 - But `tools/oceanmetal/render.c` emits with `OA5_COMPAT_FS_TWO_QUADS` (`g_compat`), which forces
   TWO_QUADS for every FS, as gen-pipe/M7 do.
-- Recommended change (render.c is not edited here): after M7 passes on hardware, drop
-  `OA5_COMPAT_FS_TWO_QUADS` from `g_compat`. The emitter then programs FOUR_QUADS exactly for the entries
+- **Applied** (render.c): `OA5_COMPAT_FS_TWO_QUADS` is no longer in `g_compat`
+  (`OCEANMETAL_FS_TWO_QUADS=1` puts it back). The emitter then programs FOUR_QUADS exactly for the entries
   with `OSC_F_DOUBLE_THREADSIZE`. The M7 streams differ from gen-pipe only in the two THREADSIZE fields
   (`check-emit.py` "Mesa-faithful variant").
 - Running FOUR_QUADS-flagged code at TWO_QUADS is always correct, only slower. The reverse is never
@@ -252,3 +254,34 @@ How to read the table:
   - 1 wave of 32 fibres (41 vec4), about 22k instructions;
   - `-ubo-speculate-all` would cut its 300 `ldc`;
   - it only runs on a cache miss (`metal-ca-variants.md` §8).
+
+## 7. Applied (2026-12-28)
+
+- `render.c`: FOUR_QUADS for `DOUBLE_THREADSIZE` entries (§4); `OCEANMETAL_FS_TWO_QUADS=1` restores TWO_QUADS.
+  m8-check: the driver's default M8 streams differ from M7's in exactly `FSTHREADSIZE` and `THREADSIZE`.
+- `ocean_a5xx_emit.c` `emit_consts` (and `compute_emit.c`): an unbound pushed buffer is uploaded as zeros
+  (an `ldc` through `emit_ubos`' zero-size descriptor reads zeros too); a GPU-only buffer's push is clamped
+  to whole vec4s of the bound length, the rest zeros.
+- `mkcache.py --ubo-speculate all|used|none` (default `all` = `air2ir3 -ubo-speculate-all`; `used` is
+  air2ir3's own default, `none` its `-no-ubo-speculate`), `--air2ir3-flag FLAG` for anything else,
+  `--air2ir3 PATH` and `--work DIR` (a worktree can use the main checkout's compiler). The flags are part of
+  the cache header's tool id and the report's first line. `mkcache-m11.sh CACHE [OPTION]...` passes options
+  on. With `--ubo-speculate used` the cache is byte-identical to the one before.
+
+Default cache (`mkcache-m11.sh`), `used` → `all`:
+
+| | used | all |
+|---|---|---|
+| bytes | 3,294,720 | 3,270,848 |
+| code | 1,187,368 | 1,163,064 |
+| issue slots (1409 work files) | 195,037 | 190,736 (−2.2%) |
+| ldc | 1,541 | 10 |
+| (sy) | 3,040 | 2,245 |
+| branches | 5,522 | 5,311 |
+| generic-A1 FS | 22,341 slots, 300 ldc, 332 (sy) | 21,534, 0, 180 |
+| `fixed_vert_lph_gen` | 207 slots, 4 ldc | 173, 0 |
+
+No work file gets more slots; the hot normal-UI rows of §6 are unchanged (they read no buffer behind a
+branch). Checks with the `all` cache: m8-check grad/tex identical (FS_TWO_QUADS mode), check-emit 1230
+pairs and M7 identical, fc-host 821/821 and the fallback 322/322, the M11 kernels identical to the Mesa
+transcription (`compute_apl_fast` now pushes its constants: constlen 8 → 12, 317 → 325 dwords).

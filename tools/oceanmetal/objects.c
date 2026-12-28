@@ -1019,18 +1019,8 @@ int
 om_cb_append(id cb, const uint32_t *dw, uint32_t n)
 {
 	struct om_cb *c = ST(cb, K_CB);
-	if (c == NULL) {
+	if (c == NULL || !cb_stream(c)) {
 		return 0;
-	}
-	if (c->dw == NULL) {
-		c->dw = malloc(IB_MAX_DW * 4u);
-		if (c->dw == NULL) {
-			return 0;
-		}
-		c->s.dw = c->dw;
-		c->s.n = 0;
-		c->s.cap = IB_MAX_DW;
-		c->s.overflow = 0;
 	}
 	if (n > c->s.cap - c->s.n) {
 		return 0;
@@ -1039,6 +1029,29 @@ om_cb_append(id cb, const uint32_t *dw, uint32_t n)
 	c->s.n += n;
 	c->ndraws++;
 	return 1;
+}
+
+uint32_t *
+om_cb_stream(id cb, uint32_t *n, uint32_t *cap, uint32_t *nsteps)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	if (c == NULL || !cb_stream(c)) {
+		return NULL;
+	}
+	*n = c->s.n;
+	*cap = c->s.cap;
+	*nsteps = c->nsteps;
+	return c->dw;
+}
+
+void
+om_cb_stream_done(id cb, uint32_t n)
+{
+	struct om_cb *c = ST(cb, K_CB);
+	if (c && c->dw && n <= c->s.cap) {
+		c->s.n = n;
+		c->ndraws++;
+	}
 }
 
 void

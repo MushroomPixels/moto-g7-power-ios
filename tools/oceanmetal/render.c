@@ -15,8 +15,16 @@
  *
  * Encoder: the vertex / fragment buffer, bytes, texture and sampler slots,
  * viewport, scissor, cull mode, winding and blend colour are kept per
- * encoder; each draw emits the complete sequence (restore, sysmem prep,
- * state, draw, CCU flush) into the command buffer, as the M6 draws do.
+ * encoder. Draws are written straight into the command buffer's stream
+ * (m8core.c om_m8_emit_ex, no relocation table). The first draw of a render
+ * pass emits the complete sequence (restore, sysmem prep, state, draw, CCU
+ * flush), as the M6 draws do; a draw that directly follows another M8 draw
+ * of the same encoder in the stream takes that draw's CCU flush back off and
+ * continues the pass: no restore / sysmem prep, and no program packets when
+ * the pipeline is the same (each pipeline's program state is prebaked once,
+ * oa5_prebake), as Mesa's batches do. Resources are kept and listed in the
+ * command buffer once per encoder, not once per draw.
+ * OCEANMETAL_DRAW_FULL=1 restores the complete sequence for every draw.
  * Constant-buffer ranges the shaders push (ubo_push) are copied into the
  * stream when the draw is encoded (so a buffer written after the draw is
  * encoded but before commit is not seen there: differs from Metal); vertex
@@ -24,10 +32,14 @@
  * at execution. set*Bytes: data lives in a per-encoder arena buffer kept
  * alive by the command buffer.
  *
- * Default state is Mesa-faithful except two choices of tools/oceangpu/
- * gen-pipe.py (M7: FS thread size TWO_QUADS, VPC_VAR_DISABLE with the
- * position locations), so the M8 test's stream equals M7's dword for dword
- * (m8-check.py); OCEANMETAL_MESA_STATE=1 drops them.
+ * Default state is Mesa-faithful except one choice of tools/oceangpu/
+ * gen-pipe.py (M7: VPC_VAR_DISABLE with the position locations). The FS
+ * thread size is the cache entry's (FOUR_QUADS for OSC_F_DOUBLE_THREADSIZE,
+ * mkcache.py's A506 occupancy policy, docs/metal-shader-perf.md section 4:
+ * twice the fibres for the hot CoreAnimation shaders); OCEANMETAL_FS_TWO_QUADS=1
+ * forces TWO_QUADS for every FS as M7 did, which makes the M8 test's stream
+ * equal M7's dword for dword (m8-check.py checks both). OCEANMETAL_MESA_STATE=1
+ * drops the VPC_VAR_DISABLE choice too.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -39,7 +51,7 @@
 
 #define NOTE(self, cmd) om_note(ORIG_IMPL, (self), (cmd), NULL, NULL)
 
-static uint32_t g_compat = OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS;
+static uint32_t g_compat = OA5_COMPAT_VARMASK_WITH_POS;
 
 static void
 logm(const char *a, const char *b, const char *c)
@@ -157,7 +169,13 @@ struct m8_pipe {
 	uint32_t vs_chunk, vs_off, fs_chunk, fs_off;
 	int has_fb;                     /* FS is a generic stand-in (library.c om_fc_fallback) */
 	struct om_fc_fallback fb;
+	/* the program packets (oa5_prebake), made at the first draw for these code addresses */
+	int baked;
+	uint64_t baked_vs, baked_fs;
+	struct oa5_prebaked pb;
+	uint64_t serial;                /* unique per pipeline (a freed one's address may come back) */
 };
+static uint64_t g_pipe_serial;
 
 static void
 pipe_error(id *error, const char *msg)
@@ -244,6 +262,7 @@ om_m8_pipeline_new(id dev, id desc, id *error)
 	if (P == NULL) {
 		return NULL;
 	}
+	P->serial = __atomic_add_fetch(&g_pipe_serial, 1, __ATOMIC_RELAXED);
 	char msg[192];
 	const struct om_fc_fallback *fb = om_function_fallback(ff);
 	if (fb) {
@@ -417,8 +436,8 @@ samp_forward(id self, SEL _cmd, SEL sel)
 /* ------------------------------------------------------------ encoder state */
 
 #define ARENA_SIZE      OM_ARENA_SIZE
-#define DRAW_MAXDW      (24u << 10)
-#define DRAW_MAXRELOCS  1024u
+#define DRAW_MAXDW      (24u << 10)     /* stream room one draw may need */
+#define KEEP_MAX        64u
 
 struct m8_bind {
 	id obj;                 /* retained */
@@ -440,10 +459,15 @@ struct m8_enc {
 	id arena;                       /* current set*Bytes arena, retained */
 	uint8_t *arena_cpu;
 	uint32_t arena_used;
-	uint32_t *dw;
-	struct oa5_reloc *rel;
 	uint32_t ndraws;
 	int fill_logged;
+	/* the render pass so far: the stream length and CPU step count after this encoder's last M8
+	 * draw, and its pipeline (a draw continues the pass when nothing came in between) */
+	uint32_t cont_end, cont_steps;
+	uint64_t cont_pipe;             /* its m8_pipe serial, 0: none */
+	/* objects this encoder's command buffer already keeps (m_keep) and lists (om_cb_use_*) */
+	id kept[KEEP_MAX];
+	uint32_t nkept;
 };
 
 /*
@@ -531,9 +555,29 @@ om_m8_enc_free(void *p)
 	}
 	arena_put(st->arena);
 	st->arena = NULL;
-	free(st->dw);
-	free(st->rel);
 	free(st);
+}
+
+static int g_draw_full;         /* OCEANMETAL_DRAW_FULL=1: the complete sequence for every draw */
+
+/* OBJ (a buffer, or a texture when TEX) stays alive with CB and is in its resource list: once
+ * per encoder (the encoder belongs to one command buffer); 0 if the list is full */
+static int
+keep(id cb, struct m8_enc *st, id obj, int tex)
+{
+	for (uint32_t i = 0; i < st->nkept; i++) {
+		if (st->kept[i] == obj) {
+			return 1;
+		}
+	}
+	m_keep(cb, obj);
+	if (!(tex ? om_cb_use_texture(cb, obj) : om_cb_use_buffer(cb, obj))) {
+		return 0;
+	}
+	if (st->nkept < KEEP_MAX) {
+		st->kept[st->nkept++] = obj;    /* not retained: the command buffer keeps it */
+	}
+	return 1;
 }
 
 /* LEN bytes of the arena (16-byte aligned): buffer object and offset */
@@ -758,7 +802,7 @@ static void enc_setDepthBias(id self, SEL _cmd, float b, float s, float c) { (vo
 /* ------------------------------------------------------------ draws */
 
 static int
-buffer_view(id cb, const struct m8_bind *b, struct oa5_buffer *out)
+buffer_view(id cb, struct m8_enc *st, const struct m8_bind *b, struct oa5_buffer *out)
 {
 	struct om_res_view v;
 	if (b->obj == NULL || !om_res_view(b->obj, &v) || v.is_tex || !v.ga || b->off >= v.len) {
@@ -768,12 +812,11 @@ buffer_view(id cb, const struct m8_bind *b, struct oa5_buffer *out)
 	out->cpu = v.cpu + b->off;
 	uint64_t n = b->len ? b->len : v.len - b->off;
 	out->size = (uint32_t)(n > 0xffffffffu ? 0xffffffffu : n);
-	m_keep(cb, b->obj);
-	return om_cb_use_buffer(cb, b->obj);
+	return keep(cb, st, b->obj, 0);
 }
 
 static int
-texture_view(id cb, id tex, struct oa5_texture *t)
+texture_view(id cb, struct m8_enc *st, id tex, struct oa5_texture *t)
 {
 	struct om_res_view v;
 	if (tex == NULL || !om_res_view(tex, &v) || !v.is_tex || !v.ga) {
@@ -789,8 +832,7 @@ texture_view(id cb, id tex, struct oa5_texture *t)
 	t->pitch = v.pitch;
 	t->layer_size = om_m8_layer_size(v.pitch, v.h);
 	t->base = ga_addr(v.ga);
-	m_keep(cb, tex);
-	return om_cb_use_texture(cb, tex);
+	return keep(cb, st, tex, 1);
 }
 
 /* the FS bindings of a generic stand-in (om_fc_fallback): buffer config_buffer =
@@ -824,8 +866,7 @@ fc_fallback_bind(id enc, struct m8_enc *st, id cb, const struct om_fc_fallback *
 		ob->gpu = ga_addr(v.ga + off);
 		ob->cpu = cpu;
 		ob->size = 256;
-		m_keep(cb, obj);
-		if (!om_cb_use_buffer(cb, obj)) {
+		if (!keep(cb, st, obj, 0)) {
 			return "too many resources in the command buffer (generic fallback)";
 		}
 	}
@@ -849,14 +890,6 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (st == NULL) {
 		om_cb_fail(cb, "out of memory (encoder state)");
 		return;
-	}
-	if (st->dw == NULL) {
-		st->dw = malloc(DRAW_MAXDW * 4u);
-		st->rel = malloc(DRAW_MAXRELOCS * sizeof(*st->rel));
-		if (st->dw == NULL || st->rel == NULL) {
-			om_cb_fail(cb, "out of memory (draw buffer)");
-			return;
-		}
 	}
 	const char *fail = NULL;
 	struct oa5_framebuffer fb;
@@ -883,9 +916,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	}
 	p.vs.code = ga_addr(hv.ga + P->vs_off);
 	p.fs.code = ga_addr(hf.ga + P->fs_off);
-	m_keep(cb, g_heap[P->vs_chunk]);
-	m_keep(cb, g_heap[P->fs_chunk]);
-	if (!fail && (!om_cb_use_buffer(cb, g_heap[P->vs_chunk]) || !om_cb_use_buffer(cb, g_heap[P->fs_chunk]))) {
+	if (!fail && (!keep(cb, st, g_heap[P->vs_chunk], 0) || !keep(cb, st, g_heap[P->fs_chunk], 0))) {
 		fail = "too many resources in the command buffer (shader code)";
 	}
 
@@ -918,14 +949,14 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		struct oa5_stage_bindings *b = s ? &ds.fs : &ds.vs;
 		for (int i = 0; i < 31; i++) {
 			b->buffers[i].gpu = ga_addr(0);
-			if (st->buf[s][i].obj && !buffer_view(cb, &st->buf[s][i], &b->buffers[i])) {
+			if (st->buf[s][i].obj && !buffer_view(cb, st, &st->buf[s][i], &b->buffers[i])) {
 				fail = "a bound buffer has no GPU memory or the offset is past its end";
 			}
 			if (s == 0) {
 				ds.vertex_buffers[i] = b->buffers[i];
 			}
 			if (st->tex[s][i]) {
-				if (texture_view(cb, st->tex[s][i], &texs[s][i])) {
+				if (texture_view(cb, st, st->tex[s][i], &texs[s][i])) {
 					b->textures[i] = &texs[s][i];
 				} else {
 					fail = "a bound texture has no GPU memory";
@@ -953,8 +984,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		if (arena_alloc(enc, st, bsz, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
 			memset(acpu, 0, bsz);
 			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), bsz };
-			m_keep(cb, aobj);
-			if (!om_cb_use_buffer(cb, aobj)) {
+			if (!keep(cb, st, aobj, 0)) {
 				fail = "too many resources in the command buffer (border colours)";
 			}
 		} else {
@@ -966,8 +996,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		if (n) {
 			if (arena_alloc(enc, st, n, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
 				(s ? &ds.fs : &ds.vs)->tex_table = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), n };
-				m_keep(cb, aobj);
-				if (!om_cb_use_buffer(cb, aobj)) {
+				if (!keep(cb, st, aobj, 0)) {
 					fail = "too many resources in the command buffer (texture table)";
 				}
 			} else {
@@ -979,7 +1008,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (ibuf) {
 		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0 };
 		struct oa5_buffer v;
-		if (!buffer_view(cb, &ib, &v)) {
+		if (!buffer_view(cb, st, &ib, &v)) {
 			fail = "the index buffer has no GPU memory or the offset is past its end";
 		} else {
 			dd.index_buffer = v.gpu;
@@ -990,22 +1019,53 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (!scratch) {
 		fail = "the GPU is not open";
 	}
+	/* the program packets, once per pipeline (the code addresses are the heap's, fixed) */
+	if (!fail && !g_draw_full && (!P->baked || P->baked_vs != p.vs.code.offset || P->baked_fs != p.fs.code.offset)) {
+		char msg[192];
+		P->baked = 0;
+		if (oa5_prebake(&p, &P->pb, NULL, NULL, msg, sizeof(msg)) == 0) {
+			P->baked = 1;
+			P->baked_vs = p.vs.code.offset;
+			P->baked_fs = p.fs.code.offset;
+		} else {
+			logm("draw: prebaking the program failed: ", msg, ": emitted per draw");
+		}
+	}
+	/* straight into the command buffer's stream; continuing the pass when this encoder's
+	 * previous M8 draw is the last thing in it (no other draw, clear or CPU step since) */
+	static uint32_t fini;
+	if (fini == 0) {
+		fini = om_m8_fini_dwords(1);
+	}
+	uint32_t n = 0, cap = 0, nsteps = 0;
+	uint32_t *dw = fail ? NULL : om_cb_stream(cb, &n, &cap, &nsteps);
+	if (!fail && dw == NULL) {
+		fail = "out of memory (command stream)";
+	}
+	int cont = !fail && !g_draw_full && P->baked && st->cont_pipe && st->cont_end == n &&
+	    st->cont_steps == nsteps && n >= fini;
+	uint32_t start = cont ? n - fini : n;
 	struct oa5_ring r;
-	oa5_ring_init(&r, st->dw, DRAW_MAXDW, st->rel, DRAW_MAXRELOCS);
-	r.markers = true;
-	if (!fail && om_m8_emit(&r, &fb, &p, &ds, &dd, ga_addr(scratch)) != 0) {
-		fail = r.msg;
+	if (!fail) {
+		uint32_t room = cap - start;
+		oa5_ring_init(&r, dw + start, room < DRAW_MAXDW + fini ? room : DRAW_MAXDW + fini, NULL, 0);
+		r.markers = true;
+		if (om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, cont, st->cont_pipe == P->serial, &ds,
+		        &dd, ga_addr(scratch)) != 0) {
+			fail = r.msg;
+		}
 	}
 	os_unfair_lock_unlock(&lock);
 	if (fail) {
 		logm("draw: ", fail, ": the command buffer will fail");
 		om_cb_fail(cb, fail);
+		st->cont_pipe = 0;
 		return;
 	}
-	if (!om_cb_append(cb, st->dw, r.n)) {
-		om_cb_fail(cb, "command stream full");
-		return;
-	}
+	om_cb_stream_done(cb, start + r.n);
+	st->cont_end = start + r.n;
+	st->cont_steps = nsteps;
+	st->cont_pipe = P->serial;
 	if (st->ndraws++ == 0) {
 		struct line l;
 		line_begin(&l);
@@ -1124,6 +1184,16 @@ om_m8_init(Class dev, Class renc)
 	const char *e = getenv("OCEANMETAL_MESA_STATE");
 	if (e && e[0] == '1') {
 		g_compat = 0;
+	}
+	e = getenv("OCEANMETAL_DRAW_FULL");
+	if (e && e[0] == '1') {
+		g_draw_full = 1;
+		om_log("OCEANMETAL_DRAW_FULL=1: ", "every draw emits the complete sequence (restore, prep, program)");
+	}
+	e = getenv("OCEANMETAL_FS_TWO_QUADS");
+	if (e && e[0] == '1') {
+		g_compat |= OA5_COMPAT_FS_TWO_QUADS;
+		om_log("OCEANMETAL_FS_TWO_QUADS=1: ", "every fragment shader runs at TWO_QUADS (M7's thread size)");
 	}
 	ok &= om_library_init(dev);
 

@@ -122,4 +122,20 @@ uint32_t om_m8_layer_size(uint32_t pitch, uint32_t height);
 int om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
                const struct oa5_draw_state *ds, const struct oa5_draw *d, struct oa5_addr scratch16);
 
+/* ---- the same with the pipeline's prebaked program (PB, oa5_prebake; NULL: built
+ * here, as om_m8_emit) and, CONT, as a draw that continues the render pass of the
+ * draw emitted just before it into the same stream: the caller has taken that
+ * draw's fini back off the stream (its last om_m8_fini_dwords() dwords), and
+ * this draw leaves out the restore and the sysmem prep (once per pass, as
+ * Mesa's batch); an FS that reads the render target gets the fb read barrier
+ * plus the texture cache invalidate the restore did. SAME_PROG (with CONT and
+ * PB): the previous draw used the same pipeline: no program packets either.
+ * Ends with the fini like every draw, so the stream is complete after any
+ * draw. 0 or -1 (R->msg) */
+int om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                  const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
+                  const struct oa5_draw *d, struct oa5_addr scratch16);
+/* dwords of the fini every om_m8_emit / om_m8_emit_ex draw ends with */
+uint32_t om_m8_fini_dwords(int markers);
+
 #endif

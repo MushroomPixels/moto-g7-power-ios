@@ -2,7 +2,7 @@
  * mtl-probe: test client for OceanMetal.bundle (milestones M6, M8, M9, M10, M11).
  *
  *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--no-m11]
- *             [--no-drawable] [--no-ca] [--no-surf] [--gpu-wait=SECONDS] [--robust]
+ *             [--no-drawable] [--no-ca] [--no-surf] [--no-ca-timing] [--gpu-wait=SECONDS] [--robust]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -70,8 +70,11 @@
  *     the global feature flag that lets CoreAnimation compile its generic
  *     pipelines, the generic pipeline itself, CoreAnimation's first-frame call
  *     sequence on a 720x1520 IOSurface (bytesPerRow 2880), a render pass into
- *     level 3 of a 10-level RGBA16Float texture, a BGR5A1Unorm target, and a
- *     pass without a texture. "mtl-probe: CA frame PASS" or "CA frame FAIL".
+ *     level 3 of a 10-level RGBA16Float texture, a BGR5A1Unorm target, a
+ *     pass without a texture, and (unless --no-ca-timing) a timed
+ *     CoreAnimation-like frame of 50 image layers into a 720x1520 IOSurface,
+ *     specialised pipeline and generic fallback (encode / commit / GPU / frame
+ *     ms). "mtl-probe: CA frame PASS" or "CA frame FAIL".
  * 12. SURF (with M11, unless --no-surf; mtl-probe-surf.c, docs/metal-ca-compositing.md
  *     "IOSurface planes and formats"): the IOSurfaces CoreAnimation samples for
  *     the UI and the wallpaper poster ('420f' planes as R8 + RG8, 'L008' as R8 /
@@ -1201,6 +1204,7 @@ int mtl_probe_tile(id dev, void (*say)(const char *));
 int mtl_probe_drawable(id dev, int gpu, void (*say)(const char *));
 int mtl_probe_ca(id dev, void (*say)(const char *));
 int mtl_probe_surf(id dev, void (*say)(const char *));
+extern int g_ca_timing;         /* mtl-probe-ca.c */
 int main(int argc, char **argv);
 
 int
@@ -1228,6 +1232,8 @@ main(int argc, char **argv)
 			ca_run = 0;
 		} else if (streq(argv[i], "--no-surf")) {
 			surf_run = 0;
+		} else if (streq(argv[i], "--no-ca-timing")) {
+			g_ca_timing = 0;
 		} else if (streq(argv[i], "--robust")) {
 			robust_run = 1;
 		} else if (prefix(argv[i], "--gpu-wait=")) {

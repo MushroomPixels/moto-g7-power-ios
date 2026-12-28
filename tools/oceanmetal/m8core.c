@@ -322,3 +322,41 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 	oa5_emit_sysmem_fini(r, scratch16);
 	return r->error ? -1 : 0;
 }
+
+int
+om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+              const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
+              const struct oa5_draw *d, struct oa5_addr scratch16)
+{
+	int fetch = p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH);
+	if (!cont) {
+		oa5_emit_restore(r);
+		oa5_emit_sysmem_prep(r, fb);
+		if (fetch) {
+			oa5_emit_fb_read_barrier(r);
+		}
+	} else if (fetch) {
+		oa5_emit_fb_read_barrier(r);
+		oa5_emit_tex_invalidate(r);
+	}
+	if (pb) {
+		oa5_emit_draw_state_prebaked(r, fb, p, ds, pb, cont && same_prog);
+	} else {
+		oa5_emit_draw_state(r, fb, p, ds);
+	}
+	oa5_emit_draw(r, p, d);
+	oa5_emit_sysmem_fini(r, scratch16);
+	return r->error ? -1 : 0;
+}
+
+uint32_t
+om_m8_fini_dwords(int markers)
+{
+	uint32_t dw[64];
+	struct oa5_ring r;
+	oa5_ring_init(&r, dw, 64, NULL, 0);
+	r.markers = markers != 0;
+	struct oa5_addr a = { 0, 0, 0 };
+	oa5_emit_sysmem_fini(&r, a);
+	return r.n;
+}

@@ -250,6 +250,7 @@ struct om_queue {
 
 #define CB_MAXTARGETS 64
 #define CB_MAXBLOCKS 16
+#define CB_INLINE_SEGS 3
 
 /* A command buffer is a list of steps run in order: GPU work (a range of the
  * IB) and CPU work (blit ops); cmdbuf.c turns them into om_sched segments. */
@@ -298,6 +299,7 @@ struct om_cb {
 	const char *why;        /* the failure reason (job.failed) */
 	int bad_fail;           /* enum om_fail of an encode-time failure (bad), 0: Internal */
 	int fail;               /* enum om_fail the command buffer ended with (-error's code) */
+	struct om_seg seg_inline[CB_INLINE_SEGS];       /* job.seg when it fits (build_segs) */
 };
 
 /* objects.c's encoder and other users */
@@ -307,6 +309,8 @@ int cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes);  /* any r
 /* a resource the GPU work reads: listed (retained, synced before the GPU) unless it needs no sync */
 int cb_use_read(struct om_cb *c, id obj, struct om_res *r);
 int cb_emit(struct om_cb *c, const struct om_draw *d);
+/* the command buffer's stream (c->dw, c->s), from a pool (cmdbuf.c); 0: out of memory */
+int cb_stream(struct om_cb *c);
 /* append a CPU step (blit.c); takes ownership of ST (malloc'd), 0 if the CB is not open */
 int cb_add_step(struct om_cb *c, struct om_step *st);
 

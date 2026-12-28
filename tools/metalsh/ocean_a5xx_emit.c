@@ -80,7 +80,7 @@ fail(struct oa5_ring *r, const char *fmt, ...)
    va_end(ap);
 }
 
-static void
+static inline __attribute__((always_inline)) void
 out(struct oa5_ring *r, uint32_t v)
 {
    if (r->n >= r->cap) {
@@ -90,7 +90,7 @@ out(struct oa5_ring *r, uint32_t v)
    r->dw[r->n++] = v;
 }
 
-static uint32_t
+static inline __attribute__((always_inline)) uint32_t
 parity(uint32_t v)
 {
    v ^= v >> 16;
@@ -99,13 +99,13 @@ parity(uint32_t v)
    return (0x9669 >> (v & 0xf)) & 1;
 }
 
-static void
+static inline __attribute__((always_inline)) void
 pkt4(struct oa5_ring *r, uint32_t reg, uint32_t n)
 {
    out(r, 0x40000000u | n | parity(n) << 7 | (reg & 0x3ffff) << 8 | parity(reg) << 27);
 }
 
-static void
+static inline __attribute__((always_inline)) void
 pkt7(struct oa5_ring *r, uint32_t op, uint32_t n)
 {
    out(r, 0x70000000u | n | parity(n) << 15 | (op & 0x7f) << 16 | parity(op) << 23);
@@ -119,7 +119,9 @@ reloc(struct oa5_ring *r, struct oa5_addr a, bool hi, uint32_t orv)
       return;
    }
    uint64_t v = (r->iova ? r->iova(r->priv, a.bo) : 0) + a.offset;
-   if (r->nrelocs < r->reloc_cap)
+   if (!r->relocs)
+      ; /* the caller does not want the table (addresses are final) */
+   else if (r->nrelocs < r->reloc_cap)
       r->relocs[r->nrelocs++] = (struct oa5_reloc){r->n, a.bo, hi, orv, a.offset};
    else
       fail(r, "relocation table full");
@@ -153,7 +155,7 @@ reg(struct oa5_ring *r, uint32_t regoff, unsigned n, ...)
    va_end(ap);
 }
 
-static void
+static inline __attribute__((always_inline)) void
 reg1(struct oa5_ring *r, uint32_t regoff, uint32_t v)
 {
    pkt4(r, regoff, 1);
@@ -1175,6 +1177,15 @@ emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
    return border;
 }
 
+/* SIZE bytes of zeros at const byte offset OFF (both vec4 aligned) */
+static void
+emit_zero_consts(struct oa5_ring *r, uint32_t block, uint32_t off, uint32_t size)
+{
+   load_state4_direct(r, block, A5E_ST4_CONSTANTS, size / 16, off / 16, size / 4);
+   for (uint32_t k = 0; k < size; k += 4)
+      out(r, 0);
+}
+
 /* ir3_emit_user_consts + immediates (ir3_const.h), as CP_LOAD_STATE4 ST4_CONSTANTS */
 static void
 emit_consts(struct oa5_ring *r, const struct oa5_shader *src, const struct oa5_stage_bindings *b, bool fs)
@@ -1196,8 +1207,12 @@ emit_consts(struct oa5_ring *r, const struct oa5_shader *src, const struct oa5_s
       }
       const struct oa5_buffer *buf = u->buffer < 31 ? &b->buffers[u->buffer] : NULL;
       if (!buf || (!buf->cpu && buf->gpu.bo == OA5_NO_BO)) {
-         fail(r, "%s pushes buffer %u, which is not bound", osc_str(s.f, s.e->name), u->buffer);
-         return;
+         /* unbound: zeros, what an ldc through emit_ubos' zero-size descriptor reads. The shader
+          * reads it only behind a branch the draw does not take (air2ir3 -ubo-speculate-all
+          * pushes such loads, docs/metal-shader-perf.md 3.1); a top-level read of an unbound
+          * buffer is undefined in Metal */
+         emit_zero_consts(r, block, off, size);
+         continue;
       }
       if (buf->cpu) {
          load_state4_direct(r, block, A5E_ST4_CONSTANTS, size / 16, off / 16, size / 4);
@@ -1210,8 +1225,14 @@ emit_consts(struct oa5_ring *r, const struct oa5_shader *src, const struct oa5_s
             out(r, v);
          }
       } else {
-         /* ir3_emit_const_bo style: the CP reads the range itself */
-         load_state4_indirect(r, block, A5E_ST4_CONSTANTS, size / 16, off / 16, addr_add(buf->gpu, u->start));
+         /* ir3_emit_const_bo style: the CP reads the range itself, clamped to the bound length
+          * (whole vec4s) as the CPU path is; the rest is zeros */
+         uint32_t avail = buf->size > u->start ? (buf->size - u->start) & ~15u : 0;
+         uint32_t n = avail < size ? avail : size;
+         if (n)
+            load_state4_indirect(r, block, A5E_ST4_CONSTANTS, n / 16, off / 16, addr_add(buf->gpu, u->start));
+         if (n < size)
+            emit_zero_consts(r, block, off + n, size - n);
       }
    }
    if (s.e->imm_count) {
@@ -1497,20 +1518,99 @@ clampu(double v, uint32_t lo, uint32_t hi)
    return v < lo ? lo : v > hi ? hi : (uint32_t)v;
 }
 
+int
+oa5_prebake(const struct oa5_pipeline *p, struct oa5_prebaked *pb, uint64_t (*iova)(void *priv, uint32_t bo),
+            void *priv, char *msg, unsigned msglen)
+{
+   struct sh vs, fs;
+   struct link l;
+   memset(pb, 0, sizeof(*pb));
+   if (oa5_check_pipeline(p, msg, msglen))
+      return -1;
+   sh_init(&vs, &p->vs);
+   sh_init(&fs, &p->fs);
+   if (link_vs(&l, &vs, &fs, msg, msglen))
+      return -1;
+   struct oa5_ring r;
+   oa5_ring_init(&r, pb->dw, OA5_PROG_MAXDW, pb->rel, OA5_PROG_MAXRELOCS);
+   r.iova = iova;
+   r.priv = priv;
+   emit_program(&r, p, &vs, &fs, &l);
+   if (r.error) {
+      snprintf(msg, msglen, "%s", r.msg);
+      return -1;
+   }
+   pb->n = r.n;
+   pb->nrel = r.nrelocs;
+   pb->max_loc = l.max_loc;
+   return 0;
+}
+
+/* the prebaked program packets, relocations re-based */
+static void
+copy_prebaked(struct oa5_ring *r, const struct oa5_prebaked *pb)
+{
+   if (pb->n > r->cap - r->n) {
+      fail(r, "command buffer full (%u dwords)", r->cap);
+      return;
+   }
+   if (r->relocs) {
+      if (pb->nrel > r->reloc_cap - r->nrelocs) {
+         fail(r, "relocation table full");
+         return;
+      }
+      for (uint32_t i = 0; i < pb->nrel; i++) {
+         r->relocs[r->nrelocs] = pb->rel[i];
+         r->relocs[r->nrelocs++].idx += r->n;
+      }
+   }
+   memcpy(r->dw + r->n, pb->dw, pb->n * 4u);
+   r->n += pb->n;
+}
+
+static void emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                            const struct oa5_draw_state *ds, const struct oa5_prebaked *pb, bool skip_program);
+
 void
 oa5_emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
                     const struct oa5_draw_state *ds)
 {
+   emit_draw_state(r, fb, p, ds, NULL, false);
+}
+
+void
+oa5_emit_draw_state_prebaked(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                             const struct oa5_draw_state *ds, const struct oa5_prebaked *pb, bool skip_program)
+{
+   emit_draw_state(r, fb, p, ds, pb, skip_program);
+}
+
+void
+oa5_emit_tex_invalidate(struct oa5_ring *r)
+{
+   /* as fd5_emit_restore: the whole UCHE, so texture reads after it see memory */
+   reg(r, REG5_UCHE_CACHE_INVALIDATE_MIN, 5, 0, 0, 0, 0, 0x12);
+   wfi(r);
+}
+
+static void
+emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                const struct oa5_draw_state *ds, const struct oa5_prebaked *pb, bool skip_program)
+{
    struct sh vs, fs;
    struct link l;
    char msg[160];
-   if (oa5_check_pipeline(p, msg, sizeof(msg))) {
-      fail(r, "%s", msg);
-      return;
-   }
    sh_init(&vs, &p->vs);
    sh_init(&fs, &p->fs);
-   link_vs(&l, &vs, &fs, msg, sizeof(msg));
+   if (pb) {
+      l.max_loc = pb->max_loc; /* the rest of l is the program's */
+   } else {
+      if (oa5_check_pipeline(p, msg, sizeof(msg))) {
+         fail(r, "%s", msg);
+         return;
+      }
+      link_vs(&l, &vs, &fs, msg, sizeof(msg));
+   }
 
    uint32_t comps = 0;
    for (unsigned i = 0; i < 8; i++)
@@ -1555,7 +1655,10 @@ oa5_emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const 
        F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(vx0) | F5_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(vy0),
        F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_X(vx1 - 1) | F5_GRAS_SC_VIEWPORT_SCISSOR_BR_0_Y(vy1 - 1));
 
-   emit_program(r, p, &vs, &fs, &l);
+   if (!pb)
+      emit_program(r, p, &vs, &fs, &l);
+   else if (!skip_program)
+      copy_prebaked(r, pb);
    mark(r, 4);
 
    /* rasterizer (fd5_rasterizer_state_create defaults; Metal has no line width / poly offset here) */

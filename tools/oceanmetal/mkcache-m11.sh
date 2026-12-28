@@ -4,7 +4,9 @@
 # and the 451 pipelinelib metallibs, Apple's: never committed) plus our own
 # build/oceanmetal/m11/m11.metallib (tools/oceanmetal/mk-m11.py), with
 # --tile-fallback so that the 4 tile_downsample kernels are in it too.
-#   tools/oceanmetal/mkcache-m11.sh [CACHE]     (default build/metalsh/ocean-shaders.cache)
+#   tools/oceanmetal/mkcache-m11.sh [CACHE [MKCACHE OPTION]...]
+#       CACHE default build/metalsh/ocean-shaders.cache; the options go to mkcache.py
+#       (e.g. --ubo-speculate used, --air2ir3 PATH, --work DIR)
 # Environment:
 #   OM_APPLE_SHADERS  directory with QuartzCore-default.metallib and pl/libs/
 #                     (default build/metalre-sh)
@@ -17,6 +19,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 cache=${1:-$root/build/metalsh/ocean-shaders.cache}
+[ $# -gt 0 ] && shift
 apple=${OM_APPLE_SHADERS:-$root/build/metalre-sh}
 m11=${OM_M11_DIR:-$root/build/oceanmetal/m11}
 python3 -I "$here/mk-m11.py" "$m11"
@@ -33,5 +36,5 @@ for desc in ${OM_CA_DESC:-} "$apple/pl/iOSRoot/$qc" "$apple/../metalre-ca/root/i
 		break
 	fi
 done
-python3 -I "$root/tools/metalsh/mkcache.py" -o "$cache" --tile-fallback ${dflags[@]+"${dflags[@]}"} \
+python3 -I "$root/tools/metalsh/mkcache.py" -o "$cache" --tile-fallback ${dflags[@]+"${dflags[@]}"} "$@" \
 	${libs[@]+"${libs[@]}"} "$m11/m11.metallib"

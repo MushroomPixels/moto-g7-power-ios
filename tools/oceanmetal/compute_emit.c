@@ -732,8 +732,13 @@ emit_consts(struct oa5_ring *r, const struct ocs_kernel *k, const struct ocs_bin
       }
       const struct oa5_buffer *buf = u[i].buffer < 31 ? &b->buffers[u[i].buffer] : NULL;
       if (!buf || (!buf->cpu && buf->gpu.bo == OA5_NO_BO)) {
-         fail(r, "%s pushes buffer %u, which is not bound", osc_str(k->f, e->name), u[i].buffer);
-         return;
+         /* unbound: zeros, as the graphics emitter (ocean_a5xx_emit.c emit_consts): what an ldc
+          * through a zero-size UBO descriptor reads; pushed loads behind untaken branches
+          * (air2ir3 -ubo-speculate-all) need no buffer */
+         ls4_direct(r, A5E_SB4_CS_SHADER, A5E_ST4_CONSTANTS, size / 16, off / 16, size / 4);
+         for (uint32_t j = 0; j < size; j += 4)
+            out(r, 0);
+         continue;
       }
       bool whole = buf->gpu.bo != OA5_NO_BO && u[i].start + size <= buf->size;
       if (whole && !((off / 16) & 3) && !((size / 16) & 3)) {

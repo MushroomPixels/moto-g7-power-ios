@@ -30,7 +30,10 @@ build/metalsh/emit-test build/metalsh/ocean-shaders.cache info
 ```
 
 `mkcache.py [-o OUT] [-j N] [--variants FILE]... [--tile-fallback] [--ca-set adreno|pipelinelib|all|none]
-[--desc PIPELINES.DESC] [LIB.metallib | DIR]...`.
+[--desc PIPELINES.DESC] [--ubo-speculate all|used|none] [--air2ir3-flag FLAG]... [--air2ir3 PATH] [--work DIR]
+[LIB.metallib | DIR]...`.
+- Every function is compiled with `air2ir3 -ubo-speculate-all` unless `--ubo-speculate` says otherwise
+  (docs/metal-shader-perf.md §3.1, §7); the flags go into the header's tool id.
 - By default it reads `build/metalre-sh/QuartzCore-default.metallib` and
   `build/metalre-sh/pl/libs/*.metallib` (the 451 pipelinelib functions).
 - It adds CoreAnimation's function-constant sets, decoded from `default.pipelinelib/pipelines.desc` by

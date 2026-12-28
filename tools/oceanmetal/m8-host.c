@@ -15,14 +15,34 @@
  * Buffer ids follow gen-pipe.py's regions (0 RT, 1 VS, 2 FS, 3 SCRATCH,
  * 4 VBUF, 5 TEX; 6 = the set*Bytes arena, which must not appear).
  *
- *   m8-host CACHE PIPELINELIB_FUNCTIONS grad|tex [mesa]
+ *   m8-host CACHE PIPELINELIB_FUNCTIONS grad|tex [mesa|driver]
  * prints "entry <vs> <fs>", then "dw %08x" and "reloc idx bo hi off orv" lines.
+ *
+ *   m8-host CACHE PIPELINELIB_FUNCTIONS pass
+ * checks render.c's multi-draw path (om_m8_emit_ex: prebaked program, draws
+ * that continue the render pass) against om_m8_emit's one-draw streams, for
+ * the pairs grad+grad (same pipeline: no program packets), grad+tex,
+ * tex+grad, grad+fetch and fetch+fetch ("fetch": grad with its FS entry
+ * flagged OSC_F_FB_FETCH: the continued draw gets the fb read barrier and the
+ * texture cache invalidate), with the driver's compat flags: the prebaked first draw must be
+ * om_m8_emit's stream (dwords and relocations), the pass the first draw up to
+ * its draw packet (marker 7), then the second draw's stream from its state
+ * (after marker 3), the program packets left out for the same pipeline.
+ * Prints one line per pair and "pass: ok" or "pass: FAILED".
+ *
+ *   m8-host CACHE PIPELINELIB_FUNCTIONS bench [N]
+ * times N draws of the tex pipeline (blending on: an image layer) into one
+ * render pass both ways (om_m8_emit per draw as before; om_m8_emit_ex with
+ * the prebaked program, continuing the pass, same pipeline), host CPU.
  * SPDX-License-Identifier: MIT
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#define DRAW_RELOCS_BENCH 1024
 
 #include "m8core.h"
 #include "m8-scene.h"
@@ -114,30 +134,29 @@ function(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned index
 	return NULL;
 }
 
-int
-main(int argc, char **argv)
+#include "ocean_a5xx_regs.h"
+
+struct scene {
+	struct oa5_pipeline p;
+	struct oa5_framebuffer fb;
+	struct oa5_draw_state ds;
+	struct oa5_draw d;
+	struct oa5_texture t16;
+	struct oa5_sampler smp;
+	const struct osc_entry *vs, *fs;
+};
+
+/* the probe's M8 test (grad or tex) as render.c builds it; 0 or -1 */
+static int
+build(struct scene *S, const struct osc_file *f, const uint8_t *pl, size_t pln, int tex, uint32_t compat, int blend)
 {
-	if (argc < 4) {
-		fprintf(stderr, "usage: m8-host CACHE PIPELINELIB_FUNCTIONS grad|tex [mesa]\n");
-		return 2;
-	}
-	size_t clen, pln;
-	void *cbuf = slurp(argv[1], &clen);
-	uint8_t *pl = slurp(argv[2], &pln);
-	struct osc_file f;
-	if (!cbuf || osc_open(&f, cbuf, clen) != 0 || !pl) {
-		fprintf(stderr, "cannot read the cache or the pipelinelib\n");
-		return 1;
-	}
-	int tex = !strcmp(argv[3], "tex");
-	uint32_t compat = argc > 4 && !strcmp(argv[4], "mesa") ? 0 : OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS;
-	const struct osc_entry *vs = function(&f, pl, pln, tex ? M8_TEX_VS_LIB : M8_GRAD_VS_LIB, M8_VS_NAME);
-	const struct osc_entry *fs = function(&f, pl, pln, tex ? M8_TEX_FS_LIB : M8_GRAD_FS_LIB, M8_FS_NAME);
-	if (!vs || !fs) {
+	memset(S, 0, sizeof(*S));
+	S->vs = function(f, pl, pln, tex ? M8_TEX_VS_LIB : M8_GRAD_VS_LIB, M8_VS_NAME);
+	S->fs = function(f, pl, pln, tex ? M8_TEX_FS_LIB : M8_GRAD_FS_LIB, M8_FS_NAME);
+	if (!S->vs || !S->fs) {
 		fprintf(stderr, "functions not bound to cache entries\n");
-		return 1;
+		return -1;
 	}
-	printf("entry %u %u\n", (unsigned)(vs - f.entries), (unsigned)(fs - f.entries));
 
 	/* MTLRenderPipelineDescriptor: attachment 0 RGBA8Unorm, Metal defaults
 	 * (blending off, One/Zero, Add, write mask All); vertex descriptor */
@@ -148,6 +167,10 @@ main(int argc, char **argv)
 		color[i].blend.write_mask = 0xf;
 	}
 	color[0].pixel_format = 70;
+	if (blend) {            /* premultiplied source-over, as CoreAnimation's layers */
+		color[0].blend.enable = 1;
+		color[0].blend.dst_rgb = color[0].blend.dst_alpha = 5;  /* OneMinusSourceAlpha */
+	}
 	struct oa5_vertex_attr attr[31];
 	struct oa5_vertex_layout layout[31];
 	memset(attr, 0, sizeof(attr));
@@ -160,77 +183,362 @@ main(int argc, char **argv)
 	}
 	attr[3] = (struct oa5_vertex_attr){ 9, tex ? 24 : 16, 0 };
 	layout[0].stride = tex ? sizeof(struct m8_vtx_tex) : sizeof(struct m8_vtx_grad);
-	struct oa5_pipeline p;
 	char msg[192];
-	if (om_m8_pipeline_init(&p, &f, vs, fs, 8, color, attr, layout, 0, compat, msg, sizeof(msg)) != 0) {
+	if (om_m8_pipeline_init(&S->p, f, S->vs, S->fs, 8, color, attr, layout, 0, compat, msg, sizeof(msg)) != 0) {
 		fprintf(stderr, "pipeline: %s\n", msg);
-		return 1;
+		return -1;
 	}
-	p.vs.code = A(B_VS, 0);
-	p.fs.code = A(B_FS, 0);
-	if (p.nr_cbufs > 1) {
-		p.nr_cbufs = 1;
+	S->p.vs.code = A(B_VS, tex ? 0x1000 : 0);
+	S->p.fs.code = A(B_FS, tex ? 0x1000 : 0);
+	if (S->p.nr_cbufs > 1) {
+		S->p.nr_cbufs = 1;
 	}
 
 	/* the pass: 64x64 RGBA8Unorm (pitch 64 px aligned) */
-	struct oa5_framebuffer fb;
-	memset(&fb, 0, sizeof(fb));
-	fb.width = M8_W;
-	fb.height = M8_H;
-	fb.nr_cbufs = 1;
-	fb.cbuf[0] = (struct oa5_surface){ 70, M8_W, M8_H, 256, 256 * M8_H, A(B_RT, 0) };
+	struct oa5_framebuffer *fb = &S->fb;
+	fb->width = M8_W;
+	fb->height = M8_H;
+	fb->nr_cbufs = 1;
+	fb->cbuf[0] = (struct oa5_surface){ 70, M8_W, M8_H, 256, 256 * M8_H, A(B_RT, 0) };
 
 	/* encoder state */
-	struct oa5_draw_state ds;
-	memset(&ds, 0, sizeof(ds));
-	oa5_viewport_from_metal(&ds, 0, 0, M8_W, M8_H, M8_VP_ZNEAR, M8_VP_ZFAR);
-	ds.cull_mode = 0;
-	ds.front_cw = 0;        /* setFrontFacingWinding: CounterClockwise */
+	struct oa5_draw_state *ds = &S->ds;
+	oa5_viewport_from_metal(ds, 0, 0, M8_W, M8_H, M8_VP_ZNEAR, M8_VP_ZFAR);
+	ds->cull_mode = 0;
+	ds->front_cw = 0;        /* setFrontFacingWinding: CounterClockwise */
 	for (int i = 0; i < 31; i++) {
-		ds.vs.buffers[i].gpu = ds.fs.buffers[i].gpu = ds.vertex_buffers[i].gpu = A(OA5_NO_BO, 0);
+		ds->vs.buffers[i].gpu = ds->fs.buffers[i].gpu = ds->vertex_buffers[i].gpu = A(OA5_NO_BO, 0);
 	}
 	uint32_t vsize = tex ? sizeof(m8_tex_vtx) : sizeof(m8_grad_vtx);
-	ds.vs.buffers[0] = (struct oa5_buffer){ A(B_VBUF, 0), tex ? (const void *)m8_tex_vtx : (const void *)m8_grad_vtx,
+	ds->vs.buffers[0] = (struct oa5_buffer){ A(B_VBUF, 0), tex ? (const void *)m8_tex_vtx : (const void *)m8_grad_vtx,
 		vsize };
-	ds.vs.buffers[2] = (struct oa5_buffer){ A(B_ARENA, 0x100), m8_mvp, sizeof(m8_mvp) };
-	static struct oa5_texture t16;
-	static struct oa5_sampler smp;
+	ds->vs.buffers[2] = (struct oa5_buffer){ A(B_ARENA, 0x100), m8_mvp, sizeof(m8_mvp) };
 	if (tex) {
-		ds.vs.buffers[3] = (struct oa5_buffer){ A(B_ARENA, 0x200), m8_texmat, sizeof(m8_texmat) };
-		ds.fs.buffers[2] = (struct oa5_buffer){ A(B_ARENA, 0x300), m8_lodbias, sizeof(m8_lodbias) };
+		ds->vs.buffers[3] = (struct oa5_buffer){ A(B_ARENA, 0x200), m8_texmat, sizeof(m8_texmat) };
+		ds->fs.buffers[2] = (struct oa5_buffer){ A(B_ARENA, 0x300), m8_lodbias, sizeof(m8_lodbias) };
 		uint32_t pitch = ((M8_TEX_W + 63) & ~63u) * 4;       /* objects.c's texture layout */
-		t16 = (struct oa5_texture){ 70, 2, M8_TEX_W, M8_TEX_H, 1, 1, pitch, om_m8_layer_size(pitch, M8_TEX_H), 0,
+		S->t16 = (struct oa5_texture){ 70, 2, M8_TEX_W, M8_TEX_H, 1, 1, pitch, om_m8_layer_size(pitch, M8_TEX_H), 0,
 			A(B_TEX, 0) };
-		ds.fs.textures[3] = &t16;
+		ds->fs.textures[3] = &S->t16;
 		/* [[MTLSamplerDescriptor alloc] init] */
-		om_m8_sampler_init(&smp, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);
-		ds.fs.samplers[0] = &smp;
+		om_m8_sampler_init(&S->smp, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);
+		ds->fs.samplers[0] = &S->smp;
 	}
 	for (int i = 0; i < 31; i++) {
-		ds.vertex_buffers[i] = ds.vs.buffers[i];
+		ds->vertex_buffers[i] = ds->vs.buffers[i];
 	}
-	struct oa5_draw d;
-	memset(&d, 0, sizeof(d));
-	d.primitive = 3;
-	d.vertex_count = 3;
-	d.instance_count = 1;
-	d.index_buffer.bo = OA5_NO_BO;
+	S->d.primitive = 3;
+	S->d.vertex_count = 3;
+	S->d.instance_count = 1;
+	S->d.index_buffer.bo = OA5_NO_BO;
+	return 0;
+}
 
-	static uint32_t dw[24 << 10];
-	static struct oa5_reloc rel[1024];
+#define MAXDW (24u << 10)
+static uint32_t g_dw[4][MAXDW];
+static struct oa5_reloc g_rel[4][4096];
+
+struct stream {
+	uint32_t *dw;
+	struct oa5_reloc *rel;
+	uint32_t n, nrel;
+};
+
+/* as ocean_a5xx_emit.c */
+static uint32_t
+parity(uint32_t v)
+{
+	v ^= v >> 16;
+	v ^= v >> 8;
+	v ^= v >> 4;
+	return (0x9669u >> (v & 0xf)) & 1u;
+}
+
+/* the index just past marker K's value dword (CP_SCRATCH_REG(6) = K), from FROM; 0 if none */
+static uint32_t
+after_mark(const struct stream *s, uint32_t k, uint32_t from)
+{
+	uint32_t reg = REG5_CP_SCRATCH_REG(6) & 0x3ffff;
+	uint32_t h = 0x40000000u | 1u | parity(1) << 7 | reg << 8 | parity(reg) << 27;    /* pkt4(reg, 1) */
+	for (uint32_t i = from; i + 1 < s->n; i++) {
+		if (s->dw[i] == h && s->dw[i + 1] == k) {
+			return i + 2;
+		}
+	}
+	return 0;
+}
+
+/* the first pkt4 to REG at or after FROM, before TO; TO if none */
+static uint32_t
+find_pkt4(const struct stream *s, uint32_t reg, uint32_t from, uint32_t to)
+{
+	for (uint32_t i = from; i < to;) {
+		uint32_t h = s->dw[i];
+		if (h >> 28 == 4) {
+			if (((h >> 8) & 0x3ffff) == reg) {
+				return i;
+			}
+			i += 1 + (h & 0x7f);
+		} else if (h >> 28 == 7) {
+			i += 1 + (h & 0x3fff);
+		} else {
+			return to;
+		}
+	}
+	return to;
+}
+
+/* append S[from, to) to E (relocations re-based) */
+static void
+splice(struct stream *e, const struct stream *s, uint32_t from, uint32_t to)
+{
+	for (uint32_t i = 0; i < s->nrel; i++) {
+		if (s->rel[i].idx >= from && s->rel[i].idx < to) {
+			e->rel[e->nrel] = s->rel[i];
+			e->rel[e->nrel++].idx = s->rel[i].idx - from + e->n;
+		}
+	}
+	memcpy(e->dw + e->n, s->dw + from, (to - from) * 4u);
+	e->n += to - from;
+}
+
+static int
+same_stream(const struct stream *a, const struct stream *b)
+{
+	if (a->n != b->n || a->nrel != b->nrel || memcmp(a->dw, b->dw, a->n * 4u)) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < a->nrel; i++) {
+		const struct oa5_reloc *x = &a->rel[i], *y = &b->rel[i];
+		if (x->idx != y->idx || x->bo != y->bo || x->hi != y->hi || x->orv != y->orv || x->offset != y->offset) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+emit_one(struct stream *s, struct scene *S, int slot)
+{
 	struct oa5_ring r;
-	oa5_ring_init(&r, dw, 24 << 10, rel, 1024);
+	oa5_ring_init(&r, g_dw[slot], MAXDW, g_rel[slot], 4096);
 	r.markers = true;
-	if (om_m8_emit(&r, &fb, &p, &ds, &d, A(B_SCRATCH, 0)) != 0) {
+	if (om_m8_emit(&r, &S->fb, &S->p, &S->ds, &S->d, A(B_SCRATCH, 0)) != 0) {
 		fprintf(stderr, "emit: %s\n", r.msg);
+		return -1;
+	}
+	*s = (struct stream){ g_dw[slot], g_rel[slot], r.n, r.nrelocs };
+	return 0;
+}
+
+static int
+pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
+{
+	static struct scene sc[3];
+	static struct oa5_prebaked pb[3];
+	static struct osc_entry fetch_fs;
+	char msg[192];
+	for (int t = 0; t < 3; t++) {
+		if (build(&sc[t], f, pl, pln, t == 1, OA5_COMPAT_VARMASK_WITH_POS, 0) != 0) {
+			return 1;
+		}
+		if (t == 2) {   /* grad with an FS that reads the render target (the flag is all the emitter uses) */
+			fetch_fs = *sc[t].fs;
+			fetch_fs.flags |= OSC_F_FB_FETCH;
+			sc[t].fs = sc[t].p.fs.e = &fetch_fs;
+			sc[t].p.fs.code = A(B_FS, 0x2000);
+			static uint8_t table[4096];
+			uint32_t n = oa5_tex_table_size(&sc[t].p.fs);  /* the fb read goes through the texture table */
+			sc[t].ds.fs.tex_table = (struct oa5_mem){ table, A(B_ARENA, 0x1000), n < sizeof(table) ? n : 0 };
+		}
+		if (oa5_prebake(&sc[t].p, &pb[t], NULL, NULL, msg, sizeof(msg)) != 0) {
+			fprintf(stderr, "pass: %s\n", msg);
+			return 1;
+		}
+	}
+	/* what a continued draw with framebuffer fetch adds after the barrier */
+	uint32_t inval_dw[32];
+	struct oa5_ring ir;
+	oa5_ring_init(&ir, inval_dw, 32, NULL, 0);
+	oa5_emit_tex_invalidate(&ir);
+	struct stream inval = { inval_dw, NULL, ir.n, 0 };
+	uint32_t bar_dw[32];
+	oa5_ring_init(&ir, bar_dw, 32, NULL, 0);
+	oa5_emit_fb_read_barrier(&ir);
+	uint32_t nbar = ir.n;
+	static const int pairs[5][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 0, 2 }, { 2, 2 } };
+	static const char *const nm[3] = { "grad", "tex", "fetch" };
+	uint32_t fini = om_m8_fini_dwords(1);
+	int bad = 0;
+	for (int k = 0; k < 5; k++) {
+		int a = pairs[k][0], b = pairs[k][1], same = a == b;
+		struct stream fa, fb_, c, e = { g_dw[3], g_rel[3], 0, 0 };
+		if (emit_one(&fa, &sc[a], 0) || emit_one(&fb_, &sc[b], 1)) {
+			return 1;
+		}
+		/* render.c's way: prebaked first draw; its fini taken off; the second continues the pass */
+		struct oa5_ring r;
+		oa5_ring_init(&r, g_dw[2], MAXDW, g_rel[2], 4096);
+		r.markers = true;
+		if (om_m8_emit_ex(&r, &sc[a].fb, &sc[a].p, &pb[a], 0, 0, &sc[a].ds, &sc[a].d, A(B_SCRATCH, 0)) != 0) {
+			fprintf(stderr, "emit_ex: %s\n", r.msg);
+			return 1;
+		}
+		struct stream first = { g_dw[2], g_rel[2], r.n, r.nrelocs };
+		int first_ok = same_stream(&first, &fa);
+		r.n -= fini;
+		while (r.nrelocs && r.relocs[r.nrelocs - 1].idx >= r.n) {
+			r.nrelocs--;
+		}
+		if (om_m8_emit_ex(&r, &sc[b].fb, &sc[b].p, &pb[b], 1, same, &sc[b].ds, &sc[b].d, A(B_SCRATCH, 0)) != 0) {
+			fprintf(stderr, "emit_ex: %s\n", r.msg);
+			return 1;
+		}
+		c = (struct stream){ g_dw[2], g_rel[2], r.n, r.nrelocs };
+		/* expected: draw A up to its draw packet, draw B from its state; same pipeline: B's program left out */
+		uint32_t a7 = after_mark(&fa, 7, 0), b3 = after_mark(&fb_, 3, 0), b4 = after_mark(&fb_, 4, b3);
+		uint32_t prog = find_pkt4(&fb_, REG5_HLSQ_VS_CONFIG & 0x3ffff, b3, b4);
+		int fetch = (sc[b].fs->flags & OSC_F_FB_FETCH) != 0;
+		if (!a7 || !b3 || !b4 || prog >= b4 || (fetch && memcmp(fb_.dw + b3, bar_dw, nbar * 4u))) {
+			fprintf(stderr, "pass: markers / program / fb read barrier not found\n");
+			return 1;
+		}
+		splice(&e, &fa, 0, a7);
+		if (fetch) {    /* barrier, then the texture cache invalidate the restore did */
+			splice(&e, &fb_, b3, b3 + nbar);
+			splice(&e, &inval, 0, inval.n);
+			b3 += nbar;
+		}
+		if (same) {
+			splice(&e, &fb_, b3, prog);
+			splice(&e, &fb_, b4 - 2, fb_.n);       /* marker 4 itself stays */
+		} else {
+			splice(&e, &fb_, b3, fb_.n);
+		}
+		int ok = first_ok && same_stream(&c, &e) && fa.n - a7 == fini;
+		bad |= !ok;
+		printf("pass %s+%s: prebaked first draw %s (%u dwords / %u relocs); pass %u dwords / %u relocs against "
+		       "two draws %u + %u (%s): %s\n", nm[a], nm[b], first_ok ? "identical" : "DIFFERENT", fa.n, fa.nrel, c.n,
+		       c.nrel, fa.n, fb_.n, same ? "no restore, prep or program in the second" : "no restore or prep in the second",
+		       ok ? (fetch ? "ok (fb read barrier + texture cache invalidate)" : "ok") : "WRONG");
+	}
+	printf(bad ? "pass: FAILED\n" : "pass: ok\n");
+	return bad;
+}
+
+static double
+now_us(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+
+static int
+bench(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned n)
+{
+	static struct scene S;
+	static struct oa5_prebaked pb;
+	char msg[192];
+	if (build(&S, f, pl, pln, 1, OA5_COMPAT_VARMASK_WITH_POS, 1) != 0 ||
+	    oa5_prebake(&S.p, &pb, NULL, NULL, msg, sizeof(msg)) != 0) {
 		return 1;
 	}
-	for (uint32_t i = 0; i < r.n; i++) {
-		printf("dw %08x\n", dw[i]);
+	static uint32_t big[1u << 20];
+	static struct oa5_reloc rel[DRAW_RELOCS_BENCH];
+	uint32_t fini = om_m8_fini_dwords(1);
+	for (int mode = 0; mode < 2; mode++) {
+		double best = 1e30;
+		uint32_t total = 0;
+		for (int rep = 0; rep < 50; rep++) {
+			double t0 = now_us();
+			uint32_t pos = 0;
+			for (unsigned i = 0; i < n; i++) {
+				struct oa5_ring r;
+				if (mode == 0) {        /* before: a ring per draw (render.c's st->dw), appended */
+					static uint32_t dw[24u << 10];
+					oa5_ring_init(&r, dw, 24u << 10, rel, DRAW_RELOCS_BENCH);
+					r.markers = true;
+					if (om_m8_emit(&r, &S.fb, &S.p, &S.ds, &S.d, A(B_SCRATCH, 0)) != 0) {
+						return 1;
+					}
+					memcpy(big + pos, dw, r.n * 4u);
+					pos += r.n;
+				} else {                /* after: straight into the stream, no relocation table */
+					oa5_ring_init(&r, big + pos, (1u << 20) - pos, NULL, 0);
+					r.markers = true;
+					if (i) {
+						r.dw -= fini;
+						r.cap += fini;
+					}
+					if (om_m8_emit_ex(&r, &S.fb, &S.p, &pb, i != 0, 1, &S.ds, &S.d, A(B_SCRATCH, 0)) != 0) {
+						fprintf(stderr, "%s\n", r.msg);
+						return 1;
+					}
+					pos = (uint32_t)(r.dw - big) + r.n;
+				}
+			}
+			double t = now_us() - t0;
+			if (t < best) {
+				best = t;
+			}
+			total = pos;
+		}
+		printf("bench %s: %u draws: %u dwords (%u per draw), %.2f us per draw (host)\n",
+		       mode ? "after (prebaked program, one pass)" : "before (full sequence per draw)", n, total, total / n,
+		       best / n);
 	}
-	for (uint32_t i = 0; i < r.nrelocs; i++) {
-		printf("reloc %u %u %u %llx %08x\n", rel[i].idx, rel[i].bo, rel[i].hi, (unsigned long long)rel[i].offset,
-		       rel[i].orv);
+	return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc < 4) {
+		fprintf(stderr, "usage: m8-host CACHE PIPELINELIB_FUNCTIONS grad|tex [mesa|driver] | pass | bench [N]\n");
+		return 2;
+	}
+	size_t clen, pln;
+	void *cbuf = slurp(argv[1], &clen);
+	uint8_t *pl = slurp(argv[2], &pln);
+	struct osc_file f;
+	if (!cbuf || osc_open(&f, cbuf, clen) != 0 || !pl) {
+		fprintf(stderr, "cannot read the cache or the pipelinelib\n");
+		return 1;
+	}
+	if (!strcmp(argv[3], "pass")) {
+		return pass_check(&f, pl, pln);
+	}
+	if (!strcmp(argv[3], "bench")) {
+		unsigned n = argc > 4 ? (unsigned)atoi(argv[4]) : 50;
+		return bench(&f, pl, pln, n < 1 ? 1 : n > 1000 ? 1000 : n);     /* 1000 x 739 dwords fit the stream */
+	}
+	int tex = !strcmp(argv[3], "tex");
+	/* default: gen-pipe's M7 choices (TWO_QUADS + VARMASK_WITH_POS); "driver": what render.c
+	 * emits by default (FS thread size from the cache entry); "mesa": OCEANMETAL_MESA_STATE=1 */
+	uint32_t compat = OA5_COMPAT_FS_TWO_QUADS | OA5_COMPAT_VARMASK_WITH_POS;
+	if (argc > 4 && !strcmp(argv[4], "mesa")) {
+		compat = 0;
+	} else if (argc > 4 && !strcmp(argv[4], "driver")) {
+		compat = OA5_COMPAT_VARMASK_WITH_POS;
+	}
+	static struct scene S;
+	if (build(&S, &f, pl, pln, tex, compat, 0) != 0) {
+		return 1;
+	}
+	S.p.vs.code = A(B_VS, 0);
+	S.p.fs.code = A(B_FS, 0);
+	printf("entry %u %u\n", (unsigned)(S.vs - f.entries), (unsigned)(S.fs - f.entries));
+	struct stream st;
+	if (emit_one(&st, &S, 0) != 0) {
+		return 1;
+	}
+	for (uint32_t i = 0; i < st.n; i++) {
+		printf("dw %08x\n", st.dw[i]);
+	}
+	for (uint32_t i = 0; i < st.nrel; i++) {
+		printf("reloc %u %u %u %llx %08x\n", st.rel[i].idx, st.rel[i].bo, st.rel[i].hi,
+		       (unsigned long long)st.rel[i].offset, st.rel[i].orv);
 	}
 	return 0;
 }

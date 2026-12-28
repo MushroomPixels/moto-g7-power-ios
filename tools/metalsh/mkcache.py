@@ -5,7 +5,8 @@ C view: tools/metalsh/ocean_shader_cache.h).
 
     python3 -I tools/metalsh/mkcache.py [-o OUT.cache] [-j N] [--variants FILE]... [--tile-fallback]
                                         [--ca-set adreno|pipelinelib|all|none] [--desc PIPELINES.DESC]
-                                        [LIB.metallib | LIBDIR]...
+                                        [--ubo-speculate all|used|none] [--air2ir3-flag FLAG]...
+                                        [--air2ir3 PATH] [--work DIR] [LIB.metallib | LIBDIR]...
 
 Defaults: QuartzCore's default.metallib (build/metalre-sh/QuartzCore-default.metallib)
 and the 451 pipelinelib metallibs (build/metalre-sh/pl/libs/*.metallib), output
@@ -34,7 +35,20 @@ constants (the 451 pipelinelib functions are already specialised: none). --tile-
 retries functions that fail on an imageblock argument with air2ir3 -tile-fallback
 (imageblock reads become texel fetches of the render target, entry flag
 TILE_FALLBACK). Functions that do not
-compile are listed in the report, not in the cache. The cache holds output of
+compile are listed in the report, not in the cache.
+
+air2ir3 options for every compile:
+- --ubo-speculate: which constant-buffer reads behind branches go to the const file
+  (docs/metal-shader-perf.md 3.1). all (default, air2ir3 -ubo-speculate-all): every
+  constant buffer, the draw's emitter uploads zeros for an unbound pushed buffer and
+  clamps pushes to the bound length (ocean_a5xx_emit.c emit_consts); used: only
+  buffers the shader also reads unconditionally (air2ir3's own default); none:
+  -no-ubo-speculate (the old code);
+- --air2ir3-flag FLAG (repeatable): passed through as is;
+- --air2ir3 PATH (default build/metalsh/air2ir3), --work DIR (default
+  build/metalsh/cache-work): e.g. a git worktree using the main checkout's compiler.
+The flags are part of the header's tool id (SHA-256 of the binary and the flags) and
+of the report's first line. The cache holds output of
 Apple's shaders: it stays under build/ and is never committed.
 """
 import concurrent.futures as cf
@@ -194,9 +208,14 @@ def compile_one(job):
     return job, ok, err
 
 
+# air2ir3 options for every compile (--ubo-speculate, --air2ir3-flag)
+UBO_SPECULATE = {'all': ['-ubo-speculate-all'], 'used': [], 'none': ['-no-ubo-speculate']}
+AIR2IR3_FLAGS = list(UBO_SPECULATE['all'])
+
+
 def compile_with(job, extra):
     bc, out, fcs = job
-    args = [AIR2IR3, '-o', out + '.bin', '-r', out + '.json'] + extra
+    args = [AIR2IR3, '-o', out + '.bin', '-r', out + '.json'] + AIR2IR3_FLAGS + extra
     for fid, val in fcs:
         args += ['-fc', f'{fid}={val}']
     args.append(bc)
@@ -476,7 +495,8 @@ def resolve_variant(f, kvs):
 
 
 def main(argv):
-    global TILE_FALLBACK
+    global TILE_FALLBACK, AIR2IR3, WORK, AIR2IR3_FLAGS
+    speculate, extra_flags = 'all', []
     out = os.path.join(REPO, 'build/metalsh/ocean-shaders.cache')
     jobs_n = os.cpu_count() or 4
     variants = []
@@ -501,6 +521,17 @@ def main(argv):
             ca_set, i = argv[i + 1], i + 2
         elif a == '--desc':
             desc_path, i = argv[i + 1], i + 2
+        elif a == '--ubo-speculate':
+            speculate, i = argv[i + 1], i + 2
+            if speculate not in UBO_SPECULATE:
+                sys.exit(f'--ubo-speculate {speculate}: all, used or none')
+        elif a == '--air2ir3-flag':
+            extra_flags.append(argv[i + 1])
+            i += 2
+        elif a == '--air2ir3':
+            AIR2IR3, i = os.path.abspath(argv[i + 1]), i + 2
+        elif a == '--work':
+            WORK, i = os.path.abspath(argv[i + 1]), i + 2
         elif a in ('-h', '--help'):
             print(__doc__)
             return 0
@@ -518,6 +549,8 @@ def main(argv):
             paths.append(p)
     if not os.access(AIR2IR3, os.X_OK):
         sys.exit(f'{AIR2IR3} missing: run tools/metalsh/build.sh')
+    AIR2IR3_FLAGS = UBO_SPECULATE[speculate] + extra_flags
+    print(f'air2ir3 {" ".join(AIR2IR3_FLAGS) or "(no options)"} (--ubo-speculate {speculate})', file=sys.stderr)
     ca = []
     if ca_set != 'none':
         import cavariants
@@ -614,7 +647,8 @@ def main(argv):
     off += -off % 64
     data_off = off
     file_size = data_off + len(data.buf)
-    tool = hashlib.sha256(open(AIR2IR3, 'rb').read()).digest()[:16]
+    tool = hashlib.sha256(open(AIR2IR3, 'rb').read() +
+                          ''.join('\0' + f for f in AIR2IR3_FLAGS).encode()).digest()[:16]
     hdr = struct.pack(HEADER_FMT, MAGIC, VERSION, HEADER_PAD, 506, 0x05000600, len(uniq), ENTRY_SIZE, entries_off,
                       len(lib_recs), LIB_SIZE, libs_off, len(aliases), ALIAS_SIZE, aliases_off,
                       strings_off, len(strings_b), data_off, len(data.buf), file_size, 0, tool)
@@ -631,7 +665,7 @@ def main(argv):
     code = sum(len(w['bin']) for w in uniq)
     with open(out + '.txt', 'w') as rep:
         rep.write(f'{out}: {len(uniq)} entries ({dups} duplicate keys dropped), {file_size} bytes, '
-                  f'code {code} bytes, {len(failed)} failed\n')
+                  f'code {code} bytes, {len(failed)} failed; air2ir3 {" ".join(AIR2IR3_FLAGS) or "(no options)"}\n')
         for w, err in failed:
             rep.write(f'FAIL {w["libname"]}:{w["name"]} {" ".join(f"{a}={b}" for a, b in w["fcs"])}: {err}\n')
         for w in uniq:

@@ -293,6 +293,14 @@ miss_main(int argc, char **argv)
 			bad++;
 			continue;
 		}
+		static struct oa5_prebaked pbk;
+		p.vs.code = (struct oa5_addr){ 0, 0, 0x100000 };
+		p.fs.code = (struct oa5_addr){ 0, 0, 0x200000 };
+		if (oa5_prebake(&p, &pbk, NULL, NULL, pm, sizeof(pm)) != 0) {     /* render.c's program packets */
+			printf("set %u: fallback pipeline prebake: %s\n", i + 1, pm);
+			bad++;
+			continue;
+		}
 		nlink++;
 		if (fb.unlinked_ok[0]) {
 			nneed++;
@@ -306,7 +314,7 @@ miss_main(int argc, char **argv)
 	unsigned gn = 0;
 	const struct osc_fc *gf = generic ? osc_fcs(&f, generic, &gn) : NULL;
 	printf("fc-host --miss: %u cached A1 specialised fragment sets as misses: %u fall back to generic entry %d "
-	       "(%u constants), %u link with their fixed_vert_lph_spc (%u only with the unwritten-varying list)\n",
+	       "(%u constants), %u link with their fixed_vert_lph_spc and prebake (%u only with the unwritten-varying list)\n",
 	       nsets, nfb, generic ? (int)(generic - f.entries) : -1, gn, nlink, nneed);
 	(void)gf;
 	if (!nsets || nfb != nsets || nlink != nsets) {
@@ -537,6 +545,144 @@ generic_check(const struct osc_file *f, const struct om_mlib_fn *fns, unsigned n
 	return bad || sets == 0;
 }
 
+/*
+ * CA_DISABLE_GENERIC_SHADERS (docs/m9-bringup.md section 11): CoreAnimation compiles only
+ * specialised pipelines, fixed_frag_lph_c{ph,pf} with all 58 constants plus
+ * fixed_vert_lph_spc with the same vertex layout and texcoord counts. Every
+ * cached A1 specialised fragment set must link with its cached vertex set
+ * (BGRA8Unorm and RGBA16Float targets, CA's vertex attributes) and have its
+ * program packets prebaked (render.c, oa5_prebake: within OA5_PROG_MAXDW); the
+ * whole fixed_vert_lph_spc space CA can ask for (layout 0..2, texcoord counts
+ * 0..3 each) must be cached, so a vertex set never misses (misses of fragment
+ * sets fall back, fc-host --miss). Also prebakes the generic pairs.
+ */
+static int
+specialised_check(const struct osc_file *f, const struct om_mlib_fn *fns, unsigned nfn, const char *variants)
+{
+	char ln[8192], tmp[8192], msg[256];
+	unsigned vspace = 0, vcached = 0, sets = 0, ok = 0, bad = 0, maxprog = 0, nbake = 0;
+	const struct om_mlib_fn *vfn;
+	struct osc_fc vrec[8];
+	unsigned nv;
+	for (unsigned lay = 0; lay < 3; lay++) {
+		for (unsigned t0 = 0; t0 < 4; t0++) {
+			for (unsigned t1 = 0; t1 < 4; t1++) {
+				vspace++;
+				snprintf(tmp, sizeof(tmp), "fixed_vert_lph_spc fc_generic:bool=0 fc_texcoord_count0:uchar=%u "
+				    "fc_texcoord_count1:uchar=%u fc_vertex_layout:uchar=%u", t0, t1, lay);
+				if (parse_set(tmp, fns, nfn, &vfn, vrec, &nv, msg, sizeof(msg)) == 0 &&
+				    osc_find(f, vfn->hash, osc_fc_digest(vrec, nv))) {
+					vcached++;
+				} else {
+					printf("fc-host: specialised: vertex set layout %u texcoords %u/%u not cached\n", lay, t0, t1);
+					bad++;
+				}
+			}
+		}
+	}
+	FILE *vf = fopen(variants, "r");
+	if (!vf) {
+		return 1;
+	}
+	while (fgets(ln, sizeof(ln), vf)) {
+		char *h = strchr(ln, '#');
+		if (h) {
+			*h = 0;
+		}
+		size_t n = strlen(ln);
+		while (n && (ln[n - 1] == ' ' || ln[n - 1] == '\n')) {
+			ln[--n] = 0;
+		}
+		int generic = has_kv(ln, "fc_generic:bool=1");
+		if ((strncmp(ln, "fixed_frag_lph_cph ", 19) && strncmp(ln, "fixed_frag_lph_cpf ", 19)) ||
+		    !has_kv(ln, "fc_attachment_count:uchar=1")) {
+			continue;
+		}
+		const struct om_mlib_fn *fn;
+		struct osc_fc rec[64];
+		unsigned nrec;
+		cpy(tmp, sizeof(tmp), ln);
+		const struct osc_entry *fs = NULL;
+		if (parse_set(tmp, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) == 0) {
+			fs = osc_find(f, fn->hash, osc_fc_digest(rec, nrec));
+		}
+		uint32_t lay = 0, tc0 = 0, tc1 = 0, t;
+		for (unsigned k = 0; fs && k < nrec; k++) {
+			const char *nm;
+			if (om_mlib_fc_name(fn, rec[k].id, &nm, &t) == 0) {
+				lay = strcmp(nm, "fc_vertex_layout") ? lay : rec[k].value;
+				tc0 = strcmp(nm, "fc_texcoord_count0") ? tc0 : rec[k].value;
+				tc1 = strcmp(nm, "fc_texcoord_count1") ? tc1 : rec[k].value;
+			}
+		}
+		if (generic) {
+			snprintf(tmp, sizeof(tmp), "fixed_vert_lph_gen fc_base_color:bool=0 fc_generic:bool=1 fc_vertex_layout:uchar=0");
+		} else {
+			snprintf(tmp, sizeof(tmp), "fixed_vert_lph_spc fc_generic:bool=0 fc_texcoord_count0:uchar=%u "
+			    "fc_texcoord_count1:uchar=%u fc_vertex_layout:uchar=%u", tc0, tc1, lay);
+		}
+		const struct osc_entry *vs = NULL;
+		if (parse_set(tmp, fns, nfn, &vfn, vrec, &nv, msg, sizeof(msg)) == 0) {
+			vs = osc_find(f, vfn->hash, osc_fc_digest(vrec, nv));
+		}
+		sets += !generic;
+		if (!fs || !vs) {
+			printf("fc-host: specialised: %s: %s\n", ln, !fs ? "fragment set not cached" : "vertex set not cached");
+			bad++;
+			continue;
+		}
+		static const uint32_t fmts[2] = { 80, 115 };
+		for (int k = 0; k < 2; k++) {
+			struct om_m8_color color[8];
+			memset(color, 0, sizeof(color));
+			color[0].pixel_format = fmts[k];
+			color[0].blend = (struct oa5_blend){ 1, 0, 0, 1, 5, 1, 5, 0xf };    /* source-over */
+			struct oa5_vertex_attr attr[31];
+			struct oa5_vertex_layout layout[31];
+			memset(attr, 0, sizeof(attr));
+			memset(layout, 0, sizeof(layout));
+			if (!generic) {
+				for (int a = 0; a < 31; a++) {
+					layout[a] = (struct oa5_vertex_layout){ 0, 1, 1 };
+				}
+				attr[0] = (struct oa5_vertex_attr){ 31, 0, 0 };  /* position float4 */
+				attr[1] = (struct oa5_vertex_attr){ 29, 16, 0 }; /* texcoord0 float2 */
+				attr[2] = (struct oa5_vertex_attr){ 29, 24, 0 }; /* texcoord1 float2 */
+				attr[3] = (struct oa5_vertex_attr){ 27, 32, 0 }; /* color half4 */
+				attr[4] = (struct oa5_vertex_attr){ 28, 40, 0 }; /* point size float */
+				layout[0].stride = 44;
+			}
+			struct oa5_pipeline p;
+			char pm[192];
+			static struct oa5_prebaked pb;
+			if (om_m8_pipeline_init(&p, f, vs, fs, 8, color, attr, layout, 0, OA5_COMPAT_VARMASK_WITH_POS, pm,
+			        sizeof(pm)) != 0) {
+				printf("fc-host: specialised: entries %u + %u format %u: %s\n", (unsigned)(vs - f->entries),
+				       (unsigned)(fs - f->entries), fmts[k], pm);
+				bad++;
+				continue;
+			}
+			p.vs.code = (struct oa5_addr){ 0, 0, 0x100000 };
+			p.fs.code = (struct oa5_addr){ 0, 0, 0x200000 };
+			if (oa5_prebake(&p, &pb, NULL, NULL, pm, sizeof(pm)) != 0) {
+				printf("fc-host: specialised: entries %u + %u: prebake: %s\n", (unsigned)(vs - f->entries),
+				       (unsigned)(fs - f->entries), pm);
+				bad++;
+				continue;
+			}
+			nbake++;
+			maxprog = pb.n > maxprog ? pb.n : maxprog;
+			ok += !generic;
+		}
+	}
+	fclose(vf);
+	printf("fc-host: specialised pipelines (CA_DISABLE_GENERIC_SHADERS): %u/%u fixed_vert_lph_spc sets cached; "
+	       "%u A1 fragment sets, %u of %u pipelines (BGRA8Unorm, RGBA16Float, source-over) link with their vertex set; "
+	       "%u programs (with the generic pairs) prebaked, at most %u of %u dwords\n",
+	       vcached, vspace, sets, ok, 2 * sets, nbake, maxprog, OA5_PROG_MAXDW);
+	return bad || sets == 0 || ok != 2 * sets || vcached != vspace;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -676,6 +822,9 @@ main(int argc, char **argv)
 	       "%u bad; %u functions with constants also have their no-constant entry; %d/3 refusals\n",
 	       lines, found, maxn, bad, fixed, refused);
 	if (generic_check(&f, fns, nfn, argv[3]) != 0) {
+		bad++;
+	}
+	if (specialised_check(&f, fns, nfn, argv[3]) != 0) {
 		bad++;
 	}
 	if (bad || !lines || refused != 3 || fixed == 0) {

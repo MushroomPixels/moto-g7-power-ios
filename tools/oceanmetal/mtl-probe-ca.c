@@ -28,11 +28,27 @@
  *  6. "nil attachment": a render pass whose colour attachment has no texture
  *     (CA's warmup passes for the formats we refuse) must not fail the command
  *     buffer it is in.
+ *  7. "timing" (unless --no-ca-timing): a CoreAnimation-like frame, timed: 50
+ *     image layers (a full-screen wallpaper, then 49 128x128 icons; BGRA8
+ *     textures, source-over blending, drawIndexedPrimitives of one quad each,
+ *     setFragmentTexture: per draw) into a 720x1520 BGRA IOSurface, with CA's
+ *     specialised image-layer pipeline (fixed_vert_lph_spc VfxU100Xh +
+ *     fixed_frag_lph_cph TimgA2Xhf_Isrc/A1, all 58 constants), 30 frames one at
+ *     a time (encode, commit, GPU = GPUEndTime - GPUStartTime, frame, in ms)
+ *     and 30 pipelined (ms per frame); then 5 frames of the same through the
+ *     generic fallback (an image-layer set the cache does not have, the miss
+ *     kept out of the miss file). Both pictures must be right (an icon pixel,
+ *     a wallpaper pixel):
+ *       mtl-probe: CA frame timing (specialised TimgA2Xhf_Isrc/A1): 50 image layers
+ *       per frame ...: encode E ms, commit C ms, GPU G ms, frame F ms (one at a
+ *       time); pipelined P ms/frame over 30 frames; pixels ...: ok
  * "mtl-probe: CA frame PASS" or "CA frame FAIL".
  *
  * SPDX-License-Identifier: MIT
  */
 #include "runtime.h"
+
+extern int g_ca_timing;
 
 int mtl_probe_ca(id dev, void (*say)(const char *));
 
@@ -396,6 +412,376 @@ nil_attachment(id dev, id q)
 	return result("nil attachment", st == CB_COMPLETED && px[0] == 0xff00ff00u);
 }
 
+/* ------------------------------------------------------------ 7. CA frame timing */
+
+int setenv(const char *name, const char *value, int overwrite);
+
+#define CT_W 720
+#define CT_H 1520
+#define CT_DRAWS 50
+#define CT_ICON 128
+#define PF_UCHAR3 51            /* MTLDataTypeUChar3 */
+#define VF_FLOAT4 31            /* MTLVertexFormatFloat4 */
+#define VF_FLOAT2 29
+#define VF_HALF4 28
+#define BF_ONE 1
+#define BF_ONE_MINUS_SRC_ALPHA 5
+#define IDX_UINT16 0
+#define PRIM_TRIANGLE 3
+
+struct ct_vtx {
+	float pos[4];
+	float uv[2];
+	uint16_t color[4];      /* half4 */
+};
+
+static double
+ct_ms(uint64_t ticks)
+{
+	static struct mach_timebase_info tb;
+	if (tb.denom == 0) {
+		(void)mach_timebase_info(&tb);
+		if (tb.denom == 0) {
+			tb.numer = tb.denom = 1;
+		}
+	}
+	return (double)ticks * tb.numer / tb.denom / 1e6;
+}
+
+/* V ms with 3 decimals */
+static void
+say_ms3(const char *label, double v)
+{
+	uint64_t us = v > 0 ? (uint64_t)(v * 1000.0 + 0.5) : 0;
+	char b[5] = { '.', (char)('0' + us % 1000 / 100), (char)('0' + us % 100 / 10), (char)('0' + us % 10), 0 };
+	sayu(label, us / 1000);
+	say(b);
+}
+
+/* Pipeline::Spec for an image layer on our device (docs/metal-ca-variants.md section 5,
+ * TimgA2Xhf_Isrc/A1: all 58 constants; NOISE_WIDTH 0) and its vertex set (VfxU100Xh);
+ * NOISE_WIDTH != 0 makes a set the cache does not have: the generic fallback (section 8) */
+static id
+image_layer_pipeline(id dev, uint8_t noise_width)
+{
+	id url = ((id (*)(id, SEL, id))objc_msgSend)(cls("NSURL"), S("fileURLWithPath:"),
+	    str("/System/Library/Frameworks/QuartzCore.framework/default.metallib"));
+	id err = NULL;
+	id lib = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, S("newLibraryWithURL:error:"), url, &err);
+	if (lib == NULL) {
+		return NULL;
+	}
+	static const char *const u8[] = {
+		"fc_attachment_count", "fc_blend_function", "fc_color_inputs0", "fc_color_inputs1", "fc_coord_function0",
+		"fc_coord_function1", "fc_dest_count", "fc_dest_index", "fc_destination_function", "fc_filter0", "fc_filter1",
+		"fc_image_count", "fc_image_function0", "fc_image_function1", "fc_memoryless_index0", "fc_memoryless_index1",
+		"fc_noise_width", "fc_plane_count0", "fc_plane_count1", "fc_texcoord_count0", "fc_texcoord_count1",
+		"fc_texture_function", "fc_vertex_layout",
+	};
+	static const uint8_t u8v[] = { 1, 54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0 };
+	static const char *const b1[] = {
+		"fc_clamp_color", "fc_color_opaque0", "fc_color_opaque1", "fc_debug_xr", "fc_extended_range",
+		"fc_framebuffer_fetch", "fc_framebuffer_sample", "fc_generic", "fc_has_asg_77_weights", "fc_has_attachment_0",
+		"fc_has_attachment_1", "fc_has_attachment_2", "fc_has_color_cube0", "fc_has_color_cube1", "fc_has_color_params",
+		"fc_has_color_trc0", "fc_has_color_trc1", "fc_has_edr_factor", "fc_has_gamma_luts", "fc_has_hdr_scale",
+		"fc_has_image_0A", "fc_has_image_0B", "fc_has_image_0C", "fc_has_image_1A", "fc_has_image_1B", "fc_has_image_1C",
+		"fc_has_lod_bias", "fc_has_lut_tex", "fc_has_noise_scale", "fc_has_noise_tex", "fc_has_premultiply",
+		"fc_has_ycbcr_matrix", "fc_unbounded_range",
+	};
+	static const uint8_t b1v[] = { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0,
+		0, 0, 0, 0, 0 };
+	_Static_assert(sizeof(u8) / sizeof(u8[0]) == sizeof(u8v) && sizeof(b1) / sizeof(b1[0]) == sizeof(b1v) &&
+	    sizeof(u8v) + sizeof(b1v) + 2 == 58, "58 constants");
+	id fcv = msg_id(msg_id(cls("MTLFunctionConstantValues"), "alloc"), "init");
+	for (unsigned i = 0; i < sizeof(u8v); i++) {
+		set_const(fcv, u8[i], DT_UCHAR, i == 16 ? noise_width : u8v[i]);      /* 16: fc_noise_width */
+	}
+	for (unsigned i = 0; i < sizeof(b1v); i++) {
+		set_const(fcv, b1[i], DT_BOOL, b1v[i]);
+	}
+	uint8_t op[4] = { 0, 0, 0, 0 };         /* uchar3 (CA stores 4 bytes) */
+	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(fcv, S("setConstantValue:type:withName:"), op,
+	    PF_UCHAR3, str("fc_color_opcodes0"));
+	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(fcv, S("setConstantValue:type:withName:"), op,
+	    PF_UCHAR3, str("fc_color_opcodes1"));
+	id vcv = msg_id(msg_id(cls("MTLFunctionConstantValues"), "alloc"), "init");
+	set_const(vcv, "fc_generic", DT_BOOL, 0);
+	set_const(vcv, "fc_texcoord_count0", DT_UCHAR, 1);
+	set_const(vcv, "fc_texcoord_count1", DT_UCHAR, 0);
+	set_const(vcv, "fc_vertex_layout", DT_UCHAR, 0);
+	id (*fn_cv)(id, SEL, id, id, id *) = (id (*)(id, SEL, id, id, id *))objc_msgSend;
+	id ff = fn_cv(lib, S("newFunctionWithName:constantValues:error:"), str("fixed_frag_lph_cph"), fcv, &err);
+	id vf = fn_cv(lib, S("newFunctionWithName:constantValues:error:"), str("fixed_vert_lph_spc"), vcv, &err);
+	id ps = NULL;
+	if (ff && vf) {
+		id pd = msg_id(msg_id(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+		msg_v_id(pd, "setVertexFunction:", vf);
+		msg_v_id(pd, "setFragmentFunction:", ff);
+		id ca = msg_id_u64(msg_id(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+		msg_v_u64(ca, "setPixelFormat:", PF_BGRA8);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(ca, S("setBlendingEnabled:"), YES);
+		msg_v_u64(ca, "setSourceRGBBlendFactor:", BF_ONE);
+		msg_v_u64(ca, "setSourceAlphaBlendFactor:", BF_ONE);
+		msg_v_u64(ca, "setDestinationRGBBlendFactor:", BF_ONE_MINUS_SRC_ALPHA);
+		msg_v_u64(ca, "setDestinationAlphaBlendFactor:", BF_ONE_MINUS_SRC_ALPHA);
+		id vd = msg_id(cls("MTLVertexDescriptor"), "vertexDescriptor");
+		id as = msg_id(vd, "attributes");
+		static const uint64_t fmt[4] = { VF_FLOAT4, VF_FLOAT2, 0, VF_HALF4 }, off[4] = { 0, 16, 0, 24 };
+		for (uint64_t a = 0; a < 4; a++) {
+			if (fmt[a]) {
+				id at = msg_id_u64(as, "objectAtIndexedSubscript:", a);
+				msg_v_u64(at, "setFormat:", fmt[a]);
+				msg_v_u64(at, "setOffset:", off[a]);
+				msg_v_u64(at, "setBufferIndex:", 0);
+			}
+		}
+		msg_v_u64(msg_id_u64(msg_id(vd, "layouts"), "objectAtIndexedSubscript:", 0), "setStride:", sizeof(struct ct_vtx));
+		msg_v_id(pd, "setVertexDescriptor:", vd);
+		ps = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, S("newRenderPipelineStateWithDescriptor:error:"), pd, &err);
+		msg_v(pd, "release");
+	}
+	if (ff) {
+		msg_v(ff, "release");
+	}
+	if (vf) {
+		msg_v(vf, "release");
+	}
+	msg_v(fcv, "release");
+	msg_v(vcv, "release");
+	msg_v(lib, "release");
+	return ps;
+}
+
+static id
+ct_texture(id dev, uint32_t w, uint32_t h, uint32_t px)
+{
+	id tex = new_tex(dev, PF_BGRA8, w, h, 0);
+	uint32_t *b = tex ? malloc((size_t)w * h * 4u) : NULL;
+	if (b == NULL) {
+		return tex;
+	}
+	for (uint32_t i = 0; i < w * h; i++) {
+		b[i] = px;
+	}
+	struct region rg = { 0, 0, 0, w, h, 1 };
+	((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(tex,
+	    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), rg, 0, b, (uint64_t)w * 4u);
+	free(b);
+	return tex;
+}
+
+struct ct_scene {
+	id vb, ib, wall, icon[4], samp;
+	float mvp[16], texmat[16], lod;
+};
+
+/* one frame: CT_DRAWS image layers (a full-screen wallpaper, then 128x128 icons on a
+ * 5-column grid), source-over blending, into TEX; the encode time in *ENC_MS */
+static id
+ct_frame(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms)
+{
+	uint64_t t0 = mach_absolute_time();
+	id cb = msg_id(q, "commandBuffer");
+	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", tex);
+	msg_v_u64(ca, "setLoadAction:", LOAD_CLEAR);
+	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+	struct cc4 black = { 0, 0, 0, 1 };
+	((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), black);
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	struct vp6 vp = { 0, 0, CT_W, CT_H, 0, 1 };
+	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+	msg_v_id(enc, "setRenderPipelineState:", ps);
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_tex)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	void (*draw)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t) =
+	    (void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend;
+	set_buf(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+	set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+	set_tex(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+	for (uint64_t d = 0; d < CT_DRAWS; d++) {
+		set_tex(enc, S("setFragmentTexture:atIndex:"), d ? sc->icon[d & 3] : sc->wall, 3);
+		draw(enc, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6,
+		    IDX_UINT16, sc->ib, d * 12);
+	}
+	msg_v(enc, "endEncoding");
+	*enc_ms = ct_ms(mach_absolute_time() - t0);
+	return cb;
+}
+
+static int
+ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, int frames)
+{
+	/* the target: a 720x1520 BGRA IOSurface as CA's (bytesPerRow 2880) */
+	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", CT_W);
+	dict_set_u32(props, "IOSurfaceHeight", CT_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", CT_W * 4);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+	IOSurfaceRef s = IOSurfaceCreate((CFTypeRef)props);
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, CT_W, CT_H, NO);
+	msg_v_u64(td, "setUsage:", USAGE_RT_READ);
+	id tex = s ? ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev,
+	    S("newTextureWithDescriptor:iosurface:plane:"), td, s, 0) : NULL;
+	if (tex == NULL) {
+		if (s) {
+			CFRelease(s);
+		}
+		return result("timing (no IOSurface texture)", 0);
+	}
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	/* one frame at a time: encode, commit, GPU (GPUStartTime..GPUEndTime), frame */
+	double enc = 0, com = 0, gpu = 0, frame = 0, e1;
+	uint64_t st_all = CB_COMPLETED;
+	void *pool = objc_autoreleasePoolPush();
+	id warm = ct_frame(q, tex, ps, sc, &e1);
+	msg_v(warm, "commit");
+	msg_v(warm, "waitUntilCompleted");
+	objc_autoreleasePoolPop(pool);
+	for (int f = 0; f < frames; f++) {
+		pool = objc_autoreleasePoolPush();
+		uint64_t t0 = mach_absolute_time();
+		id cb = ct_frame(q, tex, ps, sc, &e1);
+		uint64_t t1 = mach_absolute_time();
+		msg_v(cb, "commit");
+		uint64_t t2 = mach_absolute_time();
+		msg_v(cb, "waitUntilCompleted");
+		uint64_t t3 = mach_absolute_time();
+		enc += e1;
+		com += ct_ms(t2 - t1);
+		gpu += (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+		frame += ct_ms(t3 - t0);
+		if (msg_u64(cb, "status") != CB_COMPLETED) {
+			st_all = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+	}
+	/* pipelined: frames commits back to back, then wait for the last */
+	pool = objc_autoreleasePoolPush();
+	uint64_t p0 = mach_absolute_time();
+	id last = NULL;
+	for (int f = 0; f < frames; f++) {
+		id cb = ct_frame(q, tex, ps, sc, &e1);
+		msg_v(cb, "commit");
+		last = cb;
+	}
+	msg_v(last, "waitUntilCompleted");
+	double piped = ct_ms(mach_absolute_time() - p0) / frames;
+	if (msg_u64(last, "status") != CB_COMPLETED) {
+		st_all = msg_u64(last, "status");
+	}
+	objc_autoreleasePoolPop(pool);
+	/* the picture: icons (opaque) over the wallpaper (opaque), source-over */
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	(void)IOSurfaceLock(s, 1, NULL);
+	uint32_t icon0 = ((const uint32_t *)(const void *)(base + (size_t)(16 + 64) * bpr))[16 + 64];     /* draw 1 */
+	uint32_t wall = ((const uint32_t *)(const void *)(base + (size_t)(CT_H - 8) * bpr))[CT_W - 8];
+	(void)IOSurfaceUnlock(s, 1, NULL);
+	int pic = icon0 == 0xff20e080u && wall == 0xff604020u;
+	say("mtl-probe: CA frame timing (");
+	say(what);
+	sayu("): ", CT_DRAWS);
+	say(" image layers per frame (BGRA8 textures, source-over) into 720x1520 BGRA:");
+	say_ms3(" encode ", enc / frames);
+	say_ms3(" ms, commit ", com / frames);
+	say_ms3(" ms, GPU ", gpu / frames);
+	say_ms3(" ms, frame ", frame / frames);
+	say_ms3(" ms (one at a time); pipelined ", piped);
+	sayu(" ms/frame over ", frames);
+	sayx(" frames; pixels ", icon0);
+	sayx(" ", wall);
+	say(pic && st_all == CB_COMPLETED ? ": ok\n" : ": WRONG\n");
+	msg_v(tex, "release");
+	CFRelease(s);
+	return result(what, pic && st_all == CB_COMPLETED);
+}
+
+int g_ca_timing = 1;    /* mtl-probe.c --no-ca-timing */
+
+static int
+ca_timing(id dev, id q)
+{
+	static struct ct_scene sc;
+	/* geometry: quad 0 the whole target, quad d the icon at column (d-1)%5, row (d-1)/5 */
+	static struct ct_vtx v[CT_DRAWS * 4];
+	static uint16_t ix[CT_DRAWS * 6];
+	for (uint32_t d = 0; d < CT_DRAWS; d++) {
+		float x0 = 0, y0 = 0, x1 = CT_W, y1 = CT_H;
+		if (d) {
+			x0 = 16 + (float)((d - 1) % 5) * 136, y0 = 16 + (float)((d - 1) / 5) * 148;
+			x1 = x0 + CT_ICON, y1 = y0 + CT_ICON;
+		}
+		for (uint32_t k = 0; k < 4; k++) {
+			struct ct_vtx *p = &v[d * 4 + k];
+			float x = (k & 1) ? x1 : x0, y = (k & 2) ? y1 : y0;
+			p->pos[0] = x / CT_W * 2 - 1;           /* the mvp is the identity: NDC */
+			p->pos[1] = 1 - y / CT_H * 2;
+			p->pos[2] = 0;
+			p->pos[3] = 1;
+			p->uv[0] = (k & 1) ? 1.0f : 0.0f;
+			p->uv[1] = (k & 2) ? 1.0f : 0.0f;
+			p->color[0] = p->color[1] = p->color[2] = p->color[3] = 0x3c00;    /* half 1.0 */
+		}
+		static const uint16_t q6[6] = { 0, 1, 2, 2, 1, 3 };
+		for (uint32_t k = 0; k < 6; k++) {
+			ix[d * 6 + k] = (uint16_t)(d * 4 + q6[k]);
+		}
+	}
+	id (*newbuf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	sc.vb = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
+	sc.ib = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+	sc.wall = ct_texture(dev, 256, 512, 0xff604020u);
+	static const uint32_t icol[4] = { 0xff2080e0u, 0xff20e080u, 0xffe02080u, 0xff808080u };
+	for (int i = 0; i < 4; i++) {
+		sc.icon[i] = ct_texture(dev, CT_ICON, CT_ICON, icol[i]);
+	}
+	id sd = msg_id(msg_id(cls("MTLSamplerDescriptor"), "alloc"), "init");
+	sc.samp = ((id (*)(id, SEL, id))objc_msgSend)(dev, S("newSamplerStateWithDescriptor:"), sd);
+	msg_v(sd, "release");
+	for (int i = 0; i < 16; i++) {
+		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+	}
+	int ok = sc.vb && sc.ib && sc.wall && sc.icon[3] && sc.samp;
+	id ps = ok ? image_layer_pipeline(dev, 0) : NULL;
+	if (ps == NULL) {
+		ok = result("timing (no image-layer pipeline: TimgA2Xhf_Isrc/A1 + VfxU100Xh)", 0);
+	} else {
+		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
+		msg_v(ps, "release");
+	}
+	/* the same frame through the generic fallback (an image-layer set the cache does not have:
+	 * fc_noise_width 7); the miss stays out of the miss file */
+	const char *old = getenv("OCEANMETAL_FC_MISS_LOG");
+	char keep[256] = { 0 };
+	for (unsigned i = 0; old && old[i] && i + 1 < sizeof(keep); i++) {
+		keep[i] = old[i];
+	}
+	(void)setenv("OCEANMETAL_FC_MISS_LOG", "", 1);
+	id gps = ok ? image_layer_pipeline(dev, 7) : NULL;
+	(void)setenv("OCEANMETAL_FC_MISS_LOG", old ? keep : "/private/var/tmp/oceanmetal-fc-misses.txt", 1);
+	if (gps) {
+		ok &= ca_timing_run(dev, q, "generic fallback", gps, &sc, 5);
+		msg_v(gps, "release");
+	} else if (ok) {
+		ok = result("timing (no generic fallback pipeline)", 0);
+	}
+	id objs[] = { sc.vb, sc.ib, sc.wall, sc.icon[0], sc.icon[1], sc.icon[2], sc.icon[3], sc.samp };
+	for (unsigned i = 0; i < sizeof(objs) / sizeof(objs[0]); i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return ok;
+}
+
 int
 mtl_probe_ca(id dev, void (*say_fn)(const char *))
 {
@@ -419,6 +805,9 @@ mtl_probe_ca(id dev, void (*say_fn)(const char *))
 		ok &= rgba16f_level(dev, q);
 		ok &= bgr5a1(dev, q);
 		ok &= nil_attachment(dev, q);
+		if (g_ca_timing) {
+			ok &= ca_timing(dev, q);
+		}
 		msg_v(q, "release");
 	}
 	if (ps) {

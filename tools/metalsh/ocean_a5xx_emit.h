@@ -24,7 +24,8 @@
  *   oa5_emit_sysmem_fini(&r, scratch);
  *   if (r.error) puts(r.msg);
  * Every GPU address is written as (iova(bo) + offset) and also recorded in
- * r.relocs, so the caller may patch the stream later instead.
+ * r.relocs (unless r.relocs is NULL), so the caller may patch the stream later
+ * instead.
  */
 #ifndef OCEAN_A5XX_EMIT_H
 #define OCEAN_A5XX_EMIT_H
@@ -206,6 +207,34 @@ void oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struc
 /* before a draw whose FS reads the render target (framebuffer fetch): make
  * earlier draws' colour writes visible to the texture unit (fd5_draw.c) */
 void oa5_emit_fb_read_barrier(struct oa5_ring *r);
+
+/* Pipeline-constant state, made once per pipeline: oa5_emit_draw_state's
+ * program packets (shader configs and code addresses, varying linkage, VPC /
+ * HLSQ / SP setup; fd5_program_emit) and the linkage fact the rest of the
+ * draw state needs. oa5_emit_draw_state_prebaked then emits exactly what
+ * oa5_emit_draw_state would (relocations re-based), or leaves the program
+ * packets out (SKIP_PROGRAM: the previous draw of the same render pass,
+ * emitted without a restore in between, used the same pipeline; Mesa's
+ * FD_DIRTY_PROG). IOVA / PRIV as the ring's. 0, or -1 with a message (the
+ * pipeline check or the linkage failed). */
+#define OA5_PROG_MAXDW     384
+#define OA5_PROG_MAXRELOCS 8
+struct oa5_prebaked {
+   uint32_t dw[OA5_PROG_MAXDW];
+   uint32_t n;
+   struct oa5_reloc rel[OA5_PROG_MAXRELOCS];
+   uint32_t nrel;
+   uint8_t max_loc;
+};
+int oa5_prebake(const struct oa5_pipeline *p, struct oa5_prebaked *pb, uint64_t (*iova)(void *priv, uint32_t bo),
+                void *priv, char *msg, unsigned msglen);
+void oa5_emit_draw_state_prebaked(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                                  const struct oa5_draw_state *ds, const struct oa5_prebaked *pb, bool skip_program);
+/* a draw that continues a render pass whose earlier draws were emitted without
+ * oa5_emit_restore / oa5_emit_sysmem_prep in between, and whose FS reads the
+ * render target: after oa5_emit_fb_read_barrier, the texture cache invalidate
+ * the restore would have done (fd5_emit_restore's UCHE_CACHE_INVALIDATE) */
+void oa5_emit_tex_invalidate(struct oa5_ring *r);
 void oa5_emit_sysmem_fini(struct oa5_ring *r, struct oa5_addr scratch16);
 
 /* a MTLPixelFormat as a colour attachment: its RB_MRT / SP_FS_MRT encoding,

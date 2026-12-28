@@ -17,8 +17,11 @@ and skips (exit 0) when one is missing.
    as the driver does, and emits the draw for the probe's Metal calls. The
    stream must equal gen-pipe's dword for dword and relocation for
    relocation (no set*Bytes arena address may appear: those buffers are
-   pushed in-band). The Mesa-faithful variant (OCEANMETAL_MESA_STATE=1) is
-   listed as register differences.
+   pushed in-band). The driver's default state (FS thread size from the
+   cache entry, FOUR_QUADS for double-threadsize code) must differ from it
+   only in HLSQ_CONTROL_0_REG.FSTHREADSIZE and SP_FS_CTRL_REG0.THREADSIZE;
+   the Mesa-faithful variant (OCEANMETAL_MESA_STATE=1) is listed as
+   register differences.
 4. Re-parses the driver's streams with gen-pipe's XML-checked decoder.
 
 SPDX-License-Identifier: MIT
@@ -79,7 +82,8 @@ def main():
             arena = [r for r in got_r if r[1] == 6]
             same = want_w == got_w and sorted(want_r) == sorted(got_r)
             print(f'M8 {pipe}: cache {entry}; gen-pipe {len(want_w)} dwords / {len(want_r)} relocs, '
-                  f'driver {len(got_w)} / {len(got_r)}: {"IDENTICAL" if same and not arena else "DIFFERENT"}')
+                  f'driver (OCEANMETAL_FS_TWO_QUADS=1) {len(got_w)} / {len(got_r)}: '
+                  f'{"IDENTICAL" if same and not arena else "DIFFERENT"}')
             if not same or arena:
                 bad += 1
                 a, b = ce.regs(db, want_w), ce.regs(db, got_w)
@@ -91,6 +95,21 @@ def main():
                 if arena:
                     print(f'  arena relocations: {arena}')
             gp.dump(db, got_w, got_r, os.path.join(td, f'{pipe}.m8.dump'))   # exits on a malformed packet
+            # the driver's default state (render.c g_compat): gen-pipe's stream with the FS thread size
+            # of the cache entry (FOUR_QUADS for OSC_F_DOUBLE_THREADSIZE, docs/metal-shader-perf.md 4);
+            # OCEANMETAL_FS_TWO_QUADS=1 gives gen-pipe's stream (checked above)
+            drv_w, drv_r = ce.parse_test(run([exe, cache, functions, pipe, 'driver']))
+            a, b = ce.regs(db, want_w), ce.regs(db, drv_w)
+            diffs = [(x, y) for x, y in zip(a, b) if x != y]
+            allowed = {'HLSQ_CONTROL_0_REG': 0x1, 'SP_FS_CTRL_REG0': 0x8}   # FSTHREADSIZE, THREADSIZE
+            thr = len(a) == len(b) and len(drv_w) == len(want_w) and sorted(drv_r) == sorted(want_r) and \
+                all(x[0] == y[0] and x[0] in allowed and x[1] ^ y[1] == allowed[x[0]] for x, y in diffs) and \
+                len(diffs) in (0, 2)
+            dl = ', '.join(f'{x[0]} {x[1]:#010x} -> {y[1]:#010x}' for x, y in diffs) or 'none'
+            print(f'  driver default (FS thread size from the cache): {len(diffs)} register writes differ from '
+                  f'gen-pipe ({dl}): {"only the thread size: ok" if thr else "UNEXPECTED"}')
+            if not thr:
+                bad += 1
             mesa_w, _ = ce.parse_test(run([exe, cache, functions, pipe, 'mesa']))
             a, b = ce.regs(db, want_w), ce.regs(db, mesa_w)
             diffs = [(x, y) for x, y in zip(a, b) if x != y]
@@ -98,6 +117,13 @@ def main():
             for x, y in diffs:
                 print(f'    {x[0]}: gen-pipe {x[1]:#010x} -> Mesa {y[1]:#010x}' if isinstance(x[1], int)
                       else f'    {x} -> {y}')
+        # render.c's multi-draw path: prebaked program, draws continuing the pass (m8-host.c "pass")
+        p = subprocess.run([exe, cache, functions, 'pass'], capture_output=True, text=True)
+        for ln in p.stdout.splitlines():
+            print(f'  {ln}' if ln.startswith('pass ') else ln)
+        if p.returncode or not p.stdout.rstrip().endswith('pass: ok'):
+            print(p.stderr, end='')
+            bad += 1
     print('M8 stream check passed' if not bad else 'M8 stream check FAILED')
     return 1 if bad else 0
 

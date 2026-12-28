@@ -40,6 +40,14 @@
 #                       "watch backboardd 900 4"
 #                       (4 more starts in 15 min: injection removed). Put it before --oceanmetal so the
 #                       restart happens early in the boot (before SpringBoard is up).
+#                       CoreAnimation draws with its generic uber shader (CA_FORCE_GENERIC_SHADERS=1):
+#                       2 pipelines, always cached, but ~32k instructions per pixel.
+#   --m9-specialised[=DIR]  the same with CA_DISABLE_GENERIC_SHADERS=1 instead: CoreAnimation
+#                       compiles a specialised pipeline per layer kind (cached image layer:
+#                       11 instructions); a set the cache lacks falls back to the generic
+#                       entry and is logged (/private/var/tmp/oceanmetal-fc-misses.txt) for the
+#                       next cache (docs/m9-bringup.md section 11). M9_SHADERS=specialised makes
+#                       --m9 do this too (M9_SHADERS=generic, the default, keeps the generic shader).
 #   --uikit-prefs[=CLASS] status bar for the 720x1520 notched panel (docs/display-scaling.md):
 #                       prefs/com.apple.UIKit.plist with UIStatusBarVisualProviderClassName = CLASS
 #                       (default _UIStatusBarVisualProvider_Split1125) and
@@ -62,7 +70,7 @@ out=
 have_bundle=0
 have_caenv=0
 # --m9's CoreAnimation options for backboardd (reasons: docs/m9-bringup.md, section 3)
-M9_CAENV=(CA_FORCE_GENERIC_SHADERS=1 CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
+M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
 	CA_DISABLE_INPLACE_SHADERS=1 CA_DISABLE_FRAMEBUFFER_COMPRESSION=1 CA_FORCE_RESOURCE_SYNC=1
 	CA_DISABLE_DIRTY_REGIONS=1 CA_DISABLE_ACCELERATED_HDR=1 CA_DISABLE_HDR_PREWARM=1
 	CA_DISABLE_APL_FILTER=1 CA_DISABLE_TONEMAPPING=1 OCEANMETAL_FRAMELOG_S=10)
@@ -105,9 +113,19 @@ while [ $# -gt 0 ]; do
 	--kickstart) m9line "kickstart $2"; shift 2 ;;
 	--watch) m9line "watch $2"; shift 2 ;;
 	--waitgpu) m9line "waitgpu $2"; shift 2 ;;
-	--m9|--m9=*)
+	--m9|--m9=*|--m9-specialised|--m9-specialised=*)
 		d=$root/build/oceanmetal
-		[ "$1" = --m9 ] || d=${1#--m9=}
+		shaders=${M9_SHADERS:-generic}
+		case $1 in
+		--m9-specialised) shaders=specialised ;;
+		--m9-specialised=*) shaders=specialised; d=${1#--m9-specialised=} ;;
+		--m9=*) d=${1#--m9=} ;;
+		esac
+		case $shaders in
+		generic) shader_env=CA_FORCE_GENERIC_SHADERS=1 ;;
+		specialised) shader_env=CA_DISABLE_GENERIC_SHADERS=1 ;;
+		*) echo "ocean-devpayload: M9_SHADERS=$shaders: generic or specialised" >&2; exit 2 ;;
+		esac
 		lib=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-caenv.dylib
 		[ -f "$lib" ] || { echo "ocean-devpayload: $lib missing (run tools/oceandev/build.sh)" >&2; exit 1; }
 		add_bundle "$d"
@@ -115,7 +133,7 @@ while [ $# -gt 0 ]; do
 		have_caenv=1
 		# docs/m9-bringup.md: backboardd only gets the device (boot-arg oceanmetal=1 keeps
 		# every other process on the gate), CoreAnimation's bring-up options, then a restart
-		for v in OCEANMETAL_ALLPROCS=1 "${M9_CAENV[@]}"; do
+		for v in OCEANMETAL_ALLPROCS=1 "$shader_env" "${M9_CAENV[@]}"; do
 			m9line "caenv backboardd $v"
 		done
 		m9line "inject lib/ocean-caenv.dylib backboardd"

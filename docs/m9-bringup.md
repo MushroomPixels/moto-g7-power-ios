@@ -1,6 +1,6 @@
 # M9 bring-up: the first boot where backboardd composites on OceanMetal
 
-Status 2026-12-28: tooling built and checked offline only (`tools/oceandev/build.sh`,
+Status 2026-12-28: tooling built and checked offline only (§11: specialised shaders and the cheaper draw path, offline too) (`tools/oceandev/build.sh`,
 `tools/oceandev/host-test.sh`, `tools/oceanmetal/build.sh`, `tools/oceanmetal/check.sh`). Not booted
 yet. Labels as in docs/metal-ca-compositing.md: **[obs]** seen in a binary or a log, **[inf]** inferred.
 
@@ -82,7 +82,7 @@ docs/metal-ca-compositing.md §4 and docs/metal-ca-variants.md.
 | option | why |
 | --- | --- |
 | `OCEANMETAL_ALLPROCS=1` | the device in backboardd only. With boot-arg `oceanmetal=1`, SpringBoard, UIKit and apps stay on the gate (no device, CPU drawing, no Whippet). Simpler than `oceanmetal=2`, which gives every Metal client the GPU |
-| `CA_FORCE_GENERIC_SHADERS=1` | only the generic uber-shader sets (1 FS + 1 VS per attachment count) plus the no-constant functions: the smallest shader surface, the fewest cache misses (a miss aborts CA). Needs the driver's global feature flag 0x100000, or CA's generic pipelines are nil without a pipelinelib (§9, boot 94) |
+| `CA_FORCE_GENERIC_SHADERS=1` | only the generic uber-shader sets (1 FS + 1 VS per attachment count) plus the no-constant functions: the smallest shader surface, the fewest cache misses (a miss aborts CA). Needs the driver's global feature flag 0x100000, or CA's generic pipelines are nil without a pipelinelib (§9, boot 94). `--m9-specialised` sets `CA_DISABLE_GENERIC_SHADERS=1` instead: specialised sets, fast shaders, misses fall back (§11) |
 | `CA_DISABLE_PRECOMPILED_PIPELINES=1` | the pipelinelib holds Apple-GPU sets (2-3 attachments, memoryless); compile from default.metallib instead |
 | `CA_DISABLE_TILE_SHADERS=1`, `CA_DISABLE_INPLACE_SHADERS=1` | no imageblock / tile paths (we report none, this makes sure) |
 | `CA_DISABLE_FRAMEBUFFER_COMPRESSION=1` | no compressed swap surfaces |
@@ -397,3 +397,80 @@ generic pipeline descriptor's `-description`.
 **Next boot should show:** no FORWARDED `formattedDescription:` line, then
 `newRenderPipelineStateWithDescriptor: fixed_vert_lph_gen (entry 447) + fixed_frag_lph_cpf (entry 1108) ...: ok`
 and the first frame's draws and commits, as listed at the end of §9.
+## 11. Fast frames: specialised shaders and a cheaper draw path
+
+Status 2026-12-28: built and checked offline (`check.sh`). **Not run on the phone.** Before this, boot 92
+measured a full-screen Metal frame (ca-swap: a clear plus one quad) at 4.3 ms GPU and 5.6 ms render, of
+which 1.1 ms encode and 1.9 ms commit on the CPU, at 400 MHz GPU.
+
+### 11.1 Which shader mode to boot
+
+| payload | CA option | what CA compiles | per pixel (image layer) | cache misses |
+| --- | --- | --- | --- | --- |
+| `--m9` (default, `M9_SHADERS=generic`) | `CA_FORCE_GENERIC_SHADERS=1` | `fixed_vert_lph_gen` + `fixed_frag_lph_cpf` generic, one pair per attachment count | the uber shader, 21.5k issue slots, 32 fibres in flight | none: both sets are cached |
+| `--m9-specialised` (or `M9_SHADERS=specialised --m9`) | `CA_DISABLE_GENERIC_SHADERS=1` | one `fixed_frag_lph_c{ph,pf}` set (58 constants) per layer kind, with its `fixed_vert_lph_spc` | `TimgA2Xhf_Isrc/A1`: 11 slots, 1024 fibres | a set outside the cache falls back to the generic entry and is logged (docs/metal-ca-variants.md §8) |
+
+**Use `--m9-specialised`** once the generic boot has shown that backboardd draws at all (it has the
+fewest moving parts: two pipelines). What makes the specialised mode safe:
+- The whole vertex space CA can ask for, `fixed_vert_lph_spc` with layout 0..2 and texcoord counts 0..3
+  each (48 sets), is cached: a vertex set never misses.
+- Every cached A1 fragment set (322) links with its vertex set into a pipeline for BGRA8Unorm and
+  RGBA16Float with source-over blending, and its program packets prebake (`fc-host`, new line:
+  `specialised pipelines (CA_DISABLE_GENERIC_SHADERS): 48/48 ... 644 of 644 pipelines`).
+- A fragment set the cache lacks gets the generic entry with the driver-bound config (fc-host --miss:
+  all 322 cached sets treated as misses fall back, link and prebake). It is slower, not wrong. The miss
+  file turns into the next cache's variants (`fc-misses.py`).
+- What still fails as before: a set with attachment count other than 1, `fc_dest_index` ≠ 0, a memoryless
+  input, framebuffer fetch 0 or `fc_has_attachment_N` 1. None of these follows from our device's answers
+  (no memoryless targets, framebuffer fetch always on) [inf].
+- [inf] With `CA_DISABLE_GENERIC_SHADERS`, CA has no generic pipeline to draw with while a specialised one
+  compiles; our `newRenderPipelineStateWithDescriptor:` (and its completion-handler forms) is synchronous,
+  so a pipeline is ready when CA first needs it. The runtime-pipelines flag (§9) stays on: it is what lets
+  CA compile at run time at all with `CA_DISABLE_PRECOMPILED_PIPELINES=1`.
+
+Next boot with `--m9-specialised` should show `newFunction: fixed_frag_lph_cph ... (cache entry N)` lines
+with 58 constants and `newRenderPipelineStateWithDescriptor: fixed_vert_lph_spc (entry ...) + fixed_frag_lph_cph`,
+and few or no `fc-miss:` lines. Each `fc-miss:` line is a set to add to the cache.
+
+### 11.2 Driver changes
+
+- **FS thread size** (docs/metal-shader-perf.md §4). The emitter programs FOUR_QUADS for every fragment
+  shader the cache flags `DOUBLE_THREADSIZE` (render.c no longer forces `OA5_COMPAT_FS_TWO_QUADS`): 1024
+  instead of 512 fibres for the hot CA shaders. `OCEANMETAL_FS_TWO_QUADS=1` restores TWO_QUADS for every
+  FS (M7's streams exactly). m8-check: the default stream differs from M7's only in
+  `HLSQ_CONTROL_0_REG.FSTHREADSIZE` and `SP_FS_CTRL_REG0.THREADSIZE`.
+- **Constant buffers** (§3.1 there). `emit_consts` uploads zeros for a pushed range whose buffer is unbound
+  (what an `ldc` through a zero-size UBO descriptor reads) and clamps pushes from a GPU-only buffer to the
+  bound length (the CPU path already did). So mkcache now compiles with `air2ir3 -ubo-speculate-all` by
+  default (`--ubo-speculate all|used|none`, `--air2ir3-flag`): 1541 → 10 `ldc` over the cache, the generic
+  fallback 300 → 0 `ldc` and 22.3k → 21.5k issue slots, `fixed_vert_lph_gen` 207 → 173.
+- **Draws** (docs/metal-m8.md "Pipelines and draws"). A render pass's later draws no longer repeat the
+  restore, the sysmem prep and the CCU flush of the draw before them, the program packets of each pipeline
+  are made once (prebaked) and left out when the pipeline does not change, draws are written straight into
+  the command buffer's stream without a relocation table, and each resource is kept and listed once per
+  encoder instead of once per draw. `OCEANMETAL_DRAW_FULL=1` restores the old per-draw sequence.
+- **Commits** (docs/metal-m10.md). Command streams (192 KB) come from a pool instead of a malloc (a fresh
+  mapping and its page faults) per command buffer; the segment list of the usual command buffer is inline.
+
+Host numbers (x86, `m8-host bench`: the M8 textured pipeline with blending, 50 draws in one pass, emitter
+only): 739 → 275 dwords per draw, 1.0 → 0.37 µs per draw. A 50-draw frame's stream goes from 148 KB to
+55 KB, which is also what the commit copies into the IB ring. What the phone does with this is unmeasured:
+mtl-probe's new CA frame timing (§11.3) is the measurement. The SUBMIT2 ioctl's own cache maintenance of
+the 4.4 MB render target (clean + invalidate in the kernel) stays in the commit time; that is kernel work.
+
+### 11.3 Measuring it: mtl-probe "CA frame timing"
+
+`mtl-probe` (part of the CA frame test, `--no-ca-timing` skips it) draws a CoreAnimation-like frame into a
+720x1520 BGRA IOSurface: 50 image layers (a full-screen wallpaper and 49 128x128 icons; BGRA8 textures,
+source-over, one `drawIndexedPrimitives` and one `setFragmentTexture:` per layer) with CA's specialised
+image-layer pipeline, then 5 frames of the same through the generic fallback:
+
+```
+mtl-probe: CA frame timing (specialised TimgA2Xhf_Isrc/A1): 50 image layers per frame (...): encode E ms,
+  commit C ms, GPU G ms, frame F ms (one at a time); pipelined P ms/frame over 30 frames; pixels ...: ok
+mtl-probe: CA frame timing (generic fallback): ...
+```
+
+The two lines side by side are the generic-versus-specialised decision in numbers. With
+`OCEANMETAL_DRAW_FULL=1` and/or `OCEANMETAL_FS_TWO_QUADS=1` in mtl-probe's environment the same test shows
+the old draw path and thread size.

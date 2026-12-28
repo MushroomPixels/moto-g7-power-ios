@@ -280,18 +280,64 @@ cb_use_read(struct om_cb *c, id obj, struct om_res *r)
 
 int cb_add_target(struct om_cb *c, id tex, struct om_res *r) { return cb_use(c, tex, r, 1); }
 
+/*
+ * Command streams (IB_MAX_DW dwords, 192 KB) are reused: a command buffer
+ * takes one at its first draw and gives it back at dealloc (after its GPU
+ * work, whose IB the commit copied out anyway), so a frame costs no large
+ * malloc (on iOS a fresh mapping each time, zero-filled page faults as the
+ * draws touch it) and no free.
+ */
+#define IB_POOL 8
+static os_unfair_lock g_ibpool_lock;
+static uint32_t *g_ibpool[IB_POOL];
+static uint32_t g_nibpool;
+
+int
+cb_stream(struct om_cb *c)
+{
+	if (c->dw) {
+		return 1;
+	}
+	uint32_t *dw = NULL;
+	os_unfair_lock_lock(&g_ibpool_lock);
+	if (g_nibpool) {
+		dw = g_ibpool[--g_nibpool];
+	}
+	os_unfair_lock_unlock(&g_ibpool_lock);
+	if (dw == NULL) {
+		dw = malloc(IB_MAX_DW * 4u);
+		if (dw == NULL) {
+			return 0;
+		}
+	}
+	c->dw = dw;
+	c->s.dw = c->dw;
+	c->s.n = 0;
+	c->s.cap = IB_MAX_DW;
+	c->s.overflow = 0;
+	return 1;
+}
+
+static void
+cb_stream_put(uint32_t *dw)
+{
+	if (dw == NULL) {
+		return;
+	}
+	os_unfair_lock_lock(&g_ibpool_lock);
+	if (g_nibpool < IB_POOL) {
+		g_ibpool[g_nibpool++] = dw;
+		dw = NULL;
+	}
+	os_unfair_lock_unlock(&g_ibpool_lock);
+	free(dw);
+}
+
 int
 cb_emit(struct om_cb *c, const struct om_draw *d)
 {
-	if (c->dw == NULL) {
-		c->dw = malloc(IB_MAX_DW * 4u);
-		if (c->dw == NULL) {
-			return 0;
-		}
-		c->s.dw = c->dw;
-		c->s.n = 0;
-		c->s.cap = IB_MAX_DW;
-		c->s.overflow = 0;
+	if (!cb_stream(c)) {
+		return 0;
 	}
 	if (om_emit_draw(&c->s, d) != 0 || c->s.overflow) {
 		return 0;
@@ -1188,7 +1234,8 @@ static int
 build_segs(struct om_cb *c)
 {
 	uint32_t cap = 2 * c->nsteps + 1, n = 0, pos = 0;
-	struct om_seg *sg = malloc(cap * sizeof(*sg));
+	/* the usual command buffer (render passes, no blits) needs one: no malloc per commit */
+	struct om_seg *sg = cap <= CB_INLINE_SEGS ? c->seg_inline : malloc(cap * sizeof(*sg));
 	if (sg == NULL) {
 		return 0;
 	}
@@ -1475,11 +1522,13 @@ cb_dealloc(id self, SEL _cmd)
 		if (c->sgroup) {
 			dispatch_release(c->sgroup);
 		}
-		free(c->job.seg);
+		if (c->job.seg != c->seg_inline) {
+			free(c->job.seg);
+		}
 		set_obj(&c->queue, NULL);
 		set_obj(&c->label, NULL);
 		set_obj(&c->error, NULL);
-		free(c->dw);
+		cb_stream_put(c->dw);
 		free(c);
 	}
 	super_dealloc(self);
@@ -1499,15 +1548,8 @@ dev_oceanEncodeGPUHang(id self, SEL _cmd, id cb)
 	if (c == NULL || cb_status_get(c) >= CB_COMMITTED || !om_gpu_open(0) || g_ctl.gpu_addr == 0) {
 		return NO;
 	}
-	if (c->dw == NULL) {
-		c->dw = malloc(IB_MAX_DW * 4u);
-		if (c->dw == NULL) {
-			return NO;
-		}
-		c->s.dw = c->dw;
-		c->s.n = 0;
-		c->s.cap = IB_MAX_DW;
-		c->s.overflow = 0;
+	if (!cb_stream(c)) {
+		return NO;
 	}
 	uint64_t poll = g_ctl.gpu_addr + CTL_SCR + 0x800u;
 	/* CP_WAIT_REG_MEM (0x3c): FUNCTION WRITE_EQ (3) | POLL POLL_MEMORY (1 << 4), POLL_ADDR, REF,

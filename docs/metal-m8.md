@@ -51,14 +51,27 @@ bytes per row).
   `drawPrimitives:vertexStart:vertexCount:(instanceCount:(baseInstance:))`,
   `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:(instanceCount:(baseVertex:baseInstance:))`.
   The M6 clear and built-in triangle are unchanged.
-- Each draw is the full sequence (restore, sysmem prep, fb-read barrier if needed, state, draw, CCU flush)
-  appended to the command buffer's IB, like the M6 draws. Constant-buffer ranges the shaders push are copied
+- Draws go straight into the command buffer's IB (`om_cb_stream`, no relocation table; m8core.c
+  `om_m8_emit_ex`). The first draw of a render pass is the full sequence (restore, sysmem prep, fb-read
+  barrier if needed, state, draw, CCU flush), like the M6 draws. A draw that directly follows another M8
+  draw of the same encoder in the stream (nothing appended and no CPU step in between) continues the pass,
+  as Mesa's batches do: it takes the previous draw's CCU flush back off the stream, emits no restore and no
+  sysmem prep, and, when the pipeline is the same, no program packets (each pipeline's are made once by
+  `oa5_prebake` at its first draw, copied after that). Its FS reading the render target gets the fb-read
+  barrier plus the texture cache invalidate the restore did. Every draw ends with the CCU flush, so the
+  stream is complete after any of them. Each buffer and texture is kept (`m_keep`) and put on the command
+  buffer's list once per encoder, not once per draw. `OCEANMETAL_DRAW_FULL=1` restores the full sequence
+  for every draw. Host bench (`m8-host bench`, 50 textured, blended draws): 739 → 275 dwords and 1.0 →
+  0.37 µs (x86) per draw. Constant-buffer ranges the shaders push are copied
   into the stream when the draw is encoded; vertex/index/ldc/SSBO buffers and textures are read at execution.
   `set*Bytes:` data goes to a 64 KB per-encoder arena buffer that the command buffer keeps alive
   (associated object). Sampled textures are put on the command buffer's target list so a CPU change is
   uploaded before the submit.
-- State choices: Mesa's, except gen-pipe.py's two (FS thread size TWO_QUADS, `VPC_VAR_DISABLE` with the
-  position locations), so M8 streams equal M7's; `OCEANMETAL_MESA_STATE=1` drops them. Winding:
+- State choices: Mesa's, except gen-pipe.py's `VPC_VAR_DISABLE` with the position locations
+  (`OCEANMETAL_MESA_STATE=1` drops it). The FS thread size is the cache entry's (FOUR_QUADS for
+  `DOUBLE_THREADSIZE`, docs/metal-shader-perf.md §4); `OCEANMETAL_FS_TWO_QUADS=1` forces M7's TWO_QUADS,
+  and then M8 streams equal M7's. A pushed constant range whose buffer is unbound is uploaded as zeros
+  (`air2ir3 -ubo-speculate-all` pushes loads behind branches the draw may not take). Winding:
   `FRONT_CW` = `MTLWindingClockwise` (framebuffer space, as Vulkan/turnip; not verified on hardware).
 
 ## Offline check (`check.sh` -> `m8-check.py`)
@@ -71,7 +84,13 @@ M8 grad: cache entry 467 255; gen-pipe 618 dwords / 18 relocs, driver 618 / 18: 
 M8 tex: cache entry 372 242; gen-pipe 730 dwords / 22 relocs, driver 730 / 22: IDENTICAL
 M8 stream check passed
 ```
-(plus the 3 known register differences of the `OCEANMETAL_MESA_STATE=1` variant). The Objective-C glue
+(the identical streams are the `OCEANMETAL_FS_TWO_QUADS=1` ones). The driver's default stream must differ
+from them only in `HLSQ_CONTROL_0_REG.FSTHREADSIZE` and `SP_FS_CTRL_REG0.THREADSIZE` (the 3 known
+register differences of the `OCEANMETAL_MESA_STATE=1` variant are listed). `m8-host pass` checks the
+multi-draw path: the prebaked first draw equals om_m8_emit's stream (dwords and relocations), and a pass
+of two draws (grad+grad, grad+tex, tex+grad, grad+fetch, fetch+fetch; "fetch" with framebuffer fetch)
+equals the first draw up to its draw packet followed by the second from its state, without the program
+packets for the same pipeline, with barrier + invalidate for fetch. The Objective-C glue
 (descriptor reading, binding conversion) is not executed on the PC; m8-host mirrors it.
 
 ## Running on the phone

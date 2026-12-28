@@ -12,8 +12,10 @@
 # - om_pm4.h's stream equals gen-tri.py's M5 streams word for word and its
 #   shader words equal build/oceangpu/tri-*.bin (pm4-check.py; needs build/mesa);
 # - the M8 path's stream for mtl-probe's M8 test equals gen-pipe.py's M7
-#   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
-#   and build/oceangpu/m7/sh);
+#   streams with OCEANMETAL_FS_TWO_QUADS=1, the default differs only in the FS
+#   thread size, and the multi-draw path (prebaked programs, draws continuing a
+#   render pass, m8-host pass) equals the one-draw streams spliced (m8-check.py;
+#   needs the shader cache, the pipelinelib, build/mesa and build/oceangpu/m7/sh);
 # - the M11 compute emitter's streams equal a transcription of Mesa's
 #   fd5_launch_grid for the M11 probe's dispatches and three CoreAnimation
 #   kernels, compute_regs.h is what gen-a5xx-regs.py makes (m11-check.py;
@@ -35,6 +37,9 @@
 #   that stops or stays hung (device lost, fail fast, recovery), the nil rule;
 # - library.c's function-constant digest of CoreAnimation's constant sets finds
 #   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
+#   the generic pipelines (CA_FORCE_GENERIC_SHADERS) and the specialised ones
+#   (CA_DISABLE_GENERIC_SHADERS: every vertex set cached, every A1 fragment set
+#   linking and prebaking with its vertex set) pass the emitter's checks;
 # - the miss path (fc-host --miss): the generic fallback of every cached A1
 #   specialised fragment set treated as a miss, its config/bindings/linkage,
 #   the refusals, OCEANMETAL_FC_STRICT, the deduplicated miss log, and
@@ -165,9 +170,8 @@ fi
 rm -rf "$gtmp"
 
 echo "== function-constant digests (library.c om_fc_add) for CoreAnimation's constant sets against the shader cache"
-root=$(cd "$here/../.." && pwd)
-fccache=${OM_SHADER_CACHE:-$root/build/metalsh/ocean-shaders.cache}
-fclib=$root/build/metalre-sh/QuartzCore-default.metallib
+fccache=${OM_SHADER_CACHE:-$re_root/build/metalsh/ocean-shaders.cache}
+fclib=$re_root/build/metalre-sh/QuartzCore-default.metallib
 if [ -f "$fccache" ] && [ -f "$fccache.ca-variants" ] && [ -f "$fclib" ]; then
 	fctmp=$(mktemp -d)
 	if cc -O1 -Wall -Wextra -Werror -DOM_FC_HOST -I "$here" -I "$here/../metalsh" "$here/fc-host.c" \

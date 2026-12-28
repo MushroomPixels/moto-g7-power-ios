@@ -287,6 +287,10 @@ Before the vector-constant fix, 377 were identical.
     entry when that is correct. Other misses still fail.
   - `CA_FORCE_GENERIC_SHADERS=1` stays the safest bring-up setting [inf]. Only the generic sets (1 FS + 1 VS)
     and the no-constant functions are needed.
+  - `CA_DISABLE_GENERIC_SHADERS=1` (`ocean-devpayload.sh --m9-specialised`, docs/m9-bringup.md §11) is the
+    fast one: the whole `fixed_vert_lph_spc` space (48 sets) is cached, every cached A1 fragment set links
+    and prebakes with its vertex set (fc-host "specialised pipelines"), and a fragment set outside the cache
+    falls back (§8).
 - The full specialised space is far larger than 377: 2^58 in principle, and the label grammar alone
   allows thousands. The XR formats (`fc_extended_range`) are excluded only because OceanMetal reports
   no XR10 support.

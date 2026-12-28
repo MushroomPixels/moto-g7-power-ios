@@ -103,7 +103,7 @@ Objective-C glue (bindings, uploads) rather than the GPU state.
 - Not run on hardware. CA's uber-shader function-constant sets are cached for the specs Apple precompiles
   (adapted to no memoryless attachments, docs/metal-ca-variants.md); a spec outside them has no entry.
 - Only colour attachment 0 is rendered (objects.c's pass); no depth/stencil, MSAA, wireframe, compute, tile
-  shaders; border colours other than transparent black; render.c's texture descriptors cover 2D, level 0 (surface.c can create more types, levels and formats).
+  shaders; render.c's texture descriptors cover 2D, level 0 (surface.c can create more types, levels and formats).
 - Pushed constants are captured at encode time, not at execution.
 - Limits inherited from M6: 64 live buffers (each encoder using `set*Bytes:` adds a 64 KB arena, the code
   heap one per 512 KB), 16 render targets + sampled textures per command buffer, about 60 M8 draws per

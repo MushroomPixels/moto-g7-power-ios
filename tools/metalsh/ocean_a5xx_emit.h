@@ -158,7 +158,7 @@ struct oa5_sampler {
    uint8_t compare;                 /* MTLCompareFunction, 0 = never (= no compare) */
    bool unnormalized;               /* !normalizedCoordinates */
    bool seamless_cube;
-   uint8_t border_color;            /* MTLSamplerBorderColor (only 0 transparent black supported) */
+   uint8_t border_color;            /* MTLSamplerBorderColor: 0 transparent black, 1 opaque black, 2 opaque white */
    float lod_min, lod_max;          /* lodMinClamp, lodMaxClamp */
 };
 
@@ -166,7 +166,7 @@ struct oa5_stage_bindings {
    struct oa5_buffer buffers[31];               /* setVertexBuffer / setFragmentBuffer / *Bytes */
    const struct oa5_texture *textures[31];
    const struct oa5_sampler *samplers[16];
-   const struct oa5_sampler *const_samplers[16]; /* constexpr samplers k (hw s#16+k): AIR bits not decoded */
+   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (hw s#16+k) from the cache */
    struct oa5_mem tex_table;    /* for shaders using indirect (s2en) texture access, see doc */
 };
 
@@ -175,7 +175,9 @@ struct oa5_draw_state {
    uint32_t scissor[4];                        /* x, y, w, h (MTLScissorRect) */
    struct oa5_stage_bindings vs, fs;
    struct oa5_buffer vertex_buffers[31];       /* by Metal buffer index */
-   struct oa5_mem border;                      /* zero-filled, 0x80 bytes per sampler, if any sampler clamps to border */
+   struct oa5_mem border;                      /* oa5_border_size() bytes when a sampler clamps to the border: the
+                                                  emitter writes the colours (cpu NULL: must be zeroed, transparent
+                                                  black only) */
    float blend_color[4];
    uint8_t cull_mode;                          /* MTLCullMode: 0 none, 1 front, 2 back */
    bool front_cw;                              /* GRAS_SU_CNTL.FRONT_CW (window-space winding) */
@@ -212,5 +214,26 @@ int oa5_check_pipeline(const struct oa5_pipeline *p, char *msg, unsigned msglen)
 
 /* bytes a stage's indirect texture table needs (0: the stage uses direct state) */
 uint32_t oa5_tex_table_size(const struct oa5_shader *s);
+
+/* ---- samplers (shared with tools/oceanmetal/compute_emit.c) */
+
+/* a constexpr sampler record of the cache (decoded AIR state) -> emitter sampler;
+ * 0, or -1 with a message (undecoded bits, bicubic filtering, min/max reduction) */
+int oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *out, char *msg, unsigned msglen);
+/* the samplers one stage's state holds, by hw slot: 0..15 the bound ones, 16 + k
+ * constexpr sampler k (over[k] when set, else store[k] decoded from the cache);
+ * 0, or -1 with a message */
+int oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
+                       const struct oa5_sampler *const over[16], struct oa5_sampler store[16],
+                       const struct oa5_sampler *out[32], char *msg, unsigned msglen);
+/* fd5_sampler_state_create: A5XX_TEX_SAMP_0..3 (NULL: fd5's dummy sampler);
+ * *border |= the sampler reads the border colour */
+void oa5_sampler_words(struct oa5_ring *r, const struct oa5_sampler *s, uint32_t bcolor, uint32_t d[4], bool *border);
+bool oa5_sampler_uses_border(const struct oa5_sampler *s);
+#define OA5_BORDER_COLOR_SIZE 0x80
+/* fd5 setup_border_colors for one sampler (NULL: zeroes): OA5_BORDER_COLOR_SIZE bytes */
+void oa5_border_entry(const struct oa5_sampler *s, void *entry);
+/* bytes of ds->border a draw with these bindings needs (0: no sampler clamps to the border) */
+uint32_t oa5_border_size(const struct oa5_pipeline *p, const struct oa5_draw_state *ds);
 
 #endif

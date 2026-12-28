@@ -118,7 +118,9 @@ airref.cpp (M7) generalised; the AIR modules are unmodified except fast-math fla
   `ocean_a5xx_emit.c` (like fd5 after Mesa's NIR lowering) only looks for `VERTEX_ID_ZERO_BASE` (12), so
   `VFD_CONTROL_1.REGID4VTX` stays unset for the 26 vertex-pulling VS entries. sweep-emit relabels slot 9 as 12
   in a private copy of the cache (the sweep draws from vertex 0, where both are equal; 13 tests). The emitter,
-  or air2ir3, should do this for real.
+  or air2ir3, should do this for real. (Fixed since: air2ir3 compiles `[[vertex_id]]` as
+  `VERTEX_ID_ZERO_BASE` + the vtxid_base driver param, which the emitter loads per draw, and the emitter
+  also accepts slot 9; docs/metal-shader-cache.md §3. The relabelling is now a no-op.)
 
 ## 6. File format (version 1, little endian)
 

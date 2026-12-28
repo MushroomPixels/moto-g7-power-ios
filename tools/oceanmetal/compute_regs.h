@@ -15,15 +15,7 @@ static inline uint32_t oa5__fui(float f) { uint32_t u; memcpy(&u, &f, 4); return
 static inline int32_t oa5__fixed(float f, int radix) { float s = f * (float)(1 << radix); return (int32_t)(s >= 0 ? s + 0.5f : s - 0.5f); }
 
 #define A5E_A5XX_TEX_2D 0x1u /* enum a5xx_tex_type */
-#define A5E_A5XX_TEX_ANISO 0x2u /* enum a5xx_tex_filter */
-#define A5E_A5XX_TEX_CLAMP_TO_BORDER 0x3u /* enum a5xx_tex_clamp */
-#define A5E_A5XX_TEX_CLAMP_TO_EDGE 0x1u /* enum a5xx_tex_clamp */
-#define A5E_A5XX_TEX_LINEAR 0x1u /* enum a5xx_tex_filter */
-#define A5E_A5XX_TEX_MIRROR_CLAMP 0x4u /* enum a5xx_tex_clamp */
-#define A5E_A5XX_TEX_MIRROR_REPEAT 0x2u /* enum a5xx_tex_clamp */
-#define A5E_A5XX_TEX_NEAREST 0x0u /* enum a5xx_tex_filter */
 #define A5E_A5XX_TEX_ONE 0x5u /* enum a5xx_tex_swiz */
-#define A5E_A5XX_TEX_REPEAT 0x0u /* enum a5xx_tex_clamp */
 #define A5E_A5XX_TEX_W 0x3u /* enum a5xx_tex_swiz */
 #define A5E_A5XX_TEX_X 0x0u /* enum a5xx_tex_swiz */
 #define A5E_A5XX_TEX_Y 0x1u /* enum a5xx_tex_swiz */
@@ -89,20 +81,6 @@ static inline int32_t oa5__fixed(float f, int radix) { float s = f * (float)(1 <
 #define F5_A5XX_TEX_CONST_3_ARRAY_PITCH(v) ((((uint32_t)(v) >> 12) << 0) & 0x00003fffu) /* A5XX_TEX_CONST.3.ARRAY_PITCH [13:0] uint shr 12 */
 #define F5_A5XX_TEX_CONST_5_DEPTH(v) (((uint32_t)(v) << 17) & 0x3ffe0000u) /* A5XX_TEX_CONST.5.DEPTH [29:17] uint */
 #define F5_A5XX_TEX_CONST_6_MIN_LOD_CLAMP(v) (((uint32_t)oa5__fixed((float)(v), 8) << 0) & 0x00000fffu) /* A5XX_TEX_CONST.6.MIN_LOD_CLAMP [11:0] ufixed radix 8 */
-#define F5_A5XX_TEX_SAMP_0_ANISO(v) (((uint32_t)(v) << 14) & 0x0001c000u) /* A5XX_TEX_SAMP.0.ANISO [16:14] a5xx_tex_aniso */
-#define F5_A5XX_TEX_SAMP_0_LOD_BIAS(v) (((uint32_t)oa5__fixed((float)(v), 8) << 19) & 0xfff80000u) /* A5XX_TEX_SAMP.0.LOD_BIAS [31:19] fixed radix 8 */
-#define F5_A5XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR(v) (((uint32_t)(v) << 0) & 0x00000001u) /* A5XX_TEX_SAMP.0.MIPFILTER_LINEAR_NEAR [0:0] boolean */
-#define F5_A5XX_TEX_SAMP_0_WRAP_R(v) (((uint32_t)(v) << 11) & 0x00003800u) /* A5XX_TEX_SAMP.0.WRAP_R [13:11] a5xx_tex_clamp */
-#define F5_A5XX_TEX_SAMP_0_WRAP_S(v) (((uint32_t)(v) << 5) & 0x000000e0u) /* A5XX_TEX_SAMP.0.WRAP_S [7:5] a5xx_tex_clamp */
-#define F5_A5XX_TEX_SAMP_0_WRAP_T(v) (((uint32_t)(v) << 8) & 0x00000700u) /* A5XX_TEX_SAMP.0.WRAP_T [10:8] a5xx_tex_clamp */
-#define F5_A5XX_TEX_SAMP_0_XY_MAG(v) (((uint32_t)(v) << 1) & 0x00000006u) /* A5XX_TEX_SAMP.0.XY_MAG [2:1] a5xx_tex_filter */
-#define F5_A5XX_TEX_SAMP_0_XY_MIN(v) (((uint32_t)(v) << 3) & 0x00000018u) /* A5XX_TEX_SAMP.0.XY_MIN [4:3] a5xx_tex_filter */
-#define F5_A5XX_TEX_SAMP_1_COMPARE_FUNC(v) (((uint32_t)(v) << 1) & 0x0000000eu) /* A5XX_TEX_SAMP.1.COMPARE_FUNC [3:1] adreno_compare_func */
-#define F5_A5XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF(v) (((uint32_t)(v) << 4) & 0x00000010u) /* A5XX_TEX_SAMP.1.CUBEMAPSEAMLESSFILTOFF [4:4] boolean */
-#define F5_A5XX_TEX_SAMP_1_MAX_LOD(v) (((uint32_t)oa5__fixed((float)(v), 8) << 8) & 0x000fff00u) /* A5XX_TEX_SAMP.1.MAX_LOD [19:8] ufixed radix 8 */
-#define F5_A5XX_TEX_SAMP_1_MIN_LOD(v) (((uint32_t)oa5__fixed((float)(v), 8) << 20) & 0xfff00000u) /* A5XX_TEX_SAMP.1.MIN_LOD [31:20] ufixed radix 8 */
-#define F5_A5XX_TEX_SAMP_1_UNNORM_COORDS(v) (((uint32_t)(v) << 5) & 0x00000020u) /* A5XX_TEX_SAMP.1.UNNORM_COORDS [5:5] boolean */
-#define F5_A5XX_TEX_SAMP_2_BCOLOR_OFFSET(v) (((uint32_t)(v) << 7) & 0xffffff80u) /* A5XX_TEX_SAMP.2.BCOLOR_OFFSET [31:7] uint */
 #define F5_CP_EVENT_WRITE_0_EVENT(v) (((uint32_t)(v) << 0) & 0x000000ffu) /* CP_EVENT_WRITE.0.EVENT [7:0] vgt_event_type */
 #define F5_CP_EVENT_WRITE_0_TIMESTAMP(v) (((uint32_t)(v) << 30) & 0x40000000u) /* CP_EVENT_WRITE.0.TIMESTAMP [30:30] boolean */
 #define F5_CP_EXEC_CS_1_NGROUPS_X(v) (((uint32_t)(v) << 0) & 0xffffffffu) /* CP_EXEC_CS.1.NGROUPS_X [31:0] uint */

@@ -67,7 +67,10 @@ Feature counts over the entries, from the flags (§3.5):
 | instrlen > 64 units (runs from memory) | | 2 (generic uber shader) | |
 | driver params, shared memory | | | 3 |
 
-## 3. File format, version 1
+## 3. File format, version 2
+
+Version 2 (from version 1) widens the CSAMP record to 40 bytes with the decoded constexpr sampler
+fields (docs/metal-constexpr-samplers.md). Readers accept version 2 only.
 
 Everything is little endian. Offsets are byte offsets. Every structure is naturally aligned in the
 file, so the file can be used in place from an 8-byte-aligned buffer. Struct definitions with
@@ -89,7 +92,7 @@ data:  per-entry arrays, immediates and code    (data_size bytes)
 | off | type | field | value / meaning |
 |---|---|---|---|
 | 0 | u32 | magic | `0x4348534f` ("OSHC") |
-| 4 | u16 | version | 1 |
+| 4 | u16 | version | 2 |
 | 6 | u16 | header_size | 96 |
 | 8 | u32 | gpu_id | 506 |
 | 12 | u32 | chip_id | 0x05000600 |
@@ -194,12 +197,16 @@ Arrays (`enum osc_array`):
 | 3 BIND | `osc_binding` | 32 | see below |
 | 4 UBO | `osc_ubo_push` | 16 | u16 buffer (Metal index), pad, u32 start, end (bytes of the buffer), u32 const_offset (bytes in the const file) |
 | 5 CALLOC | `osc_const_alloc` | 8 | u8 type (`ir3_const_alloc_type`: 3 driver params, 4 UBO ranges, 7 UBO ptrs, 9 primitive param, …), pad, u16 offset_vec4, u16 size_vec4, pad |
-| 6 CSAMP | `osc_const_sampler` | 16 | u16 hw_index (s#16+k), pad, pad, u64 packed AIR sampler state (not decoded) |
+| 6 CSAMP | `osc_const_sampler` | 40 | u16 hw_index (s#16+k), u8 flags (1 decoded), pad, u64 the AIR word, then the decoded fields in Metal numbering: address s/t/r, min/mag/mip filter, compare (0xff none), max anisotropy, border colour, normalized, reduction, f32 lod_min/lod_max (docs/metal-constexpr-samplers.md §4) |
 | 7 | (reserved) | | |
 
 Slot numbers use Mesa's `shader_enums.h` numbering.
 - VS inputs: `VERT_ATTRIB_GENERIC0` (15) + Metal attribute, or a system value when the sysval flag is set.
-  - 12 `VERTEX_ID_ZERO_BASE`
+  - 12 `VERTEX_ID_ZERO_BASE`. `[[vertex_id]]` is compiled as this plus the `vtxid_base` driver
+    param (`nir_load_first_vertex`), as Mesa lowers gl_VertexID on a3xx–a5xx: the A5xx register is
+    zero-based. `oa5_emit_draw` loads `struct ir3_driver_params_vs` (vtxid_base = vertexStart, or
+    baseVertex for indexed draws) into the VS constants before each draw. The emitter also accepts a
+    raw 9 `VERTEX_ID` input (older air2ir3) as the same register, and refuses a non-zero base for it.
   - 10 `INSTANCE_ID`
 - FS inputs: `VARYING_SLOT_VAR0` (32) + n, or system values:
   - 19 `FRAG_COORD`
@@ -251,7 +258,7 @@ later. Metal enum numbering is used throughout: `MTLPixelFormat`, `MTLVertexForm
 | `oa5_emit_restore` | `fd5_emit_restore` | bypass render mode, cache invalidate, the fixed restore registers |
 | `oa5_emit_sysmem_prep(fb)` | `fd5_gmem.c` sysmem prep | LRZ flush, CCU, window scissor, MRT 0–7 `BUF_INFO`/pitch/base/`SP_FS_MRT`, MSAA off |
 | `oa5_emit_draw_state(fb, pipe, ds)` | `fd5_emit_state`, `fd5_program_emit`, `link_vs` + `ir3_link_shaders`, `ir3_emit_user_consts`, `emit_textures[_indirect]`, `emit_ubos`, `emit_ssbos`, `fd5_emit_vertex_bufs`, `fd5_blend.c`, `fd5_texture.c` | Z mode, scissor, viewport + viewport scissor, the program, rasterizer, MRT outputs, blend (+ blend colour), consts, textures/samplers, border colour base, ldc UBOs, SSBOs, vertex fetch |
-| `oa5_emit_draw(pipe, draw)` | `fd5_draw.c`, `fd5_draw_emit` | `VFD_INDEX_OFFSET`, `CP_DRAW_INDX_OFFSET` (auto-index or 16/32-bit index buffer) |
+| `oa5_emit_draw(pipe, draw)` | `fd5_draw.c`, `fd5_draw_emit`, `ir3_emit_driver_params` | VS driver params (vtxid_base, instid_base, is_indexed_draw) when the VS needs them, `VFD_INDEX_OFFSET`, `CP_DRAW_INDX_OFFSET` (auto-index or 16/32-bit index buffer) |
 | `oa5_emit_fb_read_barrier` | `fd5_draw.c` sysmem fb-read path | `PC_CCU_FLUSH_COLOR_TS` + WFI before a draw that reads its own render target |
 | `oa5_emit_sysmem_fini(scratch)` | `fd5_emit_sysmem_fini` | LRZ flush, CCU colour/depth flush timestamps, WFI |
 
@@ -266,7 +273,11 @@ Covered:
 - Fixed-function blend, all MTLBlendFactors and ops, write masks, blend colour.
 - Viewport (`oa5_viewport_from_metal`: Metal NDC, z in [0,1]) and scissor.
 - Linear 2D and 2D-array textures, MTLTextureSwizzle, and samplers with the Mesa LOD clamp rules.
-- Constexpr samplers: the caller supplies `const_samplers[k]` until the AIR bits are decoded.
+- Constexpr samplers: decoded from the cache records (`oa5_stage_samplers`). `const_samplers[k]`, when
+  set, replaces sampler k.
+- Border colours transparent black, opaque black and opaque white (`oa5_border_entry`, fd5
+  `setup_border_colors`). `ds->border` holds `oa5_border_size()` bytes.
+- VS driver params (`[[vertex_id]]` base).
 - Indirect texture tables for `.s2en` shaders, filled into a caller-provided `tex_table`.
 - Framebuffer fetch, using colour attachment n as the descriptor at slot 30 − n (`fd5_gmem.c`
   `patch_fb_read`, sysmem branch).
@@ -275,9 +286,9 @@ Covered:
 - Late Z for kill.
 
 Not covered yet (the call fails with a message, or `oa5_check_pipeline` rejects):
-- writable textures (images), private/global/shared memory, driver params (compute only so far);
+- writable textures (images), private/global/shared memory, FS driver params;
 - compute dispatch in general;
-- border colours other than transparent black;
+- bicubic filtering, min/max reduction, LOD bias (extended AIR sampler format);
 - tiled/UBWC textures, mip-level offsets other than fd5's layout, 3D/cube textures;
 - depth/stencil, MSAA, GMEM (tiled) rendering;
 - point sprites, streamout, clip distances.
@@ -387,8 +398,8 @@ cached).
 - **Function constants:** CA's sets are decoded and cached (`docs/metal-ca-variants.md`). The set
   for our device is a projection of Apple's precompiled list, not a trace, so a spec outside it has no
   entry (§7 there). FC types come from the CNST table, or from `llvm-dis` for a function without one.
-- Constexpr sampler bits (`packed_state`) are not decoded. The caller must supply equivalent
-  `oa5_sampler`s.
+- Constexpr samplers are decoded (docs/metal-constexpr-samplers.md). `sample_compare` is not
+  compiled by air2ir3, so compare samplers are emitted but unused.
 - Provoking vertex (Metal flat shading) and front-face winding with the flipped viewport are options
   (`provoking_first`, `front_cw`), not verified against Metal's rules.
 - Texture layout: the emitter assumes fd5's linear layout (pitch alignment = cpp shift + 6). IOSurface

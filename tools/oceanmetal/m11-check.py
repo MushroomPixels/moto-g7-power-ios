@@ -13,7 +13,9 @@ when one is missing; a scene whose kernel is not in the cache is skipped.
    a5xx.xml for compute_emit.c (every register / field / enum name checked).
 2. compute-host.c (+ compute_emit.c, tools/metalsh/ocean_a5xx_emit.c) emits one
    dispatch per scene: the M11 probe's dispatches (m11-scene.h) and the
-   CoreAnimation kernels sum_apl_and_compute_dimming_factor and compute_apl.
+   CoreAnimation kernels sum_apl_and_compute_dimming_factor, compute_apl and
+   compute_apl_fast (a constexpr sampler: the indirect texture / sampler table
+   and the border colours it fills are compared too).
 3. This script builds the same dispatch the way Mesa's freedreno a5xx driver
    would for an equivalent ir3 variant: a transcription of fd5_launch_grid,
    cs_program_emit, fd5_emit_shader[_obj], fd5_emit_cs_state, emit_textures,
@@ -176,6 +178,10 @@ def scene(name):
         return dict(textures={0: (80, 720, 1520, 2)},
                     buffers={0: (3, 48, zero48), 2: (4, 64 * 16, None), 3: (5, 131072, None)},
                     groups=(8, 8, 1), local=(8, 8, 1))
+    if name == 'compute_apl_fast':                  # constexpr sampler s#16: the indirect table, border colours
+        return dict(textures={0: (70, M['M11_APL_W'], M['M11_APL_H'], 2)},
+                    buffers={0: (3, 48, zero48), 2: (4, M['M11_APL_GROUPS'] * 16, None), 3: (5, M['M11_APL_LUT'], None)},
+                    groups=(M['M11_APL_GROUPS'], 1, 1), local=(M['M11_APL_LOCAL'], M['M11_APL_LOCAL'], 1))
     raise SystemExit(f'scene {name}')
 
 
@@ -190,7 +196,7 @@ def reference(gp, db, e, s, restore):
     R = Ref(gp, db)
     F, D = R.F, R.D
     R.dw += restore
-    EF_DBL, EF_SSBO = 1 << 0, 1 << 5
+    EF_DBL, EF_SSBO, EF_INDIRECT, EF_FB_FETCH = 1 << 0, 1 << 5, 1 << 13, 1 << 18
     dbl = bool(e['flags'] & EF_DBL)
     binds = e['arr'][3]
     hwin = e['arr'][1]
@@ -229,40 +235,75 @@ def reference(gp, db, e, s, restore):
     if instrlen:
         R.ls4('SB4_CS_SHADER', 'ST4_SHADER', e['instrlen'], [], ext=(1, 0))
 
-    # ---- fd5_emit_cs_state: emit_textures(SB4_CS_TEX), direct (no constexpr samplers in these scenes)
+    # ---- fd5_emit_cs_state: emit_textures(SB4_CS_TEX), direct, or the indirect (s2en) table in memory
     tex = s.get('textures', {})
     images = bmask(BK_IMAGE)
     nt = last_bit(e['tex_mask'] | bmask(BK_TEXTURE))
     ns = last_bit(e['samp_mask'] | bmask(BK_SAMPLER))
-    if ns:
-        pl = []
-        for i in range(ns):
-            if s.get('samplers', {}).get(i) == 'default':     # fd5_sampler_state_create(default MTLSamplerDescriptor)
-                pl += [D('A5XX_TEX_SAMP', 0, XY_MAG='A5XX_TEX_NEAREST', XY_MIN='A5XX_TEX_NEAREST', ANISO='A5XX_TEX_ANISO_1',
-                         WRAP_S='A5XX_TEX_CLAMP_TO_EDGE', WRAP_T='A5XX_TEX_CLAMP_TO_EDGE',
-                         WRAP_R='A5XX_TEX_CLAMP_TO_EDGE', LOD_BIAS=0.0),
-                       D('A5XX_TEX_SAMP', 1, CUBEMAPSEAMLESSFILTOFF=True, MIN_LOD=0.0, MAX_LOD=0.125)]
-            else:                                               # dummy_sampler
-                pl += [0, 0]
-            pl += [D('A5XX_TEX_SAMP', 2, BCOLOR_OFFSET=i), 0]
-        R.ls4('SB4_CS_TEX', 'ST4_SHADER', ns, pl)
-    if nt:
-        pl = []
-        for i in range(nt):
-            t = tex.get(i) if not (images >> i & 1) else None
-            if t is None:                                       # dummy_view
-                pl += [0] * 12
-                continue
-            fmt, w, h, bo = t
-            tf, sw, _, cpp = FORMATS[fmt]
-            pitch, layer = tex_layout(fmt, w, h)
-            d5 = D('A5XX_TEX_CONST', 5, DEPTH=1)
-            pl += [D('A5XX_TEX_CONST', 0, FMT=tf, SAMPLES='MSAA_ONE', SWIZ_X=sw[0], SWIZ_Y=sw[1], SWIZ_Z=sw[2],
-                     SWIZ_W=sw[3], MIPLVLS=0, TILE_MODE='TILE5_LINEAR'),
-                   D('A5XX_TEX_CONST', 1, WIDTH=w, HEIGHT=h),
-                   D('A5XX_TEX_CONST', 2, PITCHALIGN=(cpp.bit_length() - 1 + 6) - 6, PITCH=pitch, TYPE='A5XX_TEX_2D'),
-                   D('A5XX_TEX_CONST', 3, ARRAY_PITCH=layer), A(bo), A(bo, True, 0, d5), 0, 0, 0, 0, 0, 0]
-        R.ls4('SB4_CS_TEX', 'ST4_CONSTANTS', nt, pl)
+    csamp = {c[0]: c for c in e['arr'][6]}           # constexpr samplers by hw slot (s#16 + k)
+    if csamp:
+        ns = max(ns, max(csamp) + 1)
+    indirect = bool(e['flags'] & (EF_INDIRECT | EF_FB_FETCH)) or e['tex_mask'] >> 16 or e['samp_mask'] >> 16
+    if not indirect:
+        nt, ns = min(nt, 16), min(ns, 16)
+    CS = load('checkcsamp', os.path.join(REPO, 'tools/metalsh/check-csamp.py'))
+    samp, border, uses_border = [], [], []
+    for i in range(ns):
+        if s.get('samplers', {}).get(i) == 'default':     # fd5_sampler_state_create(default MTLSamplerDescriptor)
+            samp += [D('A5XX_TEX_SAMP', 0, XY_MAG='A5XX_TEX_NEAREST', XY_MIN='A5XX_TEX_NEAREST', ANISO='A5XX_TEX_ANISO_1',
+                       WRAP_S='A5XX_TEX_CLAMP_TO_EDGE', WRAP_T='A5XX_TEX_CLAMP_TO_EDGE',
+                       WRAP_R='A5XX_TEX_CLAMP_TO_EDGE', LOD_BIAS=0.0),
+                     D('A5XX_TEX_SAMP', 1, CUBEMAPSEAMLESSFILTOFF=True, MIN_LOD=0.0, MAX_LOD=0.125),
+                     D('A5XX_TEX_SAMP', 2, BCOLOR_OFFSET=i), 0]
+            border.append(bytes(128))
+            uses_border.append(False)
+        elif i in csamp:                                    # the decoded AIR state (check-csamp.py's Ref)
+            m = CS.metal_of_record(CS.mkcache.decode_csamp(csamp[i][4]))
+            samp += CS.Ref(db).words(m, i)
+            border.append(CS.border_entry(m))
+            uses_border.append(any(m[k] in (CS.ZERO, CS.BORDER) for k in 'str'))
+        else:                                               # dummy_sampler
+            samp += [0, 0, D('A5XX_TEX_SAMP', 2, BCOLOR_OFFSET=i), 0]
+            border.append(bytes(128))
+            uses_border.append(False)
+    views = []
+    for i in range(nt):
+        t = tex.get(i) if not (images >> i & 1) else None
+        if t is None:                                       # dummy_view
+            views.append([0] * 12)
+            continue
+        fmt, w, h, bo = t
+        tf, sw, _, cpp = FORMATS[fmt]
+        pitch, layer = tex_layout(fmt, w, h)
+        d5 = D('A5XX_TEX_CONST', 5, DEPTH=1)
+        views.append([D('A5XX_TEX_CONST', 0, FMT=tf, SAMPLES='MSAA_ONE', SWIZ_X=sw[0], SWIZ_Y=sw[1], SWIZ_Z=sw[2],
+                        SWIZ_W=sw[3], MIPLVLS=0, TILE_MODE='TILE5_LINEAR'),
+                      D('A5XX_TEX_CONST', 1, WIDTH=w, HEIGHT=h),
+                      D('A5XX_TEX_CONST', 2, PITCHALIGN=(cpp.bit_length() - 1 + 6) - 6, PITCH=pitch, TYPE='A5XX_TEX_2D'),
+                      D('A5XX_TEX_CONST', 3, ARRAY_PITCH=layer), A(bo), A(bo, True, 0, d5), 0, 0, 0, 0, 0, 0])
+    R.table, R.border = [], b''
+    if not indirect:
+        if ns:
+            R.ls4('SB4_CS_TEX', 'ST4_SHADER', ns, samp)
+        if nt:
+            R.ls4('SB4_CS_TEX', 'ST4_CONSTANTS', nt, sum(views, []))
+    else:                                                   # 16-dword stride; addresses written as 0 + offset
+        con = (nt * 64 + 63) & ~63
+
+        def plain(x):
+            if not isinstance(x, tuple):
+                return x
+            _, _, hi, off, orv = x
+            return ((off >> 32) if hi else (off & 0xffffffff)) | orv
+        for v in views:
+            R.table += [plain(x) for x in v] + [0] * 4
+        R.table += [0] * ((con - nt * 64) // 4)
+        R.table += samp + [0] * ((((ns or 1) * 16 + 63) & ~63) // 4 - len(samp))
+        R.r('TPL1_CS_TEX_CONST', A(6), A(6, True))
+        R.r('TPL1_CS_TEX_SAMP', A(6, False, con), A(6, True, con))
+    if any(uses_border):                                    # emit_border_color(is_compute)
+        R.border = b''.join(border)
+        R.r('TPL1_CS_BORDER_COLOR_BASE', A(7), A(7, True))
     for st in ('VS', 'HS', 'DS', 'GS', 'FS'):
         R.r(f'TPL1_{st}_TEX_COUNT', 0)
     R.r('TPL1_CS_TEX_COUNT', 0xffffffff if images else nt)
@@ -359,7 +400,7 @@ def reference(gp, db, e, s, restore):
             words.append(((off >> 32) if hi else (off & 0xffffffff)) | orv)
         else:
             words.append(x)
-    return words, relocs
+    return words, relocs, R.table, R.border
 
 
 # ---------------------------------------------------------------- stream re-parse
@@ -435,7 +476,8 @@ def main():
         run(['cc', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-I', HERE,
              '-I', os.path.join(REPO, 'tools/metalsh'), '-o', exe, os.path.join(HERE, 'compute-host.c'),
              os.path.join(HERE, 'compute_emit.c'), os.path.join(REPO, 'tools/metalsh/ocean_a5xx_emit.c')])
-        for name in ('pattern', 'pattern-threads', 'reduce', 'image', 'sample', 'sum_apl', 'compute_apl'):
+        for name in ('pattern', 'pattern-threads', 'reduce', 'image', 'sample', 'sum_apl', 'compute_apl',
+                     'compute_apl_fast'):
             outp = run([exe, cache, name])
             first = outp.splitlines()[0] if outp else ''
             if first.startswith('error no cache entry'):
@@ -451,14 +493,19 @@ def main():
             got_w = [int(ln[3:], 16) for ln in outp.splitlines() if ln.startswith('dw ')]
             got_r = [tuple(int(x, 16) if k >= 3 else int(x) for k, x in enumerate(ln.split()[1:]))
                      for ln in outp.splitlines() if ln.startswith('reloc ')]
+            got_t = [int(ln[6:], 16) for ln in outp.splitlines() if ln.startswith('table ')]
+            got_b = b''.join(struct.pack('<I', int(ln[7:], 16)) for ln in outp.splitlines() if ln.startswith('border '))
             e = c.entry(ent)
-            want_w, want_r = reference(gp, db, e, scene(name), got_w[:rn])
-            ok = want_w == got_w and sorted(want_r) == sorted(got_r)
+            want_w, want_r, want_t, want_b = reference(gp, db, e, scene(name), got_w[:rn])
+            mem_ok = want_t == got_t and want_b == got_b
+            ok = want_w == got_w and sorted(want_r) == sorted(got_r) and mem_ok
             err = decode(gp, db, got_w, os.path.join(td, f'{name}.dump'))
             lim_ok = lim == limits(e)
             print(f'M11 {name}: {e["name_s"]} (entry {ent}, instrlen {e["instrlen"]}, constlen {e["constlen"]}): '
                   f'Mesa-equivalent {len(want_w)} dwords / {len(want_r)} relocs, driver {len(got_w)} / {len(got_r)}: '
-                  f'{"IDENTICAL" if ok else "DIFFERENT"}; re-parse {"ok" if not err else err}; '
+                  f'{"IDENTICAL" if ok else "DIFFERENT"}'
+                  f'{"" if not want_t and not want_b else "; texture/sampler table %d dwords, border colours %d bytes %s" % (len(want_t), len(want_b), "identical" if mem_ok else "DIFFERENT")}'
+                  f'; re-parse {"ok" if not err else err}; '
                   f'maxTotalThreadsPerThreadgroup {lim[0]} threadExecutionWidth {lim[1]} '
                   f'{"ok" if lim_ok else "(fd5_get_compute_state_info: %d %d)" % limits(e)}')
             if not ok:
@@ -470,6 +517,10 @@ def main():
                     print(f'  {len(a)} vs {len(b)} writes')
                 if sorted(want_r) != sorted(got_r):
                     print(f'  relocations: {sorted(set(want_r) ^ set(got_r))[:8]}')
+                if want_t != got_t:
+                    print(f'  table: Mesa {" ".join("%08x" % x for x in want_t[:40])}\n  ours {" ".join("%08x" % x for x in got_t[:40])}')
+                if want_b != got_b:
+                    print(f'  border: Mesa {want_b[:64].hex()} ({len(want_b)})\n  ours {got_b[:64].hex()} ({len(got_b)})')
             bad += bool(err) + (not lim_ok)
         outp = run([exe, cache, 'tile_downsample_2'])
         refused = 'tile shader' in outp

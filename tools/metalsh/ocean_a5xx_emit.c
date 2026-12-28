@@ -40,6 +40,7 @@
 #define FRAG_RESULT_DATA0       4
 #define VERT_ATTRIB_GENERIC0    15
 #define SV_INSTANCE_ID          10
+#define SV_VERTEX_ID            9
 #define SV_VERTEX_ID_ZERO_BASE  12
 #define SV_FRAG_COORD           19
 #define SV_FRONT_FACE           27
@@ -54,7 +55,6 @@ enum { IJ_PERSP_PIXEL, IJ_PERSP_SAMPLE, IJ_PERSP_CENTROID, IJ_PERSP_CENTER_RHW, 
 #define FD5_VS_UBO_SIZE_DST_OFF 0
 #define FD5_FS_UBO_ADDR_DST_OFF 80
 #define FD5_FS_UBO_SIZE_DST_OFF 16
-#define FD5_BORDER_COLOR_SIZE   0x80
 
 /* ------------------------------------------------------------------ ring */
 
@@ -450,6 +450,18 @@ link_vs(struct link *l, const struct sh *vs, const struct sh *fs, char *msg, uns
    return 0;
 }
 
+/* const-file vec4 of ir3's driver params (IR3_CONST_ALLOC_DRIVER_PARAMS), -1 if none */
+static int
+driver_params_vec4(const struct osc_entry *e, const struct osc_file *f)
+{
+   unsigned n;
+   const struct osc_const_alloc *a = osc_const_allocs(f, e, &n);
+   for (unsigned i = 0; i < n; i++)
+      if (a[i].type == OSC_CALLOC_DRIVER_PARAMS)
+         return a[i].offset_vec4;
+   return -1;
+}
+
 /* ------------------------------------------------------------------ checks */
 
 static bool
@@ -529,13 +541,24 @@ oa5_check_pipeline(const struct oa5_pipeline *p, char *msg, unsigned msglen)
          snprintf(msg, msglen, "%s: private/global/image/shared memory is not supported (flags %#x)", n, e->flags);
          return -1;
       }
-      if (e->flags & OSC_F_NEED_DRIVER_PARAMS) {
-         snprintf(msg, msglen, "%s: needs driver params (not implemented for graphics)", n);
+      if ((e->flags & OSC_F_NEED_DRIVER_PARAMS) && (st || driver_params_vec4(e, p->vs.f) < 0)) {
+         snprintf(msg, msglen, "%s: needs %s driver params (only the vertex stage's are implemented)", n,
+                  st ? "fragment" : "unallocated");
          return -1;
       }
       if (e->constant_data_size) {
          snprintf(msg, msglen, "%s: NIR constant data UBO not implemented", n);
          return -1;
+      }
+      unsigned ncs;
+      const struct osc_const_sampler *cs = osc_const_samplers(p->vs.f, e, &ncs);
+      for (unsigned i = 0; i < ncs; i++) {
+         struct oa5_sampler smp;
+         char m[160];
+         if (oa5_const_sampler(&cs[i], &smp, m, sizeof(m))) {
+            snprintf(msg, msglen, "%s: %s", n, m);
+            return -1;
+         }
       }
    }
    if (vs.e->flags & OSC_F_USES_INDIRECT_TEX) {
@@ -759,9 +782,11 @@ tex_filter(uint8_t f, unsigned aniso)
    return f ? (aniso ? A5E_A5XX_TEX_ANISO : A5E_A5XX_TEX_LINEAR) : A5E_A5XX_TEX_NEAREST;
 }
 
+#define OA5_LOD_MAX (4095.0f / 256.0f)
+
 /* fd5_sampler_state_create */
-static void
-sampler_words(struct oa5_ring *r, const struct oa5_sampler *s, uint32_t bcolor, uint32_t d[4], bool *border)
+void
+oa5_sampler_words(struct oa5_ring *r, const struct oa5_sampler *s, uint32_t bcolor, uint32_t d[4], bool *border)
 {
    if (!s) { /* fd5 dummy_sampler */
       d[0] = 0, d[1] = 0, d[2] = F5_A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor), d[3] = 0;
@@ -779,18 +804,142 @@ sampler_words(struct oa5_ring *r, const struct oa5_sampler *s, uint32_t bcolor, 
           F5_A5XX_TEX_SAMP_0_WRAP_R(tex_wrap(r, s->r, &b)) | F5_A5XX_TEX_SAMP_0_LOD_BIAS(0.0f);
    d[1] = F5_A5XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF(!s->seamless_cube) |
           F5_A5XX_TEX_SAMP_1_UNNORM_COORDS(s->unnormalized);
+   /* MIN_LOD / MAX_LOD are 12-bit ufixed (radix 8): 0 .. 4095/256. Gallium never passes more
+    * (max_lod is clamped to the view's levels); Metal's lodMaxClamp defaults to FLT_MAX */
+   float lmin = s->lod_min > 0 ? s->lod_min : 0, lmax = s->lod_max > 0 ? s->lod_max : 0;
+   if (lmin > OA5_LOD_MAX)
+      lmin = OA5_LOD_MAX;
+   if (lmax > OA5_LOD_MAX)
+      lmax = OA5_LOD_MAX;
    if (s->mip_filter)
-      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(s->lod_min) | F5_A5XX_TEX_SAMP_1_MAX_LOD(s->lod_max > 16 ? 16 : s->lod_max);
+      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(lmin) | F5_A5XX_TEX_SAMP_1_MAX_LOD(lmax);
    else /* a slightly > 0 LOD clamp so the HW can pick min vs mag filter */
-      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(s->lod_min < 0.125f ? s->lod_min : 0.125f) |
-              F5_A5XX_TEX_SAMP_1_MAX_LOD(s->lod_max < 0.125f ? s->lod_max : 0.125f);
+      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(lmin < 0.125f ? lmin : 0.125f) |
+              F5_A5XX_TEX_SAMP_1_MAX_LOD(lmax < 0.125f ? lmax : 0.125f);
    if (s->compare)
       d[1] |= F5_A5XX_TEX_SAMP_1_COMPARE_FUNC(s->compare); /* MTLCompareFunction = adreno_compare_func */
    d[2] = F5_A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor);
    d[3] = 0;
-   if (b && s->border_color)
-      fail(r, "sampler border colour %u: only transparent black is implemented", s->border_color);
+   if (b && s->border_color > 2)
+      fail(r, "sampler border colour %u", s->border_color);
    *border |= b;
+}
+
+bool
+oa5_sampler_uses_border(const struct oa5_sampler *s)
+{
+   /* MTLSamplerAddressMode: 4 ClampToZero, 5 ClampToBorderColor */
+   return s && (s->s == 4 || s->s == 5 || s->t == 4 || s->t == 5 || s->r == 4 || s->r == 5);
+}
+
+/* fd5_emit.c setup_border_colors for an RGBA border colour (MTLSamplerBorderColor), identity
+ * format swizzle: the hardware picks the member that matches the texture format */
+void
+oa5_border_entry(const struct oa5_sampler *s, void *entry)
+{
+   uint8_t *e = (uint8_t *)entry;
+   memset(e, 0, OA5_BORDER_COLOR_SIZE);
+   if (!s || !oa5_sampler_uses_border(s))
+      return;
+   /* ClampToZero reads transparent black whatever border_color says */
+   bool zero = !(s->s == 5 || s->t == 5 || s->r == 5);
+   unsigned bc = zero ? 0 : s->border_color;
+   if (bc == 0)
+      return;
+   for (unsigned c = 0; c < 4; c++) {
+      unsigned one = c == 3 || bc == 2; /* opaque black: (0, 0, 0, 1), opaque white: (1, 1, 1, 1) */
+      uint32_t fp32 = one ? 0x3f800000u : 0, rgb565 = 0, rgb5a1 = 0, rgba4 = 0, rgb10a2 = 0;
+      uint16_t fp16 = one ? 0x3c00 : 0;
+      memcpy(e + 4 * c, &fp32, 4);                           /* fp32[4] */
+      uint16_t ui16 = one ? 0xffff : 0, si16 = one ? 0x7fff : 0;
+      memcpy(e + 16 + 2 * c, &ui16, 2);                      /* ui16[4] */
+      memcpy(e + 24 + 2 * c, &si16, 2);                      /* si16[4] */
+      memcpy(e + 32 + 2 * c, &fp16, 2);                      /* fp16[4] */
+      memcpy(e + 64 + 2 * c, &fp16, 2);                      /* srgb[4] (clamped fp16) */
+      e[48 + c] = one ? 0xff : 0;                            /* ui8[4] */
+      e[52 + c] = one ? 0x7f : 0;                            /* si8[4] */
+      if (c == 1)
+         rgb565 = one ? 0x3fu << 5 : 0;
+      else if (c < 3)
+         rgb565 = one ? 0x1fu << (c ? 11 : 0) : 0;
+      rgb5a1 = c == 3 ? (one ? 0x8000u : 0) : (one ? 0x1fu << (c * 5) : 0);
+      rgb10a2 = c == 3 ? (one ? 3u << 30 : 0) : (one ? 0x3ffu << (c * 10) : 0);
+      rgba4 = one ? 0xfu << (c * 4) : 0;
+      uint16_t v16;
+      memcpy(&v16, e + 40, 2), v16 |= (uint16_t)rgb565, memcpy(e + 40, &v16, 2);
+      memcpy(&v16, e + 42, 2), v16 |= (uint16_t)rgb5a1, memcpy(e + 42, &v16, 2);
+      memcpy(&v16, e + 44, 2), v16 |= (uint16_t)rgba4, memcpy(e + 44, &v16, 2);
+      uint32_t v32;
+      memcpy(&v32, e + 56, 4), v32 |= rgb10a2, memcpy(e + 56, &v32, 4);
+      if (c == 0) {
+         v32 = one ? 0xffffffu : 0;
+         memcpy(e + 60, &v32, 4);                            /* z24 */
+      }
+   }
+}
+
+int
+oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *o, char *msg, unsigned msglen)
+{
+   memset(o, 0, sizeof(*o));
+   if (!(cs->flags & OSC_CS_DECODED)) {
+      snprintf(msg, msglen, "constexpr sampler s#%u: AIR state %#llx not decoded", cs->hw_index,
+               (unsigned long long)cs->packed_state);
+      return -1;
+   }
+   if (cs->min_filter > 1 || cs->mag_filter > 1 || cs->mip_filter > 2) {
+      snprintf(msg, msglen, "constexpr sampler s#%u: filter %u/%u/%u (bicubic is not supported)", cs->hw_index,
+               cs->min_filter, cs->mag_filter, cs->mip_filter);
+      return -1;
+   }
+   if (cs->reduction) {
+      snprintf(msg, msglen, "constexpr sampler s#%u: min/max reduction is not supported", cs->hw_index);
+      return -1;
+   }
+   if (cs->s > 5 || cs->t > 5 || cs->r > 5 || cs->border_color > 2 || !cs->max_anisotropy || cs->max_anisotropy > 16) {
+      snprintf(msg, msglen, "constexpr sampler s#%u: bad record", cs->hw_index);
+      return -1;
+   }
+   o->min_filter = cs->min_filter, o->mag_filter = cs->mag_filter, o->mip_filter = cs->mip_filter;
+   o->s = cs->s, o->t = cs->t, o->r = cs->r;
+   o->max_anisotropy = cs->max_anisotropy;
+   /* compare_func::none and ::never both leave COMPARE_FUNC 0 (fd5 sets it only with a compare mode) */
+   o->compare = cs->compare == OSC_CS_NO_COMPARE ? 0 : cs->compare;
+   o->unnormalized = !cs->normalized;
+   o->seamless_cube = true; /* Metal cube sampling is seamless */
+   o->border_color = cs->border_color;
+   o->lod_min = cs->lod_min;
+   o->lod_max = cs->lod_max;
+   return 0;
+}
+
+int
+oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
+                   const struct oa5_sampler *const over[16], struct oa5_sampler store[16],
+                   const struct oa5_sampler *out[32], char *msg, unsigned msglen)
+{
+   for (unsigned i = 0; i < 32; i++)
+      out[i] = i < 16 ? bound[i] : NULL;
+   unsigned ncs;
+   const struct osc_const_sampler *cs = osc_const_samplers(f, e, &ncs);
+   for (unsigned i = 0; i < ncs; i++) {
+      unsigned k = cs[i].hw_index - 16u;
+      if (cs[i].hw_index < 16 || k >= 16) {
+         snprintf(msg, msglen, "%s: constexpr sampler at s#%u", osc_str(f, e->name), cs[i].hw_index);
+         return -1;
+      }
+      if (over && over[k]) {
+         out[cs[i].hw_index] = over[k];
+         continue;
+      }
+      char m[160];
+      if (oa5_const_sampler(&cs[i], &store[k], m, sizeof(m))) {
+         snprintf(msg, msglen, "%s: %s", osc_str(f, e->name), m);
+         return -1;
+      }
+      out[cs[i].hw_index] = &store[k];
+   }
+   return 0;
 }
 
 static uint32_t
@@ -871,7 +1020,8 @@ fb_read_words(struct oa5_ring *r, const struct oa5_framebuffer *fb, unsigned rt,
 /* emit_textures (direct) / emit_textures_indirect */
 static bool
 emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_shader *s,
-              const struct oa5_stage_bindings *b, bool fs, unsigned bcolor_base, unsigned *count_out)
+              const struct oa5_stage_bindings *b, bool fs, unsigned bcolor_base, const struct oa5_mem *bmem,
+              unsigned *count_out)
 {
    bool border = false;
    uint32_t block = fs ? A5E_SB4_FS_TEX : A5E_SB4_VS_TEX;
@@ -879,26 +1029,29 @@ emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
    tex_counts(s, &nt, &ns);
    *count_out = nt;
    const struct osc_entry *e = s->e;
-   unsigned ncs;
-   const struct osc_const_sampler *cs = osc_const_samplers(s->f, e, &ncs);
-   const struct oa5_sampler *samp[32] = {0};
-   for (unsigned i = 0; i < 16; i++)
-      samp[i] = b->samplers[i];
-   for (unsigned i = 0; i < ncs; i++) {
-      unsigned k = cs[i].hw_index - 16;
-      if (cs[i].hw_index < 16 || k >= 16 || !b->const_samplers[k]) {
-         fail(r, "%s: constexpr sampler s#%u (AIR state %#llx) needs const_samplers[%u]",
-              osc_str(s->f, e->name), cs[i].hw_index, (unsigned long long)cs[i].packed_state, k);
-         return false;
-      }
-      samp[cs[i].hw_index] = b->const_samplers[k];
+   struct oa5_sampler cstore[16];
+   const struct oa5_sampler *samp[32];
+   char m[192];
+   if (oa5_stage_samplers(s->f, e, b->samplers, b->const_samplers, cstore, samp, m, sizeof(m))) {
+      fail(r, "%s", m);
+      return false;
+   }
+   /* fd5 setup_border_colors: one entry per sampler slot, from bcolor_base */
+   for (unsigned i = 0; i < ns; i++) {
+      if (!oa5_sampler_uses_border(samp[i]))
+         continue;
+      if (bmem->cpu && bmem->size >= OA5_BORDER_COLOR_SIZE * (bcolor_base + i + 1))
+         oa5_border_entry(samp[i], (uint8_t *)bmem->cpu + OA5_BORDER_COLOR_SIZE * (bcolor_base + i));
+      else if (samp[i]->border_color && (samp[i]->s == 5 || samp[i]->t == 5 || samp[i]->r == 5))
+         fail(r, "%s: border colour %u needs CPU-visible ds->border memory", osc_str(s->f, e->name),
+              samp[i]->border_color);
    }
    if (!uses_indirect_tex(e)) {
       if (ns) {
          load_state4_direct(r, block, A5E_ST4_SHADER, ns, 0, 4 * ns);
          for (unsigned i = 0; i < ns; i++) {
             uint32_t d[4];
-            sampler_words(r, samp[i], bcolor_base + i, d, &border);
+            oa5_sampler_words(r, samp[i], bcolor_base + i, d, &border);
             for (unsigned k = 0; k < 4; k++)
                out(r, d[k]);
          }
@@ -935,7 +1088,7 @@ emit_textures(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
    uint32_t *con = (uint32_t *)b->tex_table.cpu, *sp = con + con_bytes / 4;
    memset(con, 0, con_bytes + samp_bytes);
    for (unsigned i = 0; i < ns; i++)
-      sampler_words(r, samp[i], bcolor_base + i, sp + 4 * i, &border);
+      oa5_sampler_words(r, samp[i], bcolor_base + i, sp + 4 * i, &border);
    for (unsigned i = 0; i < nt; i++) {
       uint32_t *d = con + 16 * i;
       const struct oa5_texture *t = b->textures[i];
@@ -1104,7 +1257,12 @@ emit_program(struct oa5_ring *r, const struct oa5_pipeline *p, const struct sh *
 
    bool two_quads = (p->compat & OA5_COMPAT_FS_TWO_QUADS) || !(fs->e->flags & OSC_F_DOUBLE_THREADSIZE);
    uint32_t fssz = two_quads ? A5E_TWO_QUADS : A5E_FOUR_QUADS;
+   /* the hardware vertex id is zero-based (VFD_INDEX_OFFSET not added): ir3 calls it
+    * VERTEX_ID_ZERO_BASE; air2ir3 adds the base itself (driver param vtxid_base,
+    * oa5_emit_draw). A raw VERTEX_ID input is the same register. */
    uint32_t vertex_regid = sysval_regid(vs, SV_VERTEX_ID_ZERO_BASE);
+   if (vertex_regid == NOREG)
+      vertex_regid = sysval_regid(vs, SV_VERTEX_ID);
    uint32_t instance_regid = sysval_regid(vs, SV_INSTANCE_ID);
    uint32_t color_regid[8];
    for (unsigned i = 0; i < 8; i++)
@@ -1417,14 +1575,14 @@ oa5_emit_draw_state(struct oa5_ring *r, const struct oa5_framebuffer *fb, const 
    unsigned nvs_samp = 0, nfs_samp = 0, ntv = 0, ntf = 0, tmp;
    tex_counts(&p->vs, &tmp, &nvs_samp);
    tex_counts(&p->fs, &tmp, &nfs_samp);
-   bool border = emit_textures(r, fb, &p->vs, &ds->vs, false, 0, &ntv);
+   bool border = emit_textures(r, fb, &p->vs, &ds->vs, false, 0, &ds->border, &ntv);
    reg1(r, REG5_TPL1_VS_TEX_COUNT, ntv);
-   border |= emit_textures(r, fb, &p->fs, &ds->fs, true, nvs_samp, &ntf);
+   border |= emit_textures(r, fb, &p->fs, &ds->fs, true, nvs_samp, &ds->border, &ntf);
    reg1(r, REG5_TPL1_FS_TEX_COUNT, ntf);
    reg1(r, REG5_TPL1_CS_TEX_COUNT, 0);
    if (border) {
-      if (ds->border.size < FD5_BORDER_COLOR_SIZE * (nvs_samp + nfs_samp) || ds->border.gpu.bo == OA5_NO_BO)
-         fail(r, "border colours need %u zeroed bytes in ds->border", FD5_BORDER_COLOR_SIZE * (nvs_samp + nfs_samp));
+      if (ds->border.size < OA5_BORDER_COLOR_SIZE * (nvs_samp + nfs_samp) || ds->border.gpu.bo == OA5_NO_BO)
+         fail(r, "border colours need %u bytes in ds->border", OA5_BORDER_COLOR_SIZE * (nvs_samp + nfs_samp));
       pkt4(r, REG5_TPL1_GFX_BORDER_COLOR_BASE, 2);
       addr64(r, ds->border.gpu);
    }
@@ -1486,11 +1644,50 @@ prim_type(struct oa5_ring *r, uint32_t mtl)
    }
 }
 
+/* ir3_build_driver_params_vs + ir3_emit_driver_params: struct ir3_driver_params_vs
+ * (draw_id, vtxid_base, instid_base, vtxcnt_max, is_indexed_draw, view_index,
+ * draw_id_offset, ucp[8], pad), as many dwords as the VS reads, clipped to constlen */
+static void
+emit_vs_driver_params(struct oa5_ring *r, const struct oa5_shader *vs, const struct oa5_draw *d)
+{
+   const struct osc_entry *e = vs->e;
+   int off = driver_params_vec4(e, vs->f);
+   if (off < 0) {
+      fail(r, "%s: driver params without a const allocation", osc_str(vs->f, e->name));
+      return;
+   }
+   bool indexed = d->index_type != 0;
+   uint32_t dp[40] = {0};
+   dp[1] = indexed ? (uint32_t)d->base_vertex : d->vertex_start; /* vtxid_base */
+   dp[2] = d->base_instance;                                     /* instid_base */
+   dp[4] = indexed ? ~0u : 0;                                    /* is_indexed_draw */
+   unsigned n = (e->num_driver_params + 3) / 4;                  /* vec4 */
+   if (n > 10)
+      n = 10;
+   if ((unsigned)off + n > e->constlen)
+      n = e->constlen > (unsigned)off ? e->constlen - off : 0;
+   if (!n)
+      return;
+   load_state4_direct(r, A5E_SB4_VS_SHADER, A5E_ST4_CONSTANTS, n, off, 4 * n);
+   for (unsigned i = 0; i < 4 * n; i++)
+      out(r, dp[i]);
+}
+
 void
 oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struct oa5_draw *d)
 {
-   (void)p;
    bool indexed = d->index_type != 0;
+   if (p->vs.e && (p->vs.e->flags & OSC_F_NEED_DRIVER_PARAMS))
+      emit_vs_driver_params(r, &p->vs, d);
+   else if (p->vs.e && (indexed ? d->base_vertex : (int32_t)d->vertex_start)) {
+      /* a raw VERTEX_ID input (an older air2ir3) is zero-based: Metal's vertex_id needs the base */
+      unsigned n;
+      const struct osc_hw_input *in = osc_hw_inputs(p->vs.f, p->vs.e, &n);
+      for (unsigned i = 0; i < n; i++)
+         if ((in[i].flags & OSC_IN_SYSVAL) && in[i].slot == SV_VERTEX_ID && in[i].compmask)
+            fail(r, "%s reads a zero-based vertex id: draws with a vertex start / base vertex need a newer cache",
+                 osc_str(p->vs.f, p->vs.e->name));
+   }
    reg(r, REG5_VFD_INDEX_OFFSET, 2, indexed ? (uint32_t)d->base_vertex : d->vertex_start, d->base_instance);
    reg1(r, REG5_PC_RESTART_INDEX, 0xffffffff);
    reg1(r, REG5_RB_RENDER_CNTL, 0x8); /* fd5_emit_render_cntl, sysmem */
@@ -1531,4 +1728,24 @@ oa5_emit_sysmem_fini(struct oa5_ring *r, struct oa5_addr scratch)
    out(r, 0);
    wfi(r);
    mark(r, 8);
+}
+
+uint32_t
+oa5_border_size(const struct oa5_pipeline *p, const struct oa5_draw_state *ds)
+{
+   unsigned nt, ns[2];
+   bool any = false;
+   for (int st = 0; st < 2; st++) {
+      const struct oa5_shader *s = st ? &p->fs : &p->vs;
+      const struct oa5_stage_bindings *b = st ? &ds->fs : &ds->vs;
+      tex_counts(s, &nt, &ns[st]);
+      struct oa5_sampler store[16];
+      const struct oa5_sampler *samp[32];
+      char m[192];
+      if (oa5_stage_samplers(s->f, s->e, b->samplers, b->const_samplers, store, samp, m, sizeof(m)))
+         continue; /* oa5_emit_draw_state reports it */
+      for (unsigned i = 0; i < ns[st]; i++)
+         any |= oa5_sampler_uses_border(samp[i]);
+   }
+   return any ? OA5_BORDER_COLOR_SIZE * (ns[0] + ns[1]) : 0;
 }

@@ -373,10 +373,6 @@ dev_newSamplerStateWithDescriptor(id self, SEL _cmd, id d)
 		/* MTLSamplerDescriptor defaults */
 		om_m8_sampler_init(&S->s, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);
 	}
-	if (S->s.border_color) {
-		om_log("newSamplerStateWithDescriptor: only a transparent black border colour is supported; ",
-		    "draws that clamp to border will fail");
-	}
 	id o = m_id(m_id((id)g_samp_cls, "alloc"), "init");
 	if (o == NULL) {
 		free(S);
@@ -918,7 +914,6 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	for (int i = 0; i < 4; i++) {
 		ds.blend_color[i] = st->blend[i];
 	}
-	int need_border = 0;
 	for (int s = 0; s < 2; s++) {
 		struct oa5_stage_bindings *b = s ? &ds.fs : &ds.vs;
 		for (int i = 0; i < 31; i++) {
@@ -941,7 +936,6 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			struct m8_samp *S = SAMP(st->samp[s][i]);
 			if (S) {
 				b->samplers[i] = &S->s;
-				need_border |= om_m8_sampler_uses_border(&S->s);
 			}
 		}
 	}
@@ -953,10 +947,12 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	uint64_t aoff = 0;
 	uint8_t *acpu = NULL;
 	struct om_res_view av;
-	if (need_border && !fail) {
-		if (arena_alloc(enc, st, 16 * 0x80, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
-			memset(acpu, 0, 16 * 0x80);
-			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), 16 * 0x80 };
+	/* bound and constexpr samplers; the emitter writes the colours */
+	uint32_t bsz = fail ? 0 : oa5_border_size(&p, &ds);
+	if (bsz) {
+		if (arena_alloc(enc, st, bsz, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+			memset(acpu, 0, bsz);
+			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), bsz };
 			m_keep(cb, aobj);
 			if (!om_cb_use_buffer(cb, aobj)) {
 				fail = "too many resources in the command buffer (border colours)";

@@ -15,7 +15,10 @@
 4. Emits a full stream for every cached fragment function paired with a
    cached vertex function that writes its varyings, and re-parses each with
    gen-pipe's XML-checked decoder (packet parity, every register named in
-   a5xx.xml).
+   a5xx.xml). Constexpr samplers come from the cache records.
+5. Every vertex function that reads [[vertex_id]] (zero-based register + the
+   vtxid_base driver param): a draw with vertexStart 6 and an indexed draw with
+   baseVertex 9 load 6 / 9 into its constants, REGID4VTX is set.
 """
 import importlib.util
 import os
@@ -133,6 +136,14 @@ def main():
         gp.dump(db, words, [], os.path.join(OUT, 'pair.dump'))   # exits on a bad packet / unknown register
         n += 1
     print(f'pairs: {n} VS+FS streams emitted and re-parsed against a5xx.xml')
+    text = run([TEST, cache, 'vtxid'])
+    for ln in text.splitlines():
+        if ln.startswith(('skip', 'reject', 'error')) or ln.endswith('WRONG'):
+            print('  ' + ln)
+    last = text.strip().splitlines()[-1] if text.strip() else 'vtxid: no output'
+    print(last)
+    m = re.match(r'vtxid: (\d+) of (\d+) ', last)
+    ok &= bool(m) and m.group(1) == m.group(2)
     return 0 if ok else 1
 
 

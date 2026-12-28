@@ -23,7 +23,7 @@
 #include <string.h>
 
 #define OSC_MAGIC   0x4348534fu /* "OSHC" */
-#define OSC_VERSION 1
+#define OSC_VERSION 2 /* 2: decoded constexpr samplers (40-byte CSAMP records) */
 
 struct osc_header {
    uint32_t magic;          /* OSC_MAGIC */
@@ -212,11 +212,30 @@ struct osc_const_alloc {
    uint16_t offset_vec4, size_vec4, pad2;
 };
 
+/* constexpr sampler (docs/metal-constexpr-samplers.md): the AIR word and its
+ * fields in Metal API numbering, decoded by mkcache.py */
+enum osc_const_sampler_flags {
+   OSC_CS_DECODED = 1,      /* every bit of packed_state is understood; the fields are valid */
+};
+#define OSC_CS_NO_COMPARE 0xff /* compare_func::none */
+
 struct osc_const_sampler {
    uint16_t hw_index;       /* s# (16 + k) */
-   uint16_t pad;
+   uint8_t flags;           /* enum osc_const_sampler_flags */
+   uint8_t pad;
    uint32_t pad2;
-   uint64_t packed_state;   /* AIR constexpr sampler bits (not decoded yet) */
+   uint64_t packed_state;   /* the AIR i64 (__air_sampler_state initializer) */
+   uint8_t s, t, r;         /* MTLSamplerAddressMode (AIR clamp_to_border/zero -> 5 ClampToBorderColor) */
+   uint8_t min_filter, mag_filter; /* MTLSamplerMinMagFilter; 2 = AIR bicubic (no Metal API value) */
+   uint8_t mip_filter;      /* MTLSamplerMipFilter */
+   uint8_t compare;         /* MTLCompareFunction, OSC_CS_NO_COMPARE */
+   uint8_t max_anisotropy;  /* 1..16 */
+   uint8_t border_color;    /* MTLSamplerBorderColor: 0 transparent black, 1 opaque black, 2 opaque white */
+   uint8_t normalized;      /* 1 coord::normalized, 0 coord::pixel */
+   uint8_t reduction;       /* AIR reduction: 0 weighted_average, 1 minimum, 2 maximum */
+   uint8_t pad3;
+   float lod_min, lod_max;  /* lod_clamp */
+   uint32_t reserved;
 };
 
 _Static_assert(sizeof(struct osc_header) == 96, "osc_header");
@@ -229,7 +248,7 @@ _Static_assert(sizeof(struct osc_hw_output) == 4, "osc_hw_output");
 _Static_assert(sizeof(struct osc_binding) == 32, "osc_binding");
 _Static_assert(sizeof(struct osc_ubo_push) == 16, "osc_ubo_push");
 _Static_assert(sizeof(struct osc_const_alloc) == 8, "osc_const_alloc");
-_Static_assert(sizeof(struct osc_const_sampler) == 16, "osc_const_sampler");
+_Static_assert(sizeof(struct osc_const_sampler) == 40, "osc_const_sampler");
 
 struct osc_file {
    const uint8_t *base;
@@ -283,6 +302,8 @@ osc_open(struct osc_file *f, const void *buf, size_t size)
          if (e->arr[a].count && (!osc__in(e->arr[a].off, (size_t)e->arr[a].count * e->arr[a].size, h->data_size) ||
                                  (e->arr[a].off & 7)))
             return -1;
+      if (e->arr[OSC_A_CSAMP].count && e->arr[OSC_A_CSAMP].size != sizeof(struct osc_const_sampler))
+         return -1;
    }
    return 0;
 }

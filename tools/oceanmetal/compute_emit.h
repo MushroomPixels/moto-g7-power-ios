@@ -48,10 +48,10 @@ struct ocs_bindings {
    struct oa5_buffer buffers[31];               /* setBuffer:offset:atIndex: / setBytes:length:atIndex: */
    const struct oa5_texture *textures[31];      /* setTexture:atIndex: (read, sampled and written textures) */
    const struct oa5_sampler *samplers[16];      /* setSamplerState:atIndex: */
-   const struct oa5_sampler *const_samplers[16]; /* constexpr samplers k (hw s#16+k): AIR bits not decoded */
+   const struct oa5_sampler *const_samplers[16]; /* if set, replaces constexpr sampler k (hw s#16+k) from the cache */
    uint32_t threadgroup_len[31];                /* setThreadgroupMemoryLength:atIndex: */
    struct oa5_mem tex_table;    /* ocs_tex_table_size() bytes when the kernel uses indirect (s2en) textures */
-   struct oa5_mem border;       /* 16 * 0x80 zeroed bytes when a sampler clamps to the border */
+   struct oa5_mem border;       /* ocs_border_size() bytes (CPU-visible) when a sampler clamps to the border */
 };
 
 struct ocs_grid {
@@ -72,8 +72,10 @@ void ocs_kernel_limits(const struct osc_entry *e, uint32_t *max_threads, uint32_
 /* bytes of the indirect texture table the kernel needs (0: direct state) */
 uint32_t ocs_tex_table_size(const struct ocs_kernel *k);
 
-/* does any bound sampler of the kernel read the border colour */
+/* does any sampler of the kernel (bound or constexpr) read the border colour */
 bool ocs_needs_border(const struct ocs_kernel *k, const struct ocs_bindings *b);
+/* bytes of b->border the dispatch needs (0x80 per sampler slot; 0: none clamps to the border) */
+uint32_t ocs_border_size(const struct ocs_kernel *k, const struct ocs_bindings *b);
 
 /* the device buffer / writable texture / threadgroup slots the kernel uses (Metal indices) */
 uint32_t ocs_device_buffer_mask(const struct ocs_kernel *k);   /* SSBOs (the GPU may write them) */

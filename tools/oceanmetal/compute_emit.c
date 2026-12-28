@@ -210,68 +210,8 @@ ocs_format_ok(uint32_t fmt, int write)
 
 /* ------------------------------------------------------------------ texture / sampler words */
 
-static uint32_t
-tex_wrap(struct oa5_ring *r, uint8_t mode, bool *border)
-{
-   switch (mode) {
-   case 0: return A5E_A5XX_TEX_CLAMP_TO_EDGE;
-   case 1: return A5E_A5XX_TEX_MIRROR_CLAMP;
-   case 2: return A5E_A5XX_TEX_REPEAT;
-   case 3: return A5E_A5XX_TEX_MIRROR_REPEAT;
-   case 4: /* ClampToZero */
-   case 5: /* ClampToBorderColor */
-      *border = true;
-      return A5E_A5XX_TEX_CLAMP_TO_BORDER;
-   default:
-      fail(r, "sampler address mode %u", mode);
-      return 0;
-   }
-}
-
-static uint32_t
-tex_filter(uint8_t f, unsigned aniso)
-{
-   return f ? (aniso ? A5E_A5XX_TEX_ANISO : A5E_A5XX_TEX_LINEAR) : A5E_A5XX_TEX_NEAREST;
-}
-
-static bool
-sampler_border(const struct oa5_sampler *s)
-{
-   return s && (s->s >= 4 || s->t >= 4 || s->r >= 4);
-}
-
-/* fd5_sampler_state_create; NULL = fd5's dummy sampler */
-static void
-sampler_words(struct oa5_ring *r, const struct oa5_sampler *s, uint32_t bcolor, uint32_t d[4])
-{
-   if (!s) {
-      d[0] = 0, d[1] = 0, d[2] = F5_A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor), d[3] = 0;
-      return;
-   }
-   unsigned a = s->max_anisotropy > 1 ? s->max_anisotropy >> 1 : 0;
-   if (a > 8)
-      a = 8;
-   unsigned aniso = last_bit(a);
-   bool b = false;
-   d[0] = F5_A5XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR(s->mip_filter == 2) |
-          F5_A5XX_TEX_SAMP_0_XY_MAG(tex_filter(s->mag_filter, aniso)) |
-          F5_A5XX_TEX_SAMP_0_XY_MIN(tex_filter(s->min_filter, aniso)) | F5_A5XX_TEX_SAMP_0_ANISO(aniso) |
-          F5_A5XX_TEX_SAMP_0_WRAP_S(tex_wrap(r, s->s, &b)) | F5_A5XX_TEX_SAMP_0_WRAP_T(tex_wrap(r, s->t, &b)) |
-          F5_A5XX_TEX_SAMP_0_WRAP_R(tex_wrap(r, s->r, &b)) | F5_A5XX_TEX_SAMP_0_LOD_BIAS(0.0f);
-   d[1] = F5_A5XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF(!s->seamless_cube) |
-          F5_A5XX_TEX_SAMP_1_UNNORM_COORDS(s->unnormalized);
-   if (s->mip_filter)
-      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(s->lod_min) | F5_A5XX_TEX_SAMP_1_MAX_LOD(s->lod_max > 16 ? 16 : s->lod_max);
-   else /* a slightly > 0 LOD clamp so the HW can pick min vs mag filter */
-      d[1] |= F5_A5XX_TEX_SAMP_1_MIN_LOD(s->lod_min < 0.125f ? s->lod_min : 0.125f) |
-              F5_A5XX_TEX_SAMP_1_MAX_LOD(s->lod_max < 0.125f ? s->lod_max : 0.125f);
-   if (s->compare)
-      d[1] |= F5_A5XX_TEX_SAMP_1_COMPARE_FUNC(s->compare); /* MTLCompareFunction = adreno_compare_func */
-   d[2] = F5_A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolor);
-   d[3] = 0;
-   if (b && s->border_color)
-      fail(r, "sampler border colour %u: only transparent black is implemented", s->border_color);
-}
+/* samplers: oa5_sampler_words / oa5_stage_samplers / oa5_border_entry of
+ * tools/metalsh/ocean_a5xx_emit.c (fd5_sampler_state_create, setup_border_colors) */
 
 static uint32_t
 tex_swiz(const struct fmt *f, uint32_t sw, unsigned i)
@@ -411,18 +351,26 @@ ocs_tex_table_size(const struct ocs_kernel *k)
    return ((nt * 64 + 63) & ~63u) + (((ns ? ns : 1) * 16 + 63) & ~63u);
 }
 
-bool
-ocs_needs_border(const struct ocs_kernel *k, const struct ocs_bindings *b)
+uint32_t
+ocs_border_size(const struct ocs_kernel *k, const struct ocs_bindings *b)
 {
    unsigned nt, ns;
    tex_counts(k, &nt, &ns);
-   for (unsigned i = 0; i < ns && i < 16; i++)
-      if (sampler_border(b->samplers[i]))
-         return true;
-   for (unsigned i = 16; i < ns && i < 32; i++)
-      if (sampler_border(b->const_samplers[i - 16]))
-         return true;
-   return false;
+   struct oa5_sampler store[16];
+   const struct oa5_sampler *samp[32];
+   char m[192];
+   if (!k->e || oa5_stage_samplers(k->f, k->e, b->samplers, b->const_samplers, store, samp, m, sizeof(m)))
+      return 0; /* ocs_emit_dispatch reports it */
+   for (unsigned i = 0; i < ns && i < 32; i++)
+      if (oa5_sampler_uses_border(samp[i]))
+         return ns * FD5_BORDER_COLOR_SIZE;
+   return 0;
+}
+
+bool
+ocs_needs_border(const struct ocs_kernel *k, const struct ocs_bindings *b)
+{
+   return ocs_border_size(k, b) != 0;
 }
 
 int
@@ -459,6 +407,16 @@ ocs_check_kernel(const struct osc_file *f, const struct osc_entry *e, char *msg,
          snprintf(msg, msglen, "%s: const allocation type %u not implemented", n, ca[i].type);
          return -1;
       }
+   unsigned ncs;
+   const struct osc_const_sampler *cs = osc_const_samplers(f, e, &ncs);
+   for (unsigned i = 0; i < ncs; i++) {
+      struct oa5_sampler smp;
+      char m[160];
+      if (oa5_const_sampler(&cs[i], &smp, m, sizeof(m))) {
+         snprintf(msg, msglen, "%s: %s", n, m);
+         return -1;
+      }
+   }
    struct ocs_kernel k = {f, e, {OA5_NO_BO, 0, 0}};
    uint32_t tg = ocs_threadgroup_mask(&k);
    if ((tg & (tg - 1)) || (tg && e->shared_size)) {
@@ -558,22 +516,23 @@ emit_textures(struct oa5_ring *r, const struct ocs_kernel *k, const struct ocs_b
    tex_counts(k, &nt, &ns);
    *count = nt;
    uint32_t images = ocs_image_mask(k);
-   const struct oa5_sampler *samp[32] = {0};
-   for (unsigned i = 0; i < 16; i++)
-      samp[i] = b->samplers[i];
-   unsigned ncs;
-   const struct osc_const_sampler *cs = osc_const_samplers(k->f, e, &ncs);
-   for (unsigned i = 0; i < ncs; i++) {
-      unsigned j = cs[i].hw_index - 16u;
-      if (cs[i].hw_index < 16 || j >= 16 || !b->const_samplers[j]) {
-         fail(r, "%s: constexpr sampler s#%u (AIR state %#llx) needs const_samplers[%u]", osc_str(k->f, e->name),
-              cs[i].hw_index, (unsigned long long)cs[i].packed_state, j);
-         return false;
-      }
-      samp[cs[i].hw_index] = b->const_samplers[j];
+   struct oa5_sampler cstore[16];
+   const struct oa5_sampler *samp[32];
+   char m[192];
+   if (oa5_stage_samplers(k->f, e, b->samplers, b->const_samplers, cstore, samp, m, sizeof(m))) {
+      fail(r, "%s", m);
+      return false;
    }
    for (unsigned i = 0; i < ns; i++)
-      border |= sampler_border(samp[i]);
+      border |= oa5_sampler_uses_border(samp[i]);
+   if (border) { /* emit_border_color(is_compute): setup_border_colors of the CS samplers, entry i for s#i */
+      if (!b->border.cpu || b->border.size < ns * FD5_BORDER_COLOR_SIZE) {
+         fail(r, "a sampler clamps to the border: needs %u bytes of border colour memory", ns * FD5_BORDER_COLOR_SIZE);
+         return false;
+      }
+      for (unsigned i = 0; i < ns; i++)
+         oa5_border_entry(samp[i], (uint8_t *)b->border.cpu + i * FD5_BORDER_COLOR_SIZE);
+   }
    /* writable textures are not texture state (fd5_emit_images; image_to_tex is not in the cache) */
    const struct oa5_texture *tex[32] = {0};
    for (unsigned i = 0; i < nt && i < 31; i++)
@@ -583,7 +542,7 @@ emit_textures(struct oa5_ring *r, const struct ocs_kernel *k, const struct ocs_b
          ls4_direct(r, A5E_SB4_CS_TEX, A5E_ST4_SHADER, ns, 0, 4 * ns);
          for (unsigned i = 0; i < ns; i++) {
             uint32_t d[4];
-            sampler_words(r, samp[i], i, d);
+            oa5_sampler_words(r, samp[i], i, d, &border);
             for (unsigned j = 0; j < 4; j++)
                out(r, d[j]);
          }
@@ -617,7 +576,7 @@ emit_textures(struct oa5_ring *r, const struct ocs_kernel *k, const struct ocs_b
    uint32_t *con = (uint32_t *)b->tex_table.cpu, *sp = con + con_bytes / 4;
    memset(con, 0, con_bytes + samp_bytes);
    for (unsigned i = 0; i < ns; i++)
-      sampler_words(r, samp[i], i, sp + 4 * i);
+      oa5_sampler_words(r, samp[i], i, sp + 4 * i, &border);
    for (unsigned i = 0; i < nt; i++) {
       uint32_t *d = con + 16 * i;
       tex_words(r, tex[i], d);
@@ -726,12 +685,7 @@ emit_cs_state(struct oa5_ring *r, const struct ocs_kernel *k, const struct ocs_b
 {
    unsigned ntex = 0;
    bool border = emit_textures(r, k, b, &ntex);
-   if (border) { /* emit_border_color(is_compute): zeroed entries = transparent black */
-      if (!b->border.cpu || b->border.size < 16 * FD5_BORDER_COLOR_SIZE) {
-         fail(r, "a sampler clamps to the border: needs the border colour memory");
-         return;
-      }
-      memset(b->border.cpu, 0, 16 * FD5_BORDER_COLOR_SIZE);
+   if (border) { /* emit_border_color(is_compute): the entries are written by emit_textures */
       pkt4(r, REG5_TPL1_CS_BORDER_COLOR_BASE, 2);
       addr64(r, b->border.gpu);
    }

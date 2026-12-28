@@ -57,7 +57,7 @@ WORK = os.path.join(REPO, 'build/metalsh/cache-work')
 # ---------------------------------------------------------------- format constants
 # (keep in sync with ocean_shader_cache.h / docs/metal-shader-cache.md)
 MAGIC = 0x4348534f          # 'OSHC'
-VERSION = 1
+VERSION = 2                 # 2: decoded constexpr samplers (CSAMP records of 40 bytes)
 HEADER_FMT = '<IHHII' + 'I' * 15 + '16s'
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 assert HEADER_SIZE == 92, HEADER_SIZE
@@ -88,10 +88,12 @@ BIND_FMT = '<BBHhBBBBBBIIIII'  # kind, flags, argno, index, varying_slot, interp
                                # 2 pad, name, type, varying, size, reserved
 UBO_FMT = '<HHIII'          # buffer (Metal index), pad, start, end, const_offset (bytes)
 CALLOC_FMT = '<BBHHH'       # type, pad, offset_vec4, size_vec4, pad
-CSAMP_FMT = '<HHIQ'         # hw sampler index, pad, pad, packed AIR sampler state
+CSAMP_FMT = ('<HBBIQ'       # hw sampler index, flags (1 decoded), pad, pad, packed AIR sampler state
+             'BBBBBBBBBBBB'  # s, t, r, min, mag, mip, compare, max_anisotropy, border, normalized, reduction, pad
+             'ffI')          # lod_min, lod_max, reserved
 SUB = {A_FC: FC_FMT, A_HWIN: HWIN_FMT, A_HWOUT: HWOUT_FMT, A_BIND: BIND_FMT, A_UBO: UBO_FMT,
        A_CALLOC: CALLOC_FMT, A_CSAMP: CSAMP_FMT}
-assert [struct.calcsize(SUB[i]) for i in range(7)] == [8, 8, 4, 32, 16, 8, 16]
+assert [struct.calcsize(SUB[i]) for i in range(7)] == [8, 8, 4, 32, 16, 8, 40]
 
 STAGES = {'MESA_SHADER_VERTEX': 0, 'MESA_SHADER_FRAGMENT': 1, 'MESA_SHADER_COMPUTE': 2}
 FUNC_TYPE = {'vertex': 0, 'fragment': 1, 'kernel': 2}
@@ -116,6 +118,42 @@ INTERP = {'perspective': 0, 'no_perspective': 1, 'flat': 2}
 SAMPLING = {'center': 0, 'centroid': 1, 'sample': 2}
 FC_TYPES = {'bool': 53, 'char': 45, 'uchar': 49, 'short': 37, 'ushort': 41, 'int': 29, 'uint': 33,
             'half': 16, 'float': 3}   # MTLDataType numbering (llvm-dis type names)
+
+
+# ---------------------------------------------------------------- constexpr samplers
+# The AIR word (docs/metal-constexpr-samplers.md), decoded into Metal API numbering.
+CS_DECODED = 1
+CS_NO_COMPARE = 0xff
+CS_ADDR = {0: 5, 1: 0, 2: 2, 3: 3}   # AIR clamp_to_border (clamp_to_zero), clamp_to_edge, repeat, mirrored_repeat
+                                     # -> MTLSamplerAddressMode ClampToBorderColor, ClampToEdge, Repeat, MirrorRepeat
+CS_COMPARE = {0: CS_NO_COMPARE, 1: 1, 2: 3, 3: 4, 4: 6, 5: 2, 6: 5, 7: 7, 8: 0}
+# AIR none, less, less_equal, greater, greater_equal, equal, not_equal, always, never -> MTLCompareFunction
+
+
+def decode_csamp(w):
+    """AIR constexpr sampler i64 -> dict of Metal-numbered fields; 'decoded' is False when a field holds a
+    value outside the known encoding (the other fields are then best effort)."""
+    def half(h):
+        return struct.unpack('<e', struct.pack('<H', h))[0]
+    f = lambda lo, n: (w >> lo) & ((1 << n) - 1)  # noqa: E731
+    ok = bool(w >> 63 & 1) and f(60, 3) == 0
+    addr = []
+    for lo in (0, 3, 6):
+        ok &= f(lo, 3) in CS_ADDR
+        addr.append(CS_ADDR.get(f(lo, 3), 0xff))
+    filt = [f(9, 2), f(11, 2)]               # mag, min: 0 nearest, 1 linear, 2 bicubic
+    ok &= all(x <= 2 for x in filt) and f(13, 2) <= 2 and f(16, 4) in CS_COMPARE and f(56, 2) <= 2 and f(58, 2) <= 2
+    return dict(decoded=ok, s=addr[0], t=addr[1], r=addr[2], mag=filt[0], min=filt[1], mip=f(13, 2),
+                normalized=1 - f(15, 1), compare=CS_COMPARE.get(f(16, 4), CS_NO_COMPARE),
+                max_anisotropy=f(20, 4) + 1, lod_min=half(f(24, 16)), lod_max=half(f(40, 16)),
+                border=f(56, 2), reduction=f(58, 2))
+
+
+def csamp_record(hw_index, w):
+    d = decode_csamp(w)
+    return (hw_index, CS_DECODED if d['decoded'] else 0, 0, 0, w, d['s'], d['t'], d['r'], d['min'], d['mag'],
+            d['mip'], d['compare'], d['max_anisotropy'], d['border'], d['normalized'], d['reduction'], 0,
+            d['lod_min'], d['lod_max'], 0)
 
 
 def fc_digest(fcs):
@@ -340,7 +378,8 @@ def build_entry(r, strings, data):
         A_BIND: [binding_record(x, strings) for x in binds],
         A_UBO: [(x['block'], 0, x['start'], x['end'], x['const_offset']) for x in b if 'ubo_push' in x],
         A_CALLOC: [(x['const_alloc'], 0, x['offset_vec4'], x['size_vec4'], 0) for x in b if 'const_alloc' in x],
-        A_CSAMP: [(x['constexpr_sampler'], 0, 0, int(x['packed_state'], 16)) for x in b if 'constexpr_sampler' in x],
+        A_CSAMP: [csamp_record(x['constexpr_sampler'], int(x['packed_state'], 16)) for x in b
+                  if 'constexpr_sampler' in x],
     }
     arr_desc = []
     for i in range(NARRAYS):

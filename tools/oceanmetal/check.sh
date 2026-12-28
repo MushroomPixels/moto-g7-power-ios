@@ -15,10 +15,15 @@
 #   streams (m8-check.py; needs the shader cache, the pipelinelib, build/mesa
 #   and build/oceangpu/m7/sh);
 # - the M11 compute emitter's streams equal a transcription of Mesa's
-#   fd5_launch_grid for the M11 probe's dispatches and two CoreAnimation
+#   fd5_launch_grid for the M11 probe's dispatches and three CoreAnimation
 #   kernels, compute_regs.h is what gen-a5xx-regs.py makes (m11-check.py;
 #   needs build/mesa and the bundle's shader cache, from mkcache-m11.sh);
 # - evcore.c (events.c's waiters and held commits) against ev-host.c;
+# - constexpr samplers: the AIR word decoding of known shaders, the cache's
+#   records, and the driver's TEX_SAMP words and border colour entries against
+#   fd5_sampler_state_create / setup_border_colors from a5xx.xml (check-csamp.py);
+# - every vertex function reading [[vertex_id]] gets the draw's vertexStart /
+#   baseVertex through its vtxid_base driver param (emit-test.c vtxid);
 # - the M10 scheduler / IB ring (m10core.c) keep their ordering rules, and the
 #   OGPU_SUBMIT2 resource lists and commitAndWaitUntilSubmitted's early-return
 #   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
@@ -91,6 +96,29 @@ echo "== M11 compute emitter (compute_emit.c) against a transcription of Mesa's 
 m11cache=$out/OceanMetal.bundle/ocean-shaders.cache
 [ -f "$m11cache" ] || m11cache=$re_root/build/metalsh/ocean-shaders.cache
 OM_SHADER_CACHE=$m11cache python3 -I "$here/m11-check.py" --build "$re_root/build" || fail=1
+
+echo "== constexpr samplers: AIR decoding, cache records, sampler words / border colours against a5xx.xml (check-csamp.py)"
+python3 -I "$here/../metalsh/check-csamp.py" --apple "$re_root/build/metalre-sh" --cache "$m11cache" \
+	--mesa "$re_root/build/mesa" || fail=1
+
+echo "== [[vertex_id]]: zero-based register + vtxid_base driver param (tools/metalsh/emit-test.c vtxid)"
+vtmp=$(mktemp -d)
+if cc -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I "$here/../metalsh" "$here/../metalsh/emit-test.c" \
+	"$here/../metalsh/ocean_a5xx_emit.c" -o "$vtmp/emit-test"; then
+	vout=$("$vtmp/emit-test" "$m11cache" vtxid 2>/dev/null)
+	echo "$vout" | grep WRONG || true
+	vlast=$(echo "$vout" | tail -1)
+	echo "  $vlast"
+	if [[ $vlast =~ ^vtxid:\ ([0-9]+)\ of\ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; then
+		:
+	else
+		fail=1
+	fi
+else
+	echo "  emit-test did not build"
+	fail=1
+fi
+rm -rf "$vtmp"
 
 echo "== M10 command buffer scheduler, SUBMIT2 lists, IB ring and robustness (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT (aborts, timeouts, ENOMEM, device lost)"
 m10tmp=$(mktemp -d)

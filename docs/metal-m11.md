@@ -77,8 +77,9 @@ threads is not known; mtl-probe's non-uniform line reports it. Edge threadgroups
 ## Shader cache and test kernels
 The 3 kernel entries of the current cache (`compute_apl`, `compute_apl_fast`,
 `sum_apl_and_compute_dimming_factor`) make pipelines and emit dispatches. `compute_apl_fast` reads a constexpr
-sampler (s#16): its dispatch needs `const_samplers` like the M8 path (AIR sampler bits not decoded), so it fails
-with that message until they are.
+sampler (s#16, linear, pixel coordinates, clamp to zero), decoded from the cache record
+(docs/metal-constexpr-samplers.md): its state goes into the indirect table, its border entries into the
+border colour memory (`ocs_border_size`). mtl-probe runs it (`apl_fast`).
 
 The test kernels are our own (`m11-kernels.ll`, with the Metal source in comments):
 
@@ -114,6 +115,7 @@ M11 image: m11_image (entry N, instrlen 2, constlen 4): ... 278 / 10: IDENTICAL 
 M11 sample: m11_sample (entry N, instrlen 3, constlen 8): ... 290 / 10: IDENTICAL ...
 M11 sum_apl: sum_apl_and_compute_dimming_factor (entry N, instrlen 13, constlen 12): ... 298 / 16: IDENTICAL ...
 M11 compute_apl: compute_apl (entry N, instrlen 28, constlen 12): ... 314 / 14: IDENTICAL ...
+M11 compute_apl_fast: compute_apl_fast (entry N, instrlen 24, constlen 8): ... 299 / 20: IDENTICAL; texture/sampler table 96 dwords, border colours 2176 bytes identical; ...
 M11 tile_downsample_2 (-tile-fallback entry): refused at pipeline creation (no tile dispatch): ok
 M11 compute stream check passed
 ```
@@ -147,6 +149,7 @@ mtl-probe: M11 pipeline compute_apl: ok, maxTotalThreadsPerThreadgroup 128, thre
 mtl-probe: M11 pipeline compute_apl_fast: ok, ...
 mtl-probe: M11 pipeline sum_apl_and_compute_dimming_factor: ok, maxTotalThreadsPerThreadgroup 192, ...
 mtl-probe: M11 CoreAnimation kernels: 3/3 pipelines: PASS
+mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 (linear, pixel, clamp to zero), group 0 rgb*4 128/64/64 (want 128/64/64), group 1 rgb*4 0/0/0 (want 0/0/0), status 4: PASS
 mtl-probe: M11 tile shaders: tile_downsample_1 pipeline refused (error: ...tile shader...), supportsTileShaders NO (CoreAnimation keeps its non-tile path): PASS
 mtl-probe: M11 PASS
 mtl-probe: M11 tile queries: supportsTileShaders NO, Apple4-7 NO, tile pipeline nil + error (...), completionHandler: calls 1 (nil, error), tileWidth 0 tileHeight 0, pass status 4, with dispatchThreadsPerTile: status 5: PASS
@@ -164,7 +167,6 @@ state, of `sample` alone at the CS texture state, of `reduce` alone at threadgro
 - Textures: 2D, level 0 (as M8's render path); writable textures in the non-sRGB formats of `compute_emit.c`;
   image reads through texture state (`image_to_tex`) are not in the cache, so a kernel that queries a writable
   texture's size reads an empty descriptor.
-- Constexpr samplers (`compute_apl_fast`) need `const_samplers`: the AIR sampler bits are not decoded.
 - More than one threadgroup memory block per kernel is refused (air2ir3 allocates every one at offset 0).
 - Pushed constants from setBytes are captured at encode time (from MTLBuffers covering the range, read at execution).
 - Every dispatch flushes and waits for idle: correct ordering, no overlap of independent dispatches.

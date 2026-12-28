@@ -83,7 +83,7 @@ main(int argc, char **argv)
 	static struct oa5_texture t0, t1;
 	static struct oa5_sampler s0;
 	static uint32_t tex_table[512];
-	static uint8_t border[16 * 0x80];
+	static uint8_t border[32 * 0x80];
 	struct ocs_grid g;
 	memset(&g, 0, sizeof(g));
 	for (int i = 0; i < 31; i++)
@@ -146,6 +146,16 @@ main(int argc, char **argv)
 		b.buffers[3] = buf(5, 131072, NULL);
 		b.threadgroup_len[0] = 64 * 16;
 		g = (struct ocs_grid){ { 8, 8, 1 }, { 8, 8, 1 }, { 0, 0, 0 } };
+	} else if (!strcmp(scene, "compute_apl_fast")) {
+		lib = "QuartzCore-default";
+		fn = "compute_apl_fast";
+		t0 = tex2d(70, M11_APL_W, M11_APL_H, 2);
+		b.textures[0] = &t0;
+		b.buffers[0] = buf(3, 48, uniforms);
+		b.buffers[2] = buf(4, M11_APL_GROUPS * 16, NULL);
+		b.buffers[3] = buf(5, M11_APL_LUT, NULL);
+		b.threadgroup_len[0] = M11_APL_TGMEM;
+		g = (struct ocs_grid){ { M11_APL_GROUPS, 1, 1 }, { M11_APL_LOCAL, M11_APL_LOCAL, 1 }, { 0, 0, 0 } };
 	} else if (!strcmp(scene, "tile_downsample_2")) {
 		lib = "QuartzCore-default";
 		fn = scene;
@@ -181,6 +191,15 @@ main(int argc, char **argv)
 	if (ocs_emit_dispatch(&r, &kern, &b, &g, A(9, 0)) != 0) {
 		printf("error %s\n", r.msg);
 		return 0;
+	}
+	/* memory the emitter filled: the indirect texture / sampler table, the border colours */
+	uint32_t tsz = ocs_tex_table_size(&kern), bsz = ocs_border_size(&kern, &b);
+	for (uint32_t i = 0; i < tsz / 4; i++)
+		printf("table %08x\n", tex_table[i]);
+	for (uint32_t i = 0; i < bsz; i += 4) {
+		uint32_t v;
+		memcpy(&v, border + i, 4);
+		printf("border %08x\n", v);
 	}
 	for (uint32_t i = 0; i < r.n; i++)
 		printf("dw %08x\n", dw[i]);

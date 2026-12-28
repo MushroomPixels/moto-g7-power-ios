@@ -633,9 +633,10 @@ dispatch(id self, struct mtl_size groups, struct mtl_size local, struct mtl_size
 			fail = "no memory for the texture table";
 		}
 	}
-	if (!fail && ocs_needs_border(&k, &b)) {
-		if (arena_alloc(e, 16 * 0x80, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
-			b.border = (struct oa5_mem){ acpu, ga_addr(ar->ga + aoff), 16 * 0x80 };
+	uint32_t bsz = fail ? 0 : ocs_border_size(&k, &b);   /* bound and constexpr samplers */
+	if (bsz) {
+		if (arena_alloc(e, bsz, &aobj, &aoff, &acpu) && (ar = ST(aobj, K_BUF)) && res_gpu(ar)) {
+			b.border = (struct oa5_mem){ acpu, ga_addr(ar->ga + aoff), bsz };
 		} else {
 			fail = "no memory for the border colours";
 		}

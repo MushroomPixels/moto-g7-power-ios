@@ -558,8 +558,12 @@ setup_args(Ctx &c, const MDNode *args)
          v.k = Val::NONE;
          j += ",\"imageblock_fallback\":true";
       } else if (a.kind == "air.vertex_id") {
+         /* Metal: vertexStart + i, or index + baseVertex. The A5xx vertex id
+          * register is zero-based (Mesa's vertex_id_zero_based for a3xx-a5xx):
+          * add the base as ir3 driver param vtxid_base, as Mesa lowers GL's
+          * gl_VertexID (nir_lower_system_values). */
          v.k = Val::DEF;
-         v.d = to_bits(b, nir_load_vertex_id(b), t);
+         v.d = to_bits(b, nir_iadd(b, nir_load_vertex_id_zero_base(b), nir_load_first_vertex(b)), t);
       } else if (a.kind == "air.instance_id") {
          v.k = Val::DEF;
          v.d = to_bits(b, nir_load_instance_id(b), t);

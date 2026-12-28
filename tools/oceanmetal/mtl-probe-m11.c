@@ -26,6 +26,10 @@
  *    (compute_apl, compute_apl_fast, sum_apl_and_compute_dimming_factor) make
  *    pipelines; tile_downsample_1 (a tile shader) must be refused and the
  *    device must say supportsTileShaders NO.
+ * 9. "apl_fast": compute_apl_fast dispatched (m11-scene.h): its constexpr
+ *    sampler (linear, pixel coordinates, clamp to zero, decoded from the AIR
+ *    word in the cache) reads 2x2 averages of a 32x8 RGBA8 texture, half the
+ *    threads past its edge; the two group sums are compared on the CPU.
  * Each step prints a PASS / FAIL line, then "mtl-probe: M11 PASS" or "M11 FAIL".
  *
  * SPDX-License-Identifier: MIT
@@ -446,6 +450,72 @@ t_sample(id dev, id q, id ps)
 static int g_handler_calls;
 static id g_handler_ps;
 
+/* 9: compute_apl_fast with its constexpr sampler (docs/metal-constexpr-samplers.md) */
+static void
+t_apl_fast(id dev, id ps)
+{
+	id q = msg_id(dev, "newCommandQueue");
+	id src = new_tex(dev, 70, M11_APL_W, M11_APL_H, 0x1);
+	id lut = new_buf(dev, M11_APL_LUT, 0);
+	id out = new_buf(dev, M11_APL_GROUPS * 16, 0xdeadbeefu);
+	id cb = NULL;
+	id enc = q ? begin(q, &cb) : NULL;
+	if (!src || !lut || !out || !enc) {
+		say("mtl-probe: M11 apl_fast: no queue / texture / buffers / encoder");
+		result("apl_fast", 0);
+		return;
+	}
+	static uint32_t px[M11_APL_W * M11_APL_H];
+	for (uint32_t y = 0; y < M11_APL_H; y++) {
+		for (uint32_t x = 0; x < M11_APL_W; x++) {
+			px[y * M11_APL_W + x] = m11_apl_src(x, y);
+		}
+	}
+	tex_put(src, px, M11_APL_W, M11_APL_H);
+	uint16_t *l = (uint16_t *)(void *)contents(lut);
+	for (uint32_t k = 0; k < 32768; k++) {
+		l[k] = (uint16_t)(k << 1);      /* gamma_to_linear: the half with bits 2k (identity for 0, .25, .5, ...) */
+	}
+	uint8_t uniforms[48] = { 0 };   /* use_p3 0: no colour matrix */
+	msg_v_id(enc, "setComputePipelineState:", ps);
+	msg_v_id_u64(enc, "setTexture:atIndex:", src, 0);
+	msg_v_ptr_u64_u64(enc, "setBytes:length:atIndex:", uniforms, sizeof(uniforms), 0);
+	msg_v_id_u64_u64(enc, "setBuffer:offset:atIndex:", out, 0, 2);
+	msg_v_id_u64_u64(enc, "setBuffer:offset:atIndex:", lut, 0, 3);
+	msg_v_u64_u64(enc, "setThreadgroupMemoryLength:atIndex:", M11_APL_TGMEM, 0);
+	struct mtl_size groups = { M11_APL_GROUPS, 1, 1 };
+	struct mtl_size local = { M11_APL_LOCAL, M11_APL_LOCAL, 1 };
+	msg_v_size_size(enc, "dispatchThreadgroups:threadsPerThreadgroup:", groups, local);
+	uint64_t st = finish(cb, enc);
+	const float *o = (const float *)(const void *)contents(out);
+	unsigned good = 0;
+	for (uint32_t g = 0; g < M11_APL_GROUPS; g++) {
+		unsigned want[3];
+		m11_apl_expect(g, want);
+		int ok = o[4 * g + 3] >= 1.0f && o[4 * g + 3] <= 16.0f;  /* w: the number of simdgroups */
+		for (int c = 0; c < 3; c++) {
+			float d = o[4 * g + c] * 4.0f - (float)want[c];
+			ok &= d < 0.01f && d > -0.01f;
+		}
+		good += ok;
+		sayu(g ? ", group 1 rgb*4 " : "mtl-probe: M11 apl_fast: compute_apl_fast, constexpr sampler s#16 "
+		     "(linear, pixel, clamp to zero), group 0 rgb*4 ", (uint64_t)(o[4 * g] * 4.0f));
+		sayu("/", (uint64_t)(o[4 * g + 1] * 4.0f));
+		sayu("/", (uint64_t)(o[4 * g + 2] * 4.0f));
+		sayu(" (want ", want[0]);
+		sayu("/", want[1]);
+		sayu("/", want[2]);
+		say(")");
+	}
+	sayu(", status ", st);
+	result("apl_fast", st == 4 && good == M11_APL_GROUPS);
+	msg_v(cb, "release");
+	msg_v(src, "release");
+	msg_v(lut, "release");
+	msg_v(out, "release");
+	msg_v(q, "release");
+}
+
 static void
 apple_kernels(id dev)
 {
@@ -462,11 +532,14 @@ apple_kernels(id dev)
 	id cfn[3] = { OCEAN_CFSTR("compute_apl"), OCEAN_CFSTR("compute_apl_fast"),
 		      OCEAN_CFSTR("sum_apl_and_compute_dimming_factor") };
 	int made = 0;
+	id fast = NULL;
 	for (unsigned i = 0; i < 3; i++) {
 		id fn = msg_id_id(lib, "newFunctionWithName:", cfn[i]);
 		id ps = pipeline(dev, fn, names[i]);
 		made += ps != NULL;
-		if (ps) {
+		if (ps && i == 1) {
+			fast = ps;
+		} else if (ps) {
 			msg_v(ps, "release");
 		}
 		if (fn) {
@@ -477,6 +550,13 @@ apple_kernels(id dev)
 	sayu("", (uint64_t)made);
 	say("/3 pipelines");
 	result("ca", made == 3);
+	if (fast) {
+		t_apl_fast(dev, fast);
+		msg_v(fast, "release");
+	} else {
+		say("mtl-probe: M11 apl_fast: no compute_apl_fast pipeline");
+		result("apl_fast", 0);
+	}
 	id fn = msg_id_id(lib, "newFunctionWithName:", OCEAN_CFSTR("tile_downsample_1"));
 	err = NULL;
 	id ps = fn ? msg_id_id_err(dev, "newComputePipelineStateWithFunction:error:", fn, &err) : NULL;

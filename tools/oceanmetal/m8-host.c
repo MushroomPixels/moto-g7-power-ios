@@ -334,18 +334,24 @@ emit_one(struct stream *s, struct scene *S, int slot)
 static int
 pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 {
-	static struct scene sc[3];
-	static struct oa5_prebaked pb[3];
-	static struct osc_entry fetch_fs;
+	static struct scene sc[4];
+	static struct oa5_prebaked pb[4];
+	static struct osc_entry fetch_fs[2];
 	char msg[192];
-	for (int t = 0; t < 3; t++) {
+	for (int t = 0; t < 4; t++) {
 		if (build(&sc[t], f, pl, pln, t == 1, OA5_COMPAT_VARMASK_WITH_POS, 0) != 0) {
 			return 1;
 		}
-		if (t == 2) {   /* grad with an FS that reads the render target (the flag is all the emitter uses) */
-			fetch_fs = *sc[t].fs;
-			fetch_fs.flags |= OSC_F_FB_FETCH;
-			sc[t].fs = sc[t].p.fs.e = &fetch_fs;
+		/* 2: grad with an FS that reads the render target ([[color(0)]] read through the texture
+		 * table, as every CoreAnimation shader that reads it: isam.s2en of slot 30); 3: one that
+		 * declares [[color(0)]] but never reads it (plain t# only, as the specialised image layer
+		 * TimgA2Xhf_Isrc): no barrier (oa5_fs_reads_fb) */
+		if (t >= 2) {
+			struct osc_entry *ff = &fetch_fs[t - 2];
+			*ff = *sc[t].fs;
+			ff->flags |= OSC_F_FB_FETCH | (t == 2 ? OSC_F_USES_INDIRECT_TEX : 0u);
+			ff->tex_mask &= (1u << 16) - 1u;
+			sc[t].fs = sc[t].p.fs.e = ff;
 			sc[t].p.fs.code = A(B_FS, 0x2000);
 			static uint8_t table[4096];
 			uint32_t n = oa5_tex_table_size(&sc[t].p.fs);  /* the fb read goes through the texture table */
@@ -366,11 +372,15 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 	oa5_ring_init(&ir, bar_dw, 32, NULL, 0);
 	oa5_emit_fb_read_barrier(&ir, A(B_SCRATCH, 0));
 	uint32_t nbar = ir.n;
-	static const int pairs[5][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 0, 2 }, { 2, 2 } };
-	static const char *const nm[3] = { "grad", "tex", "fetch" };
+	static const int pairs[8][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 0, 2 }, { 2, 2 }, { 0, 3 }, { 3, 3 }, { 3, 2 } };
+	static const char *const nm[4] = { "grad", "tex", "fetch", "unread" };
+	if (!oa5_fs_reads_fb(sc[2].fs) || oa5_fs_reads_fb(sc[3].fs) || oa5_fs_reads_fb(sc[0].fs)) {
+		fprintf(stderr, "pass: oa5_fs_reads_fb WRONG for fetch / unread / grad\n");
+		return 1;
+	}
 	uint32_t fini = om_m8_fini_dwords(1);
 	int bad = 0;
-	for (int k = 0; k < 5; k++) {
+	for (int k = 0; k < 8; k++) {
 		int a = pairs[k][0], b = pairs[k][1], same = a == b;
 		struct stream fa, fb_, c, e = { g_dw[3], g_rel[3], 0, 0 };
 		if (emit_one(&fa, &sc[a], 0) || emit_one(&fb_, &sc[b], 1)) {
@@ -398,8 +408,18 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 		/* expected: draw A up to its draw packet, draw B from its state; same pipeline: B's program left out */
 		uint32_t a7 = after_mark(&fa, 7, 0), b3 = after_mark(&fb_, 3, 0), b4 = after_mark(&fb_, 4, b3);
 		uint32_t prog = find_pkt4(&fb_, REG5_HLSQ_VS_CONFIG & 0x3ffff, b3, b4);
-		int fetch = (sc[b].fs->flags & OSC_F_FB_FETCH) != 0;
-		if (!a7 || !b3 || !b4 || prog >= b4 || (fetch && memcmp(fb_.dw + b3, bar_dw, nbar * 4u))) {
+		int fetch = oa5_fs_reads_fb(sc[b].fs);
+		/* the one-draw streams: the barrier right after the sysmem prep (marker 3) exactly when the
+		 * FS reads the render target */
+		uint32_t a3 = after_mark(&fa, 3, 0);
+		int bar_a = a3 && fa.n >= a3 + nbar && !memcmp(fa.dw + a3, bar_dw, nbar * 4u);
+		int bar_b = b3 && fb_.n >= b3 + nbar && !memcmp(fb_.dw + b3, bar_dw, nbar * 4u);
+		if (bar_a != oa5_fs_reads_fb(sc[a].fs) || bar_b != fetch) {
+			fprintf(stderr, "pass %s+%s: fb read barrier %s\n", nm[a], nm[b],
+			    bar_a || bar_b ? "emitted for an FS that never reads the render target" : "missing");
+			return 1;
+		}
+		if (!a7 || !b3 || !b4 || prog >= b4) {
 			fprintf(stderr, "pass: markers / program / fb read barrier not found\n");
 			return 1;
 		}

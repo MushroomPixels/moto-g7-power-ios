@@ -218,7 +218,7 @@ pairs(const struct osc_file *f, bool vtx)
       oa5_ring_init(&r, dw, 1 << 16, rel, 1024);
       oa5_emit_restore(&r);
       oa5_emit_sysmem_prep(&r, &fb);
-      if (fs->flags & OSC_F_FB_FETCH)
+      if (oa5_fs_reads_fb(fs))
          oa5_emit_fb_read_barrier(&r, A(B_SCRATCH, 0));
       oa5_emit_draw_state(&r, &fb, &p, &ds);
       uint32_t at = r.n;

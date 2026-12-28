@@ -233,11 +233,18 @@ static id queue_commandBufferWithDescriptor(id self, SEL _cmd, id d) { (void)d; 
 static int cb_status_get(struct om_cb *c) { return __atomic_load_n(&c->status, __ATOMIC_ACQUIRE); }
 static void cb_status_set(struct om_cb *c, int st) { __atomic_store_n(&c->status, st, __ATOMIC_RELEASE); }
 
+static void str_cat(char *d, uint32_t cap, uint32_t *n, const char *s);
+
 void
 cb_fail(struct om_cb *c, const char *why)
 {
 	if (!c->bad) {
 		om_log("command buffer will fail: ", why);
+		/* copied: WHY may be an emitter's message buffer (boot 119: the commit only said "something
+		 * the driver does not support") */
+		uint32_t n = 0;
+		str_cat(c->bad_why, sizeof(c->bad_why), &n, "encode failed: ");
+		str_cat(c->bad_why, sizeof(c->bad_why), &n, why ? why : "unknown");
 	}
 	c->bad = 1;
 }
@@ -736,28 +743,26 @@ completion_queue(struct om_cb *c)
 	return g_default_cq;
 }
 
-/* One work item: the scheduled (DONE 0) or completed (1) handlers added so far. */
+/* One work item: the scheduled (DONE 0) or completed (1) handlers added so far, in order. */
 static void
 run_handlers(id self, int done)
 {
 	struct om_cb *c = ST(self, K_CB);
-	void *list[CB_MAXBLOCKS];
-	uint32_t n = 0;
+	struct om_hlist list;
+	om_hlist_init(&list);
 	if (c) {
 		os_unfair_lock_lock(&c->hlock);
-		uint32_t *cnt = done ? &c->ndone : &c->nsched;
-		for (; n < *cnt; n++) {
-			list[n] = (done ? c->done : c->sched)[n];
-		}
-		*cnt = 0;
+		om_hlist_take(done ? &c->done : &c->sched, &list);
 		os_unfair_lock_unlock(&c->hlock);
 	}
 	void *pool = objc_autoreleasePoolPush();
-	for (uint32_t i = 0; i < n; i++) {
-		call_block(list[i], self);
-		_Block_release(list[i]);
+	void **v = om_hlist_items(&list);
+	for (uint32_t i = 0; i < list.n; i++) {
+		call_block(v[i], self);
+		_Block_release(v[i]);
 	}
 	objc_autoreleasePoolPop(pool);
+	om_hlist_free(&list);
 	objc_release(self);
 }
 
@@ -786,7 +791,7 @@ fire_handlers(struct om_cb *c, int done)
 	} else {
 		c->fired_sched = 1;
 	}
-	int any = done ? c->ndone != 0 : c->nsched != 0;
+	int any = (done ? c->done.n : c->sched.n) != 0;
 	os_unfair_lock_unlock(&c->hlock);
 	if (any) {
 		dispatch_handlers(c->self, c, done);
@@ -801,15 +806,15 @@ cb_add_handler(id self, SEL _cmd, void *block, int done)
 	if (c == NULL || block == NULL) {
 		return;
 	}
+	void *copy = _Block_copy(block);
 	os_unfair_lock_lock(&c->hlock);
-	uint32_t *n = done ? &c->ndone : &c->nsched;
-	int full = *n >= CB_MAXBLOCKS, fired = done ? c->fired : c->fired_sched;
-	if (!full) {
-		(done ? c->done : c->sched)[(*n)++] = _Block_copy(block);
-	}
+	int added = copy && om_hlist_push(done ? &c->done : &c->sched, copy), fired = done ? c->fired : c->fired_sched;
 	os_unfair_lock_unlock(&c->hlock);
-	if (full) {
-		om_log("addCompletedHandler/addScheduledHandler: more than 16: dropped", NULL);
+	if (!added) {           /* out of memory: Metal would not lose it, but there is nowhere to keep it */
+		om_log("addCompletedHandler/addScheduledHandler: out of memory: dropped", NULL);
+		if (copy) {
+			_Block_release(copy);
+		}
 		return;
 	}
 	if (fired) {            /* that point was already reached: dispatch it now */
@@ -1042,15 +1047,67 @@ dump_targets(struct om_cb *c, int ok)
  * per frame (with SUBMIT2 the kernel's cache maintenance of the listed
  * IOSurfaces is inside it). Wait: commitAndWaitUntilSubmitted calls that
  * blocked until completion (no early return). Fallback: M8 draws through a
- * generic function-constant fallback pipeline (slower shaders).
+ * generic function-constant fallback pipeline (slower shaders). At the end:
+ *   GPU handles H (peak P, kernel limit 256 for all)
+ * this process' OGPU handles now (allocations and imports, life.c).
+ *
+ * And right after it, the frames2 line (the same frames):
+ *   frames2: GPU exec avg A max M ms (K of N frames timed, render pass timestamps); GPU window avg W =
+ *   exec A + submit ioctl S + CPU steps C + post-GPU sync P + other Q ms;
+ *   per frame: render passes R, fb-fetch barriers B, blits GPU G / CPU X
+ *   (CPU steps K, T ms), waitUntilCompleted W (T ms), driver encode D of
+ *   encode E ms, IOSurface textures I (T ms)
+ * GPU exec: the render passes' GPU timestamps (gputime.c: the always-on
+ * counter before and after every pass and GPU blit), the real GPU time; "other" is the rest of the window: waiting
+ * behind earlier submits, the fence interrupt and the completion thread's
+ * wake-up. Per frame: om_perf counters over the window / N: render encoders
+ * made, draws that got the framebuffer-fetch barrier, blit copies on the 2D
+ * engine / blit operations left to CPU steps (and the CPU steps run, their
+ * time), waitUntilCompleted calls and the time blocked in them, the driver's
+ * own encode work (M8 draws, command buffers and render encoders made) next
+ * to the encode window it is part of (the rest is CoreAnimation's), IOSurface
+ * textures made (CA's swap surfaces: the import included).
  */
 static os_unfair_lock g_fl_lock;
+/* om_perf fields the frames2 line takes per window (deltas) */
+enum { FLP_PASSES, FLP_FB, FLP_BGPU, FLP_BCPU, FLP_STEPS, FLP_STEP_T, FLP_WAITS, FLP_WAIT_T, FLP_DRAW_T, FLP_CB_T,
+       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_N };
 static struct {
 	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
 	uint32_t frames, errors;
 	uint64_t draws, gpu, gpu_max, enc, enc_max, nenc, ioctl, wait, wait_max, nwait, fb0;
 	uint64_t gx, gx_max, ngx, gpass, gpx;   /* OCEANMETAL_GPU_TIME (gputime.c): 19.2 MHz ticks, passes, pixels */
-} g_fl = { 0, ~0ull, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	uint64_t steps, post;                   /* CPU steps, post-GPU sync (host ticks) */
+	uint64_t p0[FLP_N];
+} g_fl = { .every = ~0ull };
+
+static void
+fl_perf(uint64_t *v)
+{
+	const uint64_t *src[FLP_N] = { &g_perf.renc_new, &g_perf.fb_barriers, &g_perf.blit_gpu, &g_perf.blit_cpu,
+		&g_perf.cpu_steps, &g_perf.cpu_step_ticks, &g_perf.wait_calls, &g_perf.wait_ticks, &g_perf.draw_ticks,
+		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks };
+	for (int i = 0; i < FLP_N; i++) {
+		v[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
+	}
+}
+
+/* V / N with two decimals */
+static void
+put_per(struct line *l, uint64_t v, uint64_t n)
+{
+	uint64_t h = n ? (v * 100u + n / 2) / n : 0;
+	char b[4] = { '.', (char)('0' + h % 100 / 10), (char)('0' + h % 10), 0 };
+	put_u(l, h / 100);
+	put_s(l, b);
+}
+
+/* always-on counter ticks (19.2 MHz) as milliseconds with two decimals */
+static void
+put_aon_ms(struct line *l, uint64_t t)
+{
+	put_per(l, t, 19200u);
+}
 
 static uint64_t
 ticks_per_s(void)
@@ -1128,6 +1185,69 @@ fl_emit(uint64_t now)
 			put_s(&l, ", target kpx/frame ");
 			put_u(&l, (g_fl.gpx / k + 500) / 1000);
 		}
+		uint32_t hpeak = 0, h = om_life_handles(&hpeak);
+		put_s(&l, "; GPU handles ");
+		put_u(&l, h);
+		put_s(&l, " (peak ");
+		put_u(&l, hpeak);
+		put_s(&l, ", kernel limit 256 for all)");
+		line_emit(&l);
+
+		uint64_t p[FLP_N];
+		fl_perf(p);
+		for (int i = 0; i < FLP_N; i++) {
+			p[i] -= g_fl.p0[i];
+		}
+		uint64_t tps = ticks_per_s();
+		/* the window's parts per frame, in host ticks (exec converted from the always-on counter) */
+		uint64_t exec = g_fl.ngx ? g_fl.gx / g_fl.ngx * tps / 19200000u : 0;
+		uint64_t gwin = g_fl.gpu / n, parts = exec + g_fl.ioctl / n + g_fl.steps / n + g_fl.post / n;
+		line_begin(&l);
+		put_s(&l, "frames2: GPU exec avg ");
+		put_aon_ms(&l, g_fl.ngx ? g_fl.gx / g_fl.ngx : 0);
+		put_s(&l, " max ");
+		put_aon_ms(&l, g_fl.gx_max);
+		put_s(&l, " ms (");
+		put_u(&l, g_fl.ngx);
+		put_s(&l, " of ");
+		put_u(&l, n);
+		put_s(&l, " frames timed, render pass timestamps); GPU window avg ");
+		put_ms(&l, gwin);
+		put_s(&l, " = exec ");
+		put_ms(&l, exec);
+		put_s(&l, " + submit ioctl ");
+		put_ms(&l, g_fl.ioctl / n);
+		put_s(&l, " + CPU steps ");
+		put_ms(&l, g_fl.steps / n);
+		put_s(&l, " + post-GPU sync ");
+		put_ms(&l, g_fl.post / n);
+		put_s(&l, " + other ");
+		put_ms(&l, gwin > parts ? gwin - parts : 0);
+		put_s(&l, " ms; per frame: render passes ");
+		put_per(&l, p[FLP_PASSES], n);
+		put_s(&l, ", fb-fetch barriers ");
+		put_per(&l, p[FLP_FB], n);
+		put_s(&l, ", blits GPU ");
+		put_per(&l, p[FLP_BGPU], n);
+		put_s(&l, " / CPU ");
+		put_per(&l, p[FLP_BCPU], n);
+		put_s(&l, " (CPU steps ");
+		put_per(&l, p[FLP_STEPS], n);
+		put_s(&l, ", ");
+		put_ms(&l, p[FLP_STEP_T] / n);
+		put_s(&l, " ms), waitUntilCompleted ");
+		put_per(&l, p[FLP_WAITS], n);
+		put_s(&l, " (");
+		put_ms(&l, p[FLP_WAIT_T] / n);
+		put_s(&l, " ms), driver encode ");
+		put_ms(&l, (p[FLP_DRAW_T] + p[FLP_CB_T] + p[FLP_RENC_T]) / n);
+		put_s(&l, " of encode ");
+		put_ms(&l, g_fl.nenc ? g_fl.enc / g_fl.nenc : 0);
+		put_s(&l, " ms, IOSurface textures ");
+		put_per(&l, p[FLP_SURF], n);
+		put_s(&l, " (");
+		put_ms(&l, p[FLP_SURF_T] / n);
+		put_s(&l, " ms)");
 		line_emit(&l);
 	}
 	om_gt_window_emit();    /* gputime.c: the window's "GPU passes" line (OCEANMETAL_GPU_TIME), a new window */
@@ -1138,6 +1258,7 @@ fl_emit(uint64_t now)
 	g_fl.every = every;
 	g_fl.t0 = now;
 	g_fl.fb0 = __atomic_load_n(&g_perf.fallback_draws, __ATOMIC_RELAXED);
+	fl_perf(g_fl.p0);
 }
 
 /* lock held: is the window over (and the line due)? */
@@ -1156,6 +1277,7 @@ fl_on(uint64_t now)
 		g_fl.every = v * ticks_per_s();
 		g_fl.t0 = now;
 		om_perf_window(0, 0);
+		fl_perf(g_fl.p0);
 	}
 	if (g_fl.every && now - g_fl.t0 >= g_fl.every) {
 		fl_emit(now);
@@ -1167,8 +1289,8 @@ fl_on(uint64_t now)
 static void
 fl_frame(struct om_cb *c, int ok)
 {
-	if (cb_dw_pos(c) == 0 && c->ndraws == 0) {
-		return;         /* blits / empty command buffers are not frames */
+	if (c->ndraws == 0) {
+		return;         /* blits (CPU or GPU) / empty command buffers are not frames */
 	}
 	uint64_t now = mach_absolute_time();
 	os_unfair_lock_lock(&g_fl_lock);
@@ -1193,6 +1315,8 @@ fl_frame(struct om_cb *c, int ok)
 			g_fl.gpass += c->ngt;
 			g_fl.gpx += c->gt_px;
 		}
+		g_fl.steps += c->t_steps;
+		g_fl.post += c->t_post;
 	}
 	os_unfair_lock_unlock(&g_fl_lock);
 }
@@ -1272,6 +1396,7 @@ cb_scheduled(struct om_cb *c)
 static struct om_sched g_sched;
 static struct om_ibring g_ibr;
 static dispatch_semaphore_t g_wake;
+static pthread_t g_ct_thread;           /* the completion thread (om_wait_retire never waits on it) */
 static int g_thread_state;              /* 0 not started, 1 running, -1 could not start */
 static int g_ct_idle;                   /* sched lock: the completion thread sleeps on g_wake (commit signals) */
 static struct om_health g_health;       /* sched lock */
@@ -1451,6 +1576,21 @@ run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 
 static void async_drain(void);
 
+/* a CPU step of C (blit.c's CPU copies): run and timed (the GPU is idle for it: frames2 line) */
+static void
+run_step(struct om_cb *c, struct om_step *st)
+{
+	if (st == NULL || st->run == NULL) {
+		return;
+	}
+	uint64_t t0 = mach_absolute_time();
+	st->run(st);
+	uint64_t dt = mach_absolute_time() - t0;
+	c->t_steps += dt;
+	OM_PERF_ADD(cpu_steps, 1);
+	OM_PERF_ADD(cpu_step_ticks, dt);
+}
+
 /* FAST: the device is lost, fail without touching the GPU */
 static void
 commit_sync(struct om_cb *c, int fast)
@@ -1461,7 +1601,7 @@ commit_sync(struct om_cb *c, int fast)
 		c->why = "the GPU is lost (hung, not ready, or /dev/oceangpu gone): refused without running";
 		fail = OM_FAIL_DEVLOST;
 	} else if (!ok) {
-		c->why = "the command buffer used something the driver does not support (see the log)";
+		c->why = c->bad_why[0] ? c->bad_why : "the command buffer used something the driver does not support (see the log)";
 		fail = c->bad_fail ? c->bad_fail : OM_FAIL_INTERNAL;
 	} else if (cb_dw_pos(c) && !om_gpu_open(0)) {
 		ok = 0;
@@ -1487,7 +1627,7 @@ commit_sync(struct om_cb *c, int fast)
 				break;
 			}
 			if (st->run) {
-				st->run(st);
+				run_step(c, st);
 			}
 		}
 		if (!ok && err) {
@@ -1726,7 +1866,9 @@ s_post(void *ctx, struct om_job *j)
 	struct om_cb *c = j->owner;
 	uint64_t t0 = mach_absolute_time(), io0 = g_gpu_ioctls;
 	int ok = post_targets(c);
-	OM_PERF_ADD(post_ticks, mach_absolute_time() - t0);
+	uint64_t dt = mach_absolute_time() - t0;
+	c->t_post += dt;
+	OM_PERF_ADD(post_ticks, dt);
 	OM_PERF_ADD(post_ioctls, g_gpu_ioctls - io0);
 	if (!ok && !j->failed) {
 		j->failed = 1;
@@ -1739,11 +1881,7 @@ static void
 s_cpu(void *ctx, struct om_job *j, const struct om_seg *sg)
 {
 	(void)ctx;
-	(void)j;
-	struct om_step *st = sg->step;
-	if (st && st->run) {
-		st->run(st);
-	}
+	run_step(j->owner, sg->step);
 }
 
 static int
@@ -1893,6 +2031,7 @@ start_thread(void)
 		g_thread_state = -1;
 		return 0;
 	}
+	g_ct_thread = t;
 	(void)pthread_detach(t);
 	g_thread_state = 1;
 	return 1;
@@ -1911,6 +2050,30 @@ async_drain(void)
 			return;
 		}
 		(void)usleep(200);
+	}
+}
+
+
+/* handle / memory pressure (life.c om_life_relief): wait at most MS for the command buffers in
+ * flight now to retire (each releases the resources it used); how many did. Never on the
+ * completion thread itself (it would wait for itself). */
+uint32_t
+om_wait_retire(uint32_t ms)
+{
+	os_unfair_lock_lock(&g_sched_lock);
+	int ok = g_thread_state > 0 && pthread_self() != g_ct_thread;
+	uint32_t n0 = ok ? g_sched.njobs : 0;
+	os_unfair_lock_unlock(&g_sched_lock);
+	if (n0 == 0) {
+		return 0;
+	}
+	uint64_t r0 = __atomic_load_n(&g_perf.retired, __ATOMIC_RELAXED), t0 = om_now_ms();
+	for (;;) {
+		uint64_t r = __atomic_load_n(&g_perf.retired, __ATOMIC_RELAXED) - r0;
+		if (r >= n0 || om_now_ms() - t0 >= ms) {
+			return (uint32_t)r;
+		}
+		(void)usleep(500);
 	}
 }
 
@@ -1968,7 +2131,7 @@ commit_async(id self, struct om_cb *c, int fast)
 		c->job.failed = 1;
 		c->job.err = 1;
 		c->job.nseg = 0;
-		c->why = c->bad ? "the command buffer used something the driver does not support (see the log)"
+		c->why = c->bad ? (c->bad_why[0] ? c->bad_why : "the command buffer used something the driver does not support")
 				: "out of memory at commit";
 		if (!c->bad) {
 			c->job.fail = OM_FAIL_NOMEM;
@@ -2279,11 +2442,13 @@ cb_dealloc(id self, SEL _cmd)
 	struct om_cb *c = ST(self, K_CB);
 	if (c) {
 		om_ev_cb_dealloc(c);
-		for (uint32_t i = 0; i < c->ndone; i++) {
-			_Block_release(c->done[i]);
-		}
-		for (uint32_t i = 0; i < c->nsched; i++) {
-			_Block_release(c->sched[i]);
+		for (int k = 0; k < 2; k++) {   /* handlers never dispatched (a command buffer never committed) */
+			struct om_hlist *hl = k ? &c->sched : &c->done;
+			void **v = om_hlist_items(hl);
+			for (uint32_t i = 0; i < hl->n; i++) {
+				_Block_release(v[i]);
+			}
+			om_hlist_free(hl);
 		}
 		for (uint32_t i = 0; i < c->ntargets; i++) {
 			if (c->target_counted[i]) {

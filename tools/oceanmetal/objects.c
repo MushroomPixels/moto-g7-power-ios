@@ -442,17 +442,29 @@ res_backing(struct om_res *r, const void *init, int cached)
 		uint64_t ga = 0;
 		void *p = NULL;
 		int exhausted = 0;
-		os_unfair_lock_lock(&g_gpu_lock);
-		if (gpu_alloc(sz, &h, &ga)) {
-			p = gpu_map(h, cached);
-			if (p == NULL) {
-				gpu_free(h);
+		/* out of handles / memory: free the pools, then let in-flight work retire, and retry
+		 * (boot 115: 14 ENOSPC failed frames), before nil */
+		for (int round = 0;; round++) {
+			exhausted = 0;
+			os_unfair_lock_lock(&g_gpu_lock);
+			if (gpu_alloc(sz, &h, &ga)) {
+				p = gpu_map(h, cached);
+				if (p == NULL) {
+					gpu_free(h);
+				}
+			} else if (om_alloc_exhausted(g_gpu_errno)) {
+				exhausted = 1;  /* a shadow would only fail later, at the first commit that uses it */
 			}
-		} else if (om_alloc_exhausted(g_gpu_errno)) {
-			exhausted = 1;  /* a shadow would only fail later, at the first commit that uses it */
-			om_log_exhausted("OGPU_ALLOC failed for a buffer / texture", sz);
+			os_unfair_lock_unlock(&g_gpu_lock);
+			if (!exhausted || round >= 2 || om_life_relief(round) == 0) {
+				break;
+			}
 		}
-		os_unfair_lock_unlock(&g_gpu_lock);
+		if (exhausted) {
+			os_unfair_lock_lock(&g_gpu_lock);
+			om_log_exhausted("OGPU_ALLOC failed for a buffer / texture", sz);
+			os_unfair_lock_unlock(&g_gpu_lock);
+		}
 		if (exhausted) {
 			return 0;
 		}
@@ -508,8 +520,17 @@ res_gpu(struct om_res *r)
 		return 0;
 	}
 	uint64_t sz = (r->len + 4095) & ~4095ull;
+	int ok = 0;
+	for (int round = 0;; round++) {         /* as res_backing: relieve the pressure, retry */
+		os_unfair_lock_lock(&g_gpu_lock);
+		ok = gpu_alloc(sz, &r->h, &r->ga);
+		int ex = !ok && om_alloc_exhausted(g_gpu_errno);
+		os_unfair_lock_unlock(&g_gpu_lock);
+		if (!ex || round >= 2 || om_life_relief(round) == 0) {
+			break;
+		}
+	}
 	os_unfair_lock_lock(&g_gpu_lock);
-	int ok = gpu_alloc(sz, &r->h, &r->ga);
 	if (!ok && om_alloc_exhausted(g_gpu_errno)) {
 		om_log_exhausted("OGPU_ALLOC failed for a resource's GPU copy", sz);
 	} else if (!ok) {

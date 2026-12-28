@@ -322,3 +322,34 @@ estimate):
 - The CPU model assumes 2 swap pages and CA rendering on the display-link tick. A render thread over
   16.7 ms costs a whole tick.
 - Thermal: 37-40 °C at 400 MHz held. The levels above 400 MHz have never run on this phone.
+
+## 7. Driver defects fixed after boot 119 (tools/oceanmetal)
+
+- **Completion / scheduled handlers**: any number per command buffer, in order (om_hlist.h; the
+  old fixed 16 dropped 130 in boot 115 and 137 in boot 119). Host check: hlist-host.c.
+- **Framebuffer-fetch barrier** only when the FS's code samples a `[[color(n)]]` slot
+  (oa5_fs_reads_fb: sam.s2en or a plain t#23..30, unless mkcache.py's fb_reads proved it unread,
+  `OSC_F_FB_UNREAD`). In the current cache 1262 of the 2263 FB_FETCH entries (the specialised
+  image layers among them) read only plain t#: no drain for them; a rebuilt cache drops 27 more.
+  Checks: m8-host `pass` (fetch / unread pairs), the mkcache.py fb_reads self-test.
+- **GPU blits**: copyFromTexture: (all forms), buffer -> buffer and buffer <-> texture run on the
+  2D engine (CP_BLIT, Mesa's fd5_blitter sequence, om_blit2d.h) inside the GPU stream. CPU steps
+  remain for odd texel sizes, bases / pitches not 64-byte aligned, repacked IOSurface planes,
+  coordinates past 16383, overlapping buffer copies, fills and mipmaps.
+  `OCEANMETAL_BLIT_CPU=1` restores the CPU path. Checks: blit2d-host.c, b2d-check.py.
+- **Handle pressure**: an OGPU_ALLOC that fails for want of handles / memory frees the pools
+  (idle imports, pooled streams and arenas), then waits up to 100 ms for in-flight command
+  buffers to retire, and retries, before nil. The arena pool is 32, and an arena that cannot be
+  made is recycled from the pool once in-flight work retires (boot 119's 21 "no memory for the
+  texture table" frames were ENOSPC on the 64 KB arena). The frames line ends in
+  `GPU handles N (peak P, kernel limit 256 for all)`. Still open: sub-allocating CA's small
+  textures / buffers (162-246 allocations of 12-64 KB) to cut the handle count itself.
+- **Honest stats**: gputime.c's pass timestamps are on by default (`OCEANMETAL_GPU_TIME=0` turns
+  them off; GPU blits are timed too), and a `frames2:` line follows each frames line: `GPU exec`
+  (timestamps), the GPU window split into exec + submit ioctl + CPU steps + post-GPU sync + other
+  (queueing, fence IRQ, wake-up), then per frame: render passes, fb-fetch barriers, blits on the
+  GPU / CPU (CPU steps, ms), waitUntilCompleted calls (ms), the driver's encode ms of the encode
+  window, IOSurface textures made (ms).
+- **Failed command buffers say why**: the first encode-time failure (cb_fail) becomes the commit
+  line's and -error's reason instead of "something the driver does not support". Boot 119's
+  62-110 draw commits with that message were the texture-table (arena ENOSPC) failures.

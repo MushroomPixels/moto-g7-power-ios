@@ -212,6 +212,12 @@ void oa5_emit_draw(struct oa5_ring *r, const struct oa5_pipeline *p, const struc
  * SCRATCH8: 8 bytes the CCU_FLUSH_COLOR_TS event writes its timestamp to
  * (address 0 is an SMMU write fault per draw: boot 100) */
 void oa5_emit_fb_read_barrier(struct oa5_ring *r, struct oa5_addr scratch8);
+/* does the FS's code really read a render target? OSC_F_FB_FETCH is set by any [[color(n)]]
+ * argument, also one the specialised CoreAnimation shaders declare and never sample (boot 115:
+ * every draw drained the GPU for it). True only when the code samples a [[color(n)]] slot
+ * (30 - n): through the texture table (sam.s2en, the only way the compiled CA shaders reach
+ * it) or a plain t#23..30, and mkcache.py did not prove otherwise (OSC_F_FB_UNREAD). */
+bool oa5_fs_reads_fb(const struct osc_entry *e);
 
 /* Pipeline-constant state, made once per pipeline: oa5_emit_draw_state's
  * program packets (shader configs and code addresses, varying linkage, VPC /

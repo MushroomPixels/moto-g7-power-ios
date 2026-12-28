@@ -135,6 +135,9 @@ int om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struc
 int om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
                   const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
                   const struct oa5_draw *d, struct oa5_addr scratch16);
+/* 1 when a draw of P gets the framebuffer-fetch barrier (its FS's code reads the render target,
+ * oa5_fs_reads_fb; a [[color(n)]] argument alone is not enough) */
+int om_m8_fb_barrier(const struct oa5_pipeline *p);
 /* dwords of the fini every om_m8_emit / om_m8_emit_ex draw ends with */
 uint32_t om_m8_fini_dwords(int markers);
 /* that fini again at DW (render.c: a continued draw that did not fit overwrote the previous

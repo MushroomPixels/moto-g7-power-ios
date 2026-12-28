@@ -314,7 +314,7 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 {
 	oa5_emit_restore(r);
 	oa5_emit_sysmem_prep(r, fb);
-	if (p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH)) {
+	if (oa5_fs_reads_fb(p->fs.e)) {
 		oa5_emit_fb_read_barrier(r, scratch16);
 	}
 	oa5_emit_draw_state(r, fb, p, ds);
@@ -324,11 +324,17 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 }
 
 int
+om_m8_fb_barrier(const struct oa5_pipeline *p)
+{
+	return oa5_fs_reads_fb(p->fs.e);
+}
+
+int
 om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
               const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
               const struct oa5_draw *d, struct oa5_addr scratch16)
 {
-	int fetch = p->fs.e && (p->fs.e->flags & OSC_F_FB_FETCH);
+	int fetch = om_m8_fb_barrier(p);
 	if (!cont) {
 		oa5_emit_restore(r);
 		oa5_emit_sysmem_prep(r, fb);

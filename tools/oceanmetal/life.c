@@ -150,6 +150,60 @@ om_life_note_free(uint32_t h)
 	os_unfair_lock_unlock(&g_usage_lock);
 }
 
+uint32_t
+om_life_handles(uint32_t *peak)
+{
+	os_unfair_lock_lock(&g_usage_lock);
+	uint32_t n = g_usage_gen == g_gpu_gen ? om_usage_handles(&g_usage) : 0;
+	*peak = g_usage.peak_handles;
+	os_unfair_lock_unlock(&g_usage_lock);
+	return n;
+}
+
+/* Out of handles or GPU memory (no lock held): free what the driver keeps for later (idle imports,
+ * pooled command streams, pooled set*Bytes arenas); ROUND 1 also lets in-flight command buffers
+ * retire (they release what they used, cmdbuf.c om_wait_retire). Returns how many went (0: a
+ * retry is pointless). Logged (the first 8 times, then every 64th). */
+static uint32_t g_nrelief;
+
+uint32_t
+om_life_relief(int round)
+{
+	uint32_t ni = 0, ns = 0, na = 0, nr = 0;
+	if (round == 0) {
+		os_unfair_lock_lock(&g_life_lock);
+		ni = g_life_ready ? om_impc_trim(&g_impc, 1, OM_EVICT_PRESSURE) : 0;
+		os_unfair_lock_unlock(&g_life_lock);
+		ns = om_cmdbuf_trim();
+		na = om_render_trim();
+	} else {
+		nr = om_wait_retire(100);
+	}
+	uint32_t n = __atomic_fetch_add(&g_nrelief, 1, __ATOMIC_RELAXED);
+	if (n < 8 || (n & 63) == 0) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "GPU handles / memory exhausted: ");
+		if (round == 0) {
+			put_s(&l, "freed ");
+			put_u(&l, ni);
+			put_s(&l, " idle imports, ");
+			put_u(&l, ns);
+			put_s(&l, " pooled command streams, ");
+			put_u(&l, na);
+			put_s(&l, " pooled arenas");
+		} else {
+			put_s(&l, "waited for in-flight command buffers to retire: ");
+			put_u(&l, nr);
+		}
+		put_s(&l, "; retrying (times so far ");
+		put_u(&l, n + 1);
+		put_s(&l, ")");
+		line_emit(&l);
+	}
+	return ni + ns + na + nr;
+}
+
 static void
 put_mb(struct line *l, uint64_t bytes)
 {

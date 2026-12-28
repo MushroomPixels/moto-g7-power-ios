@@ -61,6 +61,11 @@ struct om_perf {
 	uint64_t precommit_ticks, sched_waits, sched_wait_ticks;
 	/* log lines written (line_emit: /dev/console or os_log) and the time in the write */
 	uint64_t log_lines, log_ticks;
+	/* blit.c: copies the 2D engine did inside the GPU stream, blit operations left to CPU steps;
+	 * cmdbuf.c: CPU steps run (blits) and their time (the GPU is drained around each) */
+	uint64_t blit_gpu, blit_cpu, cpu_steps, cpu_step_ticks;
+	/* render.c: draws that got the framebuffer-fetch barrier (oa5_fs_reads_fb) */
+	uint64_t fb_barriers;
 };
 
 #endif

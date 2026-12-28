@@ -282,6 +282,29 @@ def vs_out_types(vs, tmp):
     return res
 
 
+def vs_written(vs, tmp):
+    """indices of the VS return struct that the function writes (None: all / unknown). Some CA
+    vertex functions declare an output and leave it undef (std_vert0_lph's texcoord0_0): ir3
+    writes 0 there and the CPU reference whatever its stack held, so such a varying must not
+    feed a fragment function."""
+    ll = vs.ll(tmp)
+    m = re.search(r'^define [^\n]*@' + re.escape(vs.name) + r'\(.*?^}', ll, re.M | re.S)
+    if not m:
+        return None
+    body = m.group(0)
+    r = re.search(r'^\s*ret \S.* (%[\w.]+)$', body, re.M)
+    if not r:
+        return None
+    ins = {}
+    for q in re.finditer(r'^\s*(%[\w.]+) = insertvalue (<?\{.*?\}>?) (\S+), .*, (\d+)$', body, re.M):
+        ins[q.group(1)] = (q.group(3), int(q.group(4)))
+    cur, written = r.group(1), set()
+    while cur in ins:
+        cur, k = ins[cur]
+        written.add(k)
+    return written if cur in ('undef', 'poison') else None
+
+
 SPECIALISED = [0]
 
 
@@ -315,6 +338,10 @@ def pick_vs(fs, vss, tmp):
             continue
         types = vs_out_types(vs, tmp)
         if any(v not in types or types[v] != t for v, t in need.items()):
+            continue
+        written = vs_written(vs, tmp)
+        if written is not None and any(o['out'] not in written for o in vs.outs
+                                       if o.get('varying') in need):
             continue
         extra = len(types) - len(need)
         same_family = vs.lib.startswith('pipelinelib') == fs.lib.startswith('pipelinelib')
@@ -356,8 +383,11 @@ def scene_text(idx, vs, fs, tmp, nrt):
             n = b['name']
             if n == 'position':
                 struct.pack_into('<4f', vb, at, TRI[v][0], TRI[v][1], 0.25, 1.0)
-            elif n == 'color':
+            elif n == 'color' and f == 9:
                 struct.pack_into('<4B', vb, at, *COL[v])
+            elif n == 'color':      # float colour (the _lpf vertex functions): the same values
+                cnt = {31: 4, 30: 3, 29: 2, 28: 1}[f]
+                struct.pack_into(f'<{cnt}f', vb, at, *(c / 255 for c in COL[v][:cnt]))
             elif n.startswith('texcoord'):
                 tc = TC1 if n.endswith('1') else TC0
                 struct.pack_into('<2f', vb, at, *(x * tcscale for x in tc[v]))
@@ -385,6 +415,15 @@ def scene_text(idx, vs, fs, tmp, nrt):
                                               and 'Uniforms' not in b.get('type', ''))   # vertex-pulling data: pixels
                 if not size or b.get('type') == 'void':
                     size = 4096
+                if not b.get('buffer_size') and b.get('as') == 2:
+                    # a constant pointer without a dereferenceable size can be an array (CA's
+                    # colorP colour programs index up to 44 vec4 of a 'float4'/'half4' argument):
+                    # fill as far as the push range reaches when that is past the minimum range
+                    # (64 bytes). Bytes past the type were zeros before, so the transfer functions
+                    # only ran powr(0, 0) (NaN on the GPU, 1 in the reference).
+                    ends = [u['end'] for u in fn.b if 'ubo_push' in u and u.get('block') == b['index']]
+                    if ends and max(ends) > 64:
+                        size = max(size, max(ends))
                 size = (size + 15) & ~15
                 buf = bytearray(size)
                 if b['arg'] in structs:

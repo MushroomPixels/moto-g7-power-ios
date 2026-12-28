@@ -1,9 +1,10 @@
 # The CoreAnimation shader sweep (M7 at scale)
 
 Status 2026-12-28: boot 88 **108/459 PASS** (§10: three root causes, fixed); boot 92 (sweep from 5d50ebd)
-**401/459 PASS, 58 FAIL, 0 HANG** (log `device-info/logs/live-20261228-011307.txt`). Two more compiler
-bugs were found from its first-mismatch pixels and fixed. The reference now handles precision, and the
-pixel-coordinate tests get texel-scale inputs (§11). The rebuilt sweep has not run yet.
+401/459 (§11); boot 96 (sweep from 2efacfe, log `device-info/logs/live-20261228-023955.txt`) **435/459 PASS,
+24 FAIL, 0 HANG**. 20 of the 24 were input or reference bugs, not compiler bugs (§12). A new ISA-level
+emulator of the compiled code (`tools/oceangpu/ir3emu.py`) agrees with the reference on all 297 tests it can
+run. The rebuilt sweep has not run yet.
 M7 (docs/metal-m7-validation.md) ran 2 CoreAnimation shader pairs on the Adreno 506 and matched an
 LLVM-JIT CPU reference within 1/255 (boots 83-85). The sweep does the same for every vertex/fragment
 pairing the AOT shader cache (docs/metal-shader-cache.md) can draw, in one boot: **459 tests**, one file
@@ -17,6 +18,7 @@ Mesa-derived emitter `tools/metalsh/ocean_a5xx_emit.c` (MIT).
 |---|---|
 | `tools/oceangpu/gen-sweep.py` | pairs the cache's shaders, makes the inputs, runs `sweepref` per pair (in parallel), checks and packs the sweep file |
 | `tools/oceangpu/sweepref.cpp` | one test: the CPU reference (airref.cpp generalised) + the GPU stream (through sweep-emit.c) → one record |
+| `tools/oceangpu/ir3emu.py` | runs a cached fragment shader's ir3 code on the CPU with a scene's inputs (§12): compiler vs hardware |
 | `tools/oceangpu/sweep-emit.[ch]` | C glue to the emitter: buffer layout, emission, the address list |
 | `tools/oceangpu/build-sweep.sh` | builds `build/oceangpu/sweep/sweepref`, runs gen-sweep.py |
 | `tools/oceangpu/ogpu-sweep.c` | the phone client (freestanding, like ogpu-pipe.c), built by `tools/oceangpu/build.sh` |
@@ -67,10 +69,12 @@ entries (as M7), position z 0.25, w 1. Every render target the fragment function
 **Inputs**, deterministic (hash of function, field and component):
 - vertex buffer (Metal buffer 30): position Float4, texcoords Float2 (crossing |tc| = 1 so circle masks have
   an edge inside the triangle; × 32, in texels, for fragment functions with a coord::pixel constexpr
-  sampler), colour UChar4Normalized, point size Float;
+  sampler), colour UChar4Normalized (`half4`) or Float4 (`float4`, the `_lpf` vertex functions; until
+  §12 its bytes were the UChar4 ones), point size Float;
 - every buffer argument, filled field by field from the AIR `air.struct_type_info` (nested structs, arrays,
   unions overlap): `mvp_matrix` as above, other matrices near identity, `texture_matrix`/`texmat*` (1, 1, 0, 0),
-  `lod_bias` 0, `*rect*`/`*clamp*`/`*coord*` float4 = a clamp rectangle (0.25, 0.3125, 0.75, 0.8125), `*range*`
+  `lod_bias` 0, a constant pointer without a dereferenceable size as far as its push range reaches when
+  that is past 64 bytes (CA's `colorP` colour programs, §12), `*rect*`/`*clamp*`/`*coord*` float4 = a clamp rectangle (0.25, 0.3125, 0.75, 0.8125), `*range*`
   2-vectors (1/16, 15/16), other floats in [0.2, 0.8] (multiples of 1/256, exact in half), integers 1;
   data of vertex-pulling shaders (device buffers, `CA::OGL::*` structs) in pixel coordinates [4, 28],
   retried with narrower ranges (up to 6 input sets) when the reference rejects the geometry;
@@ -363,3 +367,83 @@ The full run stays `bin/ogpu-sweep`.
 The driver cache must be rebuilt for fixes 1 and 2 to reach OceanMetal (`tools/oceanmetal/mkcache-m11.sh`,
 or tools/metalsh/build.sh + mkcache.py). M7's four `.bin` files are unchanged.
 
+## 12. Boot 96: 435/459, and why the rest were not compiler bugs
+
+24 FAIL, 0 HANG (sweep from 2efacfe). Max error histogram: 0:112 1:323 2:1 3:1 4-7:2 8-15:1 16-63:8 64+:11.
+Failed/run: fbfetch 4/162, deriv 2/76, linear 14/176, transc 13/85, branch 10/16, ldc 3/5, indirect 4/159,
+mrt 3/21. The branch column looked like a compiler lead ((jp), uniform branches); it was not.
+
+**New tool: `tools/oceangpu/ir3emu.py`.** It runs the compiled ir3 code from `cache-work/*.asm` on the CPU
+for 2×2 quads, as the instruction set is documented:
+- quads run in lockstep (min-PC), with dsx/dsy and helper lanes;
+- varyings at each pixel come from sweepref (`SWEEPREF_DUMPIN`);
+- constants are rebuilt from the UBO pushes and immediates;
+- textures and samplers come from the scene;
+- half-precision const reads (`hcN`) convert the float32 constant.
+
+Without a pixel it compares every covered pixel with the record. On the rebuilt sweep, 297 tests run
+(the rest use fb fetch, SSBOs or texel offsets, which are not emulated) and all 297 agree with the
+reference. So the compiled code computes what the AIR does. For a FAIL, "emu = GPU != reference" means
+the reference or the inputs are wrong; "emu = reference != GPU" means the hardware differs from the
+documented ISA. Old scenes were rebuilt with the 2efacfe gen-sweep.py to compare with the phone's values.
+
+Root causes (`ir3emu` and the fixed reference both reproduce the logged GPU pixel unless noted):
+
+1. **Undefined vertex output** (apply_apl_dimming ×2, home_affordance_base ×2, conic_shading_lph,
+   radial_complex_shading ×2, edr_scale_lpf).
+   - `std_vert0_lp*` declares `texcoord0_0` but never writes it: the AIR returns `undef` there.
+   - ir3 writes 0. The JIT reference read whatever the stack held (0.156 at pixel (2, 1)).
+   - A search over the sampled (u, v) found the GPU sampled u ≈ 0, which led to this.
+   - Fix, gen-sweep.py: a vertex function only pairs for the varyings its return value really inserts
+     (`vs_written`). 26 tests now pair with `std_vert1_lp*`.
+   - Fix, sweepref: undef aggregate bases are zero, as in ir3.
+2. **Float colour bytes** (the same `_lpf` tests).
+   - For a `float4` colour attribute, gen-sweep wrote the four UChar4 bytes: a float of about -9e37.
+   - The GPU's fp32 interpolation and arithmetic on that differ from the reference (overflow).
+   - Fix: Float colours are written as floats (COL / 255).
+3. **`colorP` arrays of 16 bytes** (pl038, pl041, pl063, pl108, pl140; "hexp2" in §11).
+   - CA's colour programs index up to 21 `half4` (192 bytes pushed) of a `half4 *colorP`, but the sweep
+     bound `type_size` (8) bytes. The rest was zero on both sides.
+   - So the transfer function was powr(0, 0): 1 in the reference (LLVM pow), NaN on the GPU (exp2(0 × -inf)).
+   - §11's `hexp2m=2` match was this coincidence. The air2ir3 change that runs 16-bit fexp2 at 32 bits
+     stays: it is harmless, but it was not shown to be needed.
+   - Fix, gen-sweep.py: a constant pointer without a dereferenceable size is filled as far as its
+     push range reaches when that is past 64 bytes (23 records change, 18 of them passing colorP tests).
+   - Fix, sweepref: `powr` follows IEEE powr (NaN for x < 0 and for powr(0, 0)).
+4. **`bool(float)` in the reference** (variable_blur_frag ×3).
+   - `air.convert.u.i1.f.f32` was an FPToUI to i1, so 0.316 became false (truncation).
+   - MSL, like air2ir3's `cmps.f.ne`, gives true. The GPU took the unpremultiply path; the reference did not.
+   - Fix: conversions to bool are `x != 0`.
+   - The emulator matched the GPU's pixel exactly (0xffad1f14, 0xff92160d, 0xfff41c00) before the fix.
+5. **Bilinear results next to a threshold** (alpha_threshold ×3, pl145).
+   - At the logged pixel of alpha_threshold_lpf a bilinear alpha is 151.449/255 against a threshold
+     of 151.406/255: 0.04 of an 8-bit step.
+   - The TP's fixed-point weights flipped the compare.
+   - Fix: the precision runs also move every bilinear result by ±1/512. A pixel whose output then moves by more than
+     the tolerance is "don't care". The rebuilt sweep compares 191 fewer pixels, and
+     `alpha_threshold_lpf<downsample_blur_vert_lpf` is skipped (14 comparable pixels): **458 tests**.
+   - An emulated late read of texture sources after `(ss)` happened to reproduce alpha_threshold_lph
+     too (one flipped compare either way). 277 cached functions overwrite a sam source after only `(ss)`
+     and they pass, so that is not taken as evidence. No compiler change.
+
+Open (4 tests):
+- `pl213`, deriv: (2, 1) is half the expected value (each channel ×0.5), so one AA factor clamps to 0.5:
+  fwidth infinite or 1 - |x| = 0 in the GPU's helper lanes. The quad holds the triangle's first vertex
+  (1.75, 1.25), and two of its lanes are helpers beyond two edges. The emulator, with the reference's
+  extrapolated helper varyings, gives the expected value. So it is hardware helper-lane interpolation at a
+  vertex. Not modelled.
+- `asg_frag_lpf`, 1 pixel off by 5: a nearest tap in pixel coordinates 0.026 texel from a boundary (the
+  "ambiguous" window is 1/64).
+- `pl250`, `pl406`, 1 pixel each off by 2-4 (fb fetch, not emulated).
+
+The compiler, the emitter, the cache, the corpus and M7's .bin files are unchanged by this round. Expected
+next run: 454/458 (the 4 open ones may stay). Quick run of the changed and open tests plus controls (M7 pair 90,
+colorP float4 104/128, std_vert0 axial 266), indices of the rebuilt file:
+
+```
+ogpu-sweep --tests 0,1,3,4,5,10,22,23,245,270,280,318,348,423,431,432,433,434,435,436,437,442,443,444,90,104,128,266 --verbose
+```
+
+Root-causing with the emulator: `ir3emu.py SCENE X,Y` prints the emulated pixel next to the record's.
+`--emu latetex[=ss|=cN|=onlyK]` reads texture sources late, `--emu nojp` parks lanes at a branch
+target without `(jp)`, `--emu hlog2=0|op`, and `--trace` prints the executed instructions.

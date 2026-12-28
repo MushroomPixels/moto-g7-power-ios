@@ -30,9 +30,11 @@
 //
 // Root-causing phone mismatches: SWEEPREF_EMU=a,b=v,... emulates suspected hardware
 // behaviour (s16wrap, hexp2m=N, hlog2m=N, nearbias=D, linbias=D, linq=B, subtex=B,
-// unnorm_ignored, cwrap=M, cfilt=F, fbq=B, rcpdiv; see emu()/emuv() uses),
+// unnorm_ignored, cwrap=M, cfilt=F, fbq=B, rcpdiv, sizelod; see emu()/emuv() uses),
 // SWEEPREF_PIX="x,y;..." prints the computed values of those pixels, SWEEPREF_TRACE=x,y the
-// samples of one pixel. Records written with SWEEPREF_EMU are not valid tests.
+// samples and interpolated inputs of one pixel, SWEEPREF_DUMPIN the inputs of every lane (for
+// tools/oceangpu/ir3emu.py, which runs the compiled ir3 code on them). Records written with
+// SWEEPREF_EMU are not valid tests.
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
@@ -248,6 +250,7 @@ emuv(const char *k, double dflt)
 }
 static int g_trace_x = -1, g_trace_y = -1, g_px[4][2];
 static bool g_tracing;
+static bool g_dumpin; // SWEEPREF_DUMPIN: print every lane's interpolated inputs (tools/oceangpu/ir3emu.py)
 static double
 quant(double v, double bits, int mode) // mode 0 round, 1 floor
 {
@@ -329,6 +332,9 @@ fetch_wrapped(const Tex *t, const se_samp &s, int x, int y, float *out)
 }
 
 static Scene *g_fs_scene; // for the s16wrap emulation
+// precision runs: added to bilinear results (the TP's fixed-point weights; boot 96: alpha
+// thresholds 0.04/255 from a bilinear alpha flipped on the GPU)
+static float g_lin_pert;
 
 extern "C" void
 sweep_sample_2d(const Tex *t, const void *smp, float u, float v, int ox, int oy, float *out)
@@ -412,7 +418,8 @@ sweep_sample_2d(const Tex *t, const void *smp, float u, float v, int ox, int oy,
    fetch_wrapped(t, s, x0, y0 + 1, c[2]);
    fetch_wrapped(t, s, x0 + 1, y0 + 1, c[3]);
    for (int i = 0; i < 4; i++)
-      out[i] = (float)((c[0][i] * (1 - ax) + c[1][i] * ax) * (1 - ay) + (c[2][i] * (1 - ax) + c[3][i] * ax) * ay);
+      out[i] = (float)((c[0][i] * (1 - ax) + c[1][i] * ax) * (1 - ay) + (c[2][i] * (1 - ax) + c[3][i] * ax) * ay) +
+               g_lin_pert;
    if (g_tracing && g_px[g_lane][0] == g_trace_x && g_px[g_lane][1] == g_trace_y)
       printf("trace lane %d linear %p uv %.6f %.6f texel %.4f %.4f -> %.5f %.5f %.5f %.5f\n", g_lane, (void *)t, u, v,
              x, y, out[0] * 255, out[1] * 255, out[2] * 255, out[3] * 255);
@@ -429,9 +436,12 @@ sweep_read_2d(const Tex *t, int x, int y, float *out)
 }
 
 extern "C" int
-sweep_tex_size(const Tex *t, int which)
+sweep_tex_size(const Tex *t, int which, int lod)
 {
-   return which ? t->h : t->w;
+   int n = which ? t->h : t->w;
+   if (emu("sizelod"))
+      n = std::max(1, n >> std::max(0, lod));
+   return n;
 }
 
 // kind 0 dfdx, 1 dfdy, 2 fwidth
@@ -593,9 +603,16 @@ strip_fast_math(Module &M)
                             "less-precise-fpmad", "approx-func-fp-math"})
          F.removeFnAttr(a);
       for (BasicBlock &B : F)
-         for (Instruction &I : B)
+         for (Instruction &I : B) {
             if (isa<FPMathOperator>(&I))
                I.copyFastMathFlags(FastMathFlags());
+            // a return struct built on undef (CA's std_vert0_lph leaves texcoord0_0 undef):
+            // fields never inserted read 0, as ir3 compiles them (gen-sweep.py does not pair such
+            // a varying, this only keeps the reference deterministic)
+            if (auto *iv = dyn_cast<InsertValueInst>(&I))
+               if (isa<UndefValue>(iv->getAggregateOperand()))
+                  iv->setOperand(0, Constant::getNullValue(iv->getType()));
+         }
    }
    std::vector<Instruction *> fdivs;
    for (Function &F : M)
@@ -648,7 +665,7 @@ implement_air(Module &M)
       "sweep_sample_2d", FunctionType::get(Type::getVoidTy(C), {p0, p0, f32, f32, i32, i32, p0}, false));
    FunctionCallee readt =
       M.getOrInsertFunction("sweep_read_2d", FunctionType::get(Type::getVoidTy(C), {p0, i32, i32, p0}, false));
-   FunctionCallee tsize = M.getOrInsertFunction("sweep_tex_size", FunctionType::get(i32, {p0, i32}, false));
+   FunctionCallee tsize = M.getOrInsertFunction("sweep_tex_size", FunctionType::get(i32, {p0, i32, i32}, false));
    FunctionCallee deriv =
       M.getOrInsertFunction("sweep_deriv", FunctionType::get(Type::getVoidTy(C), {i32, i32, p0, p0}, false));
    std::vector<std::string> missing;
@@ -725,6 +742,14 @@ implement_air(Module &M)
             r = f("hexp2m", Intrinsic::exp2, b.CreateFMul(f("hlog2m", Intrinsic::log2, arg(0)), arg(1)));
       } else if (op == "pow" || op == "powr") {
          r = b.CreateBinaryIntrinsic(Intrinsic::pow, arg(0), arg(1));
+         if (op == "powr") {
+            // IEEE powr (MSL): NaN for x < 0 and for powr(0, 0), where pow gives 1; the GPU's
+            // exp2(y * log2(x)) gives NaN there too
+            Value *z = ConstantFP::get(arg(0)->getType(), 0.0);
+            Value *bad = b.CreateOr(b.CreateFCmpOLT(arg(0), z),
+                                    b.CreateAnd(b.CreateFCmpOEQ(arg(0), z), b.CreateFCmpOEQ(arg(1), z)));
+            r = b.CreateSelect(bad, ConstantFP::getNaN(rt), r);
+         }
       } else if (op == "atan2") {
          r = b.CreateBinaryIntrinsic(Intrinsic::atan2, arg(0), arg(1));
       } else if (op == "fma") {
@@ -747,7 +772,10 @@ implement_air(Module &M)
             p.push_back(t);
          Value *x = arg(0);
          Type *st = x->getType();
-         if (rt->isFPOrFPVectorTy() && st->isFPOrFPVectorTy())
+         if (rt->getScalarType()->isIntegerTy(1)) // to bool: x != 0 (C++/MSL), not a truncation
+            r = st->isFPOrFPVectorTy() ? b.CreateFCmpUNE(x, Constant::getNullValue(st))
+                                       : b.CreateICmpNE(x, Constant::getNullValue(st));
+         else if (rt->isFPOrFPVectorTy() && st->isFPOrFPVectorTy())
             r = b.CreateFPCast(x, rt);
          else if (rt->isFPOrFPVectorTy())
             r = p[4] == "s" ? b.CreateSIToFP(x, rt) : b.CreateUIToFP(x, rt);
@@ -786,7 +814,8 @@ implement_air(Module &M)
          }
       } else if (op == "get_width_texture_2d" || op == "get_height_texture_2d") {
          Value *t = b.CreateAddrSpaceCast(arg(0), p0);
-         r = b.CreateCall(tsize, {t, b.getInt32(op == "get_height_texture_2d")});
+         r = b.CreateCall(tsize, {t, b.getInt32(op == "get_height_texture_2d"),
+                                  F.arg_size() > 1 ? b.CreateIntCast(arg(1), i32, false) : b.getInt32(0)});
          r = b.CreateIntCast(r, rt, false);
       } else if (op == "read_texture_2d") {
          Value *out = b.CreateAlloca(FixedVectorType::get(f32, 4));
@@ -1040,6 +1069,7 @@ main(int argc, char **argv)
    g_no_perturb = getenv("SWEEPREF_NO_PERTURB") != nullptr;
    if (const char *e = getenv("SWEEPREF_TRACE")) // "x,y": print the samples of that pixel
       g_tracing = sscanf(e, "%d,%d", &g_trace_x, &g_trace_y) == 2;
+   g_dumpin = getenv("SWEEPREF_DUMPIN") != nullptr;
    Scene sc = load_scene(argv[2]);
    g_fs_scene = &sc;
    if (sc.nrt < 1 || sc.nrt > SE_MAXRT)
@@ -1255,6 +1285,8 @@ main(int argc, char **argv)
                v[c] = (float)(wt[0] * vx[0][c] + wt[1] * vx[1][c] + wt[2] * vx[2][c]) *
                       sweep_pert[ai.ty->getScalarType()->isHalfTy() ? 1 : 0];
             put(fa[l][i], ai.ty, v);
+            if (((g_tracing && x == g_trace_x && y == g_trace_y) || g_dumpin) && sweep_pert[0] == 1.0f)
+               printf("trace input %d %d %s %.9g %.9g %.9g %.9g\n", x, y, ai.name.c_str(), v[0], v[1], v[2], v[3]);
          } else if (ai.kind == "air.render_target") {
             uint32_t p = x < W && y < H ? init_px(ai.loc, x, y) : 0;
             for (int c = 0; c < 4; c++)
@@ -1364,8 +1396,10 @@ main(int argc, char **argv)
                uint32_t op[4][SE_MAXRT];
                bool nanp[4];
                sweep_pert[0] = 1.0f + sgn * ldexpf(1.0f, -20), sweep_pert[1] = 1.0f + sgn * ldexpf(1.0f, -10);
+               g_lin_pert = sgn * (1.0f / 512); // half an 8-bit step on bilinear results
                run_quad(qx, qy, false, op, nanp);
                sweep_pert[0] = sweep_pert[1] = 1.0f;
+               g_lin_pert = 0;
                for (int l = 0; l < 4; l++)
                   for (int r = 0; r < sc.nrt; r++)
                      if (maxdiff(oc[l][r], op[l][r], chanmask[r]) > sc.tol)

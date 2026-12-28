@@ -28,7 +28,18 @@ out=${2:-$root/build/ocean-xnu-boot.img}
 # oceanlean=1: refuse the daemons in 2037's list (1.45 GB of RAM, see the plan).
 args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 oceanpanicfb=60 sweetfb_native=1 oceangold=1401 sweetfb_stayon=1 sweetfb_noconsole=1 oceanlean=1 oceanleanallow=biomed sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash -v"}
 mkdir -p "$root/build"
-python3 -I "$root/tools/mkadt_ocean.py" "$root/build/ocean.adt"
+# oceanmg=HASH: the ADT parts MobileGestalt reads (tools/mkadt_ocean.py --mg-hash) plus the
+# sweetfb_* boot-args (the framebuffer size and pitch MobileGestalt gets from the kernel).
+# The dev payload's "mgcache" line moves MobileGestalt's cache aside when it changes
+# (docs/mobilegestalt.md). An oceanmg= already in the boot-args is kept.
+fbargs=$(tr ' ' '\n' <<<"$args" | grep '^sweetfb_' | sort | tr '\n' ' ' || true)
+mghash=$(OCEAN_MG_HASH_EXTRA="$fbargs" python3 -I "$root/tools/mkadt_ocean.py" "$root/build/ocean.adt" --mg-hash)
+case " $args " in
+*" oceanmg="*) echo "MobileGestalt ADT hash $mghash (boot-args keep their own oceanmg=)" ;;
+*) args="$args oceanmg=$mghash"; echo "MobileGestalt ADT hash $mghash: boot-arg oceanmg=$mghash" ;;
+esac
+# mkpayload.py's boot_args line holds 607 bytes and cuts the rest off silently
+[ ${#args} -le 607 ] || { echo "mkboot-xnu: boot-args are ${#args} bytes, the limit is 607" >&2; exit 1; }
 rd=()
 if [ -n "$devpayload" ]; then
 	[ -f "$devpayload" ] || { echo "mkboot-xnu: $devpayload missing" >&2; exit 1; }

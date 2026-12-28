@@ -85,6 +85,8 @@ D22AP tree has 0 there), `main-screen-width/height` = the framebuffer's display 
   (CacheExtra) = phone, subtype 2436, scale factor 3. `main-screen-width/height` are not cached.
 - Consequence: the ADT change alone does nothing on this phone until the cache is moved aside
   once (§3). Then MobileGestalt answers from the device tree again and writes a new cache.
+  Since then this is automatic: the payload's `mgcache` line moves the cache whenever the ADT hash
+  changes (docs/mobilegestalt.md §2).
 
 ## 2. What the userland does with 360x760 @2x
 

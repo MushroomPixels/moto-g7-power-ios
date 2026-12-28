@@ -32,8 +32,10 @@ No kernel change: md0 from the memory-map `RAMDisk` property is stock xnu
 (iokit/bsddev/IOKitBSDInit.cpp, before the ocean `emmcroot0` case), and ios-sweet booted root
 file systems from exactly this `mkpayload.py --ramdisk` placement on its phone (boots 0024-0027:
 `Added memory device md0`, `hfs: mounted SweetRoot on device b(1, 0)`). HFS is built into our
-kernel (topaz 0026). Nothing is written to the root: the payload is in RAM, mounted read-only, and
-a boot image without a payload leaves `/private/var/ocean/dev` an empty directory.
+kernel (topaz 0026). The payload is in RAM, mounted read-only, and a boot image without a payload
+leaves `/private/var/ocean/dev` an empty directory. The one root write is the `mgcache` line's:
+when the ADT changed it renames MobileGestalt's cache into `/private/var/ocean/orig/` and rewrites
+`/private/var/ocean/mg-adt-stamp` (docs/mobilegestalt.md §2.2).
 
 ### devpayload.conf
 
@@ -49,8 +51,9 @@ One command per line, `#` starts a comment, words are split on blanks (no quotin
 | `caenv PROG NAME=VALUE` | logged only; an injected `lib/ocean-caenv.dylib` setenv()s it in PROG |
 | `kickstart LABEL [PROC]` | SIGTERM (SIGKILL after 5 s) to every PROC (default: LABEL's last part), log the new pid launchd starts |
 | `watch PROC SECONDS [N]` | background watcher: N (4) more starts of PROC within SECONDS take the payload's libraries out of `kern.exec_inject` |
+| `mgcache` | move MobileGestalt's cache to `/private/var/ocean/orig/` when boot-arg `oceanmg=` differs from `/private/var/ocean/mg-adt-stamp` (docs/mobilegestalt.md); `ocean-devpayload.sh` puts it first in every m9.conf (`--no-mgcache`: not) |
 
-The last four are new (docs/m9-bringup.md). A root whose one-time loader predates them still
+The `inject` to `watch` lines are new (docs/m9-bringup.md), `mgcache` newer still. A root whose one-time loader predates them still
 works: `tools/ocean-devpayload.sh` puts them into `m9.conf` and ships the current loader as
 `bin/ocean-devload`, started by the line `wait bin/ocean-devload --conf m9.conf`.
 

@@ -676,7 +676,10 @@ not in it costs one generic fallback, as any miss).
 
 **The MobileGestalt cache must be rebuilt once**: the CIF10 answer is precached (index 327) and a
 device tree change does not invalidate the cache (display-scaling.md 1.3). Without this step the
-new ADT changes nothing. It is the same one-time root change as boot 99 and needs the user's OK:
+new ADT changes nothing. **Now automatic** (docs/mobilegestalt.md §2): payloads start with the
+`mgcache` line, which moves the cache aside when boot-arg `oceanmg=` (the ADT hash
+tools/mkboot-xnu.sh adds) differs from `/private/var/ocean/mg-adt-stamp`; the first boot with it
+always moves it (no stamp yet). The manual ways below are only needed without it. It is the same one-time root change as boot 99 and needs the user's OK:
 the payload line `wait bin/ocean-putfile --move-mg-cache` (bin/ocean-putfile is in the payload with
 `--uikit-prefs`) before the backboardd kickstart, for one boot, or
 `tools/ocean-root-tweaks.py MNT --ogpu-only --mg-cache-reset` on a root copy (display-scaling.md

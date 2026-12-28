@@ -16,7 +16,9 @@
  * moves MobileGestalt's answer cache aside (never deletes it) to
  * /private/var/ocean/orig/com.apple.MobileGestalt.plist.N so iOS rebuilds it from
  * the device tree on the next boot (docs/display-scaling.md: the @2x scale).
- * That one path only. Freestanding like ocean-devload.
+ * That one path only. The dev payload's "mgcache" line (ocean-devload) now does
+ * this by itself when the ADT changes (docs/mobilegestalt.md); this stays for
+ * a forced rebuild. Freestanding like ocean-devload.
  * SPDX-License-Identifier: MIT
  */
 typedef unsigned long size_t;

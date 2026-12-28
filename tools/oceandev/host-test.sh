@@ -33,7 +33,7 @@ SH
 printf '#!/bin/sh\necho "fail: exiting 3"\nexit 3\n' > "$t/src/fail"
 chmod 755 "$t/src/hello" "$t/src/fail"
 mkdir -p "$t/src/Fake.bundle" && echo bundle > "$t/src/Fake.bundle/Fake"
-"$root/tools/ocean-devpayload.sh" --env FOO=bar --wait "bin/hello a b" --run "bin/hello bg" --sleep 1 \
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --env FOO=bar --wait "bin/hello a b" --run "bin/hello bg" --sleep 1 \
 	--wait bin/fail --wait /no/such/binary "$t/dev.img" "$t/src/hello" "$t/src/fail" "$t/src/Fake.bundle" \
 	> "$t/build.log"
 check "payload build + fsck" "$(cat "$t/build.log")" "fsck.hfsplus: OK" "/bin/hello" "/Extensions/Fake.bundle/Fake"
@@ -129,6 +129,41 @@ for st in ready notready absent; do
 		check "waitgpu ($st)" "$out" "/dev/oceangpu not ready after 1 s: going on" "done"
 	fi
 done
+
+# mgcache (docs/mobilegestalt.md): the default first m9.conf line; MobileGestalt's cache is moved
+# aside only when boot-arg oceanmg= differs from the stamp, never deleted, at most 10 copies kept
+mgc=private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" "$t/mg.img" "$t/src/hello" > "$t/mgbuild.log"
+check "mgcache payload build" "$(cat "$t/mgbuild.log")" "fsck.hfsplus: OK" "wait bin/ocean-devload --conf m9.conf" "  mgcache"
+OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --no-mgcache "$t/nomg.img" "$t/src/hello" > "$t/nomgbuild.log"
+grep -q mgcache "$t/nomgbuild.log" && { echo "FAIL --no-mgcache still has the line"; fail=1; } || echo "ok   --no-mgcache"
+mgroot() {        # fresh fake root with the mg payload and a cache file holding $1
+	fake none
+	cp "$t/mg.img" "$t/root/dev/md0"; ln -s md0 "$t/root/dev/rmd0"
+	mkdir -p "$t/root/$(dirname "$mgc")"
+	[ -z "$1" ] || echo "$1" > "$t/root/$mgc"
+}
+mgroot cache-A
+check "mgcache: no oceanmg= boot-arg" "$(run)" "mgcache: no oceanmg= boot-arg" "done"
+[ "$(cat "$t/root/$mgc")" = cache-A ] && [ ! -e "$t/root/private/var/ocean/mg-adt-stamp" ] && echo "ok   mgcache: nothing touched" \
+	|| { echo "FAIL mgcache touched the root without oceanmg="; fail=1; }
+check "mgcache: bad value" "$(run 'oceanmg=../x')" "mgcache: bad oceanmg= value"
+check "mgcache: first boot (no stamp)" "$(run 'oceanmg=00112233aabbccdd')" "mgcache: ADT hash (no stamp) -> 00112233aabbccdd" \
+	"MobileGestalt cache moved aside to /private/var/ocean/orig/com.apple.MobileGestalt.plist.0" \
+	"wrote /private/var/ocean/mg-adt-stamp = 00112233aabbccdd"
+[ ! -e "$t/root/$mgc" ] && [ "$(cat "$t/root/private/var/ocean/orig/com.apple.MobileGestalt.plist.0")" = cache-A ] \
+	&& [ "$(cat "$t/root/private/var/ocean/mg-adt-stamp")" = 00112233aabbccdd ] && echo "ok   mgcache: moved, stamp written" \
+	|| { echo "FAIL mgcache move/stamp"; fail=1; }
+echo cache-B > "$t/root/$mgc"        # iOS rebuilt it
+check "mgcache: same hash" "$(run 'debug=0xc oceanmg=00112233aabbccdd -v')" "ADT hash 00112233aabbccdd unchanged, MobileGestalt cache kept"
+[ "$(cat "$t/root/$mgc")" = cache-B ] && echo "ok   mgcache: cache kept" || { echo "FAIL mgcache moved an up-to-date cache"; fail=1; }
+check "mgcache: ADT changed" "$(run 'oceanmg=99887766')" "ADT hash 00112233aabbccdd -> 99887766" "moved aside to /private/var/ocean/orig/com.apple.MobileGestalt.plist.1"
+check "mgcache: changed, no cache" "$(run 'oceanmg=55554444')" "no MobileGestalt cache (iOS builds it" "mg-adt-stamp = 55554444"
+for n in 2 3 4 5 6 7 8 9; do echo old > "$t/root/private/var/ocean/orig/com.apple.MobileGestalt.plist.$n"; done
+echo cache-C > "$t/root/$mgc"
+check "mgcache: 10 copies kept" "$(run 'oceanmg=12121212')" "already holds 10 saved caches (.0-.9): cache NOT moved, stamp kept"
+[ "$(cat "$t/root/$mgc")" = cache-C ] && [ "$(cat "$t/root/private/var/ocean/mg-adt-stamp")" = 55554444 ] \
+	&& echo "ok   mgcache: cap leaves cache and stamp" || { echo "FAIL mgcache cap"; fail=1; }
 
 # ocean-caenv (host build, preloaded into sh): only its own program's and "*" lines
 printf 'caenv sh CA_A=1\ncaenv backboardd CA_B=1\ncaenv * OM=2\n  # caenv sh CA_C=1\ncaenv sh bad\n' > "$t/caenv.conf"

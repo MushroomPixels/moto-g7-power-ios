@@ -63,6 +63,12 @@
 #                       --metal-apps, and "run bin/mtl-app --delay=$MTL_APP_DELAY --as-mobile
 #                       --seconds=60" (default delay 300: after --m9's backboardd restart): an
 #                       animated CAMetalLayer composited by backboardd. Use with --m9.
+#   --no-mgcache        leave out the "mgcache" line every payload otherwise starts m9.conf
+#                       with: the payload's loader moves MobileGestalt's answer cache aside
+#                       (to /private/var/ocean/orig/, never deleted) when the ADT hash in
+#                       boot-arg oceanmg= (tools/mkboot-xnu.sh) differs from
+#                       /private/var/ocean/mg-adt-stamp, so iOS rebuilds it from the new
+#                       device tree (docs/mobilegestalt.md). Runs first, before any kickstart.
 #   --size BYTES        image size (default: contents + 25% + 256 KB, 16 KB multiple)
 # Then: tools/mkboot-xnu.sh --devpayload=OUT.img KERNEL [BOOT.img] [boot-args]
 # SPDX-License-Identifier: MIT
@@ -103,8 +109,13 @@ add_bundle() {
 	items+=("$d/OceanMetal.bundle:Extensions/OceanMetal.bundle")
 	conf+=("env OCEANMETAL_BUNDLE=/private/var/ocean/dev/Extensions/OceanMetal.bundle")
 }
+# mgcache (docs/mobilegestalt.md): first line of m9.conf unless --no-mgcache is given anywhere
+mgcache=1
+for a in "$@"; do [ "$a" != --no-mgcache ] || mgcache=0; done
+[ $mgcache = 0 ] || m9line "mgcache"
 while [ $# -gt 0 ]; do
 	case $1 in
+	--no-mgcache) shift ;;
 	--run) conf+=("run $2"); shift 2 ;;
 	--wait) conf+=("wait $2"); shift 2 ;;
 	--sleep) conf+=("sleep $2"); shift 2 ;;
@@ -260,7 +271,7 @@ if command -v fsck.hfsplus >/dev/null; then
 	echo "fsck.hfsplus: OK"
 fi
 echo "== devpayload.conf"
-grep -v '^#' "$stage/devpayload.conf" | sed 's/^/  /'
+{ grep -v '^#' "$stage/devpayload.conf" || true; } | sed 's/^/  /'
 if [ -f "$stage/m9.conf" ]; then
 	echo "== m9.conf"
 	grep -v '^#' "$stage/m9.conf" | sed 's/^/  /'

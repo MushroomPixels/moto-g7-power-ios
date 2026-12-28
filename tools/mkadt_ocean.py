@@ -2,7 +2,12 @@
 """Build the Apple Device Tree (ADT) the xnu kernel boots with on ocean
 (Moto G7 Power, SDM632).
 
-    tools/mkadt_ocean.py OUT.adt [--dump]
+    tools/mkadt_ocean.py OUT.adt [--dump | --mg-hash]
+
+--mg-hash prints (stdout, one line) the hash of the ADT parts MobileGestalt
+reads (mg_hash()); tools/mkboot-xnu.sh passes it as boot-arg oceanmg=, and the
+dev payload's "mgcache" line moves MobileGestalt's cache aside when it changes
+(docs/mobilegestalt.md).
 
 Node set follows what the ios-sweet / ios-topaz kernel reads during boot
 (/chosen, /cpus, /arm-io/gic, /arm-io/disp0, /sweet-fbcon, /pram, ...); every
@@ -54,17 +59,39 @@ GOLD_HZ = 1800000000
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
 
-# /product values that differ from D22AP (docs/m9-bringup.md section 14).
+# /product values that differ from D22AP (docs/mobilegestalt.md has the audit of
+# what MobileGestalt reads from this tree; each override has an OCEAN_* variable
+# that restores the iPhone X value). MobileGestalt caches most of these answers:
+# the dev payload's "mgcache" line rebuilds the cache when they change.
+#
 # artwork-display-gamut: D22AP says "P3". MobileGestalt's CIF10 answer
 # (obfuscated key Aixt/MEN2O2B7f+8m4TxUA) is "this value == P3", and
 # CoreAnimation's CADeviceUseCIF10 then makes backboardd ask for 'b3a8'
 # (10-bit XR, separate alpha plane) swap surfaces. SweetSurface makes those as
 # one-plane 'BGRA', CA's pool sees a different pixel format and makes a new
-# surface every frame. The panel is 8-bit sRGB. OCEAN_ARTWORK_GAMUT=P3 restores
-# the iPhone X value.
+# surface every frame (docs/m9-bringup.md section 14). The panel is 8-bit sRGB.
+# OCEAN_ARTWORK_GAMUT=P3 restores the iPhone X value.
+#
+# oled-display: D22AP says 1 (OLED). MobileGestalt OLEDDisplay; CoreAnimation's
+# CADeviceHasLCDPanel is its inverse (an AppleDisplay flag, HDR tone mapping),
+# CoreBrightness, libEDR and CoreMedia read it too. The panel is a CSOT LCD.
+# supports-burnin-mitigation (an OLED feature) goes with it. OCEAN_OLED=1
+# restores both.
+OLED = os.environ.get('OCEAN_OLED', '0') == '1'
 PRODUCT_OVERRIDES = {
     'artwork-display-gamut': os.environ.get('OCEAN_ARTWORK_GAMUT', 'sRGB').encode() + b'\0',
+    'oled-display': struct.pack('<I', 1 if OLED else 0),
+    'supports-burnin-mitigation': struct.pack('<I', 1 if OLED else 0),
 }
+
+# display-corner-radius (/product, absent in D22AP): MobileGestalt
+# DeviceCornerRadius = num / den points from <u32 num, u32 den>; without it
+# libMobileGestalt falls back to the iPhone X's 39 points. UIKit,
+# SpringBoardFoundation, UIKitServices and QuartzCore use it for the screen
+# corner masks, switcher cards, etc. The glass corners measure about 48 px
+# (docs/display-scaling.md 2.2), so radius = 48 px / display-scale points.
+# OCEAN_CORNER_RADIUS_PX=0 leaves the property out (the 39-point fallback).
+CORNER_RADIUS_PX = int(os.environ.get('OCEAN_CORNER_RADIUS_PX', '48'))
 
 # /chosen display-scale (docs/display-scaling.md). OCEAN_DISPLAY_SCALE=3 restores the
 # iPhone X value (240x506 points on the 720x1520 panel).
@@ -227,8 +254,11 @@ def build(seed=None):
         r, _ = adt.parse(open(D22AP_ADT, 'rb').read())
         for c in r.children:
             if dict((k, v) for k, f, v in c.props).get('name') == b'product\0':
-                product = [node('product', [ph()] + [(k, PRODUCT_OVERRIDES.get(k, v)) for k, f, v in c.props
-                                                    if not f and k not in ('name', 'AAPL,phandle')])]
+                props = [(k, PRODUCT_OVERRIDES.get(k, v)) for k, f, v in c.props
+                         if not f and k not in ('name', 'AAPL,phandle')]
+                if CORNER_RADIUS_PX > 0 and 'display-corner-radius' not in dict(props):
+                    props.append(('display-corner-radius', u32(CORNER_RADIUS_PX, DISPLAY_SCALE)))
+                product = [node('product', [ph()] + props)]
     else:
         print(f'note: {D22AP_ADT} missing, no /product node', file=sys.stderr)
 
@@ -263,12 +293,46 @@ def build(seed=None):
     ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram, pstore] + product + fw + root)
 
 
+# ADT parts left out of mg_hash(): the per-build random seed and nodes no
+# MobileGestalt handler reads (docs/mobilegestalt.md section 2): firmware
+# blobs, the root image's extent map (changes when iosroot.img is re-pinned),
+# the console/panic RAM and the boot framebuffer address.
+MG_HASH_SKIP_NODES = ('/ocean-firmware', '/ocean-emmcroot', '/ocean-pstore', '/pram', '/sweet-fbcon')
+MG_HASH_SKIP_PROPS = {('/chosen', 'random-seed')}
+
+
+def mg_hash(root, extra=''):
+    """16 hex digits over every node and property of the tree except the
+    MG_HASH_SKIP_* ones, in tree order, plus EXTRA (boot-args that change what
+    the kernel reports to MobileGestalt, from tools/mkboot-xnu.sh)."""
+    h = hashlib.sha256(b'ocean-mg-hash 1\0' + extra.encode() + b'\0')
+
+    def walk(n, path):
+        props = [(k, v) for k, f, v in n.props]
+        name = dict(props).get('name', b'').rstrip(b'\0').decode()
+        path = '' if path is None else path + '/' + name
+        if path in MG_HASH_SKIP_NODES:
+            return
+        h.update(b'N' + (path or '/').encode() + b'\0')
+        for k, v in props:
+            if k == 'AAPL,phandle' or ((path or '/'), k) in MG_HASH_SKIP_PROPS:
+                continue
+            h.update(b'P' + k.encode() + b'\0' + struct.pack('<I', len(v)) + v)
+        for c in n.children:
+            walk(c, path)
+    walk(root, None)
+    return h.hexdigest()[:16]
+
+
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    blob = adt.serialize(build())
+    tree = build()
+    blob = adt.serialize(tree)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
         adt.dump(adt.parse(blob)[0])
+    if '--mg-hash' in sys.argv:
+        print(mg_hash(tree, os.environ.get('OCEAN_MG_HASH_EXTRA', '')))
     print(f'{sys.argv[1]}: {len(blob)} bytes, dram {PHYS_BASE:#x}+{PHYS_END - PHYS_BASE - PANIC_LOG_SIZE:#x}',
           file=sys.stderr)

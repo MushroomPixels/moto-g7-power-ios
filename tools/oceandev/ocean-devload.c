@@ -32,6 +32,9 @@
  *                              kern.exec_inject if PROC starts N (default 4)
  *                              more times within SECONDS: a crash loop then
  *                              ends with a stock PROC
+ *        mgcache               move MobileGestalt's answer cache aside when the
+ *                              ADT hash in boot-arg oceanmg= differs from
+ *                              /private/var/ocean/mg-adt-stamp (do_mgcache)
  *      A PATH without a leading / is relative to the mount point. Jobs run
  *      as root with stdout/stderr = ours (/dev/console) and get
  *      OCEAN_DEV=/private/var/ocean/dev and PATH=$OCEAN_DEV/bin:...
@@ -47,8 +50,9 @@
  * ocean-devload --watch PROC SECONDS N: the watcher of a "watch" line.
  *
  * Boot-arg oceandev=0: do nothing; oceandev=1: mount only, run no jobs.
- * Nothing is written to the root: the payload lives in RAM and is gone at
- * the next boot without one.
+ * The payload lives in RAM and is gone at the next boot without one. The
+ * only root writes are the "mgcache" line's (one rename of MobileGestalt's
+ * cache plus a stamp file, when the ADT changed; docs/mobilegestalt.md).
  *
  * Built two ways (tools/oceandev/build.sh): for the phone, freestanding
  * against stub .tbd files like tools/oceanmetal; with -DOD_HOST for Linux,
@@ -64,6 +68,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -101,6 +106,9 @@ int posix_spawn(pid_t *pid, const char *path, const void *file_actions, const vo
 pid_t waitpid(pid_t pid, int *status, int options);
 int sysctlbyname(const char *name, void *old, size_t *oldlen, void *new_, size_t newlen);
 int ioctl(int fd, unsigned long request, ...);
+int rename(const char *from, const char *to);
+int unlink(const char *path);
+int fsync(int fd);
 #endif
 
 #define MNT_RDONLY_FLAG 0x00000001
@@ -189,12 +197,17 @@ prefix(const char *s, const char *p)
 	return 1;
 }
 
-/* boot-arg oceandev=N, -1 when absent */
-static int
-bootarg_oceandev(void)
+/* the kernel's boot-args (host test: $OD_BOOTARGS); "" when unreadable */
+static const char *
+bootargs(void)
 {
 	static char args[1024];
+	static int done;
 	size_t len = sizeof(args) - 1;
+	if (done) {
+		return args;
+	}
+	done = 1;
 #ifdef OD_HOST
 	const char *e = getenv("OD_BOOTARGS");
 	len = 0;
@@ -204,20 +217,46 @@ bootarg_oceandev(void)
 	args[len] = 0;
 #else
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
-		return -1;
+		args[0] = 0;
+		return args;
 	}
 	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 #endif
-	for (char *p = args; *p; p++) {
-		if ((p == args || p[-1] == ' ') && prefix(p, "oceandev=")) {
-			int v = 0;
-			for (p += 9; *p >= '0' && *p <= '9'; p++) {
-				v = v * 10 + (*p - '0');
+	return args;
+}
+
+/* the value of boot-arg NAME= (NAME includes the '='), up to the next blank, or NULL */
+static const char *
+bootarg(const char *name, char *val, size_t n)
+{
+	const char *args = bootargs();
+	size_t nl = slen(name);
+	for (const char *p = args; *p; p++) {
+		if ((p == args || p[-1] == ' ') && prefix(p, name)) {
+			size_t i = 0;
+			for (p += nl; *p && *p != ' ' && i + 1 < n; p++) {
+				val[i++] = *p;
 			}
-			return v;
+			val[i] = 0;
+			return val;
 		}
 	}
-	return -1;
+	return NULL;
+}
+
+/* boot-arg oceandev=N, -1 when absent */
+static int
+bootarg_oceandev(void)
+{
+	char v[16];
+	if (!bootarg("oceandev=", v, sizeof(v))) {
+		return -1;
+	}
+	int r = 0;
+	for (const char *p = v; *p >= '0' && *p <= '9'; p++) {
+		r = r * 10 + (*p - '0');
+	}
+	return r;
 }
 
 static int
@@ -845,6 +884,136 @@ do_watch(char **argv)
 	}
 }
 
+/*
+ * mgcache: keep MobileGestalt's answer cache in step with the device tree
+ * (docs/mobilegestalt.md). libMobileGestalt rebuilds
+ * com.apple.MobileGestalt.plist only when the iOS build changes or the file is
+ * missing, never when the ADT changes, so every ADT change that reaches a
+ * cached answer (display-scale, artwork-display-gamut, ...) needed a manual
+ * move. tools/mkboot-xnu.sh puts a hash of the ADT parts MobileGestalt reads
+ * into the boot-args (oceanmg=HEX, tools/mkadt_ocean.py --mg-hash); this
+ * compares it with the one in MG_STAMP (the ADT the cache was built from):
+ *   no oceanmg= boot-arg        nothing (boot image older than the stamp)
+ *   same hash                   nothing
+ *   different or no stamp       the cache file is renamed (never deleted) to
+ *                               /private/var/ocean/orig/com.apple.MobileGestalt.plist.N
+ *                               (lowest free N below MG_KEEP; all taken: not
+ *                               moved, stamp kept, logged), then the stamp is
+ *                               written; iOS rebuilds the cache from this ADT
+ * Touches exactly the cache file, MG_STAMP and /private/var/ocean/orig.
+ */
+#define MG_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/" \
+	"Library/Caches/com.apple.MobileGestalt.plist"
+#define MG_STAMP "/private/var/ocean/mg-adt-stamp"
+#define MG_ORIG "/private/var/ocean/orig"
+#define MG_KEEP 10
+
+static int
+mg_write_stamp(const char *hash)
+{
+	char tmp[512], dst[512], line[80];
+	rp(tmp, sizeof(tmp), MG_STAMP ".new");
+	rp(dst, sizeof(dst), MG_STAMP);
+	cat3(line, sizeof(line), hash, "\n", NULL);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return -1;
+	}
+	int bad = write(fd, line, slen(line)) != (ssize_t)slen(line) || fsync(fd) != 0;
+	(void)close(fd);
+	if (bad || rename(tmp, dst) != 0) {
+		(void)unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+do_mgcache(void)
+{
+	char hash[40], old[40], path[512], cache[512];
+	if (!bootarg("oceanmg=", hash, sizeof(hash))) {
+		say("ocean-devload: mgcache: no oceanmg= boot-arg (boot image not from tools/mkboot-xnu.sh), "
+		    "MobileGestalt cache left alone\n");
+		return;
+	}
+	int ok = hash[0] != 0;
+	for (const char *p = hash; *p; p++) {
+		ok &= (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f');
+	}
+	if (!ok || slen(hash) < 8 || slen(hash) > 32) {
+		say("ocean-devload: mgcache: bad oceanmg= value, MobileGestalt cache left alone\n");
+		return;
+	}
+	old[0] = 0;
+	int fd = open(rp(path, sizeof(path), MG_STAMP), O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, old, sizeof(old) - 1);
+		(void)close(fd);
+		old[n > 0 ? n : 0] = 0;
+		for (char *p = old; *p; p++) {
+			if (*p == '\n' || *p == ' ') {
+				*p = 0;
+				break;
+			}
+		}
+	}
+	if (streq(old, hash)) {
+		say("ocean-devload: mgcache: ADT hash ");
+		say(hash);
+		say(" unchanged, MobileGestalt cache kept\n");
+		return;
+	}
+	say("ocean-devload: mgcache: ADT hash ");
+	say(old[0] ? old : "(no stamp)");
+	say(" -> ");
+	say(hash);
+	say("\n");
+	rp(cache, sizeof(cache), MG_CACHE);
+	if (access(cache, 0) == 0) {
+		char to[160], num[4];
+		int n;
+		if (mkdirs(MG_ORIG) != 0) {
+			say("ocean-devload: mgcache: cannot create " MG_ORIG ", cache not moved\n");
+			return;
+		}
+		for (n = 0; n < MG_KEEP; n++) {
+			num[0] = (char)('0' + n);
+			num[1] = 0;
+			cat3(to, sizeof(to), MG_ORIG "/com.apple.MobileGestalt.plist.", num, NULL);
+			if (access(rp(path, sizeof(path), to), 0) != 0) {
+				break;
+			}
+		}
+		if (n == MG_KEEP) {
+			say("ocean-devload: mgcache: " MG_ORIG " already holds ");
+			saynum(MG_KEEP);
+			say(" saved caches (.0-.9): cache NOT moved, stamp kept; move old copies off the phone\n");
+			return;
+		}
+		if (rename(cache, path) != 0) {
+			say("ocean-devload: mgcache: rename failed, error ");
+			saynum(errno);
+			say(", cache not moved\n");
+			return;
+		}
+		say("ocean-devload: mgcache: MobileGestalt cache moved aside to ");
+		say(to);
+		say(" (iOS rebuilds it from this device tree)\n");
+	} else {
+		say("ocean-devload: mgcache: no MobileGestalt cache (iOS builds it from this device tree)\n");
+	}
+	if (mkdirs("/private/var/ocean") != 0 || mg_write_stamp(hash) != 0) {
+		say("ocean-devload: mgcache: cannot write " MG_STAMP ", error ");
+		saynum(errno);
+		say("\n");
+		return;
+	}
+	say("ocean-devload: mgcache: wrote " MG_STAMP " = ");
+	say(hash);
+	say("\n");
+}
+
 static void
 run_conf(char *text)
 {
@@ -907,6 +1076,8 @@ run_conf(char *text)
 			do_waitgpu(argv[1]);
 		} else if (streq(argv[0], "watch") && (argc == 3 || argc == 4)) {
 			do_watch(argv + 1);
+		} else if (streq(argv[0], "mgcache") && argc == 1) {
+			do_mgcache();
 		} else {
 			say("ocean-devload: " CONF " line ");
 			saynum(lineno);

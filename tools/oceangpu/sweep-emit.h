@@ -48,6 +48,7 @@ struct se_scene {
    struct se_stage st[2];   /* 0 VS, 1 FS */
    int mesa;                /* 0: gen-pipe / M7 compat flags (as validated on hardware), 1: Mesa's choices */
    int keep_vertex_id;      /* 1: do not relabel SYSTEM_VALUE_VERTEX_ID as VERTEX_ID_ZERO_BASE (see se_build) */
+   uint32_t tex_pitch_align; /* texture row alignment in bytes (multiple of 64); 0: 256, Mesa's fd5 layout */
 };
 struct se_reloc {
    uint32_t at;             /* byte offset in the buffer of the dword to patch */

@@ -149,7 +149,7 @@ Aliases are sorted by (library, function). They give name-based lookup without a
 | 52 | u32 | flags | `OSC_F_*` (below) |
 | 56 | u8 | stage | 0 vertex, 1 fragment, 2 compute |
 | 57 | u8 | metal_type | metallib TYPE: 0 vertex, 1 fragment, 2 kernel |
-| 58 | u8 | fb_fetch_tex | hardware texture slot that `[[color(rt)]]` reads (30 − rt). 0xff if none |
+| 58 | u8 | fb_fetch_tex | hardware texture slot that `[[color(rt)]]` reads (30 − rt); with several render-target inputs the highest slot (lowest rt; before 2026-12-27: the last argument's). 0xff if none |
 | 59 | u8 | branchstack_hw | `SP_xS_CTRL_REG0.BRANCHSTACK` = align(min(branchstack, 64), 2) |
 | 60 | i8 | max_reg | `FULLREGFOOTPRINT` = max_reg + 1 |
 | 61 | i8 | max_half_reg | `HALFREGFOOTPRINT` = max_half_reg + 1 |

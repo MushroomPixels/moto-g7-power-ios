@@ -1,10 +1,12 @@
 # The CoreAnimation shader sweep (M7 at scale)
 
-Status 2026-12-27: built and checked offline on the PC. **Nothing has run on the phone.**
+Status 2026-12-27: **first phone run, boot 88: 108/459 PASS, 351 FAIL, 0 HANG** (log
+`device-info/logs/live-20261227-212102.txt`). Three root causes found and fixed offline (§10); the
+rebuilt sweep (10.1 MB) has not run yet.
 M7 (docs/metal-m7-validation.md) ran 2 CoreAnimation shader pairs on the Adreno 506 and matched an
 LLVM-JIT CPU reference within 1/255 (boots 83-85). The sweep does the same for every vertex/fragment
 pairing the AOT shader cache (docs/metal-shader-cache.md) can draw, in one boot: **459 tests**, one file
-of 8.5 MB. The file holds code compiled from Apple's shaders and data derived from them, so it stays in
+of 10 MB. The file holds code compiled from Apple's shaders and data derived from them, so it stays in
 `build/` and is never committed. The tools and this document are ours (MIT); the stream comes from the
 Mesa-derived emitter `tools/metalsh/ocean_a5xx_emit.c` (MIT).
 
@@ -101,7 +103,8 @@ airref.cpp (M7) generalised; the AIR modules are unmodified except fast-math fla
   position: the state validated on hardware). Blending off, write mask RGBA, provoking vertex first.
 - Everything is in one GPU buffer: IB (0x0, up to 32 KB), VS and FS code, scratch, vertex buffer, buffers
   (256-aligned; an index bound to identical bytes in both stages shares memory, since SSBO state is shared),
-  textures (4 KB-aligned, pitch aligned to 64), indirect descriptor tables (216 tests use `.s2en`), border
+  textures (4 KB-aligned, Mesa's fd5 linear layout: pitch aligned to 64 texels = 256 bytes; `gen-sweep.py
+  --tex-pitch-align B` overrides, §10), indirect descriptor tables (216 tests use `.s2en`), border
   colours, then the render targets. Average 55 KB, IB 714 dwords (max 858).
 - Addresses: the emitter writes descriptor-table addresses as absolute values and lists only IB
   relocations. sweep-emit emits twice, with the buffer at GPU address 0 and at 0x123400000; every dword that
@@ -164,7 +167,7 @@ dword at byte `at` becomes `(hi ? (gpu + offset) >> 32 : (u32)(gpu + offset)) | 
 
 ```
 ogpu-sweep: started (CoreAnimation shader sweep via air2ir3)
-ogpu-sweep: /private/var/ocean/dev/ocean-sweep.bin: 459 tests, 8552960 bytes, built 2026-12-28 <rev>
+ogpu-sweep: /private/var/ocean/dev/ocean-sweep.bin: 459 tests, 10114304 bytes, built 2026-12-28 <rev>
 ogpu-sweep: INFO 0x0 chip 0x5000600 ready 0x1
 ogpu-sweep: 0/459 PASS qc:downsample_4_frag_lpf<qc:asg_vert_lpf cov 329 exact 329 off 0 bad 0 miss 0 extra 0 max 0 flags 0x0 ms 3
 ...
@@ -209,3 +212,51 @@ shaders (`flags 0x0`) are compiler bugs, which is what the sweep is for.
   `--ca-set none`-equivalent cache (514 entries).
 - One triangle of a 32 × 32 target per shader: no blending, depth, MSAA, instancing or indexed draws.
 - The emitter vertex-id mismatch (§5) is worked around here only.
+
+## 10. Boot 88: the first hardware run and its root causes
+
+108 PASS, 351 FAIL, 0 HANG, 0 ERROR; coverage right everywhere (miss 0, extra 0), values wrong.
+Every FAIL line was joined with its scene (textures, samplers, render targets) and shader
+(`cache-work/*.asm`, AIR): without textures, derivatives or framebuffer fetch 28/28 passed; with a texture
+307/327 failed; with derivatives 69/76; framebuffer fetch alone 3 of 74 failed (all three read two
+render targets). The reference was then re-run with each suspected hardware behaviour emulated, and the
+GPU's first-mismatch pixel compared with it.
+
+1. **Texture pitch vs `TEX_CONST_2.PITCHALIGN`** (≈ 300 tests). The emitter writes PITCHALIGN = cpp_shift
+   (2 for RGBA8: rows aligned to 256 bytes, Mesa's fd5 layout); sweep-emit laid textures out with a
+   128-byte pitch. The TP then walks rows 256 bytes apart: texel (x, y) comes from (x, 2y), and the
+   lower half of the texture from whatever follows it. With that emulated in the reference, 251 of the
+   351 first-mismatch pixels match the GPU exactly (0 or ±1), including the M7 pair `pl070<pl005`
+   (M7 used pitch 256 and passed). The gradient-LUT shaders that passed sample row 0 only.
+   Fix: sweep-emit uses Mesa's layout (64-texel rows); `ocean_a5xx_emit.c` `tex_words` now derives
+   PITCHALIGN from the pitch (cpp_shift when the pitch is 64-texel aligned, else 0 = 64 bytes, as the
+   fb-read descriptor, which works with pitch 128 on hardware) and fails on a pitch that is not a multiple of
+   64 bytes. This matters to the driver: IOSurface planes keep their own bytesPerRow (surface.c).
+   `--tex-pitch-align 64` builds a sweep with 128-byte texture rows to check the PITCHALIGN 0 path.
+2. **No helper pixels: `need_pixlod` never set** (derivative tests, ≈ 70). air2ir3 never ran
+   `nir_shader_gather_info`, so `info.fs.needs_coarse_quad_helper_invocations` stayed false, ir3 left
+   `need_pixlod` 0 and the emitter `SP_FS_CTRL_REG0.PIXLODENABLE` 0 for all 1419 compiled entries. The
+   failing pixels were the triangle's edge quads (exact ~300–400 of 408, results saturated where the
+   reference is 0 or 1); fwidth scale, fine/coarse and dx/dy swaps in the reference do not change them.
+   Fix: air2ir3 gathers info on a clone and copies the two quad-helper bits (code is bit-identical; only
+   the flag changes: 1071 of the 1419 compiled functions, every fragment function that samples with
+   implicit LOD or takes a derivative, now have NEED_PIXLOD).
+3. **Two `[[color(n)]]` inputs** (6 tests, exact 0–40). air2ir3 kept the slot of the *last* render-target
+   argument in `fb_fetch_tex` (29 for `color(0), color(1)`), and the emitter sized the indirect texture
+   table with it: slot 30 (`color(0)`) lay past the table, in the sampler words. Fix: air2ir3 keeps the
+   highest slot; the emitter also counts every `RENDER_TARGET_IN` binding (old caches).
+
+Not explained offline (check on the next run): the six `asg*` tests (constexpr sampler 0x807bff0000088049:
+nearest, clamp, bit 15 read as pixel coordinates) do not match the pitch emulation; if they still fail, the
+bit-15 decoding (§5) is the suspect. `--verbose` on them shows the image.
+The single-texture tests whose samples reach the lower half of a texture (luma_boost, alpha_threshold,
+home_affordance, edr_scale) did not match the emulation either, but there the emulated "memory after the
+texture" is zeros while the GPU read the descriptor table: no conclusion.
+Linear filtering and transcendental maxima of 2 (pl386, 1 test) are within what fixed-point weights and
+the GPU's approximations give; the tolerance stays 1/255 until the new run shows the histogram.
+
+The cache (`build/metalsh/ocean-shaders.cache`) must be rebuilt (tools/metalsh/build.sh, mkcache.py) for
+fixes 2 and 3 to reach the driver as well; fix 1 and the emitter half of 3 need only a rebuild of the
+emitter's users. `tools/oceanmetal/compute_emit.c` has its own copy of the PITCHALIGN = cpp_shift rule
+(Mesa-layout textures only, so harmless today).
+

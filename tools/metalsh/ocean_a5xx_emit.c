@@ -476,6 +476,12 @@ tex_counts(const struct oa5_shader *s, unsigned *ntex, unsigned *nsamp)
    }
    if (e->fb_fetch_tex != 0xff && e->fb_fetch_tex + 1u > nt)
       nt = e->fb_fetch_tex + 1;
+   /* every [[color(n)]] input reads slot 30 - n (caches from before air2ir3 kept the
+    * slot of the last input only in fb_fetch_tex) */
+   for (unsigned i = 0; i < nb; i++)
+      if (b[i].kind == OSC_B_RENDER_TARGET_IN && !(b[i].flags & OSC_BF_UNUSED) && b[i].index >= 0 &&
+          b[i].index <= 7 && 31u - b[i].index > nt)
+         nt = 31 - b[i].index;
    unsigned ncs;
    const struct osc_const_sampler *cs = osc_const_samplers(s->f, e, &ncs);
    for (unsigned i = 0; i < ncs; i++)
@@ -823,8 +829,16 @@ tex_words(struct oa5_ring *r, const struct oa5_texture *t, uint32_t d[12])
           F5_A5XX_TEX_CONST_0_SAMPLES(A5E_MSAA_ONE) | F5_A5XX_TEX_CONST_0_FMT(f->tex) |
           F5_A5XX_TEX_CONST_0_SWAP(A5E_WZYX) | F5_A5XX_TEX_CONST_0_SRGB(f->srgb);
    d[1] = F5_A5XX_TEX_CONST_1_WIDTH(t->width) | F5_A5XX_TEX_CONST_1_HEIGHT(t->height);
-   /* fd5_layout: pitchalign = cpp_shift + 6, field = pitchalign - 6 */
-   d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(f->cpp_shift) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
+   /* fd5_layout: pitchalign = cpp_shift + 6 (64 texels), field = pitchalign - 6. The field
+    * promises that alignment: with PITCHALIGN 2 and a 128-byte pitch the TP walked rows
+    * 256 bytes apart (shader sweep, boot 88). A pitch Mesa's layout would not produce
+    * gets field 0 (64 bytes), as the fb-read descriptor below, which works with 128. */
+   if (t->pitch & 63) {
+      fail(r, "texture pitch %u: not a multiple of 64 bytes", t->pitch);
+      return;
+   }
+   unsigned pitchalign = t->pitch % (64u << f->cpp_shift) ? 0 : f->cpp_shift;
+   d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(pitchalign) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
           F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D);
    d[3] = F5_A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer_size);
    d[5] = F5_A5XX_TEX_CONST_5_DEPTH(t->texture_type == 3 ? t->array_length : 1);

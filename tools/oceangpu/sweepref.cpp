@@ -102,6 +102,7 @@ struct Scene {
    uint32_t seed = 1, timeout_ms = 1000;
    double vp[6] = {0, 0, 32, 32, 0, 1};
    int stride = 0, nvert = 3;
+   uint32_t tex_pitch_align = 0; // bytes, 0: sweep-emit's default (Mesa's fd5 layout)
    std::vector<uint8_t> vbuf;
    std::map<int, std::pair<int, int>> attrs; // location -> MTLVertexFormat, offset
    std::map<int, std::vector<uint8_t>> bufs[2];
@@ -162,6 +163,10 @@ load_scene(const char *path)
          in >> s.tol;
       } else if (k == "timeout") {
          in >> s.timeout_ms;
+      } else if (k == "texalign") {
+         in >> s.tex_pitch_align;
+         if (s.tex_pitch_align % 64)
+            die("texalign: not a multiple of 64");
       } else if (k == "vbuf") {
          in >> s.stride >> s.nvert;
          s.vbuf = hexbytes(in);
@@ -1289,6 +1294,7 @@ main(int argc, char **argv)
             ss.st[st].smp[s.first] = s.second.s;
    }
    ss.mesa = mesa;
+   ss.tex_pitch_align = sc.tex_pitch_align;
    static uint8_t mem[4 << 20];
    static se_reloc rel[4096];
    se_out o;

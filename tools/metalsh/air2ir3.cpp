@@ -510,23 +510,27 @@ setup_args(Ctx &c, const MDNode *args)
           * target as a texture at the fragment position instead (the driver
           * must make that legal: sysmem rendering / copy, see doc). */
          int rt = a.ints["air.render_target"];
-         c.fb_fetch_tex = 30 - rt;
-         BITSET_SET(b->shader->info.textures_used, c.fb_fetch_tex);
-         b->shader->info.num_textures = std::max<unsigned>(b->shader->info.num_textures, c.fb_fetch_tex + 1);
+         int texi = 30 - rt;
+         /* several [[color(n)]] inputs: keep the highest slot (lowest n), so
+          * fb_fetch_tex + 1 covers every slot read (the emitter sizes the
+          * texture state with it) */
+         c.fb_fetch_tex = std::max(c.fb_fetch_tex, texi);
+         BITSET_SET(b->shader->info.textures_used, texi);
+         b->shader->info.num_textures = std::max<unsigned>(b->shader->info.num_textures, texi + 1);
          nir_def *fc = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
          nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
          tex->op = nir_texop_txf;
          tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
          tex->dest_type = nir_type_float32;
          tex->coord_components = 2;
-         tex->texture_index = c.fb_fetch_tex;
+         tex->texture_index = texi;
          tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, fc);
          tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
          nir_def_init(&tex->instr, &tex->def, 4, 32);
          nir_builder_instr_insert(b, &tex->instr);
          v.k = Val::DEF;
          v.d = to_bits(b, fit_comps(b, &tex->def, ncomp(t)), t);
-         j += ",\"fb_fetch_texture\":" + std::to_string(c.fb_fetch_tex);
+         j += ",\"fb_fetch_texture\":" + std::to_string(texi);
       } else if (a.kind == "air.imageblock" && c.tile_fallback) {
          /* Experimental fallback for tile shaders on a GPU without tile memory:
           * the implicit imageblock of a tile dispatch covering the whole render
@@ -1126,7 +1130,7 @@ air_call(Ctx &c, const CallInst *ci)
       if (!offc || !c.imageblock_rt.count(offc->getSExtValue()))
          unsupported("imageblock member");
       int texi = 30 - c.imageblock_rt[offc->getSExtValue()];
-      c.fb_fetch_tex = texi;
+      c.fb_fetch_tex = std::max(c.fb_fetch_tex, texi);
       BITSET_SET(b->shader->info.textures_used, texi);
       b->shader->info.num_textures = std::max<unsigned>(b->shader->info.num_textures, texi + 1);
       nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
@@ -1933,6 +1937,20 @@ main(int argc, char **argv)
    ir3_finalize_nir(compiler, &options.nir_options, nir);
    mark_ubo_speculatable(nir, c.ubo_speculate);
    ir3_nir_lower_io(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* ir3 sets need_pixlod (SP_FS_CTRL_REG0.PIXLODENABLE: helper pixels run,
+       * so dsx/dsy and implicit-LOD sampling see the whole quad) from these
+       * info bits, which nir_shader_gather_info computes. Mesa's frontends
+       * gather info before the driver sees a shader; this one never did, so
+       * every derivative and implicit-LOD sample at a triangle edge saw
+       * garbage from the missing lanes (sweep, boot 88). Gather on a clone to
+       * take only the two quad-helper bits and leave the rest of info as built. */
+      nir_shader *tmp = nir_shader_clone(NULL, nir);
+      nir_shader_gather_info(tmp, nir_shader_get_entrypoint(tmp));
+      nir->info.fs.needs_coarse_quad_helper_invocations = tmp->info.fs.needs_coarse_quad_helper_invocations;
+      nir->info.fs.needs_full_quad_helper_invocations = tmp->info.fs.needs_full_quad_helper_invocations;
+      ralloc_free(tmp);
+   }
    if (dump_nir)
       nir_print_shader(nir, stdout);
    struct ir3_shader *sh = ir3_shader_from_nir(compiler, nir, &options);

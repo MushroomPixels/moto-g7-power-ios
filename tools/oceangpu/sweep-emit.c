@@ -37,6 +37,14 @@ align(uint32_t v, uint32_t a)
    return (v + a - 1) & ~(a - 1);
 }
 
+/* texture rows: Mesa's fd5 linear layout (64 texels, 256 bytes at 4 bytes per texel), as
+ * M7's tex test on hardware; s->tex_pitch_align (bytes, a multiple of 64) overrides it */
+static uint32_t
+tex_pitch(const struct se_scene *s, const struct se_tex *t)
+{
+   return align(t->w * 4, s->tex_pitch_align ? s->tex_pitch_align : 256);
+}
+
 static struct oa5_addr
 A(uint64_t off)
 {
@@ -121,7 +129,7 @@ emit_once(const struct osc_file *f, const struct se_scene *s, const struct layou
             b->buffers[i] = (struct oa5_buffer){A(L->buf[st][i]), ss->buf[i].data, ss->buf[i].size};
          if (ss->tex[i].bound) {
             const struct se_tex *t = &ss->tex[i];
-            uint32_t pitch = align(t->w * 4, 64);
+            uint32_t pitch = tex_pitch(s, t);
             tex[st][i] = (struct oa5_texture){t->fmt, 2, t->w, t->h, 1, 1, pitch, pitch * t->h, 0, A(L->tex[st][i])};
             b->textures[i] = &tex[st][i];
          }
@@ -259,7 +267,7 @@ se_build(const void *cache, size_t cache_len, const struct se_scene *s, struct s
          if (t->fmt != 70 && t->fmt != 80)
             FAIL("texture format %u", t->fmt);
          L.tex[st][i] = at;
-         at = align(at + align(t->w * 4, 64) * t->h, 4096);
+         at = align(at + tex_pitch(s, t) * t->h, 4096);
       }
    for (int st = 0; st < 2; st++) {
       L.table_size[st] = oa5_tex_table_size(st ? &p.fs : &p.vs);
@@ -298,7 +306,7 @@ se_build(const void *cache, size_t cache_len, const struct se_scene *s, struct s
             memcpy(mem + L.buf[st][i], b->data, b->size);
          const struct se_tex *t = &s->st[st].tex[i];
          if (t->bound) {
-            uint32_t pitch = align(t->w * 4, 64);
+            uint32_t pitch = tex_pitch(s, t);
             for (uint32_t y = 0; y < t->h; y++)
                memcpy(mem + L.tex[st][i] + y * pitch, t->data + y * t->w * 4, t->w * 4);
          }

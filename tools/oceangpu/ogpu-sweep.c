@@ -2,7 +2,9 @@
  * ogpu-sweep: the CoreAnimation shader sweep on the Adreno 506 (M7 at scale).
  * SPDX-License-Identifier: MIT
  *
- *   ogpu-sweep [FILE] [--first N] [--count N] [--budget SECONDS] [--timeout MS] [--verbose] [--console]
+ *   ogpu-sweep [FILE] [--first N] [--count N] [--tests N,N,...] [--budget SECONDS] [--timeout MS] [--verbose]
+ *              [--console]
+ *   --tests runs only the listed tests (up to 64, in the order given) instead of --first/--count
  *
  * FILE (default /private/var/ocean/dev/ocean-sweep.bin, made by
  * tools/oceangpu/gen-sweep.py, format in docs/metal-shader-sweep.md) holds one
@@ -523,12 +525,23 @@ main(int argc, char **argv)
 {
 	const char *path = "/private/var/ocean/dev/ocean-sweep.bin";
 	long first = 0, count = -1, budget = 900, timeout = 0;
+	static uint32_t list[64];
+	unsigned nlist = 0;
 	int verbose = 0;
 	for (int i = 1; i < argc; i++) {
 		if (streq(argv[i], "--first") && i + 1 < argc) {
 			first = parse_num(argv[++i]);
 		} else if (streq(argv[i], "--count") && i + 1 < argc) {
 			count = parse_num(argv[++i]);
+		} else if (streq(argv[i], "--tests") && i + 1 < argc) {
+			const char *p = argv[++i];
+			while (*p && nlist < 64) {
+				list[nlist++] = (uint32_t)parse_num(p);
+				while (*p >= '0' && *p <= '9')
+					p++;
+				while (*p && (*p < '0' || *p > '9'))
+					p++;
+			}
 		} else if (streq(argv[i], "--budget") && i + 1 < argc) {
 			budget = parse_num(argv[++i]);
 		} else if (streq(argv[i], "--timeout") && i + 1 < argc) {
@@ -541,8 +554,8 @@ main(int argc, char **argv)
 		} else if (argv[i][0] != '-') {
 			path = argv[i];
 		} else {
-			say("ogpu-sweep: usage: ogpu-sweep [FILE] [--first N] [--count N] [--budget S] [--timeout MS] "
-			    "[--verbose] [--console]\n");
+			say("ogpu-sweep: usage: ogpu-sweep [FILE] [--first N] [--count N] [--tests N,N,...] [--budget S] "
+			    "[--timeout MS] [--verbose] [--console]\n");
 			return 2;
 		}
 	}
@@ -611,11 +624,18 @@ main(int argc, char **argv)
 	long t_start = now_us();
 	const char *stop = 0;
 	uint32_t last = count < 0 ? ntests : (uint32_t)(first + count < ntests ? first + count : ntests);
-	unsigned n;
-	for (n = (unsigned)first; n < last; n++) {
+	unsigned it, nit = nlist ? nlist : (last > first ? last - (unsigned)first : 0);
+	for (it = 0; it < nit; it++) {
+		unsigned n = nlist ? list[it] : (unsigned)first + it;
 		if (t_start && now_us() - t_start > budget * 1000000L) {
 			stop = "time budget used up";
 			break;
+		}
+		if (n >= ntests) {
+			sayn("ogpu-sweep: ", n);
+			say(" ERROR no such test\n");
+			res[R_ERROR]++;
+			continue;
 		}
 		uint32_t off = rd32(file + index_off + 8 * n), sz = rd32(file + index_off + 8 * n + 4);
 		struct rec rc;
@@ -640,12 +660,12 @@ main(int argc, char **argv)
 		}
 		if (!info.ready) {
 			stop = "GPU not ready after this test (hung, no recovery?)";
-			n++;
+			it++;
 			break;
 		}
 		if (hangs_in_row >= MAX_HANGS) {
 			stop = "8 hangs in a row";
-			n++;
+			it++;
 			break;
 		}
 	}
@@ -654,7 +674,7 @@ main(int argc, char **argv)
 	if (stop) {
 		say("ogpu-sweep: stopped: ");
 		say(stop);
-		sayd(", tests not run:", (long)(last - n));
+		sayd(", tests not run:", (long)(nit - it));
 		say("\n");
 	}
 	say("ogpu-sweep: summary:");
@@ -686,7 +706,7 @@ main(int argc, char **argv)
 		sayn("/", flag_run[k]);
 	}
 	say("\n");
-	int all = res[R_PASS] == ntests;
+	int all = res[R_PASS] == (nlist ? nlist : ntests);
 	say(all ? "ogpu-sweep: all shaders match the CPU reference\n" : "ogpu-sweep: done (not all PASS)\n");
 	flush();
 	return all ? 0 : 1;

@@ -4,7 +4,7 @@
 AOT shader cache can draw (docs/metal-shader-sweep.md).
 
     python3 -I tools/oceangpu/gen-sweep.py [--inputs BUILD] [-o OUT] [-j N] [--only REGEX]
-                                           [--mesa] [--selfcheck N] [--keep]
+                                           [--mesa] [--selfcheck N] [--keep] [--tex-pitch-align B]
 
 For every fragment entry of build/metalsh/ocean-shaders.cache (QuartzCore's
 default.metallib + the pipelinelib functions, tools/metalsh/mkcache.py) it picks a
@@ -69,6 +69,7 @@ def frac_value(*key):
     return (51 + h32(*key) % 154) / 256
 
 
+TEXALIGN = [0]   # --tex-pitch-align: texture row alignment in bytes (0: sweep-emit's, Mesa's fd5 layout)
 ATTEMPT = [0]     # vertex-pulling scenes are retried with other data when the reference rejects the geometry
 
 
@@ -335,7 +336,7 @@ def scene_text(idx, vs, fs, tmp, nrt):
          f'target {W} {H} {nrt} {idx * 16 + 1}',
          f'viewport 0 0 {W} {H} 0 1',
          'tol 1',
-         'timeout 1000']
+         'timeout 1000'] + ([f'texalign {TEXALIGN[0]}'] if TEXALIGN[0] else [])
     # vertex buffer
     attrs = [b for b in vs.args if b['kind'] == 'air.vertex_input']
     off, lay = 0, []
@@ -511,7 +512,12 @@ def main():
     ap.add_argument('--mesa', action='store_true', help="Mesa's FS thread size / varying mask instead of M7's")
     ap.add_argument('--selfcheck', type=int, default=8, help='re-run N tests, records must be identical')
     ap.add_argument('--keep', action='store_true', help='keep the per-test scene/record/log files')
+    ap.add_argument('--tex-pitch-align', type=int, default=0,
+                    help='texture row alignment in bytes, a multiple of 64 (default: Mesa layout, 256)')
     a = ap.parse_args()
+    if a.tex_pitch_align % 64:
+        sys.exit('gen-sweep: --tex-pitch-align must be a multiple of 64')
+    TEXALIGN[0] = a.tex_pitch_align
     cache = os.path.join(a.inputs, 'metalsh/ocean-shaders.cache')
     work = os.path.join(a.inputs, 'metalsh/cache-work')
     mesa_dir = os.path.join(a.inputs, 'mesa')

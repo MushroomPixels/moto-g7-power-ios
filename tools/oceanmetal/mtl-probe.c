@@ -2,7 +2,7 @@
  * mtl-probe: test client for OceanMetal.bundle (milestones M6, M8, M9, M10, M11).
  *
  *   mtl-probe [--delay=SECONDS] [--no-direct] [--stdout] [--no-m6] [--no-m8] [--no-m10] [--no-m11]
- *             [--no-drawable] [--gpu-wait=SECONDS]
+ *             [--no-drawable] [--gpu-wait=SECONDS] [--robust]
  *
  * 1. MTLCreateSystemDefaultDevice(). With the kernel publishing
  *    MetalPluginName = OceanMetal on IOAcceleratorES this is our device.
@@ -59,7 +59,14 @@
  *    MTLSharedEvent / MTLEvent signals, waits and listeners on the CPU, and
  *    presentDrawable: with a fake drawable and with a CAMetalLayer created in
  *    process (no window server). "mtl-probe: drawable PASS" or "drawable FAIL".
- *    The exit status follows M6, M8, M9, M10, M11 and the drawable test.
+ * 10. --robust only (it hangs the GPU on purpose; boot-arg oceanrecover=1): a
+ *     command buffer with a CP_WAIT_REG_MEM that never matches (the private
+ *     -oceanEncodeGPUHang:) and a clear queued behind it, then a clear after
+ *     both: Error / MTLCommandBufferErrorTimeout for the first, Error for the
+ *     second (the recovery's victim), both handlers run, the third Completed
+ *     with every pixel right (docs/metal-m10.md "Robustness").
+ *     "mtl-probe: robust PASS" or "robust FAIL".
+ * The exit status follows M6, M8, M9, M10, M11, the drawable test (and robust).
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -960,6 +967,147 @@ test_m10_clear(id dev, id q)
 	return ok;
 }
 
+/* ---- --robust: a GPU fault in one command buffer must not wedge the next ones */
+
+#define MTL_CB_ERROR 5
+#define MTLERR_INTERNAL 1
+#define MTLERR_TIMEOUT 2
+#define MTLERR_ACCESSREVOKED 4
+
+static volatile int g_robust_handlers;
+
+/* status, -error's domain / code / description of CB; 1 if domain is MTLCommandBufferErrorDomain */
+static int
+say_cb_error(const char *label, id cb, uint64_t *code)
+{
+	uint64_t st = msg_u64(cb, "status");
+	id err = msg_id(cb, "error");
+	sayu(label, st);
+	*code = 0;
+	if (err == NULL) {
+		say(", error nil");
+		return 0;
+	}
+	char b[400];
+	id dom = msg_id(err, "domain");
+	int ok = dom && CFStringGetCString((CFStringRef)dom, b, sizeof(b), kCFStringEncodingUTF8) &&
+	    streq(b, "MTLCommandBufferErrorDomain");
+	*code = msg_u64(err, "code");
+	say_str(", domain ", dom);
+	sayu(" code ", *code);
+	id d = msg_id(err, "localizedDescription");
+	if (d && CFStringGetCString((CFStringRef)d, b, sizeof(b), kCFStringEncodingUTF8)) {
+		say(" (");
+		say(b);
+		say(")");
+	}
+	return ok;
+}
+
+/* A command buffer whose only GPU work is a CP_WAIT_REG_MEM that never matches
+ * (-oceanEncodeGPUHang:, private), committed with a normal clear behind it, then a
+ * third clear after both finished. Needs boot-arg oceanrecover=1 (the kernel's
+ * recovery aborts every unfinished submit and the GPU runs again). Expected: the hang
+ * one Error with MTLCommandBufferErrorTimeout (2) within the watchdog limit, the one
+ * behind it Error (aborted as the recovery's victim: Internal, 1, as Metal's
+ * InnocentVictim), both completed handlers run, then the third Completed with every
+ * pixel right. Without oceanrecover=1 the GPU stays hung and the third fails at once
+ * with AccessRevoked (4). */
+static int
+test_robust(id dev, id q)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanEncodeGPUHang:"))) {
+		say("mtl-probe: robust: no -oceanEncodeGPUHang: (not an OceanMTLDevice): FAIL\n");
+		return 0;
+	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetLegacyCommits:"), NO);
+	uint32_t tmo = ((uint32_t (*)(id, SEL))objc_msgSend)(dev, S("oceanGPUTimeoutMS"));
+	sayu("mtl-probe: robust: GPU timeout per command buffer (OCEANMETAL_GPU_TIMEOUT_MS) ms ", tmo);
+	say("\n");
+	id tex = new_target(dev);
+	if (tex == NULL) {
+		say("mtl-probe: robust: no texture: FAIL\n");
+		return 0;
+	}
+	struct mtl_clear_color c1 = { 0.2, 0.4, 0.8, 1.0 }, c2 = { 0.8, 0.4, 0.2, 1.0 };
+	int ok = 1;
+	void *pool = objc_autoreleasePoolPush();
+	id warm = clear_cb(q, tex, c1);
+	msg_v(warm, "commit");
+	msg_v(warm, "waitUntilCompleted");
+	int warm_ok = msg_u64(warm, "status") == MTL_CB_COMPLETED;
+	say(warm_ok ? "mtl-probe: robust: warm-up clear: Completed: PASS\n" : "mtl-probe: robust: warm-up clear: FAIL\n");
+	ok &= warm_ok;
+	objc_autoreleasePoolPop(pool);
+
+	pool = objc_autoreleasePoolPush();
+	g_robust_handlers = 0;
+	id bad = objc_retain(msg_id(q, "commandBuffer"));
+	BOOL enc = ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanEncodeGPUHang:"), bad);
+	id victim = objc_retain(clear_cb(q, tex, c2));
+	void (^h)(id) = ^(id done) {
+		(void)done;
+		g_robust_handlers++;
+	};
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(bad, S("addCompletedHandler:"), h);
+	((void (*)(id, SEL, void (^)(id)))objc_msgSend)(victim, S("addCompletedHandler:"), h);
+	uint64_t t0 = mach_absolute_time();
+	msg_v(bad, "commit");
+	msg_v(victim, "commit");
+	msg_v(bad, "waitUntilCompleted");
+	uint64_t ms = ticks_ns(mach_absolute_time() - t0) / 1000000u;
+	msg_v(victim, "waitUntilCompleted");
+	objc_autoreleasePoolPop(pool);
+	uint64_t code = 0;
+	int dom = say_cb_error("mtl-probe: robust: hang command buffer: status ", bad, &code);
+	sayu(", after ms ", ms);
+	int pass = enc && dom && msg_u64(bad, "status") == MTL_CB_ERROR && code == MTLERR_TIMEOUT &&
+	    ms <= 2ull * tmo + 3000;
+	say(pass ? ": PASS\n" : ": FAIL (want status 5, MTLCommandBufferErrorDomain code 2 within 2 x timeout + 3 s)\n");
+	ok &= pass;
+	dom = say_cb_error("mtl-probe: robust: command buffer queued behind it: status ", victim, &code);
+	pass = dom && msg_u64(victim, "status") == MTL_CB_ERROR && (code == MTLERR_INTERNAL || code == MTLERR_TIMEOUT);
+	say(pass ? ": PASS\n" : ": FAIL (want status 5, aborted with it: code 1)\n");
+	ok &= pass;
+	wait_handlers(&g_robust_handlers, 2);
+	sayu("mtl-probe: robust: completed handlers run ", (uint64_t)g_robust_handlers);
+	pass = g_robust_handlers == 2;
+	say(pass ? " of 2: PASS\n" : " of 2: FAIL\n");
+	ok &= pass;
+	objc_release(bad);
+	objc_release(victim);
+
+	/* the next command buffer must run normally (oceanrecover=1) */
+	pool = objc_autoreleasePoolPush();
+	tex_fill(tex, 0x55555555u);
+	id next = objc_retain(clear_cb(q, tex, c1));
+	msg_v(next, "commit");
+	msg_v(next, "waitUntilCompleted");
+	objc_autoreleasePoolPop(pool);
+	tex_read(tex);
+	uint32_t want = 0xff3366ccu, good = 0;
+	for (int i = 0; i < T_W * T_H; i++) {
+		good += near(pix[i], want);
+	}
+	uint64_t st = msg_u64(next, "status");
+	if (st == MTL_CB_COMPLETED) {
+		sayu("mtl-probe: robust: next command buffer: status ", st);
+	} else {
+		(void)say_cb_error("mtl-probe: robust: next command buffer: status ", next, &code);
+	}
+	sayu(", ", good);
+	sayu("/", T_W * T_H);
+	sayx(" pixels ", want);
+	pass = st == MTL_CB_COMPLETED && good == T_W * T_H;
+	say(pass ? ": PASS\n" : st == MTL_CB_ERROR && code == MTLERR_ACCESSREVOKED
+			      ? ": FAIL (the GPU stayed hung: boot with oceanrecover=1)\n" : ": FAIL\n");
+	ok &= pass;
+	objc_release(next);
+	msg_v(tex, "release");
+	say(ok ? "mtl-probe: robust PASS\n" : "mtl-probe: robust FAIL\n");
+	return ok;
+}
+
 static int
 m9(id dev, id q)
 {
@@ -1011,7 +1159,7 @@ int main(int argc, char **argv);
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1;
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, robust_run = 0;
 	unsigned delay = 0, gpu_wait = 600;
 	for (int i = 1; i < argc; i++) {
 		if (streq(argv[i], "--no-direct")) {
@@ -1028,6 +1176,8 @@ main(int argc, char **argv)
 			m11_run = 0;
 		} else if (streq(argv[i], "--no-drawable")) {
 			drawable_run = 0;
+		} else if (streq(argv[i], "--robust")) {
+			robust_run = 1;
 		} else if (prefix(argv[i], "--gpu-wait=")) {
 			gpu_wait = 0;
 			for (const char *p = argv[i] + 11; *p >= '0' && *p <= '9'; p++) {
@@ -1095,6 +1245,22 @@ main(int argc, char **argv)
 		int gpu = own && ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
 		    m6_run || m8_run || m11_run ? 0 : gpu_wait);
 		ok &= mtl_probe_drawable(dev, gpu, say);
+	}
+	if (robust_run) {
+		if (!msg_b_sel(dev, "respondsToSelector:", S("oceanOpenGPUWithTimeout:"))) {
+			say("mtl-probe: robust: not an OceanMTLDevice: FAIL\n");
+			ok = 0;
+		} else if (!((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanOpenGPUWithTimeout:"),
+		    m6_run || m8_run || m11_run ? 0 : gpu_wait)) {
+			say("mtl-probe: robust: no /dev/oceangpu: FAIL\n");
+			ok = 0;
+		} else {
+			id q = msg_id(dev, "newCommandQueue");
+			ok &= q != NULL && test_robust(dev, q);
+			if (q) {
+				msg_v(q, "release");
+			}
+		}
 	}
 	objc_autoreleasePoolPop(pool);
 	return ok ? 0 : 1;

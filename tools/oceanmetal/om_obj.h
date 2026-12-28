@@ -48,7 +48,7 @@ enum { CB_NOT_ENQUEUED, CB_ENQUEUED, CB_COMMITTED, CB_SCHEDULED, CB_COMPLETED, C
 #define FS_SLOTS        256u            /* g_fsbuf: clear-colour fragment shaders, FS_SLOT_SIZE apart */
 #define FS_SLOT_SIZE    256u
 #define IBRING_SIZE     (1ull << 20)    /* g_ib: IBs of asynchronous submits (om_ibring) */
-#define SUBMIT_TIMEOUT_MS 2000u
+#define SUBMIT_TIMEOUT_MS 2000u        /* default per-command-buffer GPU time limit (OCEANMETAL_GPU_TIMEOUT_MS) */
 #define OD_MAXSIZE_GUESS (16ull << 20)  /* the kernel's per-buffer limit (OD_MAXSIZE; 32 MB in API 2) */
 
 /* ------------------------------------------------------------ helpers */
@@ -142,6 +142,15 @@ void gpu_free(uint32_t h);
 void *gpu_map(uint32_t h, int cached);
 int gpu_sync(uint32_t h, uint64_t off, uint64_t len, uint32_t op);
 int om_gpu_open(unsigned timeout_s);
+/* /dev/oceangpu died (EBADF): forget it and open a new client (gpu lock taken; nothing may be in
+ * flight). Every handle of the old client is gone: g_gpu_gen counts the opens, res_stale. */
+int om_gpu_reopen(void);
+extern uint32_t g_gpu_gen;
+/* errno of the last failed OGPU_ALLOC / OGPU_IMPORT (gpu lock); om_alloc_exhausted() says nil */
+extern int g_gpu_errno;
+void om_log_exhausted(const char *what, uint64_t bytes);   /* gpu lock held, after such a failure */
+uint64_t om_now_ms(void);               /* cmdbuf.c: monotonic milliseconds */
+uint32_t om_gpu_timeout_ms(void);       /* cmdbuf.c: OCEANMETAL_GPU_TIMEOUT_MS or SUBMIT_TIMEOUT_MS */
 /* new resources get GPU memory mapped into the process (API 2, not legacy) */
 static inline int om_map_ok(void) { return g_api >= 2 && !g_legacy; }
 /* commits go through SUBMIT_ASYNC and the completion thread */
@@ -167,6 +176,7 @@ struct om_res {
 	int mapped;             /* r->cpu is the GPU memory itself (OGPU_MAP): no copies */
 	int cached;             /* mapped write-back: OGPU_SYNC clean before GPU reads, invalidate after GPU writes */
 	int busy;               /* unfinished command buffers whose GPU work writes this copied resource */
+	uint32_t gen;           /* g_gpu_gen when h was made (a re-open invalidates every handle) */
 	id label;
 	/* textures (surface.c fills these through om_tex_layout) */
 	uint32_t bpp;           /* bytes per pixel; 0 means 4 (old code paths) */
@@ -194,6 +204,8 @@ struct om_res {
 
 /* views resolve to the resource that owns the memory */
 static inline struct om_res *om_root(struct om_res *r) { return r && r->base ? r->base : r; }
+/* R's handle belongs to a /dev/oceangpu open that is gone (IOSurfaces re-import, the rest is lost) */
+static inline int res_stale(struct om_res *r) { r = om_root(r); return r && r->h && r->gen != g_gpu_gen && !r->surf; }
 
 /* new memory for R (len set): mapped GPU memory when om_map_ok(), else a shadow plus a lazy GPU
  * copy; INIT (len bytes) or zeroes; CACHED picks the mapping's cache mode; 0 on failure */
@@ -281,6 +293,8 @@ struct om_cb {
 	id self;                /* the command buffer object (not retained here) */
 	int prepared;           /* first GPU range of this commit: IOSurfaces re-read */
 	const char *why;        /* the failure reason (job.failed) */
+	int bad_fail;           /* enum om_fail of an encode-time failure (bad), 0: Internal */
+	int fail;               /* enum om_fail the command buffer ended with (-error's code) */
 };
 
 /* objects.c's encoder and other users */

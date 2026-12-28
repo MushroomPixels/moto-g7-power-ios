@@ -19,7 +19,7 @@ which mtl-probe uses for the comparison).
 | file | what |
 |---|---|
 | `m10core.[ch]` | no Objective-C, no ioctls: `om_sched` (the in-order queue of committed command buffers and its rules), `om_ibring` (IB space of in-flight submits), the `OGPU_SUBMIT2` resource list and the `commitAndWaitUntilSubmitted` rule |
-| `m10-host.c` | host check: drives m10core against a mock kernel (in-order GPU, wrapping fences, injected submit errors and hangs) and checks the ordering rules; built and run by `check.sh` |
+| `m10-host.c` | host check: drives m10core against a mock kernel (in-order GPU, wrapping fences, injected submit errors and hangs, a GPU that stops or stays hung) and checks the ordering rules, the failure kinds, the watchdog and the device-lost state; built and run by `check.sh` |
 | `cmdbuf.c` | rewritten commit: segments, the `om_sched` callbacks (submit, wait, post-GPU sync, CPU steps, retire), the completion thread, the synchronous fallback |
 | `objects.c` | `res_backing` (mapped GPU memory or shadow), cache-aware `res_flush` / `res_invalidate`, the clear-colour shader slots, `om_cb_use_buffer`, the IB ring and slot buffers at open, the private `oceanSetLegacyCommits:` / `oceanAsyncCommits` |
 | `render.c` | registers every buffer an M8 draw reads (`om_cb_use_buffer`), makes the code heap and arenas write-combined, reuses arenas from a pool |
@@ -94,8 +94,8 @@ At `commit` the command buffer's steps become segments: GPU ranges of its IB, se
    own order covers it.
 5. **Failures.** A submit error, or a fence the kernel reports `ABORTED` (hang, timeout, recovery), fails
    the command buffer: its remaining segments are skipped, it still retires in order, with status Error
-   and `MTLCommandBufferErrorDomain` code 2 (Timeout) for aborts and timeouts, else 1. A command buffer
-   that already failed while encoding goes through the queue the same way.
+   and an `MTLCommandBufferErrorDomain` error (codes in section 4, *Robustness*). A command buffer that
+   already failed while encoding goes through the queue the same way.
 
 The completion thread (one pthread per process, started at the first asynchronous commit) loops: it
 waits with `OGPU_WAIT` (1 s steps, sleeping on the kernel's fence interrupt) on the oldest unfinished
@@ -232,6 +232,124 @@ frame approaches the GPU time of one frame. The kernel log shows nothing new (no
 `OGPU_WRITE`/`READ` of resources); the bundle's open line now ends with `API 2: asynchronous submits, IB
 ring 1024 KB mapped, resources mapped into the process`.
 
+## 4. Robustness
+
+A GPU fault in one command buffer must not wedge or crash the compositor. Status 2026-12-27: implemented,
+host-checked (`m10-host`), **not run on the phone**.
+
+### Kernel outcomes as Metal errors
+
+Every failed command buffer ends with status Error (5), its completed handlers run as usual (in order, on
+the completion queue), and `-error` is an `NSError` in `MTLCommandBufferErrorDomain`. The codes are the
+ones Metal itself uses on iOS 16: `-[NSError(MTLIOAccelErrors) initWithIOAccelError:]` in the 20H392
+Metal.framework maps `kIOAccelCommandBufferCallbackError` 0..17 through a table to
+`0 1 2 2 4 1 7 7 8 9 1 3 10 10 1 1 16 12` (Timeout and Hang to 2, SubmissionsIgnored to 4, InnocentVictim
+to 1, PageFault to 3, OutOfMemory to 8, InvalidResource to 9, DeviceRemoved to 1), and its
+`NSLocalizedDescription` has the form `<text> (<code %08x>:<kIOAccel name>)` (m10core.h `om_fail_*`).
+
+| what happened | kind (`om_fail`) | code |
+|---|---|---|
+| the kernel aborted its submit, and it held the oldest unfinished one: it hung, faulted or ran past its limit | Timeout | 2 Timeout |
+| aborted by the same recovery, queued behind the culprit | Victim | 1 Internal (Metal's InnocentVictim) |
+| the kernel never ended its GPU work: the driver's watchdog gave up | Expired | 2 Timeout |
+| refused at once: the GPU is hung, not ready, or `/dev/oceangpu` is gone (EIO / ENXIO / EBADF) | DevLost | 4 AccessRevoked (= Blacklisted; Metal's SubmissionsIgnored) |
+| ENOMEM / ENOSPC from a submit, IB ring full, no memory at commit | NoMem | 8 OutOfMemory |
+| EINVAL (a listed buffer not live), a resource from before a re-open | Invalid | 9 InvalidResource |
+| anything else (encode errors, copy failures) | Internal | 1 Internal |
+
+`NSLocalizedDescription` is "OceanMetal command buffer failed: `<Metal-style text>`: `<the driver's
+reason>`", `NSLocalizedFailureReason` the reason alone. `PageFault` (3) is never reported: `OGPU_WAIT`
+does not say why the kernel aborted, and its hang decode in the kernel log is the only record.
+
+Culprit or victim (m10core rule 6): the kernel aborts every unfinished submit at once and reports with
+the abort `done` = the last submit it aborted. The first job seen aborted beyond the `done` of the last
+abort seen held the oldest submit (Timeout); a job whose first submit is at or below it was queued before
+that recovery (Victim). The GPU runs while later ranges of a command buffer are still being queued, so a
+recovery can fall between two of its ranges: at retirement every earlier range of a multi-range command
+buffer is checked too (`OGPU_WAIT`, timeout 0), and one aborted range fails it even if its last ran.
+Limits: the kernel remembers only the last aborted range, so two recoveries before the driver looks make
+the first one's submits read as DONE, and another client's hung submit makes ours look like the culprit.
+Later command buffers keep working after a recovery (`oceanrecover=1`): aborted submits count as finished
+for ordering and for IB ring reuse.
+
+### Timeouts
+
+- `OCEANMETAL_GPU_TIMEOUT_MS` (1..10000, default 2000, read once; `-oceanGPUTimeoutMS` returns it) is the
+  `timeout_ms` of every submit of every command buffer: the kernel's own limit, counted from when the
+  submit is the oldest unfinished one, so a long queue does not eat into it.
+- The completion thread waits in steps of at most 1 s. Its watchdog (`om_sched_watchdog`) gives up on the
+  head command buffer when the same fence has not moved for 2 x timeout + 1 s (5 s by default: the
+  kernel's limit plus the hang decode and recovery). It fails (Expired), its fence counts as passed for
+  ordering only (not for IB ring reuse: the GPU may still read the IB), and the device is lost
+  (`OM_LOST_STUCK`); everything queued behind it then fails without another full wait each.
+- `waitUntilCompleted` waits on the fence for at most the watchdog limit, then for retirement in 100 ms
+  steps; `waitUntilScheduled` likewise. Both give up (logged, status not final) only if the completion
+  thread itself made no progress for the limit + 2 s. The IB ring's wait for space is bounded the same way.
+
+### Device lost
+
+`om_health` (m10core.c): a submit answered EIO (hung, no recovery), ENXIO (not ready) or EBADF (the
+descriptor died), `OGPU_INFO` ready 0 right after an abort, or the watchdog marks the device lost, logged
+once ("GPU lost: ..."). From then on `commit` fails every new command buffer at once with AccessRevoked,
+still in order behind the earlier ones, without blocking. At most every 500 ms a commit probes
+`OGPU_INFO` (and, after the watchdog, `OGPU_WAIT` on the stuck submit): when the kernel says ready again
+the state clears ("GPU usable again ... lost for N ms"). A dead descriptor is re-opened (a new client,
+`om_gpu_reopen`, only with nothing in flight). Every handle of the old client is gone with it, so
+buffers and textures made before are refused (InvalidResource, `res_stale` by `g_gpu_gen`), while
+IOSurface textures re-import. Before the first open, a GPU that is not ready is retried at most every
+500 ms (each open is a kernel log line). `-oceanGPULost` reports the state.
+
+### Resource exhaustion
+
+The kernel's limits are global, shared by every client: 256 handles (`OD_MAXBUF`, ENOSPC) and 128 MB of
+buffers (`OD_MAXTOTAL`, ENOMEM; also ENOMEM when no contiguous memory is left), and per import EFBIG.
+`newBufferWithLength:`, `newBufferWithBytes:`, `newTextureWithDescriptor:` and
+`newTextureWithDescriptor:iosurface:plane:` return nil on ENOMEM / ENOSPC / EMFILE / ENFILE / EFBIG
+(`om_alloc_exhausted`) with a log line saying which limit (the first 16, then every 256th), instead of a
+shadow copy that would only fail at the first commit. Other failures (a mapping that fails, an import
+that is ENOTSUP) keep the old fallbacks.
+
+Imports are freed promptly: a command buffer releases the resources it retained (and its blit steps) when
+it completes, as Metal does, so a texture the client already dropped goes at once, and with it its
+`OGPU_IMPORT` handle (`surf_destroy`), not only when the command buffer object is deallocated.
+
+**Eviction (not implemented).** The driver never evicts: there is no backing store to page GPU memory
+to, and every handle belongs to a live object and is freed with it. If backboardd's imports turn out to
+press against the 256 handles, the next step is a small LRU of imports keyed by IOSurface id: an IOSurface
+texture drops its import after N frames in which no command buffer referenced it and re-imports at its
+next use (the stale-handle path already re-imports); when an import fails with ENOSPC, evict the least
+recently used unreferenced imports first and retry once. Plain buffers cannot be evicted without a copy,
+so their allocation failures stay nil.
+
+### Test
+
+`check.sh` runs `m10-host`, whose new parts check Metal's codes and descriptions, the errno mapping, the
+nil rule, the health state machine (lost once, fail fast, probe rate, back when ready) and the watchdog
+on one job. In the random rounds, submit errors (ENOMEM, ENOSPC, EINVAL, ETIMEDOUT, other) give their
+kinds, the GPU runs while later ranges are queued, and aborts give Timeout to the job holding the hung
+submit and Internal to its recovery's victims. Robustness rounds have a GPU that stops forever (the
+watchdog gives up, everything behind it fails fast) or one that stays hung (EIO, ABORTED): every job
+retires in order with the right failure, then the kernel recovers and a fresh batch completes. Mutating
+the classification, the ranges check, the watchdog, its ordering rule or the probe makes it fail.
+
+On the phone (boot-arg `oceanrecover=1`; it hangs the GPU on purpose, so only with `--robust`):
+
+```
+mtl-probe --robust --no-m6 --no-m8 --no-m11
+mtl-probe: robust: GPU timeout per command buffer (OCEANMETAL_GPU_TIMEOUT_MS) ms 2000
+mtl-probe: robust: warm-up clear: Completed: PASS
+mtl-probe: robust: hang command buffer: status 5, domain "MTLCommandBufferErrorDomain" code 2 (...), after ms T: PASS
+mtl-probe: robust: command buffer queued behind it: status 5, domain "MTLCommandBufferErrorDomain" code 1 (...): PASS
+mtl-probe: robust: completed handlers run 2 of 2: PASS
+mtl-probe: robust: next command buffer: status 4, 65536/65536 pixels 0xff3366cc: PASS
+mtl-probe: robust PASS
+```
+
+The hang is a `CP_WAIT_REG_MEM` (WRITE_EQ, POLL_MEMORY) on a scratch word nothing writes, through the
+private `-[OceanMTLDevice oceanEncodeGPUHang:]`; T should be about the timeout plus the recovery. The
+kernel log shows the timeout, the hang decode and the recovery. Without `oceanrecover=1` the GPU stays
+hung: the next command buffer fails at once with code 4, and the probe says to boot with it.
+
 ## Gaps
 - `OGPU_SUBMIT2` (API 3) is not run on the phone yet. The `OGPU_SYNC_INVAL` of every written import at
   retirement costs about a millisecond per 4.4 MB surface on the completion thread even when no CPU reads
@@ -248,7 +366,8 @@ ring 1024 KB mapped, resources mapped into the process`.
 - `MTLFence` is still a no-op. `MTLEvent` / `MTLSharedEvent` (signal at completion, CPU-side waits
   that hold the commit) and `presentDrawable:` (present at completion) are in events.c / drawable.c,
   see docs/metal-cametallayer.md.
-- Waiters (and the completion thread) depend on the kernel ending every submit: a GPU that hangs is
-  only noticed when the kernel reports `ABORTED` (its per-submit timeout, 2 s here).
+- A GPU that hangs is noticed when the kernel reports `ABORTED` (the per-submit limit,
+  `OCEANMETAL_GPU_TIMEOUT_MS`, 2 s by default); the driver's watchdog only covers a kernel that never
+  ends a submit (section 4).
 - Scheduled handlers on a concurrent completion queue may overtake the completed handlers (Metal does not
   promise more either).

@@ -255,7 +255,7 @@ static uint32_t g_nsurflog, g_import_fail_logged;
 static void
 surf_destroy(struct om_res *r)
 {
-	if (r->h) {
+	if (r->h && r->gen == g_gpu_gen) {     /* prompt: the import's handle is one of 256 for everyone */
 		os_unfair_lock_lock(&g_gpu_lock);
 		gpu_free(r->h);
 		os_unfair_lock_unlock(&g_gpu_lock);
@@ -292,9 +292,11 @@ surf_footprint(const struct om_res *r)
 int
 om_surf_gpu(struct om_res *r)
 {
-	if (r->h) {
+	if (r->h && r->gen == g_gpu_gen) {
 		return 1;
 	}
+	r->h = 0;       /* none, or one of a /dev/oceangpu open that is gone: import again */
+	r->import = 0;
 	if (!om_gpu_open(0)) {
 		return 0;
 	}
@@ -302,7 +304,9 @@ om_surf_gpu(struct om_res *r)
 	os_unfair_lock_lock(&g_gpu_lock);
 	if (g_api >= 2) {
 		struct ogpu_import im = { OGPU_IMPORT_SURFACE, IOSurfaceGetID(r->surf), 0, 0, 0, 0 };
-		if (ioctl(g_fd, OGPU_IMPORT, &im) == 0) {
+		int ir = ioctl(g_fd, OGPU_IMPORT, &im);
+		g_gpu_errno = ir ? *__error() : 0;
+		if (ir == 0) {
 			if (r->hoff + surf_footprint(r) <= im.size) {
 				r->h = im.handle;
 				r->ga = im.gpu_addr + r->hoff;
@@ -329,8 +333,15 @@ om_surf_gpu(struct om_res *r)
 		} else {
 			r->h = 0;
 			r->ga = 0;
-			logf2("OGPU_ALLOC failed for an IOSurface copy", ", bytes ", sz, NULL, 0);
+			if (om_alloc_exhausted(g_gpu_errno)) {
+				om_log_exhausted("OGPU_IMPORT and OGPU_ALLOC failed for an IOSurface texture", sz);
+			} else {
+				logf2("OGPU_ALLOC failed for an IOSurface copy", ", bytes ", sz, ", errno ", (uint64_t)g_gpu_errno);
+			}
 		}
+	}
+	if (ok) {
+		r->gen = g_gpu_gen;
 	}
 	os_unfair_lock_unlock(&g_gpu_lock);
 	r->dirty = 1;
@@ -442,7 +453,12 @@ dev_newTextureWithIOSurface(id self, SEL _cmd, id desc, IOSurfaceRef s, uint64_t
 	r->plane = plane;
 	r->surf = (void *)CFRetain(s);
 	r->on_destroy = surf_destroy;
-	(void)res_gpu(r);       /* import or allocate; lazily again at the first commit */
+	/* import or allocate; lazily again at the first commit if the GPU is not open yet. Out of
+	 * handles / GPU memory: nil, as Metal (logged by om_surf_gpu) */
+	if (!res_gpu(r) && g_fd >= 0 && om_alloc_exhausted(g_gpu_errno)) {
+		res_destroy(r);
+		return NULL;
+	}
 	return om_create(K_TEX, r);
 }
 

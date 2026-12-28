@@ -116,7 +116,11 @@ os_unfair_lock g_gpu_lock;
 int g_fd = -1;
 uint32_t g_api = 1;
 int g_legacy;
+uint32_t g_gpu_gen = 1;
+int g_gpu_errno;
 static int g_open_logged, g_map_fail_logged;
+static uint32_t g_notready_logged, g_exhausted_logged;
+static uint64_t g_open_retry_ms;        /* after a refused or not-ready open, the next try */
 struct ogpu_alloc g_ctl, g_ring, g_ib;
 uint8_t *g_ib_cpu;
 static struct ogpu_alloc g_fsbuf;
@@ -127,6 +131,7 @@ gpu_alloc(uint64_t size, uint32_t *h, uint64_t *ga)
 {
 	struct ogpu_alloc a = { size, 0, 0, 0 };
 	if (g_fd < 0 || ioctl(g_fd, OGPU_ALLOC, &a) != 0) {
+		g_gpu_errno = g_fd < 0 ? OM_ENXIO : *__error();
 		return 0;
 	}
 	*h = a.handle;
@@ -188,6 +193,12 @@ gpu_try_open(void)
 	if (g_fd >= 0) {
 		return 1;
 	}
+	/* a hung or missing GPU: try again at most every 500 ms (each open is a kernel log line) */
+	uint64_t now = om_now_ms();
+	if (g_open_retry_ms && (int64_t)(now - g_open_retry_ms) < 0) {
+		return 0;
+	}
+	g_open_retry_ms = now + 500;
 	int fd = open("/dev/oceangpu", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		if (!g_open_logged) {
@@ -199,10 +210,14 @@ gpu_try_open(void)
 	}
 	struct ogpu_info info = { 0, 0, 0, 0 };
 	if (ioctl(fd, OGPU_INFO, &info) != 0 || !info.ready) {
-		logf2("/dev/oceangpu: INFO failed or GPU not ready", ": chip ", info.chip_id, ", ready ", info.ready);
+		if (g_notready_logged++ < 4) {
+			logf2("/dev/oceangpu: INFO failed or GPU not ready (retried every 500 ms, logged 4 times)", ": chip ",
+			    info.chip_id, ", ready ", info.ready);
+		}
 		(void)close(fd);
 		return 0;
 	}
+	g_open_retry_ms = 0;
 	g_fd = fd;
 	uint32_t ver = 0;
 	g_api = ioctl(fd, OGPU_VERSION, &ver) == 0 && ver >= 2 ? ver : 1;      /* ENOTTY before API 2 */
@@ -351,6 +366,57 @@ om_clear_fs_unpin(uint32_t slot)
 }
 
 int
+om_gpu_reopen(void)
+{
+	os_unfair_lock_lock(&g_gpu_lock);
+	/* not closed: the number may already be someone else's open */
+	g_fd = -1;
+	g_api = 1;
+	g_ctl.handle = g_ring.handle = g_fsbuf.handle = g_ib.handle = 0;
+	g_ctl.gpu_addr = g_ring.gpu_addr = g_fsbuf.gpu_addr = g_ib.gpu_addr = 0;
+	g_ib.size = 0;
+	g_ib_cpu = g_fs_cpu = NULL;
+	os_unfair_lock_lock(&g_fs_lock);
+	for (uint32_t i = 0; i < FS_SLOTS; i++) {
+		g_fs[i].valid = 0;      /* their memory went with the old client (pinned slots stay pinned) */
+	}
+	os_unfair_lock_unlock(&g_fs_lock);
+	g_gpu_gen++;
+	g_open_retry_ms = 0;
+	int ok = gpu_try_open();
+	os_unfair_lock_unlock(&g_gpu_lock);
+	om_log(ok ? "/dev/oceangpu re-opened: resources made before it are refused (recreate them), IOSurfaces re-imported"
+		  : "/dev/oceangpu re-open failed: retried at the next commit", NULL);
+	return ok;
+}
+
+/* OGPU_ALLOC / OGPU_IMPORT hit the kernel's limits (gpu lock held, g_gpu_errno set): log why
+ * (the first 16 times, then every 256th) */
+void
+om_log_exhausted(const char *what, uint64_t bytes)
+{
+	uint32_t n = g_exhausted_logged++;
+	if (n >= 16 && (n & 255) != 0) {
+		return;
+	}
+	int e = g_gpu_errno;
+	struct line l;
+	line_begin(&l);
+	put_s(&l, what);
+	put_s(&l, ": ");
+	put_s(&l, e == OM_ENOSPC ? "ENOSPC: all 256 /dev/oceangpu handles in use (every client together)"
+		 : e == OM_ENOMEM ? "ENOMEM: the kernel's 128 MB of GPU buffers are used up, or no contiguous memory"
+		 : e == OM_EFBIG ? "EFBIG: larger than the kernel allows for one buffer / import"
+				 : "EMFILE / ENFILE: no descriptor");
+	put_s(&l, ", bytes ");
+	put_u(&l, bytes);
+	put_s(&l, ": nil (free resources and retry; times so far ");
+	put_u(&l, n + 1);
+	put_s(&l, ")");
+	line_emit(&l);
+}
+
+int
 res_backing(struct om_res *r, const void *init, int cached)
 {
 	uint64_t sz = (r->len + 4095) & ~4095ull;
@@ -358,15 +424,23 @@ res_backing(struct om_res *r, const void *init, int cached)
 		uint32_t h = 0;
 		uint64_t ga = 0;
 		void *p = NULL;
+		int exhausted = 0;
 		os_unfair_lock_lock(&g_gpu_lock);
 		if (gpu_alloc(sz, &h, &ga)) {
 			p = gpu_map(h, cached);
 			if (p == NULL) {
 				gpu_free(h);
 			}
+		} else if (om_alloc_exhausted(g_gpu_errno)) {
+			exhausted = 1;  /* a shadow would only fail later, at the first commit that uses it */
+			om_log_exhausted("OGPU_ALLOC failed for a buffer / texture", sz);
 		}
 		os_unfair_lock_unlock(&g_gpu_lock);
+		if (exhausted) {
+			return 0;
+		}
 		if (p) {
+			r->gen = g_gpu_gen;
 			r->h = h;
 			r->ga = ga;
 			r->gsize = sz;
@@ -407,11 +481,11 @@ res_gpu(struct om_res *r)
 		r->ga = r->base->ga + r->view_off;
 		return 1;
 	}
-	if (r->h) {
-		return 1;
-	}
 	if (r->surf) {
-		return om_surf_gpu(r);
+		return om_surf_gpu(r);  /* re-imports a stale one */
+	}
+	if (r->h) {
+		return r->gen == g_gpu_gen;     /* stale: the memory went with the old /dev/oceangpu open */
 	}
 	if (!om_gpu_open(0)) {
 		return 0;
@@ -419,13 +493,18 @@ res_gpu(struct om_res *r)
 	uint64_t sz = (r->len + 4095) & ~4095ull;
 	os_unfair_lock_lock(&g_gpu_lock);
 	int ok = gpu_alloc(sz, &r->h, &r->ga);
+	if (!ok && om_alloc_exhausted(g_gpu_errno)) {
+		om_log_exhausted("OGPU_ALLOC failed for a resource's GPU copy", sz);
+	} else if (!ok) {
+		logf2("OGPU_ALLOC failed", " for bytes ", sz, ", errno ", (uint64_t)g_gpu_errno);
+	}
 	os_unfair_lock_unlock(&g_gpu_lock);
 	if (!ok) {
-		logf2("OGPU_ALLOC failed", " for bytes ", sz, NULL, 0);
 		r->h = 0;
 		r->ga = 0;
 		return 0;
 	}
+	r->gen = g_gpu_gen;
 	r->gsize = sz;
 	r->dirty = 1;
 	return 1;
@@ -446,7 +525,8 @@ res_destroy(struct om_res *r)
 		free(r);
 		return;
 	}
-	if (r->h) {     /* also removes the mapping; the kernel keeps the memory until the GPU is done */
+	if (r->h && r->gen == g_gpu_gen) {      /* also removes the mapping; the kernel keeps the memory until
+						 * the GPU is done (a stale handle may be the new client's) */
 		os_unfair_lock_lock(&g_gpu_lock);
 		gpu_free(r->h);
 		os_unfair_lock_unlock(&g_gpu_lock);

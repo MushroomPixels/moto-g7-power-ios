@@ -181,8 +181,13 @@ Metal mapping:
 - `waitUntilCompleted`: WAIT with a long timeout, in a loop while `result == BUSY`.
 - Completion handlers: one completion thread per device, looping WAIT on the oldest outstanding
   command buffer's `seq` and calling the handlers of every command buffer whose `seq` is at or below
-  `done`. `ABORTED` maps to `MTLCommandBufferStatusError` with `MTLCommandBufferErrorTimeout` or
-  `PageFault`; the reason is in the kernel log.
+  `done`. `ABORTED` maps to `MTLCommandBufferStatusError` with `MTLCommandBufferErrorTimeout` (2) for
+  the command buffer that held the oldest submit, and `Internal` (1, Metal's mapping of InnocentVictim)
+  for the ones the recovery took with it. WAIT does not say why the kernel aborted (a fault looks like a
+  timeout), so `PageFault` (3) is never reported; the reason is in the kernel log. WAIT remembers only
+  the last aborted range (`og_abort_lo`, `og_abort_hi`]: a submit aborted by an earlier recovery reads
+  as DONE afterwards. OceanMetal's mapping and its device-lost handling: docs/metal-m10.md
+  "Robustness".
 - `MTLSharedEvent` / `MTLFence` with CPU waits: the same, through the `seq` of the command buffer that
   signals.
 

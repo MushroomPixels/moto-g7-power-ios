@@ -61,8 +61,23 @@
  *
  * Status: NotEnqueued 0 -> Enqueued 1 (enqueue) -> Committed 2 -> Scheduled 3
  * (every segment started) -> Completed 4 or Error 5 (-error is then an NSError
- * in MTLCommandBufferErrorDomain: 1 Internal, 2 Timeout: a submit timed out or
- * the kernel aborted it after a hang). kernelStartTime is commit,
+ * in MTLCommandBufferErrorDomain with Metal's codes, m10core.h om_fail_code:
+ * 2 Timeout: the kernel aborted it after it hung / ran past its limit, or the
+ * driver's watchdog gave up on it; 1 Internal: aborted as the victim of
+ * another submit's recovery, or a driver error; 4 AccessRevoked: refused at
+ * once because the GPU is hung / not ready / /dev/oceangpu is gone; 8
+ * OutOfMemory; 9 InvalidResource).
+ *
+ * Robustness (docs/metal-m10.md "Robustness"): every submit carries the
+ * per-command-buffer GPU timeout (OCEANMETAL_GPU_TIMEOUT_MS, default 2000,
+ * 1..10000) as the kernel's time limit; the completion thread and every
+ * waiter wait in bounded steps, and a watchdog (2 x timeout + 1 s without
+ * the head command buffer's fence moving) fails it if the kernel does not.
+ * While the device is lost (om_health: EIO / ENXIO / EBADF from a submit,
+ * OGPU_INFO ready 0 after an abort, or the watchdog) new command buffers fail
+ * at once with AccessRevoked; an OGPU_INFO probe at most every 500 ms (from
+ * -commit) lifts that when the kernel says ready again (re-opening
+ * /dev/oceangpu if the descriptor died). kernelStartTime is commit,
  * kernelEndTime = GPUStartTime the first submit, GPUEndTime retirement, in
  * seconds of the host time base (mach_absolute_time), as CACurrentMediaTime
  * counts.
@@ -86,6 +101,38 @@ host_seconds(uint64_t t)
 	}
 	return (double)t * (double)g_tb.numer / (double)g_tb.denom * 1e-9;
 }
+
+uint64_t
+om_now_ms(void)
+{
+	return (uint64_t)(host_seconds(mach_absolute_time()) * 1000.0);
+}
+
+/* the per-command-buffer GPU time limit: every submit's timeout_ms (the kernel's limit, counted
+ * from when it is the oldest unfinished submit), from OCEANMETAL_GPU_TIMEOUT_MS (1..10000) */
+static uint32_t g_timeout_ms;
+
+uint32_t
+om_gpu_timeout_ms(void)
+{
+	uint32_t t = __atomic_load_n(&g_timeout_ms, __ATOMIC_RELAXED);
+	if (t) {
+		return t;
+	}
+	const char *e = getenv("OCEANMETAL_GPU_TIMEOUT_MS");
+	uint64_t v = 0;
+	for (; e && *e >= '0' && *e <= '9' && v <= 10000; e++) {
+		v = v * 10 + (uint64_t)(*e - '0');
+	}
+	t = v >= 1 && v <= 10000 ? (uint32_t)v : SUBMIT_TIMEOUT_MS;
+	__atomic_store_n(&g_timeout_ms, t, __ATOMIC_RELAXED);
+	logf2("GPU timeout per command buffer (OCEANMETAL_GPU_TIMEOUT_MS)", ": ms ", t, ", watchdog ms ", 2ull * t + 1000);
+	return t;
+}
+
+/* the driver's own limit on one fence: the kernel ends a submit after its limit plus the hang
+ * decode and recovery; beyond this it is not going to (OM_LOST_STUCK) */
+static uint64_t watchdog_ms(void) { return 2ull * om_gpu_timeout_ms() + 1000; }
 
 /* ------------------------------------------------------------ queue */
 
@@ -192,6 +239,13 @@ cb_fail(struct om_cb *c, const char *why)
 int
 cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes)
 {
+	if (res_stale(r)) {     /* its handle belonged to a /dev/oceangpu open that is gone */
+		if (!c->bad) {
+			c->bad_fail = OM_FAIL_INVALID;
+		}
+		cb_fail(c, "a buffer or texture made before /dev/oceangpu was re-opened: its GPU memory is gone, recreate it");
+		return 1;       /* the command buffer fails (InvalidResource); not a list overflow */
+	}
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->targets[i] == r) {
 			c->target_written[i] |= (uint8_t)(gpu_writes != 0);
@@ -389,22 +443,44 @@ static void cb_addScheduled(id self, SEL _cmd, void *b) { cb_add_handler(self, _
 
 /* ------------------------------------------------------------ command buffer: common commit parts */
 
+static void
+str_cat(char *d, uint32_t cap, uint32_t *n, const char *s)
+{
+	while (s && *s && *n + 1 < cap) {
+		d[(*n)++] = *s++;
+	}
+	d[*n] = 0;
+}
+
+/* -error: an NSError in MTLCommandBufferErrorDomain with Metal's code for FAIL (om_fail_code),
+ * NSLocalizedDescription "<Metal's words> (<code>:<kIOAccel name>): <why>" and
+ * NSLocalizedFailureReason the driver's reason alone */
 static int
-make_error(struct om_cb *c, long code, const char *why)
+make_error(struct om_cb *c, int fail, const char *why)
 {
 	Class ke = objc_getClass("NSError"), kd = objc_getClass("NSDictionary"), ks = objc_getClass("NSString");
 	if (ke == NULL || c->error) {
 		return 0;
 	}
+	char text[512];
+	uint32_t n = 0;
+	str_cat(text, sizeof(text), &n, "OceanMetal command buffer failed: ");
+	str_cat(text, sizeof(text), &n, om_fail_desc(fail));
+	str_cat(text, sizeof(text), &n, ": ");
+	str_cat(text, sizeof(text), &n, why);
 	void *pool = objc_autoreleasePoolPush();
 	id info = NULL;
 	if (kd && ks) {
-		id str = ((id (*)(id, SEL, const char *))objc_msgSend)((id)ks, S("stringWithUTF8String:"), why);
-		info = str ? ((id (*)(id, SEL, id, id))objc_msgSend)((id)kd, S("dictionaryWithObject:forKey:"), str,
-		    OCEAN_CFSTR("NSLocalizedDescription")) : NULL;
+		id desc = ((id (*)(id, SEL, const char *))objc_msgSend)((id)ks, S("stringWithUTF8String:"), text);
+		id reason = ((id (*)(id, SEL, const char *))objc_msgSend)((id)ks, S("stringWithUTF8String:"), why);
+		id vals[2] = { desc, reason };
+		id keys[2] = { OCEAN_CFSTR("NSLocalizedDescription"), OCEAN_CFSTR("NSLocalizedFailureReason") };
+		info = desc && reason ? ((id (*)(id, SEL, const id *, const id *, uint64_t))objc_msgSend)((id)kd,
+		    S("dictionaryWithObjects:forKeys:count:"), vals, keys, 2) : NULL;
 	}
 	c->error = ((id (*)(id, SEL, id, long, id))objc_msgSend)(msg_id((id)ke, "alloc"), S("initWithDomain:code:userInfo:"),
-	    OCEAN_CFSTR("MTLCommandBufferErrorDomain"), code, info);
+	    OCEAN_CFSTR("MTLCommandBufferErrorDomain"), om_fail_code(fail), info);
+	c->fail = fail;
 	objc_autoreleasePoolPop(pool);
 	return 1;
 }
@@ -496,15 +572,37 @@ log_commit(struct om_cb *c, int ok, int async)
 	line_emit(&l);
 }
 
-/* Completed or Error: IOSurface use counts, log, waiters, completed handlers. */
+static os_unfair_lock g_sched_lock;     /* g_sched, g_ibr, g_ib's contents, om_res.busy, g_health */
+
+/* Completed or Error: IOSurface use counts, the resources (released now, as Metal does at
+ * completion: a texture the client already dropped goes at once, and with it its OGPU_IMPORT
+ * handle, of which the kernel has only 256 for everyone), log, waiters, completed handlers. */
 static void
 cb_finish(struct om_cb *c, int ok, int async)
 {
-	for (uint32_t i = 0; i < c->ntargets; i++) {
+	id objs[CB_MAXTARGETS];
+	os_unfair_lock_lock(&g_sched_lock);     /* commitAndWaitUntilSubmitted reads the list under it */
+	uint32_t n = c->ntargets;
+	for (uint32_t i = 0; i < n; i++) {
 		if (c->target_counted[i]) {
 			IOSurfaceDecrementUseCount(om_root(c->targets[i])->surf);
 			c->target_counted[i] = 0;
 		}
+		objs[i] = c->target_objs[i];
+		c->target_objs[i] = NULL;
+		c->targets[i] = NULL;
+	}
+	c->ntargets = 0;
+	struct om_step *steps = c->steps;
+	c->steps = NULL;
+	c->steps_tail = &c->steps;
+	os_unfair_lock_unlock(&g_sched_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		objc_release(objs[i]);
+	}
+	for (struct om_step *st = steps, *nx; st; st = nx) {
+		nx = st->next;
+		step_drop(st);
 	}
 	log_commit(c, ok, async);
 	om_ev_cb_done(c, completion_queue(c));  /* events.c: encodeSignalEvent:, presentDrawable: */
@@ -528,6 +626,122 @@ cb_scheduled(struct om_cb *c)
 	fire_handlers(c, 0);
 }
 
+/* ------------------------------------------------------------ device health */
+
+static struct om_sched g_sched;
+static struct om_ibring g_ibr;
+static dispatch_semaphore_t g_wake;
+static int g_thread_state;              /* 0 not started, 1 running, -1 could not start */
+static struct om_health g_health;       /* sched lock */
+static uint64_t g_progress_ms;          /* the completion thread's last progress (atomic) */
+
+_Static_assert(OM_EIO == 5 && OM_ENXIO == 6 && OM_EBADF == 9 && OM_ENOMEM == 12 && OM_EINVAL == 22 &&
+    OM_ENOTTY == 25 && OM_ENOSPC == 28 && OM_ETIMEDOUT == 60, "m10core.h's errno values are Darwin's");
+_Static_assert(OM_WAIT_DONE == OGPU_WAIT_DONE && OM_WAIT_BUSY == OGPU_WAIT_BUSY && OM_WAIT_ABORTED == OGPU_WAIT_ABORTED,
+    "m10core.h's OGPU_WAIT results");
+
+/* sched lock held: the GPU cannot run command buffers (WHY, SEQ: the stuck submit) */
+static void
+health_lose(int why, uint32_t seq)
+{
+	uint64_t now = om_now_ms();
+	if (om_health_lose(&g_health, why, seq, now)) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "GPU lost: ");
+		put_s(&l, om_lost_desc(why));
+		if (why == OM_LOST_STUCK) {
+			put_s(&l, " (submit ");
+			put_u(&l, seq);
+			put_s(&l, ")");
+		}
+		put_s(&l, ": new command buffers fail at once (MTLCommandBufferErrorAccessRevoked) until /dev/oceangpu "
+			  "reports ready (probed every 500 ms)");
+		line_emit(&l);
+	}
+}
+
+/* OGPU_WAIT: 0 with *result / *done, or -errno */
+static int
+kwait(uint32_t seq, uint32_t timeout_ms, uint32_t *result, uint32_t *done)
+{
+	struct ogpu_wait w = { seq, timeout_ms, OGPU_WAIT_BUSY, 0 };
+	if (ioctl(g_fd, OGPU_WAIT, &w) != 0) {
+		int e = *errno_ptr();
+		return -(e ? e : 1);
+	}
+	*result = w.result;
+	*done = w.done;
+	return 0;
+}
+
+/* om_health_check's probe (sched lock held): is the GPU usable again? */
+static int
+health_probe(void *ctx, const struct om_health *h)
+{
+	(void)ctx;
+	struct ogpu_info info = { 0, 0, 0, 0 };
+	int fd_gone = h->why == OM_LOST_FD || g_fd < 0;
+	if (!fd_gone && ioctl(g_fd, OGPU_INFO, &info) != 0) {
+		fd_gone = *errno_ptr() == OM_EBADF;
+		if (!fd_gone) {
+			return 0;
+		}
+	}
+	if (fd_gone) {
+		/* a new client: every handle of the old one is gone, so only with nothing in flight;
+		 * resources made before are refused from now on (res_stale), IOSurfaces re-imported */
+		if (g_sched.head != NULL || !om_gpu_reopen()) {
+			return 0;
+		}
+		om_ibring_init(&g_ibr, g_ib.size);
+		return 1;
+	}
+	if (!info.ready) {
+		return 0;
+	}
+	if (h->has_stuck) {     /* the kernel must have ended the submit the watchdog gave up on */
+		uint32_t res = OGPU_WAIT_BUSY, done = 0;
+		if (kwait(h->stuck_seq, 0, &res, &done) == 0 && res == OGPU_WAIT_BUSY) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* before a commit: 1 when it must fail at once (the device is lost) */
+static int
+health_commit_check(void)
+{
+	int back = 0, fast;
+	os_unfair_lock_lock(&g_sched_lock);
+	uint64_t since = g_health.since_ms;
+	uint32_t nfast = g_health.nfast;
+	fast = om_health_check(&g_health, om_now_ms(), health_probe, NULL, &back);
+	os_unfair_lock_unlock(&g_sched_lock);
+	if (back) {
+		logf2("GPU usable again (OGPU_INFO ready): command buffers run again", ", lost for ms ", om_now_ms() - since,
+		    ", failed at once meanwhile ", nfast);
+	}
+	return fast;
+}
+
+/* an OGPU_INFO look after the kernel aborted work: ready 0 means hung for good (no oceanrecover=1) */
+static void
+health_after_abort(void)
+{
+	struct ogpu_info info = { 0, 0, 0, 0 };
+	int r = ioctl(g_fd, OGPU_INFO, &info);
+	int e = r ? *errno_ptr() : 0;
+	os_unfair_lock_lock(&g_sched_lock);
+	if (r != 0 && e == OM_EBADF) {
+		health_lose(OM_LOST_FD, 0);
+	} else if (r == 0 && !info.ready) {
+		health_lose(OM_LOST_HUNG, 0);
+	}
+	os_unfair_lock_unlock(&g_sched_lock);
+}
+
 /* ------------------------------------------------------------ synchronous path (API 1, legacy) */
 
 /* GPU range [from, to) of the IB through g_ring and OGPU_SUBMIT (gpu lock held). */
@@ -542,7 +756,7 @@ run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 		c->why = "copying the command stream to the GPU failed";
 		return 0;
 	}
-	struct ogpu_submit sb = { g_ring.handle, to - from, RING_IB, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
+	struct ogpu_submit sb = { g_ring.handle, to - from, RING_IB, om_gpu_timeout_ms(), 0, 0, 0 };
 	int r = ioctl(g_fd, OGPU_SUBMIT, &sb);
 	*err = r ? *errno_ptr() : 0;
 	c->nsubmit++;
@@ -550,7 +764,9 @@ run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 	c->rbbm = sb.rbbm_status;
 	int ok = r == 0;
 	if (!ok) {
-		c->why = *err == 60 ? "GPU submit timed out (see the kernel log)" : "GPU submit failed (see the kernel log)";
+		c->why = *err == OM_ETIMEDOUT ? "GPU submit hung / ran past its time limit and was aborted (see the kernel log)"
+		       : om_errno_lost(*err) ? "the GPU refused the submit: hung, not ready, or /dev/oceangpu gone"
+					    : "GPU submit failed (see the kernel log)";
 	}
 	if (!post_targets(c) && ok) {
 		c->why = "copying data from the GPU failed";
@@ -561,16 +777,22 @@ run_gpu_sync(struct om_cb *c, uint32_t from, uint32_t to, int *err)
 
 static void async_drain(void);
 
+/* FAST: the device is lost, fail without touching the GPU */
 static void
-commit_sync(struct om_cb *c)
+commit_sync(struct om_cb *c, int fast)
 {
 	async_drain();
-	int ok = !c->bad, err = 0;
-	if (!ok) {
+	int ok = !c->bad && !fast, err = 0, fail = OM_FAIL_INTERNAL;
+	if (fast) {
+		c->why = "the GPU is lost (hung, not ready, or /dev/oceangpu gone): refused without running";
+		fail = OM_FAIL_DEVLOST;
+	} else if (!ok) {
 		c->why = "the command buffer used something the driver does not support (see the log)";
+		fail = c->bad_fail ? c->bad_fail : OM_FAIL_INTERNAL;
 	} else if (c->s.n && !om_gpu_open(0)) {
 		ok = 0;
-		c->why = "no GPU (/dev/oceangpu not open)";
+		c->why = "no GPU (/dev/oceangpu not open, or the GPU not ready)";
+		fail = OM_FAIL_DEVLOST;
 	}
 	os_unfair_lock_lock(&g_gpu_lock);
 	c->t_kernel_end = c->t_gpu_start = mach_absolute_time();
@@ -589,11 +811,21 @@ commit_sync(struct om_cb *c)
 		if (ok && c->s.n > pos) {
 			ok = run_gpu_sync(c, pos, c->s.n, &err);
 		}
+		if (!ok && err) {
+			fail = om_fail_from_errno(err);
+		}
 	}
 	os_unfair_lock_unlock(&g_gpu_lock);
 	c->t_gpu_end = mach_absolute_time();
+	if (err == OM_ETIMEDOUT) {
+		health_after_abort();   /* hung for good, or recovered (oceanrecover=1) */
+	} else if (om_errno_lost(err)) {
+		os_unfair_lock_lock(&g_sched_lock);
+		health_lose(om_errno_lost(err), 0);
+		os_unfair_lock_unlock(&g_sched_lock);
+	}
 	if (!ok) {
-		(void)make_error(c, err == 60 /* ETIMEDOUT */ ? 2 : 1, c->why ? c->why : "failed");
+		(void)make_error(c, fail, c->why ? c->why : "failed");
 	}
 	cb_status_set(c, ok ? CB_COMPLETED : CB_ERROR);
 	cb_finish(c, ok, 0);
@@ -601,25 +833,8 @@ commit_sync(struct om_cb *c)
 
 /* ------------------------------------------------------------ asynchronous path (API 2) */
 
-static os_unfair_lock g_sched_lock;     /* g_sched, g_ibr, g_ib's contents, om_res.busy */
-static struct om_sched g_sched;
-static struct om_ibring g_ibr;
-static dispatch_semaphore_t g_wake;
-static int g_thread_state;              /* 0 not started, 1 running, -1 could not start */
-
-static int
-kwait(uint32_t seq, uint32_t timeout_ms, uint32_t *result, uint32_t *done)
-{
-	struct ogpu_wait w = { seq, timeout_ms, OGPU_WAIT_BUSY, 0 };
-	if (ioctl(g_fd, OGPU_WAIT, &w) != 0) {
-		return -1;
-	}
-	*result = w.result;
-	*done = w.done;
-	return 0;
-}
-
-/* om_ibring's wait: 1 finished, 0 still running (BLOCK 0), -1 error */
+/* om_ibring's wait: 1 finished, 0 still running (BLOCK 0), -1 error or the watchdog limit
+ * (sched lock held: a ring full of submits the kernel never ends must not block forever) */
 static int
 ring_wait(void *ctx, uint32_t seq, int block)
 {
@@ -627,9 +842,14 @@ ring_wait(void *ctx, uint32_t seq, int block)
 	if (om_sched_seq_done(&g_sched, seq)) {
 		return 1;
 	}
+	uint64_t t0 = om_now_ms(), lim = watchdog_ms();
 	for (;;) {
 		uint32_t res = OGPU_WAIT_BUSY, done = 0;
-		if (kwait(seq, block ? 1000u : 0u, &res, &done) != 0) {
+		int r = kwait(seq, block ? 1000u : 0u, &res, &done);
+		if (r != 0) {
+			if (om_errno_lost(-r)) {
+				health_lose(om_errno_lost(-r), 0);
+			}
 			return -1;
 		}
 		if (res != OGPU_WAIT_BUSY) {
@@ -637,6 +857,10 @@ ring_wait(void *ctx, uint32_t seq, int block)
 		}
 		if (!block) {
 			return 0;
+		}
+		if (om_now_ms() - t0 >= lim) {
+			health_lose(OM_LOST_STUCK, seq);
+			return -1;
 		}
 	}
 }
@@ -672,7 +896,7 @@ cb_resin(struct om_cb *c, struct om_resin *in)
 static int
 submit2(uint64_t off, uint32_t n, const struct om_resent *res, int nres, uint32_t *seq)
 {
-	struct ogpu_submit2 s2 = { g_ib.handle, n, off, SUBMIT_TIMEOUT_MS, 0, (uint32_t)nres, 0, (uint64_t)(uintptr_t)res };
+	struct ogpu_submit2 s2 = { g_ib.handle, n, off, om_gpu_timeout_ms(), 0, (uint32_t)nres, 0, (uint64_t)(uintptr_t)res };
 	if (ioctl(g_fd, OGPU_SUBMIT2, &s2) != 0) {
 		int e = *errno_ptr();
 		return e ? e : 1;
@@ -706,8 +930,9 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	}
 	int64_t off = om_ibring_alloc(&g_ibr, (uint64_t)n * 4u, ring_wait, NULL);
 	if (off < 0) {
-		c->why = "no room for the command stream in the IB ring (or a fence wait failed)";
-		return 1;
+		c->why = g_health.lost ? "no room in the IB ring: the GPU did not finish an earlier submit (watchdog)"
+				       : "no room for the command stream in the IB ring (or a fence wait failed)";
+		return g_health.lost ? OM_EIO : OM_ENOMEM;
 	}
 	if (g_ib_cpu) {
 		om_memcpy(g_ib_cpu + off, c->dw + sg->from, (uint64_t)n * 4u);    /* write-combined: the ioctl orders it */
@@ -717,7 +942,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	}
 	uint32_t s = 0;
 	int e = k2 ? submit2((uint64_t)off, n, res, nres, &s) : -1;
-	if (e == 25 /* ENOTTY: a kernel that answers 3 but has no SUBMIT2 */) {
+	if (e == OM_ENOTTY /* a kernel that answers 3 but has no SUBMIT2 */) {
 		g_submit2_off = 1;
 		om_log("OGPU_SUBMIT2: ENOTTY: SUBMIT_ASYNC and the driver's own IOSurface cache maintenance from now on", NULL);
 		for (uint32_t i = 0; i < c->ntargets; i++) {
@@ -728,14 +953,19 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 			}
 		}
 	} else if (e > 0) {
-		c->why = e == 22 ? "OGPU_SUBMIT2 failed: EINVAL (a listed buffer not live?)" : "OGPU_SUBMIT2 failed (see the kernel log)";
+		c->why = e == OM_EINVAL ? "OGPU_SUBMIT2 failed: EINVAL (a listed buffer not live?)"
+		       : om_errno_lost(e) ? "OGPU_SUBMIT2 refused: the GPU is hung (EIO), not ready (ENXIO) or /dev/oceangpu is gone"
+					  : "OGPU_SUBMIT2 failed (see the kernel log)";
+		health_lose(om_errno_lost(e), 0);
 		return e;
 	}
 	if (e != 0) {
-		struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, SUBMIT_TIMEOUT_MS, 0, 0, 0 };
+		struct ogpu_submit sb = { g_ib.handle, n, (uint64_t)off, om_gpu_timeout_ms(), 0, 0, 0 };
 		if (ioctl(g_fd, OGPU_SUBMIT_ASYNC, &sb) != 0) {
 			e = *errno_ptr();
-			c->why = "OGPU_SUBMIT_ASYNC failed (see the kernel log)";
+			c->why = om_errno_lost(e) ? "OGPU_SUBMIT_ASYNC refused: the GPU is hung (EIO), not ready (ENXIO) or /dev/oceangpu is gone"
+						  : "OGPU_SUBMIT_ASYNC failed (see the kernel log)";
+			health_lose(om_errno_lost(e), 0);
 			return e ? e : 1;
 		}
 		s = sb.seq;
@@ -761,7 +991,11 @@ static int
 s_wait(void *ctx, uint32_t seq, uint32_t timeout_ms, uint32_t *result, uint32_t *done)
 {
 	(void)ctx;
-	return kwait(seq, timeout_ms, result, done);
+	int r = kwait(seq, timeout_ms, result, done);
+	if (r != 0 && om_errno_lost(-r)) {
+		health_lose(om_errno_lost(-r), 0);
+	}
+	return r ? -1 : 0;
 }
 
 static void
@@ -820,11 +1054,20 @@ s_retired(void *ctx, struct om_job *j)
 		}
 	}
 	c->t_gpu_end = mach_absolute_time();
-	if (j->failed) {
-		if (j->aborted) {
-			c->why = "GPU work aborted after a hang or timeout (see the kernel log)";
-		}
-		(void)make_error(c, j->aborted || j->err == 60 /* ETIMEDOUT */ ? 2 : 1, c->why ? c->why : "failed");
+	int fail = om_job_fail(j, c->bad_fail ? c->bad_fail : OM_FAIL_INTERNAL);
+	if (fail == OM_FAIL_TIMEOUT && j->aborted) {
+		c->why = "the kernel aborted its GPU work: it held the oldest submit when the GPU hung, faulted or ran past "
+			 "its time limit (OCEANMETAL_GPU_TIMEOUT_MS; the kernel log has the hang decode)";
+	} else if (fail == OM_FAIL_VICTIM) {
+		c->why = "the kernel aborted its GPU work while recovering from an earlier submit's hang";
+	} else if (fail == OM_FAIL_EXPIRED) {
+		c->why = "the kernel did not end its GPU work within the driver's watchdog limit (2 x the GPU timeout + 1 s): "
+			 "the GPU is treated as lost";
+	} else if (fail == OM_FAIL_DEVLOST && c->why == NULL) {
+		c->why = "the GPU is lost (hung, not ready, or /dev/oceangpu gone): refused without running";
+	}
+	if (fail != OM_FAIL_NONE) {
+		(void)make_error(c, fail, c->why ? c->why : "failed");
 	}
 	cb_status_set(c, j->failed ? CB_ERROR : CB_COMPLETED);
 }
@@ -842,24 +1085,48 @@ completion_main(void *arg)
 		uint32_t seq = 0;
 		os_unfair_lock_lock(&g_sched_lock);
 		int t = om_sched_wait_target(&g_sched, &seq);
+		/* while the GPU is stuck (the watchdog fired) nothing queued behind it can finish: give up on
+		 * each at once instead of a full limit apiece */
+		uint64_t lim = g_health.lost && g_health.why == OM_LOST_STUCK ? 0 : watchdog_ms();
 		os_unfair_lock_unlock(&g_sched_lock);
 		if (t < 0) {
+			__atomic_store_n(&g_progress_ms, om_now_ms(), __ATOMIC_RELEASE);
 			objc_autoreleasePoolPop(pool);
 			(void)dispatch_semaphore_wait(g_wake, DISPATCH_TIME_FOREVER);
 			continue;
 		}
 		uint32_t res = OGPU_WAIT_BUSY, done = 0;
-		int r = t > 0 ? kwait(seq, 1000, &res, &done) : 0;
+		/* bounded steps: the kernel ends every submit itself (its time limit), the watchdog covers
+		 * a kernel that does not */
+		int r = t > 0 ? kwait(seq, lim ? 1000u : 0u, &res, &done) : 0;
 		os_unfair_lock_lock(&g_sched_lock);
 		if (t > 0) {
-			om_sched_waited(&g_sched, seq, r, res, done);
+			if (r != 0 && om_errno_lost(-r)) {
+				health_lose(om_errno_lost(-r), 0);
+			}
+			om_sched_waited(&g_sched, seq, r ? -1 : 0, res, done);
+		}
+		uint32_t nexp0 = g_sched.nexpired;
+		if (om_sched_watchdog(&g_sched, om_now_ms(), lim)) {
+			health_lose(OM_LOST_STUCK, g_sched.expired_hi);
+			if (g_sched.nexpired - nexp0 == 1 && g_sched.nexpired <= 8) {
+				logf2("watchdog: the kernel did not end a submit in time: command buffer failed", " (seq ",
+				    g_sched.expired_hi, ", ms ", lim);
+			}
 		}
 		const struct om_job *h0 = g_sched.head;
-		uint32_t cur0 = h0 ? h0->cur : 0;
+		uint32_t cur0 = h0 ? h0->cur : 0, nab0 = g_sched.naborted;
 		struct om_job *fin = om_sched_collect(&g_sched);
 		om_sched_pump(&g_sched);
 		int stuck = t == 0 && fin == NULL && g_sched.head == h0 && (h0 == NULL || h0->cur == cur0);
+		int aborted = g_sched.naborted != nab0 && !g_health.lost;
 		os_unfair_lock_unlock(&g_sched_lock);
+		if (!stuck) {
+			__atomic_store_n(&g_progress_ms, om_now_ms(), __ATOMIC_RELEASE);
+		}
+		if (aborted) {
+			health_after_abort();   /* recovered (oceanrecover=1: ready) or hung for good */
+		}
 		while (fin) {
 			struct om_job *next = fin->next;
 			struct om_cb *c = fin->owner;
@@ -899,7 +1166,8 @@ start_thread(void)
 	return 1;
 }
 
-/* wait until every asynchronous command buffer retired (before a synchronous commit) */
+/* wait until every asynchronous command buffer retired (before a synchronous commit); the
+ * completion thread's watchdog bounds this */
 static void
 async_drain(void)
 {
@@ -925,24 +1193,25 @@ build_segs(struct om_cb *c)
 	}
 	for (struct om_step *st = c->steps; st; st = st->next) {
 		if (st->dw_end > pos) {
-			sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, st->dw_end, NULL };
+			sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, st->dw_end, NULL, 0, 0 };
 			pos = st->dw_end;
 		}
-		sg[n++] = (struct om_seg){ OM_SEG_CPU, 0, 0, st };
+		sg[n++] = (struct om_seg){ OM_SEG_CPU, 0, 0, st, 0, 0 };
 	}
 	if (c->s.n > pos) {
-		sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, c->s.n, NULL };
+		sg[n++] = (struct om_seg){ OM_SEG_GPU, pos, c->s.n, NULL, 0, 0 };
 	}
 	c->job.seg = sg;
 	c->job.nseg = n;
 	return 1;
 }
 
-/* 0: take the synchronous path instead */
+/* 0: take the synchronous path instead. FAST: the device is lost: the command buffer fails
+ * without touching the GPU, in order behind the ones before it. */
 static int
-commit_async(id self, struct om_cb *c)
+commit_async(id self, struct om_cb *c, int fast)
 {
-	if (!(c->s.n == 0 || om_gpu_open(0)) || !om_async_ok()) {
+	if (!(c->s.n == 0 || fast || om_gpu_open(0)) || !om_async_ok()) {
 		return 0;
 	}
 	os_unfair_lock_lock(&g_sched_lock);
@@ -954,12 +1223,22 @@ commit_async(id self, struct om_cb *c)
 	c->job.owner = c;
 	c->job.failed = 0;
 	c->job.err = 0;
-	if (c->bad || !build_segs(c)) {
+	c->job.fail = 0;
+	if (fast) {
+		c->job.failed = 1;
+		c->job.err = OM_EIO;
+		c->job.fail = OM_FAIL_DEVLOST;
+		c->job.nseg = 0;
+		c->why = "the GPU is lost (hung, not ready, or /dev/oceangpu gone): refused without running";
+	} else if (c->bad || !build_segs(c)) {
 		c->job.failed = 1;
 		c->job.err = 1;
 		c->job.nseg = 0;
 		c->why = c->bad ? "the command buffer used something the driver does not support (see the log)"
 				: "out of memory at commit";
+		if (!c->bad) {
+			c->job.fail = OM_FAIL_NOMEM;
+		}
 	}
 	objc_retain(self);      /* released by the completion thread at retirement */
 	os_unfair_lock_lock(&g_sched_lock);
@@ -1004,8 +1283,47 @@ void
 om_cb_commit_now(id self)
 {
 	struct om_cb *c = ST(self, K_CB);
-	if (c && !commit_async(self, c)) {
-		commit_sync(c);
+	if (c == NULL) {
+		return;
+	}
+	int fast = g_fd >= 0 && health_commit_check();
+	if (!commit_async(self, c, fast)) {
+		commit_sync(c, fast);
+	}
+}
+
+static uint32_t g_nwait_gaveup;
+
+/* Wait for G (left at Scheduled / completion). Never forever: the completion thread's watchdog
+ * ends every command buffer in its queue, so give up (logged) only if C is in that queue and the
+ * thread made no progress for the watchdog limit plus 2 s (a completion thread that is itself
+ * stuck). A command buffer held by encodeWaitForEvent: (not queued yet) is waited for as long as
+ * it takes, as in Metal. 1: G was left. */
+static int
+bounded_group_wait(struct om_cb *c, dispatch_group_t g, const char *what)
+{
+	uint64_t start = om_now_ms(), lim = watchdog_ms() + 2000;
+	for (;;) {
+		if (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 100ll * 1000000ll)) == 0) {
+			return 1;
+		}
+		uint64_t now = om_now_ms(), p = __atomic_load_n(&g_progress_ms, __ATOMIC_ACQUIRE);
+		os_unfair_lock_lock(&g_sched_lock);
+		int queued = c->job.owner == c && g_sched.head != NULL;
+		os_unfair_lock_unlock(&g_sched_lock);
+		if (!queued) {
+			start = now;
+		}
+		if (p < start) {
+			p = start;
+		}
+		if (now - p > lim) {
+			if (g_nwait_gaveup++ < 8) {
+				logf2(what, ": the completion thread made no progress: returning without the command buffer "
+					    "finishing, ms ", now - p, NULL, 0);
+			}
+			return 0;
+		}
 	}
 }
 
@@ -1024,18 +1342,21 @@ cb_wait(id self, SEL _cmd)
 	if (cb_status_get(c) >= CB_COMPLETED) {
 		return;
 	}
-	/* the fence first (the kernel wakes us at its interrupt), then the completion thread's retirement */
+	/* the fence first (the kernel wakes us at its interrupt; at most the watchdog limit), then the
+	 * completion thread's retirement */
 	os_unfair_lock_lock(&g_sched_lock);
-	int fence = c->job.full && c->job.has_gpu;
+	int fence = c->job.full && c->job.has_gpu && !c->job.failed;
 	uint32_t seq = c->job.seq;
 	os_unfair_lock_unlock(&g_sched_lock);
+	uint64_t t0 = om_now_ms(), lim = watchdog_ms();
 	for (uint32_t res = OGPU_WAIT_BUSY, done; fence && res == OGPU_WAIT_BUSY;) {
-		if (kwait(seq, 10000, &res, &done) != 0) {
+		uint64_t el = om_now_ms() - t0;
+		if (el >= lim || kwait(seq, (uint32_t)(lim - el < 1000 ? lim - el : 1000), &res, &done) != 0) {
 			break;
 		}
 	}
 	if (c->group) {
-		(void)dispatch_group_wait(c->group, DISPATCH_TIME_FOREVER);
+		(void)bounded_group_wait(c, c->group, "waitUntilCompleted");
 	}
 }
 
@@ -1048,7 +1369,7 @@ cb_waitScheduled(id self, SEL _cmd)
 		return;
 	}
 	if (cb_status_get(c) < CB_SCHEDULED && c->sgroup) {
-		(void)dispatch_group_wait(c->sgroup, DISPATCH_TIME_FOREVER);
+		(void)bounded_group_wait(c, c->sgroup, "waitUntilScheduled");
 	}
 }
 
@@ -1163,6 +1484,55 @@ cb_dealloc(id self, SEL _cmd)
 	super_dealloc(self);
 }
 
+/* ------------------------------------------------------------ private test methods (mtl-probe --robust) */
+
+/* -oceanEncodeGPUHang: (BOOL): append a CP_WAIT_REG_MEM to CB that waits for a word nothing
+ * writes (g_ctl's scratch page + 0x800 stays 0) to equal 0x0badf00d, so the CP spins until the
+ * kernel's time limit for the submit ends it: hang decode, recovery (oceanrecover=1) or a hung
+ * GPU, and the command buffer fails with Timeout. Only for testing the failure paths. */
+static BOOL
+dev_oceanEncodeGPUHang(id self, SEL _cmd, id cb)
+{
+	NOTE(self, _cmd);
+	struct om_cb *c = ST(cb, K_CB);
+	if (c == NULL || cb_status_get(c) >= CB_COMMITTED || !om_gpu_open(0) || g_ctl.gpu_addr == 0) {
+		return NO;
+	}
+	if (c->dw == NULL) {
+		c->dw = malloc(IB_MAX_DW * 4u);
+		if (c->dw == NULL) {
+			return NO;
+		}
+		c->s.dw = c->dw;
+		c->s.n = 0;
+		c->s.cap = IB_MAX_DW;
+		c->s.overflow = 0;
+	}
+	uint64_t poll = g_ctl.gpu_addr + CTL_SCR + 0x800u;
+	/* CP_WAIT_REG_MEM (0x3c): FUNCTION WRITE_EQ (3) | POLL POLL_MEMORY (1 << 4), POLL_ADDR, REF,
+	 * MASK, DELAY_LOOP_CYCLES (adreno_pm4.xml) */
+	om_p7(&c->s, 0x3cu, 6, 0x13u, (uint32_t)poll, (uint32_t)(poll >> 32), 0x0badf00du, 0xffffffffu, 0x10u);
+	if (c->s.overflow) {
+		return NO;
+	}
+	c->ndraws++;
+	logf2("oceanEncodeGPUHang: a CP_WAIT_REG_MEM that never matches: the kernel's time limit must end it", ", ms ",
+	    om_gpu_timeout_ms(), NULL, 0);
+	return YES;
+}
+
+static uint32_t dev_oceanGPUTimeoutMS(id self, SEL _cmd) { NOTE(self, _cmd); return om_gpu_timeout_ms(); }
+
+static BOOL
+dev_oceanGPULost(id self, SEL _cmd)
+{
+	NOTE(self, _cmd);
+	os_unfair_lock_lock(&g_sched_lock);
+	int lost = g_health.lost;
+	os_unfair_lock_unlock(&g_sched_lock);
+	return lost ? YES : NO;
+}
+
 /* ------------------------------------------------------------ registration */
 
 int
@@ -1215,5 +1585,8 @@ om_cmdbuf_init(Class dev)
 	ok &= om_add(dev, "newCommandQueueWithMaxCommandBufferCount:", (void *)dev_newCommandQueueWithMax, "@24@0:8Q16");
 	ok &= om_add(dev, "newCommandQueueWithDescriptor:", (void *)dev_newCommandQueueWithDescriptor, "@24@0:8@16");
 	ok &= om_events_init(dev, c);   /* events.c, drawable.c: events and presentDrawable: on this class */
+	ok &= om_add(dev, "oceanEncodeGPUHang:", (void *)dev_oceanEncodeGPUHang, "B24@0:8@16");
+	ok &= om_add(dev, "oceanGPUTimeoutMS", (void *)dev_oceanGPUTimeoutMS, "I16@0:8");
+	ok &= om_add(dev, "oceanGPULost", (void *)dev_oceanGPULost, "B16@0:8");
 	return ok;
 }

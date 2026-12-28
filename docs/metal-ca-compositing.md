@@ -395,7 +395,9 @@ Implemented in `tools/oceanmetal` (cmdbuf.c, surface.c, blit.c; om_obj.h is the 
   `commitAndWaitUntilSubmitted` (YES) return after the GPU finished (M10: `commit` returns after
   queueing on API 2 kernels, docs/metal-m10.md). Handlers run in order
   (scheduled, then completed) in one work item on the queue's completion queue, or on the driver's own
-  serial queue. `error` is an NSError (MTLCommandBufferErrorDomain 1 Internal / 2 Timeout). Times are
+  serial queue. `error` is an NSError in MTLCommandBufferErrorDomain with Metal's codes (2 Timeout, 1
+  Internal for a recovery's victims and driver errors, 4 AccessRevoked while the GPU is lost, 8 OutOfMemory, 9
+  InvalidResource; docs/metal-m10.md "Robustness"). Times are
   host seconds. A command buffer is a list of GPU ranges and CPU steps run in encoding order.
 - **5**: `newDepthStencilStateWithDescriptor:` (object, ignored), `registryID` non-zero without a
   service, `supportsYCBCRPackedFormats12` (and the other YCbCr queries) NO, `deviceLinearReadOnlyTextureAlignmentBytes` 0,

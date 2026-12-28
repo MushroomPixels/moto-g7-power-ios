@@ -22,6 +22,9 @@
 # - the M10 scheduler / IB ring (m10core.c) keep their ordering rules, and the
 #   OGPU_SUBMIT2 resource lists and commitAndWaitUntilSubmitted's early-return
 #   rule theirs, against a mock kernel (m10-host.c, built with the host cc);
+#   with it the robustness rules (docs/metal-m10.md "Robustness"): kernel aborts,
+#   submit errors (ENOMEM, ...) and the watchdog as Metal's error codes, a GPU
+#   that stops or stays hung (device lost, fail fast, recovery), the nil rule;
 # - library.c's function-constant digest of CoreAnimation's constant sets finds
 #   the entries mkcache.py wrote (fc-host.c; needs the cache and its .ca-variants);
 # - the miss path (fc-host --miss): the generic fallback of every cached A1
@@ -89,7 +92,7 @@ m11cache=$out/OceanMetal.bundle/ocean-shaders.cache
 [ -f "$m11cache" ] || m11cache=$re_root/build/metalsh/ocean-shaders.cache
 OM_SHADER_CACHE=$m11cache python3 -I "$here/m11-check.py" --build "$re_root/build" || fail=1
 
-echo "== M10 command buffer scheduler, SUBMIT2 lists and IB ring (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT"
+echo "== M10 command buffer scheduler, SUBMIT2 lists, IB ring and robustness (m10core.c) against a mock of SUBMIT_ASYNC / SUBMIT2 / WAIT (aborts, timeouts, ENOMEM, device lost)"
 m10tmp=$(mktemp -d)
 if cc -O1 -Wall -Wextra -Werror -I "$here" "$here/m10-host.c" "$here/m10core.c" -o "$m10tmp/m10-host"; then
 	"$m10tmp/m10-host" || fail=1

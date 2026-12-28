@@ -29,12 +29,80 @@ static inline int om_seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >=
 #define OM_WAIT_BUSY    1u
 #define OM_WAIT_ABORTED 2u
 
+/* Darwin errno values (the host check builds this on Linux, whose numbers differ) */
+#define OM_EIO          5
+#define OM_ENXIO        6
+#define OM_EBADF        9
+#define OM_ENOMEM       12
+#define OM_EINVAL       22
+#define OM_ENFILE       23
+#define OM_EMFILE       24
+#define OM_ENOTTY       25
+#define OM_EFBIG        27
+#define OM_ENOSPC       28
+#define OM_ETIMEDOUT    60
+
+/* ---- how a command buffer failed (docs/metal-m10.md "Robustness") */
+enum om_fail {
+	OM_FAIL_NONE,
+	OM_FAIL_INTERNAL,       /* encode / driver / ioctl error */
+	OM_FAIL_TIMEOUT,        /* aborted by the kernel, and it held the oldest unfinished submit: it hung,
+	                         * faulted or ran past its time limit */
+	OM_FAIL_VICTIM,         /* aborted by the kernel's recovery from an earlier submit's hang */
+	OM_FAIL_EXPIRED,        /* the driver's watchdog: the kernel did not end its GPU work in time */
+	OM_FAIL_DEVLOST,        /* refused at once: the GPU is hung, not ready, or /dev/oceangpu is gone */
+	OM_FAIL_NOMEM,          /* out of GPU memory, handles or ring space */
+	OM_FAIL_INVALID,        /* a resource the kernel does not know (stale handle, EINVAL list) */
+	OM_FAIL_N
+};
+
+/* MTLCommandBufferError values, from Metal.framework in the 20H392 dyld cache:
+ * -[NSError(MTLIOAccelErrors) initWithIOAccelError:] maps kIOAccelCommandBufferCallbackError
+ * 0..17 through a table to 0 1 2 2 4 1 7 7 8 9 1 3 10 10 1 1 16 12 (Timeout and Hang -> 2,
+ * SubmissionsIgnored -> 4, InnocentVictim -> 1, PageFault -> 3, OutOfMemory -> 8,
+ * InvalidResource -> 9, DeviceRemoved -> 1) in MTLCommandBufferErrorDomain, with
+ * NSLocalizedDescription "<text> (<code %08x>:<kIOAccel name>)". */
+#define OM_MTLERR_INTERNAL      1
+#define OM_MTLERR_TIMEOUT       2
+#define OM_MTLERR_PAGEFAULT     3       /* not used: OGPU_WAIT does not say why the kernel aborted */
+#define OM_MTLERR_ACCESSREVOKED 4       /* = Blacklisted */
+#define OM_MTLERR_NOTPERMITTED  7
+#define OM_MTLERR_OUTOFMEMORY   8
+#define OM_MTLERR_INVALIDRESOURCE 9
+
+long om_fail_code(int fail);            /* the MTLCommandBufferError code */
+const char *om_fail_desc(int fail);     /* "<text> (<code>:<kIOAccel name>)", as Metal words it */
+int om_fail_from_errno(int e);          /* a failed submit / ioctl's errno (OM_E*); 1 and unknown: Internal */
+int om_alloc_exhausted(int e);          /* ENOMEM ENOSPC EMFILE ENFILE EFBIG: the kernel's limits, nil */
+
+/* ---- device health: fail new command buffers fast while the GPU cannot run them */
+enum { OM_LOST_NONE, OM_LOST_HUNG, OM_LOST_NOTREADY, OM_LOST_FD, OM_LOST_STUCK };
+#define OM_PROBE_MS 500u        /* at most one OGPU_INFO probe per this while lost */
+
+struct om_health {
+	uint8_t lost, why;
+	uint8_t has_stuck;      /* OM_LOST_STUCK: stuck_seq is the submit the kernel did not end */
+	uint32_t stuck_seq;
+	uint64_t since_ms, probe_at_ms;
+	uint32_t nlost, nback, nfast, nprobe;
+};
+int om_errno_lost(int e);               /* EIO: hung, ENXIO: not ready, EBADF: fd gone; else 0 */
+const char *om_lost_desc(int why);
+/* the device is unusable (WHY, SEQ for OM_LOST_STUCK); 1 when it was usable until now (log it) */
+int om_health_lose(struct om_health *h, int why, uint32_t seq, uint64_t now_ms);
+/* Before a commit: 0 go ahead, 1 fail it fast. While lost, at most every OM_PROBE_MS, PROBE
+ * says whether the GPU is usable again (1); then the state clears and *BACK is set (log it). */
+int om_health_check(struct om_health *h, uint64_t now_ms, int (*probe)(void *ctx, const struct om_health *h),
+                    void *ctx, int *back);
+
 enum { OM_SEG_GPU, OM_SEG_CPU };
 
 struct om_seg {
 	uint32_t kind;          /* OM_SEG_GPU: dwords [from, to) of the IB; OM_SEG_CPU: step */
 	uint32_t from, to;
 	void *step;
+	uint32_t seq;           /* OM_SEG_GPU, sent: its submit */
+	uint32_t sent;
 };
 
 struct om_job {
@@ -50,7 +118,12 @@ struct om_job {
 	uint8_t need_post;      /* GPU work finished since the last post_gpu */
 	uint8_t full;           /* every segment started (Scheduled) */
 	uint8_t failed, aborted;
+	uint8_t expired;        /* the watchdog gave up on its GPU work (failed, fail OM_FAIL_EXPIRED) */
+	uint8_t fail;           /* enum om_fail: set here for aborts and expiry, by the caller before om_sched_add
+	                         * for a job that fails at once (OM_FAIL_DEVLOST); else om_job_fail derives it */
 	int err;                /* first submit error (failed && !aborted) */
+	uint32_t first_seq;     /* the job's first GPU submit (has_gpu) */
+	uint32_t nsub;          /* GPU submits so far */
 };
 
 struct om_sched_ops {
@@ -79,6 +152,16 @@ struct om_sched {
 	uint32_t done;                  /* highest finished fence seen (done_valid) */
 	uint8_t any, done_valid;
 	uint32_t njobs;
+	/* aborts: the `done` OGPU_WAIT reported with the latest abort seen. The kernel aborts every
+	 * unfinished submit at once, so a job whose first submit is at or below it was queued before
+	 * that recovery: a victim; the first aborted job beyond it held the oldest submit: the culprit */
+	uint32_t abort_hi;
+	uint8_t abort_valid, expired_valid;
+	uint32_t expired_hi;            /* the watchdog gave up on everything up to here (ordering only) */
+	struct om_job *wd_job;          /* watchdog: the head job waited on since wd_since */
+	uint32_t wd_seq;
+	uint64_t wd_since;
+	uint32_t naborted, nvictims, nexpired;
 };
 
 void om_sched_init(struct om_sched *s, const struct om_sched_ops *ops, void *ctx);
@@ -95,6 +178,15 @@ void om_sched_waited(struct om_sched *s, uint32_t seq, int r, uint32_t result, u
  * linked through next, or NULL */
 struct om_job *om_sched_collect(struct om_sched *s);
 int om_sched_seq_done(const struct om_sched *s, uint32_t seq);
+/* Watchdog, once per completion-thread iteration (NOW_MS any monotonic clock): when the head job
+ * has waited on the same fence for LIMIT_MS (0: at once), give up on it: a job with its own GPU
+ * work fails (expired, OM_FAIL_EXPIRED), and its fence counts as passed for the ordering of later
+ * jobs (not for om_sched_seq_done: the GPU may still use the memory). Returns the jobs given up
+ * on (0 or 1); the caller then treats the GPU as lost (OM_LOST_STUCK, s->expired_hi). */
+int om_sched_watchdog(struct om_sched *s, uint64_t now_ms, uint64_t limit_ms);
+/* how J failed (enum om_fail): J->fail, else from J->err, BAD_KIND for a job that failed
+ * while encoding (err 1, no submit error), OM_FAIL_NONE when it did not fail */
+int om_job_fail(const struct om_job *j, int bad_kind);
 
 /* ---- OGPU_SUBMIT2 resource lists (API 3, docs/metal-m10.md "API 3: OGPU_SUBMIT2") */
 

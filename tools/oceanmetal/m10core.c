@@ -16,6 +16,13 @@
  *      commit order; post_gpu runs before retired.
  *   5. After a failure (submit error, or the kernel aborted a submit) the
  *      job's remaining segments are skipped; it still retires in order.
+ *   6. Abort classification: the first job seen aborted after a recovery
+ *      held the oldest unfinished submit (Timeout); jobs whose first submit
+ *      was queued before that recovery are its victims. A job whose earlier
+ *      submit was aborted fails even when its last one ran (a recovery
+ *      between its ranges).
+ *   7. Watchdog: a head job that waited on one fence for the limit gives up
+ *      (expired); later jobs order behind its fence as if it had passed.
  * SPDX-License-Identifier: MIT
  */
 #include "m10core.h"
@@ -31,6 +38,12 @@ om_sched_init(struct om_sched *s, const struct om_sched_ops *ops, void *ctx)
 	s->last_seq = s->done = 0;
 	s->any = s->done_valid = 0;
 	s->njobs = 0;
+	s->abort_hi = s->expired_hi = 0;
+	s->abort_valid = s->expired_valid = 0;
+	s->wd_job = 0;
+	s->wd_seq = 0;
+	s->wd_since = 0;
+	s->naborted = s->nvictims = s->nexpired = 0;
 }
 
 int
@@ -45,6 +58,32 @@ note_done(struct om_sched *s, uint32_t done)
 	if (!s->done_valid || om_seq_ge(done, s->done)) {
 		s->done = done;
 		s->done_valid = 1;
+	}
+}
+
+/* SEQ no longer holds up later jobs: finished, aborted, or given up on by the watchdog */
+static int
+seq_passed(const struct om_sched *s, uint32_t seq)
+{
+	return om_sched_seq_done(s, seq) || (s->expired_valid && om_seq_ge(s->expired_hi, seq));
+}
+
+/* the kernel aborted (some of) J's GPU work; DONE: what OGPU_WAIT reported with it (rule 6) */
+static void
+job_aborted(struct om_sched *s, struct om_job *j, uint32_t done)
+{
+	if (!j->aborted) {
+		int victim = s->abort_valid && om_seq_ge(s->abort_hi, j->first_seq);
+		if (!j->fail || j->fail == OM_FAIL_INTERNAL) {
+			j->fail = victim ? OM_FAIL_VICTIM : OM_FAIL_TIMEOUT;
+		}
+		s->naborted++;
+		s->nvictims += (uint32_t)victim;
+	}
+	j->failed = j->aborted = 1;
+	if (!s->abort_valid || om_seq_ge(done, s->abort_hi)) {
+		s->abort_hi = done;
+		s->abort_valid = 1;
 	}
 }
 
@@ -67,7 +106,7 @@ check_job(struct om_sched *s, struct om_job *j)
 		return 0;
 	}
 	if (res == OM_WAIT_ABORTED) {
-		j->failed = j->aborted = 1;
+		job_aborted(s, j, done);
 	}
 	j->unchecked = 0;
 	j->need_post = 1;
@@ -95,11 +134,18 @@ om_sched_pump(struct om_sched *s)
 					return;
 				}
 				uint32_t seq = 0;
+				j->seg[j->cur].sent = 0;
 				int e = s->ops->submit(s->ctx, j, sg, &seq);
 				if (e) {
 					j->failed = 1;
 					j->err = e;
 				} else {
+					if (!j->has_gpu) {
+						j->first_seq = seq;
+					}
+					j->nsub++;
+					j->seg[j->cur].seq = seq;
+					j->seg[j->cur].sent = 1;
 					j->last_seq = seq;
 					j->has_gpu = 1;
 					j->unchecked = 1;
@@ -144,6 +190,9 @@ om_sched_add(struct om_sched *s, struct om_job *j)
 	j->cur = 0;
 	j->full = 0;
 	j->has_gpu = j->has_seq = j->unchecked = j->need_post = 0;
+	j->aborted = j->expired = 0;
+	j->first_seq = 0;
+	j->nsub = 0;
 	*s->tail = j;
 	s->tail = &j->next;
 	s->njobs++;
@@ -164,7 +213,7 @@ om_sched_wait_target(const struct om_sched *s, uint32_t *seq)
 		*seq = j->last_seq;     /* its own GPU work (a CPU step or its retirement waits for it) */
 		return 1;
 	}
-	if (j->full && j->has_seq && !om_sched_seq_done(s, j->seq)) {
+	if (j->full && j->has_seq && !seq_passed(s, j->seq)) {
 		*seq = j->seq;
 		return 1;
 	}
@@ -192,7 +241,7 @@ om_sched_waited(struct om_sched *s, uint32_t seq, int r, uint32_t result, uint32
 	note_done(s, done);
 	if (mine && result != OM_WAIT_BUSY) {
 		if (result == OM_WAIT_ABORTED) {
-			j->failed = j->aborted = 1;
+			job_aborted(s, j, done);
 		}
 		j->unchecked = 0;
 		j->need_post = 1;
@@ -208,7 +257,20 @@ om_sched_collect(struct om_sched *s)
 		if (j->unchecked && !check_job(s, j)) {
 			break;
 		}
-		if (!j->has_gpu && j->has_seq && !om_sched_seq_done(s, j->seq)) {
+		if (j->has_gpu && j->nsub > 1 && !j->aborted && !j->expired) {
+			/* rule 6: its last submit ran, but an earlier one may have been aborted by a
+			 * recovery while the later ones were being queued (the GPU runs meanwhile) */
+			for (uint32_t i = 0; i < j->nseg; i++) {
+				const struct om_seg *g = &j->seg[i];
+				uint32_t res = OM_WAIT_BUSY, done = 0;
+				if (g->kind == OM_SEG_GPU && g->sent && g->seq != j->last_seq &&
+				    s->ops->wait(s->ctx, g->seq, 0, &res, &done) == 0 && res == OM_WAIT_ABORTED) {
+					job_aborted(s, j, done);
+					break;
+				}
+			}
+		}
+		if (!j->has_gpu && j->has_seq && !seq_passed(s, j->seq)) {
 			uint32_t res = OM_WAIT_BUSY, done = 0;
 			if (s->ops->wait(s->ctx, j->seq, 0, &res, &done) != 0) {
 				note_done(s, j->seq);
@@ -234,12 +296,197 @@ om_sched_collect(struct om_sched *s)
 		if (s->pump_at == j) {
 			s->pump_at = j->next;
 		}
+		if (s->wd_job == j) {
+			s->wd_job = 0;
+		}
 		s->njobs--;
 		j->next = 0;
 		*ot = j;
 		ot = &j->next;
 	}
 	return out;
+}
+
+int
+om_sched_watchdog(struct om_sched *s, uint64_t now_ms, uint64_t limit_ms)
+{
+	uint32_t seq = 0;
+	struct om_job *j = s->head;
+	if (om_sched_wait_target(s, &seq) != 1) {
+		s->wd_job = 0;
+		return 0;
+	}
+	if (s->wd_job != j || s->wd_seq != seq) {
+		s->wd_job = j;
+		s->wd_seq = seq;
+		s->wd_since = now_ms;
+		if (limit_ms) {
+			return 0;
+		}
+	}
+	if (now_ms - s->wd_since < limit_ms) {
+		return 0;
+	}
+	if (j->unchecked && j->last_seq == seq) {
+		j->failed = j->expired = 1;
+		j->fail = OM_FAIL_EXPIRED;
+		j->unchecked = 0;
+		j->need_post = 1;       /* what it wrote so far, as after an abort */
+	}
+	if (!s->expired_valid || om_seq_ge(seq, s->expired_hi)) {
+		s->expired_hi = seq;
+		s->expired_valid = 1;
+	}
+	s->nexpired++;
+	s->wd_job = 0;
+	return 1;
+}
+
+int
+om_job_fail(const struct om_job *j, int bad_kind)
+{
+	if (!j->failed) {
+		return OM_FAIL_NONE;
+	}
+	if (j->fail) {
+		return j->fail;
+	}
+	if (j->err == 1 && j->nsub == 0) {
+		return bad_kind ? bad_kind : OM_FAIL_INTERNAL;
+	}
+	return om_fail_from_errno(j->err);
+}
+
+/* ------------------------------------------------------------ failures as Metal errors */
+
+static const struct {
+	long code;
+	const char *desc;
+} k_fail[OM_FAIL_N] = {
+	[OM_FAIL_NONE] = { 0, "No Error (00000000:kIOAccelCommandBufferCallbackErrorNone)" },
+	[OM_FAIL_INTERNAL] = { OM_MTLERR_INTERNAL, "Internal Error (00000001:kIOAccelCommandBufferCallbackErrorInternal)" },
+	[OM_FAIL_TIMEOUT] = { OM_MTLERR_TIMEOUT, "Caused GPU Timeout Error (00000002:kIOAccelCommandBufferCallbackErrorTimeout)" },
+	[OM_FAIL_VICTIM] = { OM_MTLERR_INTERNAL,
+	    "Discarded (victim of GPU error/recovery) (00000005:kIOAccelCommandBufferCallbackErrorInnocentVictim)" },
+	[OM_FAIL_EXPIRED] = { OM_MTLERR_TIMEOUT, "Caused GPU Timeout Error (00000002:kIOAccelCommandBufferCallbackErrorTimeout)" },
+	[OM_FAIL_DEVLOST] = { OM_MTLERR_ACCESSREVOKED,
+	    "Ignored (GPU hung, not ready or lost) (00000004:kIOAccelCommandBufferCallbackErrorSubmissionsIgnored)" },
+	[OM_FAIL_NOMEM] = { OM_MTLERR_OUTOFMEMORY, "Insufficient Memory (00000008:kIOAccelCommandBufferCallbackErrorOutOfMemory)" },
+	[OM_FAIL_INVALID] = { OM_MTLERR_INVALIDRESOURCE,
+	    "Invalid Resource (00000009:kIOAccelCommandBufferCallbackErrorInvalidResource)" },
+};
+
+long
+om_fail_code(int fail)
+{
+	return fail >= 0 && fail < OM_FAIL_N ? k_fail[fail].code : OM_MTLERR_INTERNAL;
+}
+
+const char *
+om_fail_desc(int fail)
+{
+	return fail >= 0 && fail < OM_FAIL_N ? k_fail[fail].desc : k_fail[OM_FAIL_INTERNAL].desc;
+}
+
+int
+om_fail_from_errno(int e)
+{
+	switch (e) {
+	case 0:
+		return OM_FAIL_NONE;
+	case OM_ETIMEDOUT:
+		return OM_FAIL_TIMEOUT;
+	case OM_EIO:
+	case OM_ENXIO:
+	case OM_EBADF:
+		return OM_FAIL_DEVLOST;
+	case OM_ENOMEM:
+	case OM_ENOSPC:
+		return OM_FAIL_NOMEM;
+	case OM_EINVAL:
+		return OM_FAIL_INVALID;
+	default:
+		return OM_FAIL_INTERNAL;
+	}
+}
+
+int
+om_alloc_exhausted(int e)
+{
+	return e == OM_ENOMEM || e == OM_ENOSPC || e == OM_EMFILE || e == OM_ENFILE || e == OM_EFBIG;
+}
+
+/* ------------------------------------------------------------ device health */
+
+int
+om_errno_lost(int e)
+{
+	return e == OM_EIO ? OM_LOST_HUNG : e == OM_ENXIO ? OM_LOST_NOTREADY : e == OM_EBADF ? OM_LOST_FD : OM_LOST_NONE;
+}
+
+const char *
+om_lost_desc(int why)
+{
+	switch (why) {
+	case OM_LOST_HUNG:
+		return "the GPU is hung (EIO, or OGPU_INFO ready 0 after an abort; boot-arg oceanrecover=1 recovers instead)";
+	case OM_LOST_NOTREADY:
+		return "the GPU is not ready (ENXIO)";
+	case OM_LOST_FD:
+		return "/dev/oceangpu is gone (EBADF)";
+	case OM_LOST_STUCK:
+		return "the kernel did not end a submit within the watchdog limit";
+	default:
+		return "usable";
+	}
+}
+
+int
+om_health_lose(struct om_health *h, int why, uint32_t seq, uint64_t now_ms)
+{
+	if (why == OM_LOST_NONE) {
+		return 0;
+	}
+	int fresh = !h->lost;
+	if (fresh) {
+		h->lost = 1;
+		h->since_ms = now_ms;
+		h->nlost++;
+		h->has_stuck = 0;
+	}
+	if (fresh || why == OM_LOST_FD || (why == OM_LOST_HUNG && h->why != OM_LOST_FD)) {
+		h->why = (uint8_t)why;  /* the worse reason wins: a dead fd needs a re-open */
+	}
+	if (why == OM_LOST_STUCK && (!h->has_stuck || om_seq_ge(seq, h->stuck_seq))) {
+		h->has_stuck = 1;
+		h->stuck_seq = seq;
+	}
+	h->probe_at_ms = now_ms + OM_PROBE_MS;
+	return fresh;
+}
+
+int
+om_health_check(struct om_health *h, uint64_t now_ms, int (*probe)(void *ctx, const struct om_health *h), void *ctx,
+                int *back)
+{
+	*back = 0;
+	if (!h->lost) {
+		return 0;
+	}
+	if ((int64_t)(now_ms - h->probe_at_ms) >= 0) {
+		h->probe_at_ms = now_ms + OM_PROBE_MS;
+		h->nprobe++;
+		if (probe(ctx, h)) {
+			h->lost = 0;
+			h->has_stuck = 0;
+			h->why = OM_LOST_NONE;
+			h->nback++;
+			*back = 1;
+			return 0;
+		}
+	}
+	h->nfast++;
+	return 1;
 }
 
 /* ------------------------------------------------------------ SUBMIT2 resource lists */

@@ -1,0 +1,595 @@
+ocean: GPU DVFS governor: busy counter, 16 ms windows, soft slumber after 80 ms idle (oceangpufreq=4)
+
+docs/gpu-dvfs.md 3.1-3.3, idle stage I1. Only oceangpufreq=4 changes
+anything; without it ocean_gpu_queue returns from the new hook at once and
+og_cp_regs writes nothing new.
+
+Busy signal: RBBM_PERFCTR_CNTL 1, GPU_BUSY_MASKED 0xffffffff, RBBM_0 =
+PERF_RBBM_STATUS_MASKED (6), RBBM_1 = ALWAYS_COUNT, written in og_cp_regs so
+a recovery soft reset gets them again (a counter that went backwards starts
+a new window). busy us = busy cycles / f, total us = always-on / 19.2.
+
+og_gov_tick, a thread call every 16 ms while awake; a window closes at
+>= 15 ms: load >= 85 % one level up; >= 95 % twice in a row, or 50 ms of busy
+time over consecutive >= 85 % windows (stock CEILING), straight to the cap;
+load x f / f(next) < 60 % three windows in a row, one level down. One change
+per window, levels 7 (133.3 MHz) up to og_cap_now() (oceangpumax, thermal,
+TSENS, GPLL3 health), so never above the 2088 cap and never above the DT.
+A level moved by the thermal tick restarts the window from there.
+
+Idle: 80 ms without a submit and nothing in flight: level 8 (XO, GPLL3 off,
+mem-acc 1, CX floor), GPU DDR vote 0, tick stopped. ocean_gpu_queue wakes it
+to level 5 (320 MHz, or the cap if slower) before writing WPTR, under
+og_freq_lock, so no submit is ever queued at the slumber rate. The governor
+starts asleep after the boot self-tests; the first submit wakes it.
+
+Logging: level change, slumber and wake lines at most 4 per second (the
+rest counted), RPM ACK lines off in this mode (NACKs still logged), and
+every 10 s from the thermal tick: ms at each level, changes, wakes,
+slumbers, cap and TSENS 15.
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index 8956823..9f0765a 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -18,8 +18,8 @@
+  * oceanrecover=1 soft-resets and restarts a hung GPU (og_recover); =3 also
+  * runs broken command buffers to test it (ocean_gpudev.c).
+  * oceangpufreq (patch 2087, default 0 = off) probes the GPU clocks (1),
+- * sweeps 19.2 MHz up to the cap (2) or holds a level (3NN):
+- * og_set_level_locked. oceangpumax (patch 2088, default 4 = 400 MHz) is the
++ * sweeps 19.2 MHz up to the cap (2), holds a level (3NN) or runs the
++ * governor (4, patch 2089: og_gov_tick): og_set_level_locked. oceangpumax (patch 2088, default 4 = 400 MHz) is the
+  * cap; 3..0 allow the GPLL3 levels 510-725 MHz.
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+@@ -670,6 +670,8 @@ og_ring_submit(vm_offset_t ring, uint64_t ring_pa, uint32_t *wptr, const uint32_
+ 	return done;
+ }
+ 
++static void og_gov_counters(void);      /* GPU DVFS governor (patch 2089), below */
++
+ /* the a5xx_hw_init registers, the ring and the interrupt mask (M3, and again after a soft reset) */
+ static void
+ og_cp_regs(uint64_t ring_pa)
+@@ -689,6 +691,7 @@ og_cp_regs(uint64_t ring_pa)
+ 	og_gpu_w(0x801, (uint32_t)(ring_pa >> 32));
+ 	og_gpu_w(0x802, 0x0800020cu);
+ 	og_gpu_w(0x38, 0x1190037eu);
++	og_gov_counters();                      /* oceangpufreq=4 only */
+ }
+ 
+ static bool
+@@ -1744,6 +1747,8 @@ og_wait_locked(uint32_t seq, uint64_t deadline)
+ 	}
+ }
+ 
++static void og_gov_submit(void);        /* GPU DVFS governor (patch 2089): wake from soft slumber */
++
+ /* put an IB on the ring; *seq_out is its fence. timeout_ms (1..10000) is its time limit once it is the oldest */
+ int
+ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq_out)
+@@ -1751,6 +1756,7 @@ ocean_gpu_queue(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *seq
+ 	if (ndw == 0 || ndw > 0xfffffu || (ib_pa & 3u) != 0 || timeout_ms == 0 || timeout_ms > 10000) {
+ 		return EINVAL;
+ 	}
++	og_gov_submit();                        /* oceangpufreq=4: back to 320 MHz first if it slept */
+ 	lck_mtx_lock(&og_sub_lock);
+ 	og_check_locked();
+ 	while (og_ready && !og_hung && og_seq - og_done >= OG_INFLIGHT - 1u) {
+@@ -1877,6 +1883,9 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+  *               cap, back down to 8, the M4 self-test and the triangle at each
+  *   3NN         hold level NN (300..308) after the boot self-tests, for user
+  *               space
++ *   4           the governor (patch 2089, og_gov_tick below): busy-driven
++ *               levels between 7 and the cap, soft slumber at 19.2 MHz when
++ *               idle, woken by the next submit
+  * Boot-arg oceangpumax=<level> (patch 2088) is the fastest level allowed:
+  * default 4 (400 MHz, GPLL0 only). The GPLL3 levels 3 (510), 2 (560),
+  * 1 (650) and 0 (725 MHz) need it set explicitly (oceangpumax=3 .. 0). It
+@@ -1933,6 +1942,7 @@ int ocean_gpu_temp(int *decidegrees);
+ #define OG_THERM_MS     250u            /* stock passive polling */
+ #define OG_BUS_MIN_KBPS 1689600u        /* bus index 1: kgsl's least vote while the GPU is on */
+ #define OG_NLVL         9u
++#define OG_FREQ_GOV     4u              /* oceangpufreq=4: the governor (patch 2089) */
+ 
+ /* GPLL3 registers (offsets from GCC 0x1800000) and MODE bits */
+ #define OG_PLL_MODE     0x22000u
+@@ -2371,6 +2381,23 @@ og_votes_down(unsigned a)
+ 
+ static void og_therm_start_locked(void);
+ 
++/* oceangpufreq=4 statistics (patch 2089): time per level, changes */
++static uint64_t og_lvl_abs[OG_NLVL], og_lvl_since;
++static unsigned og_st_changes, og_st_quiet, og_st_wakes, og_st_slumbers;
++
++/* og_freq_lock held: the clock runs at level a now */
++static void
++og_level_is(unsigned a)
++{
++	uint64_t now = mach_absolute_time();
++	if (og_lvl_since != 0) {
++		og_lvl_abs[og_cur_level] += now - og_lvl_since;
++		og_lvl_since = now;
++	}
++	og_st_changes += a != og_cur_level;
++	og_cur_level = a;
++}
++
+ #define OG_SL_FORCE     1u      /* send the votes for n even if it is the current level */
+ #define OG_SL_QUIET     2u      /* no line on success, no clock measurement */
+ 
+@@ -2425,7 +2452,7 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 		us = og_clk_to(o, n, &at);
+ 		if (us < 0) {
+ 			og_votes_down(at);
+-			og_cur_level = at;
++			og_level_is(at);
+ 			return EIO;
+ 		}
+ 	} else {
+@@ -2434,12 +2461,12 @@ og_set_level_locked(unsigned n, unsigned flags)
+ 			if (at != o) {
+ 				og_votes_down(at);
+ 			}
+-			og_cur_level = at;
++			og_level_is(at);
+ 			return EIO;
+ 		}
+ 		og_votes_down(n);
+ 	}
+-	og_cur_level = n;
++	og_level_is(n);
+ 	if (n != OG_NLVL - 1) {
+ 		og_therm_start_locked();
+ 	}
+@@ -2499,6 +2526,8 @@ ocean_gpufreq_votes(void)
+ 	return e;
+ }
+ 
++static void og_gov_summary_locked(bool valid, int dc);
++
+ /*
+  * Thermal, every 250 ms from the first switch away from XO (stock gpu0-step:
+  * passive trip 95 C, 250 ms polling). og_freq_lock held for the decision.
+@@ -2533,6 +2562,9 @@ og_therm_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ 		    og_cap_now(), e);
+ 	}
+ 	ticks++;
++	if (og_freq_mode == OG_FREQ_GOV && ticks % (10000u / OG_THERM_MS) == 0) {
++		og_gov_summary_locked(valid, dc);
++	}
+ 	if (og_freq_mode >= 300 && (ticks % (10000u / OG_THERM_MS) == 0 ||
+ 	    (valid && dc >= OG_CLEAR_DC && ticks % (1000u / OG_THERM_MS) == 0))) {
+ 		printf("OCEAN GPUFREQ: hold level %u: tsens15 %d.%d C%s, cap %u\n", og_cur_level, OG_DC(valid ? dc : 0),
+@@ -2573,6 +2605,327 @@ ocean_gpufreq_hold(unsigned lvl)
+ 	return ocean_gpufreq_set(lvl);
+ }
+ 
++/*
++ * oceangpufreq=4: the governor (patch 2089; docs/gpu-dvfs.md 3.1-3.3, the
++ * shape of stock kgsl's mechanics, not its TrustZone algorithm).
++ * Busy signal: RBBM_PERFCTR_RBBM_0 = PERF_RBBM_STATUS_MASKED (6), busy GPU
++ * cycles at the gfx3d clock, against the 19.2 MHz always-on counter, both
++ * set up in og_cp_regs (so again after a soft reset); busy us = cycles / f.
++ * A thread call every 16 ms closes a window once it holds >= 15 ms
++ * (timer slack), load = busy / total:
++ *   up      load >= 85 %: one level faster
++ *   jump    load >= 95 % in two windows in a row, or 50 ms of busy time
++ *           over consecutive >= 85 % windows (stock CEILING): to the cap
++ *   down    load x f / f(next slower) < 60 % in 3 windows in a row: one
++ *           level slower (25 points of hysteresis)
++ * at most one change per window, between level 7 (133.3 MHz) and the cap
++ * (oceangpumax, thermal, TSENS, GPLL3 health; og_cap_now).
++ * Idle (I1: the GPU stays powered, rate and votes only): after 80 ms
++ * without a submit and with nothing in flight, level 8 (XO), GPLL3 off,
++ * mem-acc 1, CX at the floor, the GPU's DDR vote 0, and the tick stops.
++ * ocean_gpu_queue wakes it to level 5 (320 MHz, stock initial-pwrlevel; or
++ * the cap if that is slower) before it writes WPTR; og_freq_lock orders the
++ * wake against the slumber decision, so no submit is queued at the
++ * slumber rate. Level changes are logged at most 4 per second; every 10 s
++ * the thermal tick prints the time in each level and the temperature.
++ * Lock order: og_freq_lock, then og_sub_lock.
++ */
++#define OG_GOV_MS       16u
++#define OG_GOV_WIN_US   15000u
++#define OG_GOV_IDLE_MS  80u
++#define OG_GOV_START    5u
++#define OG_GOV_FLOOR    7u
++#define OG_GOV_UP       85u
++#define OG_GOV_JUMP     95u
++#define OG_GOV_DOWN     60u
++#define OG_GOV_CEIL_US  50000u
++_Static_assert(OG_GOV_START < OG_GOV_FLOOR && OG_GOV_FLOOR < OG_NLVL - 1 && OG_GOV_START >= OG_PARK,
++    "the governor wakes on GPLL0 and stays above XO while awake");
++
++int ocean_gpufreq_gov_start(void);
++extern void ocean_rpm_set_quiet(bool quiet);
++
++static thread_call_t og_gov_tc;
++static bool og_gov_on, og_gov_asleep, og_gov_zero_logged;
++static uint64_t og_gov_last;                    /* the last submit (abs) */
++static uint64_t og_gov_b0, og_gov_a0;           /* busy / always-on counters at the window start */
++static uint64_t og_gov_wbusy, og_gov_wtotal;    /* the open window (us) */
++static uint64_t og_gov_run;                     /* busy us over consecutive >= 85 % windows */
++static unsigned og_gov_base, og_gov_hi, og_gov_low, og_gov_nsub, og_gov_zero;
++
++static void
++og_gov_counters(void)
++{
++	if (og_freq_mode != OG_FREQ_GOV) {
++		return;
++	}
++	og_gpu_w(0x464, 1);                     /* RBBM_PERFCTR_CNTL */
++	og_gpu_w(0x46f, 0xffffffffu);           /* RBBM_PERFCTR_GPU_BUSY_MASKED */
++	og_gpu_w(0x46b, 6);                     /* RBBM_0: PERF_RBBM_STATUS_MASKED (busy) */
++	og_gpu_w(0x46c, 0);                     /* RBBM_1: PERF_RBBM_ALWAYS_COUNT */
++}
++
++/* og_freq_lock held: at most 4 governor lines per second; the rest are counted */
++static bool
++og_gov_log_ok(void)
++{
++	static uint64_t t0;
++	static unsigned n;
++	uint64_t now = mach_absolute_time(), sec;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec);
++	if (now - t0 >= sec) {
++		t0 = now;
++		n = 0;
++	}
++	if (n < 4) {
++		n++;
++		return true;
++	}
++	og_st_quiet++;
++	return false;
++}
++
++static uint64_t
++og_abs_ms(uint64_t abs)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++/* og_freq_lock held: a new window from now, at the current level */
++static void
++og_gov_rebase(void)
++{
++	og_gov_b0 = og_ctr64(0x3b0);
++	og_gov_a0 = og_ctr64(0x4d2);
++	og_gov_base = og_cur_level;
++	og_gov_wbusy = og_gov_wtotal = 0;
++	og_gov_nsub = 0;
++}
++
++static void
++og_gov_arm(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(OG_GOV_MS, NSEC_PER_MSEC, &deadline);
++	(void)thread_call_enter_delayed(og_gov_tc, deadline);
++}
++
++/* nothing queued is still running */
++static bool
++og_gpu_idle(void)
++{
++	lck_mtx_lock(&og_sub_lock);
++	bool idle = og_update_done() == og_seq;
++	lck_mtx_unlock(&og_sub_lock);
++	return idle;
++}
++
++/* og_freq_lock held: 80 ms idle: XO, GPLL3 off, CX floor, GPU DDR vote 0; the tick stops */
++static void
++og_gov_slumber_locked(uint64_t idle_ms)
++{
++	unsigned o = og_cur_level;
++	og_req_level = OG_NLVL - 1;
++	int e = og_set_level_locked(OG_NLVL - 1, OG_SL_QUIET);
++	if (e == 0 && ocean_rpm_bimc_vote(1, 0, 0) != 0) {
++		e = EIO;                        /* the bus vote stays at its XO value: harmless */
++	}
++	og_gov_asleep = og_cur_level == OG_NLVL - 1;
++	og_st_slumbers += og_gov_asleep;
++	if (e != 0 || og_gov_log_ok()) {
++		printf("OCEAN GPUFREQ: idle: soft slumber after %llu ms: level %u -> %u (19.2 MHz, CX floor, GPU bus vote 0): %d\n",
++		    idle_ms, o, og_cur_level, e);
++	}
++}
++
++static void
++og_gov_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	lck_mtx_lock(&og_freq_lock);
++	if (!og_gov_on || og_gov_asleep) {
++		lck_mtx_unlock(&og_freq_lock);
++		return;                         /* the next submit re-arms it */
++	}
++	uint64_t idle_ms = og_abs_ms(mach_absolute_time() - og_gov_last);
++	if (idle_ms >= OG_GOV_IDLE_MS && og_gpu_idle()) {
++		og_gov_slumber_locked(idle_ms);
++		if (og_gov_asleep) {
++			lck_mtx_unlock(&og_freq_lock);
++			return;
++		}
++	}
++	unsigned cur = og_cur_level;
++	if (cur != og_gov_base) {
++		og_req_level = cur;             /* the thermal tick (or a failure) moved it: start over there */
++		og_gov_rebase();
++		goto out;
++	}
++	uint64_t b = og_ctr64(0x3b0), a = og_ctr64(0x4d2);
++	if (b < og_gov_b0 || a < og_gov_a0) {
++		og_gov_rebase();                /* counters reset (soft reset / recovery) */
++		goto out;
++	}
++	uint64_t db = b - og_gov_b0, da = a - og_gov_a0;
++	og_gov_b0 = b;
++	og_gov_a0 = a;
++	og_gov_wbusy += db * 1000000u / og_lvl[cur].hz;
++	og_gov_wtotal += da * 10u / 192u;
++	if (og_gov_wtotal < OG_GOV_WIN_US) {
++		goto out;
++	}
++	uint64_t total = og_gov_wtotal, busy = MIN(og_gov_wbusy, total);
++	unsigned load = (unsigned)(busy * 100u / total), nsub = og_gov_nsub;
++	og_gov_wbusy = og_gov_wtotal = 0;
++	og_gov_nsub = 0;
++	if (busy == 0 && nsub != 0) {
++		if (++og_gov_zero == 3 && !og_gov_zero_logged) {
++			og_gov_zero_logged = true;
++			printf("OCEAN GPUFREQ: gov: the busy counter did not move in 3 windows with submits (RBBM_0 %#llx): "
++			    "load reads 0 %%, so the governor stays low\n", b);
++		}
++	} else {
++		og_gov_zero = 0;
++	}
++	unsigned cap = og_cap_now(), lo = MAX(OG_GOV_FLOOR, cap), next = cur;
++	const char *why = "";
++	og_gov_hi = load >= OG_GOV_JUMP ? og_gov_hi + 1 : 0;
++	og_gov_run = load >= OG_GOV_UP ? og_gov_run + busy : 0;
++	if (cur < cap) {
++		next = cap;
++		why = " (cap)";
++	} else if (cur > lo) {
++		next = lo;
++		why = " (into range)";
++	} else if (cur > cap && (og_gov_hi >= 2 || og_gov_run >= OG_GOV_CEIL_US)) {
++		next = cap;
++		why = og_gov_hi >= 2 ? " (jump: >= 95 % twice)" : " (jump: 50 ms busy)";
++	} else if (cur > cap && load >= OG_GOV_UP) {
++		next = cur - 1;
++		why = " (up)";
++	} else if (cur < lo) {
++		uint64_t proj = (uint64_t)load * og_lvl[cur].hz / og_lvl[cur + 1].hz;
++		og_gov_low = proj < OG_GOV_DOWN ? og_gov_low + 1 : 0;
++		if (og_gov_low >= 3) {
++			next = cur + 1;
++			why = " (down)";
++		}
++	}
++	if (next != cur) {
++		og_gov_hi = og_gov_low = 0;
++		og_gov_run = 0;
++		og_req_level = next;
++		int e = og_set_level_locked(next, OG_SL_QUIET);
++		og_req_level = og_cur_level;
++		if (e != 0 || og_gov_log_ok()) {
++			int dc = 0;
++			int tv = ocean_gpu_temp(&dc);
++			printf("OCEAN GPUFREQ: gov: load %u%% (busy %llu of %llu us, %u submits) level %u -> %u%s: %u MHz (cap %u, "
++			    "%d.%d C): %d\n", load, busy, total, nsub, cur, og_cur_level, why, og_lvl[og_cur_level].hz / 1000000,
++			    cap, OG_DC(tv == 0 ? dc : 0), e);
++		}
++		og_gov_rebase();
++	}
++out:
++	lck_mtx_unlock(&og_freq_lock);
++	og_gov_arm();
++}
++
++/* ocean_gpu_queue, before the ring is touched: note the submit, wake from soft slumber */
++static void
++og_gov_submit(void)
++{
++	if (og_freq_mode != OG_FREQ_GOV || !og_gov_on) {
++		return;                         /* the default: nothing */
++	}
++	lck_mtx_lock(&og_freq_lock);
++	og_gov_last = mach_absolute_time();
++	og_gov_nsub++;
++	if (og_gov_asleep) {
++		uint64_t t0 = og_gov_last;
++		unsigned l = MAX(OG_GOV_START, og_cap_now());
++		og_req_level = l;
++		int e = og_set_level_locked(l, OG_SL_QUIET);
++		og_req_level = og_cur_level;
++		og_gov_asleep = false;          /* even after a failure: the tick takes over from where it is */
++		og_gov_hi = og_gov_low = 0;
++		og_gov_run = 0;
++		og_gov_rebase();
++		og_gov_nsub = 1;
++		og_st_wakes++;
++		if (e != 0 || og_gov_log_ok()) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			printf("OCEAN GPUFREQ: idle: wake to level %u (%u MHz) in %llu us: %d\n", og_cur_level,
++			    og_lvl[og_cur_level].hz / 1000000, ns / 1000, e);
++		}
++		og_gov_arm();
++	}
++	lck_mtx_unlock(&og_freq_lock);
++}
++
++/* og_freq_lock held, from the thermal tick: the last 10 s */
++static void
++og_gov_summary_locked(bool valid, int dc)
++{
++	if (!og_gov_on) {
++		return;
++	}
++	og_level_is(og_cur_level);              /* close the running level's time */
++	uint64_t ms[OG_NLVL];
++	for (unsigned i = 0; i < OG_NLVL; i++) {
++		ms[i] = og_abs_ms(og_lvl_abs[i]);
++		og_lvl_abs[i] = 0;
++	}
++	printf("OCEAN GPUFREQ: gov: 10 s: ms at 725 %llu, 650 %llu, 560 %llu, 510 %llu, 400 %llu, 320 %llu, 200 %llu, "
++	    "133 %llu, 19.2 %llu; %u changes (%u lines not logged), %u wakes, %u slumbers; level %u%s, cap %u (%s), "
++	    "tsens15 %d.%d C%s\n", ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], og_st_changes,
++	    og_st_quiet, og_st_wakes, og_st_slumbers, og_cur_level, og_gov_asleep ? " (asleep)" : "", og_cap_now(),
++	    og_cap_why(), OG_DC(valid ? dc : 0), valid ? "" : " (not valid)");
++	og_st_changes = og_st_quiet = og_st_wakes = og_st_slumbers = 0;
++}
++
++/* oceangpufreq=4, after the boot self-tests: start asleep at XO; the first submit wakes it */
++int
++ocean_gpufreq_gov_start(void)
++{
++	if (og_freq_mode != OG_FREQ_GOV) {
++		return EPERM;
++	}
++	if (!og_freq_map() || !og_ready) {
++		return EINVAL;
++	}
++	int dc = 0;
++	(void)ocean_gpu_temp(&dc);              /* marks TSENS as seen when it reads valid */
++	lck_mtx_lock(&og_freq_lock);
++	if (og_gov_on) {
++		lck_mtx_unlock(&og_freq_lock);
++		return 0;
++	}
++	og_gov_tc = thread_call_allocate(og_gov_tick, NULL);
++	if (og_gov_tc == NULL) {
++		lck_mtx_unlock(&og_freq_lock);
++		printf("OCEAN GPUFREQ: gov: no thread call\n");
++		return ENOMEM;
++	}
++	og_gov_counters();
++	og_lvl_since = mach_absolute_time();
++	og_req_level = og_cur_level;
++	og_gov_last = og_lvl_since;
++	og_gov_asleep = true;
++	ocean_rpm_set_quiet(true);              /* RPM ACK lines off; NACKs are still logged */
++	og_gov_on = true;
++	unsigned cap = og_cap_now();
++	lck_mtx_unlock(&og_freq_lock);
++	printf("OCEAN GPUFREQ: gov: on: levels %u-%u (%u-133 MHz; cap %s), %u ms windows, up at %u %%, to the cap at %u %% "
++	    "twice or %u ms busy, down below %u %% projected 3 times, soft slumber after %u ms idle, wake at level %u; "
++	    "asleep at 19.2 MHz until the first submit\n", cap, OG_GOV_FLOOR, og_lvl[cap].hz / 1000000, og_cap_why(),
++	    OG_GOV_MS, OG_GOV_UP, OG_GOV_JUMP, OG_GOV_CEIL_US / 1000u, OG_GOV_DOWN, OG_GOV_IDLE_MS,
++	    MAX(OG_GOV_START, cap));
++	return 0;
++}
++
+ /*
+  * Boot 70: with interrupted SCM calls resumed as Linux does, init_image is
+  * the call that gets interrupted (33 resumes, then 0/0) and auth_and_reset
+@@ -2805,9 +3158,9 @@ ocean_gpu_start(void)
+ 	(void)PE_parse_boot_argn("oceanirq", &og_irq_flags, sizeof(og_irq_flags));
+ 	(void)PE_parse_boot_argn("oceanrecover", &og_recover_flags, sizeof(og_recover_flags));
+ 	(void)PE_parse_boot_argn("oceangpufreq", &og_freq_mode, sizeof(og_freq_mode));
+-	if (og_freq_mode != 0 && og_freq_mode != 1 && og_freq_mode != 2 &&
++	if (og_freq_mode != 0 && og_freq_mode != 1 && og_freq_mode != 2 && og_freq_mode != OG_FREQ_GOV &&
+ 	    (og_freq_mode < 300 || og_freq_mode >= 300 + OG_NLVL)) {
+-		printf("OCEAN GPUFREQ: oceangpufreq=%u not understood (0, 1, 2 or 300-308): off\n", og_freq_mode);
++		printf("OCEAN GPUFREQ: oceangpufreq=%u not understood (0, 1, 2, 4 or 300-308): off\n", og_freq_mode);
+ 		og_freq_mode = 0;
+ 	}
+ 	uint32_t cap = OG_DEFAULT_CAP;
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index d53ef88..5ab4fb0 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -44,7 +44,8 @@
+  * the first triangle (M5, od_tritest below), then again on the panel
+  * (od_panel_tri). od_asynctest checks API 2 from the kernel at every start.
+  * oceangpufreq=2 / 3NN then sweeps or holds a GPU clock level (od_freqsweep,
+- * od_freqhold; patch 2087; up to the oceangpumax cap, patch 2088).
++ * od_freqhold; patch 2087; up to the oceangpumax cap, patch 2088);
++ * oceangpufreq=4 starts the governor after the self-tests (patch 2089).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -206,6 +207,7 @@ extern int ocean_gpufreq_votes(void);
+ extern int ocean_gpufreq_hold(unsigned lvl);
+ extern uint32_t ocean_gpufreq_hz(unsigned lvl);
+ extern unsigned ocean_gpufreq_cap(void);
++extern int ocean_gpufreq_gov_start(void);
+ extern int ocean_gpu_temp(int *decidegrees);
+ 
+ #define OD_MAXBUF       256
+@@ -1720,6 +1722,11 @@ ocean_gpudev_init(void)
+ 		od_freqsweep();
+ 	} else if (freq >= 300 && ocean_gpu_ready()) {
+ 		od_freqhold(freq - 300);
++	} else if (freq == 4 && ocean_gpu_ready()) {
++		int e = ocean_gpufreq_gov_start();     /* patch 2089: the governor, from the first submit on */
++		if (e != 0) {
++			printf("OCEAN GPUFREQ: gov: not started (%d); the GPU stays at 19.2 MHz\n", e);
++		}
+ 	}
+ 	lck_mtx_unlock(&od_lock);
+ }
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+index f56625f..7e36bb4 100644
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -30,6 +30,8 @@
+  *   BIMC        apps-wide: "bslv" 0 (slv-ebi) "bw" = the sum of every
+  *               client's ab, "clk2" 0 "KHz" = the largest ib / 8 bytes;
+  *               clients: the crypto vote (pil-tz's), the GPU.
++ * ocean_rpm_set_quiet(true) (the GPU governor, patch 2089) leaves out the
++ * ACK lines of these two votes; NACKs are always logged.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -46,6 +48,7 @@ int ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const
+ void ocean_rpm_crypto_bus_vote(void);
+ int ocean_rpm_cx_level(uint32_t lvl);
+ int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
++void ocean_rpm_set_quiet(bool quiet);
+ 
+ #define OR_SMEM_PA      0x86300000u
+ #define OR_SMEM_SIZE    0x100000u
+@@ -449,6 +452,13 @@ ocean_rpm_crypto_bus_vote(void)
+ #define OR_CX_MAX       0x180u
+ static uint32_t or_cx_sent;             /* 0: nothing sent yet */
+ static bool or_swen_sent;
++static bool or_quiet;                   /* the GPU governor (oceangpufreq=4): only NACKs are logged */
++
++void
++ocean_rpm_set_quiet(bool quiet)
++{
++	or_quiet = quiet;
++}
+ 
+ int
+ ocean_rpm_cx_level(uint32_t lvl)
+@@ -465,7 +475,9 @@ ocean_rpm_cx_level(uint32_t lvl)
+ 	}
+ 	if (r == 0 && lvl != or_cx_sent) {
+ 		r = or_send_locked(0, FOURCC('s', 'm', 'p', 'a'), 2, FOURCC('v', 'l', 'v', 'l'), &lvl, 4, &us);
+-		printf("OCEAN RPM: cx vlvl %#x %s (%u us)\n", lvl, r == 0 ? "ack" : "NACK", us);
++		if (r != 0 || !or_quiet) {
++			printf("OCEAN RPM: cx vlvl %#x %s (%u us)\n", lvl, r == 0 ? "ack" : "NACK", us);
++		}
+ 		if (r == 0) {
+ 			or_cx_sent = lvl;
+ 		}
+@@ -522,6 +534,9 @@ ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib)
+ 		r = -1;
+ 	}
+ 	lck_mtx_unlock(&or_lock);
++	if (r == 0 && or_quiet) {
++		return 0;
++	}
+ 	printf("OCEAN RPM: bimc client %u ab %llu ib %llu: bw %llu %s (%u us), clk2 %u kHz %s (%u us)\n", client, ab, ib,
+ 	    bw, !sb ? "unchanged" : rb == 0 ? "ack" : "NACK", us_bw, khz, rb != 0 ? "not sent" : !sc ? "unchanged" :
+ 	    rc == 0 ? "ack" : "NACK", us_clk);

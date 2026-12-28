@@ -534,3 +534,16 @@ OCEAN GPUFREQ: idle: soft slumber after %u ms / wake to level %u in %u us
 Local copies of the sources read for this plan, with scratch notes:
 `/tmp/claude-1000/-home-therandom--config-Claude-scratch-workspaces-b5f04935-1f23-4194-b5a1-eacee3b1dbc3-cab51b1c-a0d8-4cc3-9609-b7a47375f220-scratch-2026-12-24-b74195/d721d96e-7c69-4908-ab33-7c35aa7258fb/scratchpad/gdvfs-src/`
 and `.../scratchpad/gpu-dvfs-notes.md` (scratch only; may be cleared).
+
+## 7. Implementation status (patches 2087-2089, none tested on the phone yet)
+
+| patch | boot-args | what |
+|---|---|---|
+| 2087 | `oceangpufreq=1` / `=2` / `=3NN` | probe; sweep 19.2-400 MHz; hold level NN |
+| 2088 | `oceangpumax=<0-8>` (default 4) | GPLL3 levels 3-0 (510-725 MHz) only with an explicit cap of 3 or lower; first use of each GPLL3 level is checked at RCG /2 (must measure f/2 +-3 %); thermal 95 C step-down per 250 ms, 90 C step-up, 110 C forces level 7; the sweep goes up to the cap |
+| 2089 | `oceangpufreq=4` | governor (§3.2: 16 ms windows, up 85 %, cap at 95 % twice or 50 ms busy, down below 60 % projected 3 times) and idle stage I1 (soft slumber after 80 ms, wake to level 5 in `ocean_gpu_queue`) |
+
+Order on the phone: stage 1 (`oceangpufreq=2`, default cap) must pass first; then `oceangpufreq=2
+oceangpumax=3`, `=2`, `=0`; then `oceangpufreq=4` (default cap first). HWCG (I2), NAP (I3) and SLUMBER
+(I4) are not implemented.
+

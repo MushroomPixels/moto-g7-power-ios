@@ -1,0 +1,853 @@
+ocean: GPU DVFS stage 2: GPLL3 510-725 MHz behind oceangpumax, stock thermal stepping
+
+docs/gpu-dvfs.md 1.2 and 2.2. Nothing changes without oceangpufreq; with it,
+nothing changes either unless oceangpumax=3..0 is also given: the default
+cap stays level 4 (400 MHz, GPLL0 only).
+
+GPLL3 (GCC 0x1822000): off, CONFIG_CTL 0x4001055b, USER_CTL main output,
+post-div /2, alpha on, USER_CTL_U bit 11 cleared, TEST_CTLs 0, calibration
+at 1500 MHz (L 0x4e), BYPASSNL, 5 us, RESET_N, lock, target L / alpha,
+dynamic UPDATE, lock again, OUTCTRL; every wait has a time limit. It is only
+reprogrammed while the gfx3d RCG is off it: a GPLL3 -> GPLL3 change parks
+on GPLL0/2 (level 4) first, GPLL3 is turned off after the RCG has left.
+The first use of each GPLL3 level per boot takes it at RCG /2 (CFG 0x203)
+and measures the clock: only f / 2 +-3 % goes on to /1 (0x201), so a wrong
+post-divider can never give 2f. A lock, RCG or measurement failure leaves
+the GPU on GPLL0/2 with GPLL3 off and refuses GPLL3 for the boot.
+
+Levels 3 / 2 / 1 / 0 (510 / 560 / 650 / 725 MHz, CX 0x100 / 0x140 / 0x180 /
+0x180) are allowed only at or below oceangpumax=<level> (0-8, default 4).
+Compile-time checks: 725 MHz / CX 0x180 ceiling, level 0 = the ceiling,
+levels 0-3 and only they on GPLL3 at RCG /1, each L / alpha gives exactly
+2 x the level within the 1000-2000 MHz VCO range, the park and the default
+cap at 400 MHz.
+
+Thermal: from the first switch away from XO, TSENS 15 every 250 ms. At
+>= 95 C the cap goes one level slower per read (from below the running
+level), under 90 C one level faster per read; at >= 110 C straight to
+level 7 (133.3 MHz). TSENS never valid or 3 bad reads in a row: cap level 6.
+The running level follows max(asked, cap), so a held level comes back once
+it cools. Going up is refused at >= 95 C.
+
+oceangpufreq=2 sweeps 7 .. cap .. 8 (default: 7 6 5 4 5 6 7 8 as before).
+
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index ebb8591..8956823 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -18,7 +18,9 @@
+  * oceanrecover=1 soft-resets and restarts a hung GPU (og_recover); =3 also
+  * runs broken command buffers to test it (ocean_gpudev.c).
+  * oceangpufreq (patch 2087, default 0 = off) probes the GPU clocks (1),
+- * sweeps 19.2-400 MHz (2) or holds a level (3NN): og_set_level_locked.
++ * sweeps 19.2 MHz up to the cap (2) or holds a level (3NN):
++ * og_set_level_locked. oceangpumax (patch 2088, default 4 = 400 MHz) is the
++ * cap; 3..0 allow the GPLL3 levels 510-725 MHz.
+  *
+  * Register facts (offsets from GCC 0x1800000), from the mainline Linux
+  * gcc-msm8953.c data and the stock ocean DT (facts, not code):
+@@ -1865,27 +1867,45 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ }
+ 
+ /*
+- * GPU DVFS, stage 1 (patch 2087; the plan and every number's sources are in
++ * GPU DVFS (patches 2087, 2088; the plan and every number's sources are in
+  * docs/gpu-dvfs.md). Boot-arg oceangpufreq:
+  *   0 / absent  nothing: the GPU stays on XO (19.2 MHz), no mapping, no vote
+  *   1           probe, read only: GPLL3, GPLL6, mem-acc, TSENS sensor 15,
+  *               the gfx3d / usb30 / sdcc1 / mdp RCGs and the GPU power state
+  *   2           sweep (oceangpu >= 5, ocean_gpudev.c): RPM votes at XO, then
+- *               levels 7 6 5 4 (133.3 / 200 / 320 / 400 MHz) and back to 8,
+- *               the M4 self-test and the triangle at each
++ *               levels 7 6 5 4 (133.3 / 200 / 320 / 400 MHz) and on up to the
++ *               cap, back down to 8, the M4 self-test and the triangle at each
+  *   3NN         hold level NN (300..308) after the boot self-tests, for user
+- *               space; TSENS is checked every second
++ *               space
++ * Boot-arg oceangpumax=<level> (patch 2088) is the fastest level allowed:
++ * default 4 (400 MHz, GPLL0 only). The GPLL3 levels 3 (510), 2 (560),
++ * 1 (650) and 0 (725 MHz) need it set explicitly (oceangpumax=3 .. 0). It
++ * can only pick a table entry, never add one.
+  * The table holds the nine stock levels (qcom,gpu-pwrlevels of the ocean DT;
+- * ceiling 725 MHz at CX TURBO 0x180, checked at compile time). This stage
+- * only switches levels 4-8: all from GPLL0 (800 MHz) or XO, so GPLL3 is
+- * never touched. Levels 0-3 (GPLL3) are refused at run time. The DT's
+- * 216 MHz level runs at 200 MHz (GPLL0/4, boot 72) and 133.3 MHz at GPLL0/6
+- * (instead of GPLL0_DIV2/3), so no other PLL output is needed.
++ * ceiling 725 MHz at CX TURBO 0x180, checked at compile time, as is each
++ * GPLL3 entry's L / alpha against its frequency). The DT's 216 MHz level runs
++ * at 200 MHz (GPLL0/4, boot 72) and 133.3 MHz at GPLL0/6 (instead of
++ * GPLL0_DIV2/3), so no PLL besides GPLL0 and GPLL3 is used.
+  * Order (stock kgsl / clock framework): up = bus, CX (stop on a NACK),
+  * mem-acc, clock; down = clock, mem-acc, CX, bus. CX never goes below
+  * OG_CX_FLOOR (NOM, for the other apps CX users) or above the level's need,
+- * clamped again to 0x180 in ocean_rpm.c. Above 100 C on TSENS 15 the GPU
+- * drops to level 8 and stays there.
++ * clamped again to 0x180 in ocean_rpm.c.
++ * GPLL3 (docs/gpu-dvfs.md 1.2): VCO = 2 x the GPU clock, PLL post-div /2,
++ * RCG /1 (CFG 0x201). It is reprogrammed only while the RCG is not on it:
++ * from a GPLL3 level the RCG parks on GPLL0/2 (level 4, 400 MHz) first, then
++ * GPLL3 is turned off, set up, calibrated at 1500 MHz, set to the target
++ * and locked (each wait with a time limit), and only then selected. The
++ * first time a GPLL3 level is used in a boot the RCG first takes it at /2
++ * (CFG 0x203) and the clock is measured: only f / 2 (+-3 %) lets it go on to
++ * /1, so a wrong post-divider can at most give f, never 2f. A failed lock or
++ * check leaves the GPU on GPLL0/2 and GPLL3 off, and refuses GPLL3 for the
++ * rest of the boot.
++ * Thermal (stock gpu0-step trip, 250 ms polling): from the first switch
++ * away from XO TSENS 15 is read every 250 ms. At >= 95 C the cap moves one
++ * level slower per read (starting below the running level), below 90 C one
++ * level faster per read; at >= 110 C the cap goes straight to level 7
++ * (133.3 MHz). Three invalid reads in a row, or TSENS never valid, cap at
++ * level 6 (200 MHz). The running level follows max(requested, cap).
+  * Frequency check after each change: RBBM_PERFCTR_RBBM_1 selects
+  * PERF_RBBM_ALWAYS_COUNT (0) and is compared with the 19.2 MHz always-on
+  * counter over 2 ms (RBBM_0 counts busy cycles, selector 6).
+@@ -1893,6 +1913,7 @@ ocean_gpu_submit(uint64_t ib_pa, uint32_t ndw, uint32_t timeout_ms, uint32_t *se
+ extern int ocean_rpm_cx_level(uint32_t lvl);
+ extern int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
+ uint32_t ocean_gpufreq_mode(void);
++unsigned ocean_gpufreq_cap(void);
+ int ocean_gpufreq_set(unsigned lvl);
+ int ocean_gpufreq_votes(void);
+ int ocean_gpufreq_hold(unsigned lvl);
+@@ -1902,12 +1923,38 @@ int ocean_gpu_temp(int *decidegrees);
+ #define OG_MAX_HZ       725000000u      /* the stock DT ceiling (level 0) */
+ #define OG_MAX_CX       0x180u          /* CX TURBO, the DT's regulator-max for smpa 2 */
+ #define OG_CX_FLOOR     0x100u          /* NOM: docs/gpu-dvfs.md 1.3 */
+-#define OG_STAGE1_TOP   4u              /* the fastest level this stage switches to (400 MHz) */
++#define OG_DEFAULT_CAP  4u              /* without oceangpumax: 400 MHz, GPLL0 only */
++#define OG_PARK         4u              /* GPLL0/2: where the RCG waits while GPLL3 is reprogrammed */
+ #define OG_UNSURE_TOP   6u              /* ... while TSENS 15 has never read valid (200 MHz) */
+-#define OG_HOT_DC       1000            /* 100.0 C */
++#define OG_HOT_LVL      7u              /* forced at OG_FORCE_DC (133.3 MHz) */
++#define OG_TRIP_DC      950             /* 95.0 C: stock gpu0-step passive trip */
++#define OG_CLEAR_DC     900             /* 90.0 C: 5 C hysteresis (port choice) */
++#define OG_FORCE_DC     1100            /* 110.0 C */
++#define OG_THERM_MS     250u            /* stock passive polling */
+ #define OG_BUS_MIN_KBPS 1689600u        /* bus index 1: kgsl's least vote while the GPU is on */
+ #define OG_NLVL         9u
+ 
++/* GPLL3 registers (offsets from GCC 0x1800000) and MODE bits */
++#define OG_PLL_MODE     0x22000u
++#define OG_PLL_L        0x22004u
++#define OG_PLL_A        0x22008u
++#define OG_PLL_AU       0x2200cu
++#define OG_PLL_USER     0x22010u
++#define OG_PLL_USER_U   0x22014u
++#define OG_PLL_CONFIG   0x22018u
++#define OG_PLL_TEST     0x2201cu
++#define OG_PLL_TEST_U   0x22020u
++#define OG_PLL_OUTCTRL  (1u << 0)
++#define OG_PLL_BYPASSNL (1u << 1)
++#define OG_PLL_RESET_N  (1u << 2)
++#define OG_PLL_UPDATE   (1u << 22)
++#define OG_PLL_LOCK     (1u << 31)
++#define OG_PLL_CONFIG_V 0x4001055bu
++#define OG_PLL_CAL_L    0x4eu           /* calibration at 1500 MHz: L 0x4e, alpha 0x20 << 32 */
++#define OG_PLL_CAL_AU   0x20u
++#define OG_PLL_LOCK_US  200             /* DS waits up to 100 us */
++#define OG_CFG_PLL3_D2  0x203u          /* GPLL3, RCG /2: the first-use check */
++
+ /* level, Hz, gfx3d CFG (src << 8 | 2 div - 1), GPLL3 L / alpha / alpha_u, CX level, mem-acc bit, DDR ib KB/s */
+ #define OG_LEVELS(X) \
+ 	X(0, 725000000u, 0x201u, 0x4bu, 0x55555600u, 0x85u, 0x180u, 0u, 7449600u) \
+@@ -1925,24 +1972,41 @@ struct og_level {
+ };
+ #define OG_LVL_ENTRY(n, hz, cfg, l, a, au, cx, acc, ib) { hz, cfg, l, a, au, cx, acc, ib },
+ static const struct og_level og_lvl[OG_NLVL] = { OG_LEVELS(OG_LVL_ENTRY) };
++#define OG_CFG_PLL3(cfg)        ((((cfg) >> 8) & 7u) == 2u)
++/* the VCO in Hz for L / 40-bit alpha (low word a, high byte au): 19.2 MHz x (L + alpha / 2^40) */
++#define OG_VCO(l, a, au)        ((19200000ull * (((uint64_t)(l) << 32) | ((uint64_t)(au) << 24) | ((uint64_t)(a) >> 8))) >> 32)
+ #define OG_LVL_CHECK(n, hz, cfg, l, a, au, cx, acc, ib) \
+ 	_Static_assert((n) < OG_NLVL && (hz) <= OG_MAX_HZ && (cx) <= OG_MAX_CX, \
+ 	    "GPU level " #n " is above the stock DT ceiling (725 MHz, CX 0x180)"); \
+ 	_Static_assert((n) != 0 || ((hz) == OG_MAX_HZ && (cx) == OG_MAX_CX), "level 0 must be the DT ceiling"); \
+-	_Static_assert((n) < OG_STAGE1_TOP || (((cfg) >> 8) & 7u) <= 1u, \
+-	    "GPU level " #n " is switched in this stage and must come from XO or GPLL0"); \
+-	_Static_assert((n) < OG_STAGE1_TOP || (hz) <= 400000000u, "GPU level " #n " is above the stage-1 cap");
++	_Static_assert(((n) < OG_PARK) == OG_CFG_PLL3(cfg), "levels 0-3 and only they run from GPLL3"); \
++	_Static_assert(OG_CFG_PLL3(cfg) || (((cfg) >> 8) & 7u) <= 1u, "the other levels come from XO or GPLL0"); \
++	_Static_assert(!OG_CFG_PLL3(cfg) || (cfg) == 0x201u, "GPLL3 levels: RCG /1 (PLL post-div /2)"); \
++	_Static_assert(!OG_CFG_PLL3(cfg) || OG_VCO(l, a, au) / 2u == (hz), "GPLL3 L / alpha must give 2 x the level"); \
++	_Static_assert(!OG_CFG_PLL3(cfg) || (OG_VCO(l, a, au) >= 1000000000ull && OG_VCO(l, a, au) <= 2000000000ull), \
++	    "GPLL3 VCO range 1000-2000 MHz"); \
++	_Static_assert((n) != OG_PARK || ((cfg) == 0x103u && (hz) == 400000000u), "the park is GPLL0/2, 400 MHz"); \
++	_Static_assert((n) != OG_DEFAULT_CAP || (hz) <= 400000000u, "the default cap stays at 400 MHz");
+ OG_LEVELS(OG_LVL_CHECK)
+-_Static_assert(OG_STAGE1_TOP <= OG_UNSURE_TOP && OG_UNSURE_TOP < OG_NLVL, "level caps");
++_Static_assert(OG_VCO(OG_PLL_CAL_L, 0, OG_PLL_CAL_AU) == 1500000000ull, "GPLL3 calibration rate");
++_Static_assert(OG_DEFAULT_CAP == OG_PARK && OG_PARK < OG_UNSURE_TOP && OG_UNSURE_TOP < OG_HOT_LVL &&
++    OG_HOT_LVL < OG_NLVL, "level caps");
+ 
+ static uint32_t og_freq_mode;                   /* the boot-arg */
++static unsigned og_cap_boot = OG_DEFAULT_CAP;   /* oceangpumax */
++static unsigned og_cap_therm;                   /* 0 (none) .. OG_HOT_LVL */
+ static unsigned og_cur_level = OG_NLVL - 1;     /* XO, where M1 leaves the GPU */
+-static bool og_tsens_seen, og_freq_tripped;
++static unsigned og_req_level = OG_NLVL - 1;     /* what the sweep / hold asked for */
++static unsigned og_tsens_bad;                   /* invalid reads in a row */
++static unsigned og_pll3_ok;                     /* bit n: level n passed the /2 check this boot */
++static unsigned og_pll3_logs;
++static bool og_tsens_seen, og_pll3_bad;
+ static vm_offset_t og_gccall, og_acc, og_tsens;  /* GCC 0x1800000, mem-acc 0x1944000, TSENS TM 0x4a9000 */
+ static LCK_MTX_DECLARE(og_freq_lock, &og_lck_grp);
+ static thread_call_t og_freq_tc;
+ 
+ #define OG_DC(v)        (v) / 10, ((v) < 0 ? -(v) : (v)) % 10
++#define OG_MHZ(hz)      (hz) / 1000000u, (hz) / 1000u % 1000u
+ 
+ uint32_t
+ ocean_gpufreq_mode(void)
+@@ -1950,6 +2014,13 @@ ocean_gpufreq_mode(void)
+ 	return og_freq_mode;
+ }
+ 
++/* the fastest level oceangpumax allows */
++unsigned
++ocean_gpufreq_cap(void)
++{
++	return og_cap_boot;
++}
++
+ uint32_t
+ ocean_gpufreq_hz(unsigned lvl)
+ {
+@@ -1974,6 +2045,28 @@ ocean_gpu_temp(int *decidegrees)
+ 	return -1;
+ }
+ 
++/* the fastest level allowed now: oceangpumax, thermal, TSENS trust, GPLL3 health */
++static unsigned
++og_cap_now(void)
++{
++	unsigned c = MAX(og_cap_boot, og_cap_therm);
++	if (!og_tsens_seen || og_tsens_bad >= 3) {
++		c = MAX(c, OG_UNSURE_TOP);
++	}
++	if (og_pll3_bad) {
++		c = MAX(c, OG_PARK);
++	}
++	return c;
++}
++
++static const char *
++og_cap_why(void)
++{
++	unsigned c = og_cap_now();
++	return c == og_cap_boot ? "oceangpumax" : c == og_cap_therm ? "thermal" :
++	       (!og_tsens_seen || og_tsens_bad >= 3) && c == OG_UNSURE_TOP ? "TSENS 15 not valid" : "GPLL3 refused";
++}
++
+ static bool
+ og_freq_map(void)
+ {
+@@ -2020,9 +2113,9 @@ og_ctr64(uint32_t lo_dw)
+ 	return (uint64_t)hi2 << 32 | lo;
+ }
+ 
+-/* the GPU clock measured over 2 ms (kHz; 0 when the counter does not move) */
++/* the GPU clock over 2 ms (kHz; 0 when the counter does not move); busy %, cycles and aon deltas for the log */
+ static uint32_t
+-og_freq_measure(unsigned lvl)
++og_clk_khz(uint64_t *dcy_out, uint64_t *da_out, uint64_t *busy_pct)
+ {
+ 	og_gpu_w(0x464, 1);                     /* RBBM_PERFCTR_CNTL */
+ 	og_gpu_w(0x46f, 0xffffffffu);           /* RBBM_PERFCTR_GPU_BUSY_MASKED */
+@@ -2033,13 +2126,30 @@ og_freq_measure(unsigned lvl)
+ 	delay(2000);
+ 	uint64_t b1 = og_ctr64(0x3b0), c1 = og_ctr64(0x3b2), a1 = og_ctr64(0x4d2);
+ 	uint64_t da = a1 - a0, dcy = c1 - c0, db = b1 - b0;
+-	uint32_t khz = da ? (uint32_t)(dcy * 19200u / da) : 0;
++	*dcy_out = dcy;
++	*da_out = da;
++	*busy_pct = dcy ? db * 100u / dcy : 0;
++	return da ? (uint32_t)(dcy * 19200u / da) : 0;
++}
++
++static uint32_t
++og_freq_measure(unsigned lvl)
++{
++	uint64_t dcy, da, busy;
++	uint32_t khz = og_clk_khz(&dcy, &da, &busy);
+ 	printf("OCEAN GPUFREQ: measured %u.%03u MHz at level %u (table %u.%03u; ALWAYS_COUNT +%llu / aon +%llu, busy %llu%%)\n",
+-	    khz / 1000, khz % 1000, lvl, og_lvl[lvl].hz / 1000000, og_lvl[lvl].hz / 1000 % 1000, dcy, da,
+-	    dcy ? db * 100u / dcy : 0);
++	    khz / 1000, khz % 1000, lvl, OG_MHZ(og_lvl[lvl].hz), dcy, da, busy);
+ 	return khz;
+ }
+ 
++/* measured kHz within +-3 % of want Hz */
++static bool
++og_khz_near(uint32_t khz, uint32_t want_hz)
++{
++	uint64_t w = want_hz / 1000u;
++	return (uint64_t)khz * 100u >= w * 97u && (uint64_t)khz * 100u <= w * 103u;
++}
++
+ /* gfx3d RCG to cfg; us taken, or -1 if UPDATE did not clear in 500 us or the root reports off */
+ static int
+ og_rcg_set(uint32_t cfg)
+@@ -2056,6 +2166,185 @@ og_rcg_set(uint32_t cfg)
+ 	return -1;
+ }
+ 
++/* wait until (GPLL3 MODE & mask) == want, up to max_us: us waited, or -1 */
++static int
++og_pll_wait(uint32_t mask, uint32_t want, int max_us)
++{
++	for (int us = 0; us <= max_us; us++) {
++		if ((og_r(og_gccall, OG_PLL_MODE) & mask) == want) {
++			return us;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++/* GPLL3 off (DS disable order); only while the RCG is not on it */
++static void
++og_pll3_off(void)
++{
++	uint32_t m = og_r(og_gccall, OG_PLL_MODE);
++	if (m & (OG_PLL_OUTCTRL | OG_PLL_BYPASSNL | OG_PLL_RESET_N)) {
++		og_w(og_gccall, OG_PLL_MODE, m & ~OG_PLL_OUTCTRL);
++		delay(1);
++		og_w(og_gccall, OG_PLL_MODE, m & ~(OG_PLL_OUTCTRL | OG_PLL_BYPASSNL | OG_PLL_RESET_N));
++	}
++}
++
++/*
++ * GPLL3 on at level n's rate (docs/gpu-dvfs.md 1.2, the DS enable sequence):
++ * off, set up, calibrate at 1500 MHz, then the target, locked, output on.
++ * Only while the RCG is not on GPLL3. 0, or -1 (GPLL3 left off).
++ */
++static int
++og_pll3_on(unsigned n)
++{
++	vm_offset_t g = og_gccall;
++	const struct og_level *L = &og_lvl[n];
++	uint32_t m0 = og_r(g, OG_PLL_MODE);
++	og_pll3_off();
++	og_w(g, OG_PLL_CONFIG, OG_PLL_CONFIG_V);
++	/* main output only, post-div /2 (bits 11:8 = 1), VCO range 0 (bits 21:20), alpha on (bit 24) */
++	uint32_t u = og_r(g, OG_PLL_USER);
++	u = (u & ~(0xfu | (0xfu << 8) | (3u << 20))) | 1u | (1u << 8) | (1u << 24);
++	og_w(g, OG_PLL_USER, u);
++	og_w(g, OG_PLL_USER_U, og_r(g, OG_PLL_USER_U) & ~(1u << 11));
++	og_w(g, OG_PLL_TEST, 0);
++	og_w(g, OG_PLL_TEST_U, 0);
++	og_w(g, OG_PLL_L, OG_PLL_CAL_L);
++	og_w(g, OG_PLL_A, 0);
++	og_w(g, OG_PLL_AU, OG_PLL_CAL_AU);
++	uint32_t m = og_r(g, OG_PLL_MODE) & ~(OG_PLL_OUTCTRL | OG_PLL_BYPASSNL | OG_PLL_RESET_N | OG_PLL_UPDATE);
++	og_w(g, OG_PLL_MODE, m | OG_PLL_BYPASSNL);
++	delay(5);
++	og_w(g, OG_PLL_MODE, m | OG_PLL_BYPASSNL | OG_PLL_RESET_N);
++	int cal = og_pll_wait(OG_PLL_LOCK, OG_PLL_LOCK, OG_PLL_LOCK_US);
++	int upd = -1, lock = -1;
++	if (cal >= 0) {
++		og_w(g, OG_PLL_L, L->pll_l);
++		og_w(g, OG_PLL_A, L->pll_a);
++		og_w(g, OG_PLL_AU, L->pll_au);
++		og_w(g, OG_PLL_MODE, og_r(g, OG_PLL_MODE) | OG_PLL_UPDATE);
++		upd = og_pll_wait(OG_PLL_UPDATE, 0, 100);
++		if (upd >= 0) {
++			delay(1);
++			lock = og_pll_wait(OG_PLL_LOCK, OG_PLL_LOCK, OG_PLL_LOCK_US);
++		}
++	}
++	bool ok = lock >= 0 && og_r(g, OG_PLL_L) == L->pll_l;
++	if (ok) {
++		og_w(g, OG_PLL_MODE, og_r(g, OG_PLL_MODE) | OG_PLL_OUTCTRL);
++	}
++	uint32_t mode = og_r(g, OG_PLL_MODE);
++	if (!ok || og_pll3_logs < 8) {
++		og_pll3_logs++;
++		printf("OCEAN GPUFREQ: gpll3 -> %u MHz (VCO %u): L %#x alpha %#x/%#x user %#x/%#x %s: calibration %d us, "
++		    "update %d us, lock %d us (mode %#x, was %#x)\n", L->hz / 1000000u, 2u * (L->hz / 1000000u), L->pll_l,
++		    L->pll_a, L->pll_au, og_r(g, OG_PLL_USER), og_r(g, OG_PLL_USER_U), ok ? "locked" : "did NOT lock",
++		    cal, upd, lock, mode, m0);
++	}
++	if (!ok) {
++		og_pll3_off();
++		return -1;
++	}
++	return 0;
++}
++
++/*
++ * The RCG from level o's source to GPLL3 level n. The RCG is not on GPLL3
++ * here (the caller parked it). First use of n this boot: take GPLL3 at RCG
++ * /2 and measure f / 2. 0, or -1 (GPLL3 refused for the boot).
++ */
++static int
++og_pll3_enter(unsigned n, unsigned from)
++{
++	if (og_pll3_on(n) != 0) {
++		og_pll3_bad = true;
++		return -1;
++	}
++	uint32_t hz = og_lvl[n].hz;
++	if ((og_pll3_ok & (1u << n)) == 0) {
++		if (og_rcg_set(OG_CFG_PLL3_D2) < 0) {
++			printf("OCEAN GPUFREQ: gpll3 check: gfx3d RCG did not take %#x (cmd %#x)\n", OG_CFG_PLL3_D2,
++			    og_r(og_gcc, OG_RCG_CMD));
++			og_pll3_bad = true;
++			return -1;
++		}
++		uint64_t dcy, da, busy;
++		uint32_t khz = og_clk_khz(&dcy, &da, &busy);
++		bool ok = og_khz_near(khz, hz / 2u);
++		printf("OCEAN GPUFREQ: gpll3 check for level %u: RCG /2 measured %u.%03u MHz, want %u.%03u (+-3 %%): %s\n", n,
++		    khz / 1000, khz % 1000, OG_MHZ(hz / 2u), ok ? "ok" : "WRONG, GPLL3 refused for this boot");
++		if (!ok) {
++			og_pll3_bad = true;
++			return -1;
++		}
++		og_pll3_ok |= 1u << n;
++	}
++	if (og_rcg_set(og_lvl[n].cfg) < 0) {
++		printf("OCEAN GPUFREQ: gfx3d RCG did not take %#x (cmd %#x) after level %u\n", og_lvl[n].cfg,
++		    og_r(og_gcc, OG_RCG_CMD), from);
++		og_pll3_bad = true;
++		return -1;
++	}
++	return 0;
++}
++
++/*
++ * The gfx3d clock from level o to level n. *at: the level the RCG runs at
++ * afterwards (n; o or OG_PARK when it failed). us for the RCG, or -1.
++ */
++static int
++og_clk_to(unsigned o, unsigned n, unsigned *at)
++{
++	const struct og_level *L = &og_lvl[n], *P = &og_lvl[o];
++	bool pll_o = OG_CFG_PLL3(P->cfg), pll_n = OG_CFG_PLL3(L->cfg);
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	*at = o;
++	if (!pll_n) {
++		int us = og_rcg_set(L->cfg);
++		if (us < 0) {
++			uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
++			int back = og_rcg_set(P->cfg);
++			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
++			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			return -1;
++		}
++		*at = n;
++		if (pll_o) {
++			og_pll3_off();          /* the RCG has left it */
++		}
++		return us;
++	}
++	if (og_pll3_bad) {
++		return -1;
++	}
++	if (pll_o) {
++		/* GPLL3 -> GPLL3: park on GPLL0/2 (400 MHz, below every GPLL3 level's corner) */
++		if (og_rcg_set(og_lvl[OG_PARK].cfg) < 0) {
++			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not park on %#x (cmd %#x); staying at level %u\n", o,
++			    n, og_lvl[OG_PARK].cfg, og_r(og_gcc, OG_RCG_CMD), o);
++			return -1;
++		}
++		*at = OG_PARK;
++		og_pll3_off();
++	}
++	unsigned fb = *at;
++	if (og_pll3_enter(n, fb) != 0) {
++		int back = og_rcg_set(og_lvl[fb].cfg);
++		if (back >= 0) {
++			og_pll3_off();
++		}
++		printf("OCEAN GPUFREQ: level %u -> %u: GPLL3 failed; gfx3d back to level %u (%#x): %s (cmd %#x)%s\n", o, n, fb,
++		    og_lvl[fb].cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD),
++		    back >= 0 ? "; GPLL3 off" : "; GPLL3 left on");
++		return -1;
++	}
++	*at = n;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return (int)(ns / 1000u);
++}
++
+ static void
+ og_acc_set(uint32_t acc)
+ {
+@@ -2071,41 +2360,56 @@ og_bus_ib(unsigned lvl)
+ 	return (uint64_t)MAX(og_lvl[lvl].ib_kbps, OG_BUS_MIN_KBPS) * 1000u;
+ }
+ 
++/* the votes for level a after the clock has come down to it: mem-acc, CX, bus */
++static void
++og_votes_down(unsigned a)
++{
++	og_acc_set(og_lvl[a].acc);
++	(void)ocean_rpm_cx_level(MAX(og_lvl[a].cx, OG_CX_FLOOR));       /* a NACK keeps the higher vote: safe */
++	(void)ocean_rpm_bimc_vote(1, og_bus_ib(a) / 4u, og_bus_ib(a));
++}
++
++static void og_therm_start_locked(void);
++
++#define OG_SL_FORCE     1u      /* send the votes for n even if it is the current level */
++#define OG_SL_QUIET     2u      /* no line on success, no clock measurement */
++
+ /*
+- * og_freq_lock held. force: send the votes for lvl even if it is the
+- * current level (the RPM-only test at XO). 0, or EINVAL / EPERM (refused,
+- * nothing changed) / EBUSY (too hot) / EIO (a step failed; rolled back).
++ * og_freq_lock held. 0, or EINVAL / EPERM (refused, nothing changed) /
++ * EBUSY (too hot to go up) / EIO (a step failed; og_cur_level is where the
++ * clock really is, with its votes).
+  */
+ static int
+-og_set_level_locked(unsigned n, bool force)
++og_set_level_locked(unsigned n, unsigned flags)
+ {
+ 	if (n >= OG_NLVL) {
+ 		return EINVAL;
+ 	}
+-	unsigned top = og_tsens_seen ? OG_STAGE1_TOP : OG_UNSURE_TOP;
++	unsigned top = og_cap_now();
+ 	if (n < top) {
+-		printf("OCEAN GPUFREQ: level %u (%u MHz) refused: compiled in, but this stage only switches levels %u-8 "
+-		    "(<= %u MHz%s)\n", n, og_lvl[n].hz / 1000000, top, og_lvl[top].hz / 1000000,
+-		    og_tsens_seen ? "" : ", TSENS 15 never read valid");
++		printf("OCEAN GPUFREQ: level %u (%u MHz) refused: the cap is level %u (%u MHz, %s)\n", n,
++		    og_lvl[n].hz / 1000000, top, og_lvl[top].hz / 1000000, og_cap_why());
+ 		return EPERM;
+ 	}
+ 	if (!og_freq_map() || !og_ready) {
+ 		return EINVAL;
+ 	}
+ 	unsigned o = og_cur_level;
+-	if (n == o && !force) {
++	if (n == o && !(flags & OG_SL_FORCE)) {
+ 		return 0;
+ 	}
+-	const struct og_level *L = &og_lvl[n], *P = &og_lvl[o];
++	const struct og_level *L = &og_lvl[n];
+ 	int dc = 0;
+-	bool up = L->hz > P->hz || force;
+-	if (up && n != OG_NLVL - 1 && (og_freq_tripped || (ocean_gpu_temp(&dc) == 0 && dc > OG_HOT_DC))) {
+-		printf("OCEAN GPUFREQ: level %u refused: TSENS 15 %d.%d C%s\n", n, OG_DC(dc),
+-		    og_freq_tripped ? " (tripped earlier)" : "");
++	bool up = L->hz > og_lvl[o].hz || (flags & OG_SL_FORCE);
++	if (up && n != OG_NLVL - 1 && ocean_gpu_temp(&dc) == 0 && dc >= OG_TRIP_DC) {
++		if (!(flags & OG_SL_QUIET)) {
++			printf("OCEAN GPUFREQ: level %u refused: TSENS 15 %d.%d C (>= 95 C)\n", n, OG_DC(dc));
++		}
+ 		return EBUSY;
+ 	}
+ 	uint64_t t0 = mach_absolute_time(), ib = og_bus_ib(n);
+ 	uint32_t cx = MAX(L->cx, OG_CX_FLOOR);
++	unsigned at = o;
+ 	int us;
+ 	if (up) {
+ 		if (ocean_rpm_bimc_vote(1, ib / 4u, ib) != 0) {
+@@ -2118,48 +2422,66 @@ og_set_level_locked(unsigned n, bool force)
+ 			return EIO;
+ 		}
+ 		og_acc_set(L->acc);
+-		us = og_rcg_set(L->cfg);
++		us = og_clk_to(o, n, &at);
+ 		if (us < 0) {
+-			uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
+-			int back = og_rcg_set(P->cfg);
+-			og_acc_set(P->acc);
+-			(void)ocean_rpm_cx_level(MAX(P->cx, OG_CX_FLOOR));
+-			(void)ocean_rpm_bimc_vote(1, og_bus_ib(o) / 4u, og_bus_ib(o));
+-			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
+-			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			og_votes_down(at);
++			og_cur_level = at;
+ 			return EIO;
+ 		}
+ 	} else {
+-		us = og_rcg_set(L->cfg);
++		us = og_clk_to(o, n, &at);
+ 		if (us < 0) {
+-			uint32_t cmd = og_r(og_gcc, OG_RCG_CMD);
+-			int back = og_rcg_set(P->cfg);
+-			printf("OCEAN GPUFREQ: level %u -> %u: gfx3d RCG did not switch to %#x (cmd %#x); back to %#x: %s (cmd %#x)\n",
+-			    o, n, L->cfg, cmd, P->cfg, back >= 0 ? "ok" : "FAILED", og_r(og_gcc, OG_RCG_CMD));
++			if (at != o) {
++				og_votes_down(at);
++			}
++			og_cur_level = at;
+ 			return EIO;
+ 		}
+-		og_acc_set(L->acc);
+-		(void)ocean_rpm_cx_level(cx);           /* a NACK keeps the higher vote: safe */
+-		(void)ocean_rpm_bimc_vote(1, ib / 4u, ib);
++		og_votes_down(n);
+ 	}
+ 	og_cur_level = n;
++	if (n != OG_NLVL - 1) {
++		og_therm_start_locked();
++	}
++	if (flags & OG_SL_QUIET) {
++		return 0;
++	}
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	printf("OCEAN GPUFREQ: level %u -> %u: %u.%03u MHz cfg %#x (rcg %d us) cx %#x acc %u (reg %#x) bimc %llu kHz "
+-	    "(%llu us total)\n", o, n, L->hz / 1000000, L->hz / 1000 % 1000, og_r(og_gcc, OG_RCG_CFG), us, cx,
+-	    L->acc, og_r(og_acc, 0x15c), ib / 8000u, ns / 1000);
+-	(void)og_freq_measure(n);
++	printf("OCEAN GPUFREQ: level %u -> %u: %u.%03u MHz cfg %#x (clock %d us) cx %#x acc %u (reg %#x) bimc %llu kHz "
++	    "(%llu us total)\n", o, n, OG_MHZ(L->hz), og_r(og_gcc, OG_RCG_CFG), us, cx, L->acc, og_r(og_acc, 0x15c),
++	    ib / 8000u, ns / 1000);
++	uint32_t khz = og_freq_measure(n);
++	if (OG_CFG_PLL3(L->cfg) && !og_khz_near(khz, L->hz)) {
++		printf("OCEAN GPUFREQ: level %u measured off the table: GPLL3 refused for this boot\n", n);
++		og_pll3_bad = true;
++		(void)og_set_level_locked(OG_PARK, OG_SL_QUIET);
++		return EIO;
++	}
+ 	return 0;
+ }
+ 
++/* oceangpufreq >= 2: switch to lvl (clamped by the thermal cap: then EBUSY) */
+ int
+ ocean_gpufreq_set(unsigned lvl)
+ {
+-	if (og_freq_mode < 2) {
++	if (og_freq_mode < 2 || lvl >= OG_NLVL) {
++		return EPERM;
++	}
++	if (lvl < og_cap_boot) {
++		printf("OCEAN GPUFREQ: level %u (%u MHz) refused: oceangpumax=%u (%u MHz)\n", lvl, og_lvl[lvl].hz / 1000000,
++		    og_cap_boot, og_lvl[og_cap_boot].hz / 1000000);
+ 		return EPERM;
+ 	}
+ 	lck_mtx_lock(&og_freq_lock);
+-	int e = og_set_level_locked(lvl, false);
++	og_req_level = lvl;
++	unsigned t = MAX(lvl, og_cap_now());
++	int e = og_set_level_locked(t, 0);
++	if (e == 0 && t != lvl) {
++		printf("OCEAN GPUFREQ: level %u asked, level %u (%u MHz) set: %s cap\n", lvl, t, og_lvl[t].hz / 1000000,
++		    og_cap_why());
++		e = EBUSY;
++	}
+ 	lck_mtx_unlock(&og_freq_lock);
+ 	return e;
+ }
+@@ -2172,41 +2494,74 @@ ocean_gpufreq_votes(void)
+ 		return EPERM;
+ 	}
+ 	lck_mtx_lock(&og_freq_lock);
+-	int e = og_set_level_locked(og_cur_level, true);
++	int e = og_set_level_locked(og_cur_level, OG_SL_FORCE);
+ 	lck_mtx_unlock(&og_freq_lock);
+ 	return e;
+ }
+ 
+-/* oceangpufreq=3NN: the thermal watch while the level is held */
++/*
++ * Thermal, every 250 ms from the first switch away from XO (stock gpu0-step:
++ * passive trip 95 C, 250 ms polling). og_freq_lock held for the decision.
++ */
+ static void
+-og_freq_watch(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++og_therm_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+-	static unsigned ticks, bad;
++	static unsigned ticks;
+ 	int dc = 0;
+ 	bool valid = ocean_gpu_temp(&dc) == 0;
+-	bad = valid ? 0 : bad + 1;
+ 	lck_mtx_lock(&og_freq_lock);
+-	unsigned cur = og_cur_level;
+-	if (valid && dc > OG_HOT_DC && cur != OG_NLVL - 1) {
+-		og_freq_tripped = true;
+-		int e = og_set_level_locked(OG_NLVL - 1, false);
+-		printf("OCEAN GPUFREQ: TSENS 15 at %d.%d C (> 100 C): dropped to level 8 (19.2 MHz): %d; held there\n",
+-		    OG_DC(dc), e);
+-	} else if (bad == 3 && cur < OG_UNSURE_TOP) {
+-		int e = og_set_level_locked(OG_UNSURE_TOP, false);
+-		printf("OCEAN GPUFREQ: TSENS 15 not valid 3 times in a row: level %u -> %u (200 MHz): %d\n", cur,
+-		    OG_UNSURE_TOP, e);
+-	} else if (++ticks % 30 == 0 || (valid && dc >= 900)) {
+-		printf("OCEAN GPUFREQ: hold level %u: tsens15 %d.%d C%s\n", cur, OG_DC(valid ? dc : 0),
+-		    valid ? "" : " (not valid)");
++	og_tsens_bad = valid ? 0 : MIN(og_tsens_bad + 1, 100u);
++	unsigned oc = og_cap_therm, cur = og_cur_level;
++	if (valid && dc >= OG_FORCE_DC) {
++		og_cap_therm = OG_HOT_LVL;
++	} else if (valid && dc >= OG_TRIP_DC) {
++		og_cap_therm = MIN(MAX(og_cap_therm, MIN(cur, OG_HOT_LVL - 1u)) + 1u, OG_HOT_LVL);
++	} else if (valid && dc < OG_CLEAR_DC && og_cap_therm > 0) {
++		og_cap_therm--;
++	}
++	if (og_cap_therm != oc) {
++		printf("OCEAN GPUFREQ: thermal: tsens15 %d.%d C: cap level %u -> %u (%u MHz)%s\n", OG_DC(dc), oc,
++		    og_cap_therm, og_lvl[og_cap_therm].hz / 1000000,
++		    dc >= OG_FORCE_DC ? " (>= 110 C: forced)" : dc >= OG_TRIP_DC ? " (>= 95 C)" : " (< 90 C)");
++	} else if (og_tsens_bad == 3) {
++		printf("OCEAN GPUFREQ: thermal: TSENS 15 not valid 3 times in a row: cap level %u (200 MHz)\n", OG_UNSURE_TOP);
++	}
++	unsigned want = MAX(og_req_level, og_cap_now());
++	if (want != cur) {
++		int e = og_set_level_locked(want, 0);
++		printf("OCEAN GPUFREQ: thermal: level %u -> %u (asked %u, cap %u): %d\n", cur, want, og_req_level,
++		    og_cap_now(), e);
++	}
++	ticks++;
++	if (og_freq_mode >= 300 && (ticks % (10000u / OG_THERM_MS) == 0 ||
++	    (valid && dc >= OG_CLEAR_DC && ticks % (1000u / OG_THERM_MS) == 0))) {
++		printf("OCEAN GPUFREQ: hold level %u: tsens15 %d.%d C%s, cap %u\n", og_cur_level, OG_DC(valid ? dc : 0),
++		    valid ? "" : " (not valid)", og_cap_now());
+ 	}
+ 	lck_mtx_unlock(&og_freq_lock);
+ 	uint64_t deadline;
+-	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	clock_interval_to_deadline(OG_THERM_MS, NSEC_PER_MSEC, &deadline);
+ 	(void)thread_call_enter_delayed(og_freq_tc, deadline);
+ }
+ 
+-/* oceangpufreq=3NN: switch to lvl and start the watch */
++/* og_freq_lock held: start the thermal tick once */
++static void
++og_therm_start_locked(void)
++{
++	if (og_freq_tc != NULL) {
++		return;
++	}
++	og_freq_tc = thread_call_allocate(og_therm_tick, NULL);
++	if (og_freq_tc == NULL) {
++		printf("OCEAN GPUFREQ: thermal: no thread call\n");
++		return;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(OG_THERM_MS, NSEC_PER_MSEC, &deadline);
++	(void)thread_call_enter_delayed(og_freq_tc, deadline);
++}
++
++/* oceangpufreq=3NN: switch to lvl; the thermal tick keeps watching */
+ int
+ ocean_gpufreq_hold(unsigned lvl)
+ {
+@@ -2215,14 +2570,7 @@ ocean_gpufreq_hold(unsigned lvl)
+ 	}
+ 	int dc = 0;
+ 	(void)ocean_gpu_temp(&dc);              /* marks TSENS as seen when it reads valid */
+-	int e = ocean_gpufreq_set(lvl);
+-	if (og_freq_tc == NULL) {
+-		og_freq_tc = thread_call_allocate(og_freq_watch, NULL);
+-		uint64_t deadline;
+-		clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+-		(void)thread_call_enter_delayed(og_freq_tc, deadline);
+-	}
+-	return e;
++	return ocean_gpufreq_set(lvl);
+ }
+ 
+ /*
+@@ -2462,6 +2810,16 @@ ocean_gpu_start(void)
+ 		printf("OCEAN GPUFREQ: oceangpufreq=%u not understood (0, 1, 2 or 300-308): off\n", og_freq_mode);
+ 		og_freq_mode = 0;
+ 	}
++	uint32_t cap = OG_DEFAULT_CAP;
++	if (PE_parse_boot_argn("oceangpumax", &cap, sizeof(cap)) && cap >= OG_NLVL) {
++		printf("OCEAN GPUFREQ: oceangpumax=%u not understood (0-8): level %u\n", cap, OG_DEFAULT_CAP);
++		cap = OG_DEFAULT_CAP;
++	}
++	og_cap_boot = cap;
++	if (og_freq_mode >= 2) {
++		printf("OCEAN GPUFREQ: fastest level %u (%u MHz)%s\n", cap, og_lvl[cap].hz / 1000000,
++		    cap == OG_DEFAULT_CAP ? " (default; oceangpumax=3..0 allows the GPLL3 levels 510-725 MHz)" : " (oceangpumax)");
++	}
+ 	if (stage < 1) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 8280927..d53ef88 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -44,7 +44,7 @@
+  * the first triangle (M5, od_tritest below), then again on the panel
+  * (od_panel_tri). od_asynctest checks API 2 from the kernel at every start.
+  * oceangpufreq=2 / 3NN then sweeps or holds a GPU clock level (od_freqsweep,
+- * od_freqhold; patch 2087).
++ * od_freqhold; patch 2087; up to the oceangpumax cap, patch 2088).
+  * The structures are repeated in tools/oceangpu/oceangpu.h.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -205,6 +205,7 @@ extern int ocean_gpufreq_set(unsigned lvl);
+ extern int ocean_gpufreq_votes(void);
+ extern int ocean_gpufreq_hold(unsigned lvl);
+ extern uint32_t ocean_gpufreq_hz(unsigned lvl);
++extern unsigned ocean_gpufreq_cap(void);
+ extern int ocean_gpu_temp(int *decidegrees);
+ 
+ #define OD_MAXBUF       256
+@@ -1603,21 +1604,32 @@ od_freq_check(const char *what, unsigned lvl)
+ 	return st && tri && ocean_gpu_ready();
+ }
+ 
+-/* oceangpufreq=2: votes at XO, then 133.3 -> 200 -> 320 -> 400 MHz and back to 19.2 */
++/*
++ * oceangpufreq=2: votes at XO, then 133.3 -> 200 -> 320 -> 400 MHz, on up to
++ * the oceangpumax cap (510 / 560 / 650 / 725 MHz, patch 2088) and back down
++ * to 19.2
++ */
+ static void
+ od_freqsweep(void)
+ {
+-	static const unsigned seq[] = { 7, 6, 5, 4, 5, 6, 7, 8 };
+-	printf("OCEAN GPUFREQ: sweep: RPM votes at 19.2 MHz, then levels 7 6 5 4 5 6 7 8 (133.3 -> 400 MHz and back), "
+-	    "the M4 self-test and %u triangles at each\n", OD_TRIS);
++	unsigned seq[2 * 9], ns = 0, cap = ocean_gpufreq_cap();
++	for (int l = 7; l >= (int)cap; l--) {
++		seq[ns++] = (unsigned)l;
++	}
++	for (unsigned l = cap + 1; l <= 8; l++) {
++		seq[ns++] = l;
++	}
++	uint32_t top = ocean_gpufreq_hz(cap);
++	printf("OCEAN GPUFREQ: sweep: RPM votes at 19.2 MHz, then levels 7 .. %u .. 8 (133.3 -> %u MHz and back, %u steps), "
++	    "the M4 self-test and %u triangles at each\n", cap, top / 1000000, ns, OD_TRIS);
+ 	int dc = 0;
+ 	(void)ocean_gpu_temp(&dc);
+ 	int e = ocean_gpufreq_votes();
+-	if (e != 0 || !od_freq_check("sweep 0/8 (votes only)", 8)) {
++	if (e != 0 || !od_freq_check("sweep 0 (votes only)", 8)) {
+ 		printf("OCEAN GPUFREQ: sweep stopped at the votes (%d); the GPU stays at 19.2 MHz\n", e);
+ 		return;
+ 	}
+-	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++	for (unsigned i = 0; i < ns; i++) {
+ 		int tv = ocean_gpu_temp(&dc);
+ 		if (tv == 0 && dc > 1000) {
+ 			printf("OCEAN GPUFREQ: sweep stopped: TSENS 15 %d.%d C (> 100 C)\n", OD_DC(dc));
+@@ -1626,14 +1638,14 @@ od_freqsweep(void)
+ 		}
+ 		e = ocean_gpufreq_set(seq[i]);
+ 		char what[24];
+-		snprintf(what, sizeof(what), "sweep %u/8", i + 1);
++		snprintf(what, sizeof(what), "sweep %u/%u", i + 1, ns);
+ 		if (e != 0 || !od_freq_check(what, seq[i])) {
+ 			printf("OCEAN GPUFREQ: sweep stopped at level %u (%d); back to level 8: %d\n", seq[i], e,
+ 			    ocean_gpufreq_set(8));
+ 			return;
+ 		}
+ 	}
+-	printf("OCEAN GPUFREQ: sweep done: 19.2-400 MHz all passed; the GPU is back at 19.2 MHz\n");
++	printf("OCEAN GPUFREQ: sweep done: 19.2-%u MHz all passed; the GPU is back at 19.2 MHz\n", top / 1000000);
+ }
+ 
+ /* oceangpufreq=3NN: switch to level NN, check it, keep it for user space */
+@@ -1641,7 +1653,9 @@ static void
+ od_freqhold(unsigned lvl)
+ {
+ 	int e = ocean_gpufreq_hold(lvl);
+-	if (e != 0) {
++	if (e == EBUSY) {
++		printf("OCEAN GPUFREQ: hold level %u: capped for now (TSENS / thermal); raised when the cap allows\n", lvl);
++	} else if (e != 0) {
+ 		printf("OCEAN GPUFREQ: hold level %u: not switched (%d); the GPU stays at 19.2 MHz\n", lvl, e);
+ 		return;
+ 	}

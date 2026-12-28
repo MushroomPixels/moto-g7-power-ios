@@ -358,3 +358,42 @@ ready, absent).
 - `guard: cleared` after 30 commits.
 
 The generic FS is about 32.5k instructions (docs/metal-ca-variants.md), so expect slow frames.
+
+## 10. Boot 98: the 0x100000 flag works; an exception in CA's descriptor log
+
+Log: `device-info/logs/live-20261228-030955.txt`. `waitgpu` waited, the kickstart followed, then
+`CoreAnimation: global feature flags 0x0 -> 0x100000`. backboardd (uid 501, allowlist) opened
+`/dev/oceangpu` with API 3. The warmup ran, and the generic set was looked up in the cache:
+`fixed_frag_lph_cpf` 26 constants (entry 1108) and `fixed_vert_lph_gen` (entry 447). Then pids 504
+and 551 both aborted.
+
+**Symbolicated** (cache slide 0x3970000) [obs]:
+
+| frame | symbol |
+| --- | --- |
+| pc / lr | `__pthread_kill`+0x8 / `pthread_kill`+0xd0 |
+| 0 | libsystem_c `abort`+0x7c |
+| 1 | libc++abi (the frame after `demangling_terminate_handler`'s abort) |
+| 2 | libc++abi `demangling_terminate_handler()`+0x12c |
+| 3 | libobjc `_objc_terminate()`+0x7c |
+| 4 | libc++abi `std::__terminate`+0xc |
+| 5 | libc++abi `std::terminate`+0x34 |
+| 6 | libdispatch `_dispatch_client_callout`+0x24 |
+| 7-9 | `_dispatch_lane_serial_drain`, `_dispatch_lane_invoke`, `_dispatch_workloop_worker_thread` |
+
+The abort is an uncaught Objective-C exception in a block on a serial queue (CA's pipeline queue).
+The last driver lines are two `FORWARDED -[... formattedDescription:] on OceanMTLFunction`, called
+from `-[MTLRenderPipelineDescriptorInternal formattedDescription:]`+0x360 and +0x394. That method
+stores `[vertexFunction formattedDescription:]` and `[fragmentFunction formattedDescription:]` in an
+array literal. nil from our null sink makes the array literal raise `NSInvalidArgumentException`
+(nil element). Flag 0x100000 is what makes `create_pipeline_state` log `[descriptor description]`
+before it compiles.
+
+**Fix.** Every OceanMetal class answers `-formattedDescription:` with "NAME <Class: 0x...>", where
+NAME is the function name or the label (objects.c `om_formattedDescription`). This covers objects,
+library and function, events and handles, and samplers. mtl-probe's CA frame test calls the
+generic pipeline descriptor's `-description`.
+
+**Next boot should show:** no FORWARDED `formattedDescription:` line, then
+`newRenderPipelineStateWithDescriptor: fixed_vert_lph_gen (entry 447) + fixed_frag_lph_cpf (entry 1108) ...: ok`
+and the first frame's draws and commits, as listed at the end of §9.

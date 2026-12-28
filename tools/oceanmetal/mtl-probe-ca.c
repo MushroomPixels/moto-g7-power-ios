@@ -10,7 +10,8 @@
  *  2. "generic pipeline": the pipeline CA's get_pipeline asks for next,
  *     compiled from QuartzCore's default.metallib: fixed_vert_lph_gen
  *     (fc_generic 1, layout 0) + fixed_frag_lph_cpf with Pipeline::Spec::
- *     get_generic's constants for one attachment, BGRA8Unorm: must not be nil.
+ *     get_generic's constants for one attachment, BGRA8Unorm: must not be nil; the
+ *     descriptor's -description first (boot 98: it raised on our functions).
  *  3. "first frame": a 720x1520 BGRA IOSurface with CA's bytesPerRow (2880),
  *     newTextureWithDescriptor:iosurface:plane:, then commandBuffer,
  *     setProtectionOptions:, enqueue, addCompletedHandler:,
@@ -163,6 +164,11 @@ generic_pipeline(id dev)
 		msg_v_id(pd, "setVertexFunction:", vf);
 		msg_v_id(pd, "setFragmentFunction:", ff);
 		msg_v_u64(msg_id_u64(msg_id(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0), "setPixelFormat:", PF_BGRA8);
+		/* what create_pipeline_state logs with flag 0x100000 (boot 98: our functions' nil
+		 * formattedDescription: raised inside it) */
+		id ds = msg_id(pd, "description");
+		const char *dc = ds ? ((const char *(*)(id, SEL))objc_msgSend)(ds, S("UTF8String")) : NULL;
+		(void)result("pipeline descriptor description", dc != NULL);
 		ps = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, S("newRenderPipelineStateWithDescriptor:error:"), pd, &err);
 		msg_v(pd, "release");
 	}

@@ -1225,6 +1225,43 @@ om_add(Class c, const char *sel, void *imp, const char *types)
 	return 1;
 }
 
+/*
+ * -formattedDescription:(NSUInteger indent), the Metal objects' description
+ * method. Metal's -[MTLRenderPipelineDescriptorInternal
+ * formattedDescription:] puts the result for vertexFunction and
+ * fragmentFunction into an NSArray literal: nil from the null sink raised
+ * NSInvalidArgumentException on CoreAnimation's pipeline queue (boot 98:
+ * create_pipeline_state logs [desc description] once global feature flag
+ * 0x100000 is set; uncaught, std::terminate, abort). Every class of ours
+ * answers with "NAME <Class: 0x...>" (NAME: the function name or label, if any).
+ */
+id
+om_formattedDescription(id self, SEL _cmd, uint64_t indent)
+{
+	(void)_cmd;
+	(void)indent;
+	id d = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("description"));
+	id pre = NULL;
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("name"))) {
+		pre = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+	}
+	if (pre == NULL &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("label"))) {
+		pre = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("label"));
+	}
+	if (d == NULL) {
+		d = OCEAN_CFSTR("<OceanMetal object>");
+	}
+	if (pre) {
+		id sp = ((id (*)(id, SEL, id))objc_msgSend)(pre, sel_registerName("stringByAppendingString:"), OCEAN_CFSTR(" "));
+		id r = sp ? ((id (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("stringByAppendingString:"), d) : NULL;
+		if (r) {
+			return r;
+		}
+	}
+	return d;
+}
+
 void
 om_adopt(Class c, const char *proto)
 {
@@ -1250,6 +1287,7 @@ om_objects_init(Class dev)
 		ok &= om_add(c, "setLabel:", (void *)obj_setLabel, "v24@0:8@16");
 		ok &= om_add(c, "device", (void *)obj_device, "@16@0:8");
 		ok &= om_add(c, "forwardingTargetForSelector:", (void *)obj_forwardingTargetForSelector, "@24@0:8:16");
+		ok &= om_add(c, "formattedDescription:", (void *)om_formattedDescription, "@24@0:8Q16");
 		g_cls[k] = c;
 	}
 	Class c;

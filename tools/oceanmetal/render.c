@@ -1137,6 +1137,7 @@ om_m8_init(Class dev, Class renc)
 	ok &= add(g_samp_cls, "device", (void *)samp_device, "@16@0:8");
 	ok &= add(g_samp_cls, "dealloc", (void *)samp_dealloc, "v16@0:8");
 	ok &= add(g_samp_cls, "forwardingTargetForSelector:", (void *)samp_forward, "@24@0:8:16");
+	ok &= add(g_samp_cls, "formattedDescription:", (void *)om_formattedDescription, "@24@0:8Q16");
 	Protocol *pr = objc_getProtocol("MTLSamplerState");
 	if (pr) {
 		(void)class_addProtocol(g_samp_cls, pr);

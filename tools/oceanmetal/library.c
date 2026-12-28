@@ -1385,6 +1385,7 @@ om_library_init(Class dev)
 		ok &= add(c, "setLabel:", (void *)l_setLabel, "v24@0:8@16");
 		ok &= add(c, "device", (void *)l_device, "@16@0:8");
 		ok &= add(c, "forwardingTargetForSelector:", (void *)l_forwardingTargetForSelector, "@24@0:8:16");
+		ok &= add(c, "formattedDescription:", (void *)om_formattedDescription, "@24@0:8Q16");
 		g_lcls[k] = c;
 	}
 	Class c = g_lcls[L_LIB];

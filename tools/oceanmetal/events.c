@@ -756,6 +756,7 @@ om_events_init(Class dev, Class cb)
 		ok &= om_add(c, "setLabel:", (void *)ev_setLabel, "v24@0:8@16");
 		ok &= om_add(c, "device", (void *)ev_device, "@16@0:8");
 		ok &= om_add(c, "forwardingTargetForSelector:", (void *)ev_forward, "@24@0:8:16");
+		ok &= om_add(c, "formattedDescription:", (void *)om_formattedDescription, "@24@0:8Q16");
 		ok &= om_add(c, "dealloc", (void *)ev_dealloc, "v16@0:8");
 		om_adopt(c, "MTLEvent");
 	}
@@ -768,6 +769,7 @@ om_events_init(Class dev, Class cb)
 	ok &= om_add(hnd, "label", (void *)hnd_label, "@16@0:8");
 	ok &= om_add(hnd, "eventPort", (void *)hnd_eventPort, "I16@0:8");
 	ok &= om_add(hnd, "forwardingTargetForSelector:", (void *)ev_forward, "@24@0:8:16");
+	ok &= om_add(hnd, "formattedDescription:", (void *)om_formattedDescription, "@24@0:8Q16");
 	ok &= om_add(hnd, "dealloc", (void *)hnd_dealloc, "v16@0:8");
 	ok &= finish_class(ev, &g_ev_off) & finish_class(sev, &g_sev_off) & finish_class(hnd, &g_hnd_off);
 	g_ev_cls = ev;

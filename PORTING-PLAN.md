@@ -614,3 +614,18 @@ oceangpuallow=1 oceangpufreq=304 oceanrpm=1 sweetfb_hz=60 sweetfps=1`.
   ~18 frames and the panel keeps the last one. Boot 104's "lock screen on the GPU" is that frozen frame.
   Suspect: CA waits for a frame-done / surface-free signal (handlers, IOMFB swap-complete, IOSurface
   in-use) that never arrives. Being debugged.
+
+## Boots 109-114 (2026-12-28): live iOS UI composited on the GPU
+- **109:** wallpaper test with more daemons allowed (contextstored, triald, sleepd ...): duetexpertd gets
+  further (9 keybag calls) but PosterBoard still never requests the drawing instance.
+- **110-111 (mtl-probe):** CPU encode per 50-layer frame 3.9 -> 1.16 ms (om_note dladdr removed);
+  420f planes import zero-copy with 2091; specialised image layer and YCbCr planes sample 0 through the
+  indirect texture table (16-byte aligned table; fixed 9edd9fd, not yet re-tested); mtl-probe's own
+  over-release of autoreleased command buffers fixed (fd881f7).
+- **112 (kernel 2082-2097):** panic on the first /dev/oceangpu close: 2096 freed per-client page tables
+  at their phystokv aliases (fixed in 2100, pushed). **113:** oceangpuiso=0 avoids it, but 2097 then
+  refuses non-root backboardd (needs isolation or oceangpuallow bit 2).
+- **114 (2097 kernel, oceangpuiso=0, oceangpuallow=5):** backboardd composites on the GPU and the UI stays
+  live: the lock screen clock advances (4:04 -> 4:05). The 2093 leak fix works: "census: 12 surfaces
+  alive (134 made, 122 freed), 47 MB" flat (boot 108: +1.2 GB). Frame stats: GPU 11.8 ms avg (max 33),
+  encode 6.6 ms, submit 2.7 ms, 7 draws per frame. CA still makes a new surface for most frames.

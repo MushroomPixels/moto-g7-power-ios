@@ -35,7 +35,9 @@ file systems from exactly this `mkpayload.py --ramdisk` placement on its phone (
 kernel (topaz 0026). The payload is in RAM, mounted read-only, and a boot image without a payload
 leaves `/private/var/ocean/dev` an empty directory. The one root write is the `mgcache` line's:
 when the ADT changed it renames MobileGestalt's cache into `/private/var/ocean/orig/` and rewrites
-`/private/var/ocean/mg-adt-stamp` (docs/mobilegestalt.md §2.2).
+`/private/var/ocean/mg-adt-stamp` (docs/mobilegestalt.md §2.2). Payload jobs can write more:
+`bin/ocean-putfile` (options `--uikit-prefs` and `--wallpaper-png`), each mode limited to fixed
+paths (docs/wallpaper-statusbar.md §1.4 and §8).
 
 ### devpayload.conf
 

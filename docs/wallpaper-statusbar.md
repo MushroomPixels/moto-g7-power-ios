@@ -21,6 +21,7 @@ There are two separate problems. Neither is a GPU problem.
 | red "rdar:45025538" bar instead of the status bar | UIKit finds no status bar layout for a 720-pixel-wide notched screen. It then uses `_UIStatusBarVisualProvider_Fallback`, which is a red bar | set `UIStatusBarVisualProviderClassName` in the `com.apple.UIKit` defaults of `mobile` (§1.4) |
 | black wallpaper | since `oceanlean=1` (boot 43+), the poster renderer process is never started: PosterBoard stops before its keybag call and before it asks for a render (§2.2). Before that, the renderer started, drew its images, and was killed with "extension check-in timeout" (§2.3) | bisect `oceanlean` (`duetexpertd` is the first suspect), then keep the renderer from blocking on the HEVC decode in mediaserverd (§3) |
 | black wallpaper, boot 122 and later (`oceanlean=0`: the renderer runs, draws only 1x1 surfaces) | since the @2x display scale (boot 97+) WallpaperKit's screen class is `...@2x~iphone`, and every bundle of the iOS 16 collection is `@3x` only, so the default wallpaper 7400 is never loaded (§7) | dev payload `--wkfix` (`lib/ocean-wkfix.dylib` injected into CollectionsPoster), no root change (§7.4) |
+| WWDC 2022 wallpaper drawn with tile-shaped blocks missing or garbled (boots 131 and 134) | its layers are 512x512-tiled HEIC images, decoded in software on the phone (no HEVC hardware) | lossless PNG copies of the five layers and `main.caml` pointed at them, written by the dev payload (`--wallpaper-png`, §8) |
 | black wallpaper with lean on, boots 126-128 (`--wkfix`, run-time allow lists) | PosterBoard stops after the provider `exec`s (no sel 17). 15 lean daemons that clients keep asking for were never allowed (nanoregistryd first), and six RunAtLoad-only ones are refused before the payload sets `kern.ocean_lean_allow` and are never retried (§7.8) | boot 129: the 493-character allow list plus `oceanleanallow=biomed,duetexpertd,peopled,nanoprefsyncd`, then bisect (§7.8) |
 
 PosterBoard and the poster extensions do not crash in the current boots (boots 94 and 95). They
@@ -730,3 +731,113 @@ written here):** in `bsd/kern/kern_exec.c`:
   after it, so the early window drops out of the comparison.
 - Simpler, if the six RunAtLoad-only names turn out to matter: take them out of
   `exec_ocean_lean[]` (all small, and none of them has work to do on ocean).
+
+## 8. Wallpaper 7400's layers as PNG (boots 131 and 134: tile-shaped blocks)
+Boots 131 and 134 draw the WWDC 2022 wallpaper (`build/boot131-lock.png`, `build/boot134-lock.png`), but
+with rectangular blocks missing or garbled. The layers are HEIC images made of 512x512 HEVC tiles, and
+the phone has no hardware HEVC decoder, so they are decoded in software, and that decode goes wrong
+tile by tile [obs: the block size; inf: where it goes wrong]. The fix does not look for that bug: it
+decodes the layers once on the PC and gives CoreAnimation PNG files instead.
+
+Idea from the ios-sailfish port (a Pixel, same problem): give every `*.ca/assets/*.HEIC` a lossless
+PNG twin and point the layer's `main.caml` at it, keeping the HEIC files. Only that fact was taken.
+ios-sailfish has no license, so its code and text were not used. Our tools are new.
+
+### 8.1 The files [obs]
+Bundle (both `build/iosroot-next.img` and `build/iosroot-phone.img`, 16.7.16 / 20H392, the same bytes in
+all 15 files of the bundle):
+`/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper/`
+
+| .ca directory | HEIC layer | size, tiles | alpha | PNG bytes |
+| --- | --- | --- | --- | --- |
+| `7400.WWDC_2022_Background-375w-812h@3x~iphone.ca` | `Head.HEIC` | 1105x1160, 3x3 | no | 1 286 005 |
+| | `Head Mask.HEIC` (`src="assets/Head%20Mask.HEIC"`) | 650x683, untiled | yes | 100 555 |
+| | `Leg.HEIC` | 1326x1160, 3x3 | yes | 729 419 |
+| `7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca` | `Arm.HEIC` | 1326x1326, 3x3 | yes | 1 353 959 |
+| `7400.WWDC_2022_Foreground-375w-812h@3x~iphone.ca` | `Body.HEIC` | 1271x1823, 3x4 | yes | 1 612 719 |
+
+Each layer is named once in its `main.caml` (`<contents type="CGImage" src="assets/NAME.HEIC"/>`).
+`index.xml` and `assetManifest.caml` don't name the assets. All five PNGs: 5.08 MB (HEIC: 2.47 MB).
+
+### 8.2 How
+1. Extract the bundle read-only (as in §5) into `build/` and convert it:
+   ```bash
+   W='iOSRoot/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper'
+   7z x -obuild/wallpaper-7400/next build/iosroot-next.img "$W/*"
+   python3 -I tools/wallpaper-heic2png.py --out build/wallpaper-7400/png "build/wallpaper-7400/next/$W"
+   ```
+   `tools/wallpaper-heic2png.py` runs libheif's `heif-convert` (PNG, zlib level 9) per layer and checks
+   each PNG against `heif-info`: same width and height, and alpha when the HEIC has alpha. It changes
+   only the `src` of `<contents>` elements that name `assets/*.HEIC` (`Head%20Mask.HEIC` becomes
+   `Head%20Mask.png`; layer names stay) and checks that the result parses as XML. Without `--out` it
+   writes into the given `.ca` directories instead (for a mounted root copy). The output is Apple data:
+   it stays in `build/` and is never committed.
+2. Payload: `tools/ocean-devpayload.sh --wallpaper-png build/wallpaper-7400/png ...`. It accepts only
+   the three `.ca` names above with `main.caml` and `assets/*.png` (PNG signature checked, no HEIC
+   `src` left), copies them to `wallpaper/` in the payload, writes `wallpaper/files.txt` (the PNGs
+   first, each `main.caml` after its PNGs) and adds `build/oceandev/ocean-putfile` and the m9.conf line
+   `wait bin/ocean-putfile --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt`. Give it before
+   `--wkfix` and `--m9`: the line then runs right after `mgcache`, ahead of `waitgpu` and the
+   backboardd restart, so before CollectionsPoster starts. Size: +6.5 MB of payload (10.1 MB → 16.6 MB
+   for boot 134's options, boot image ≈ 34.3 MB).
+3. On the phone, `ocean-putfile --wallpaper-list` (tools/oceandev/ocean-putfile.c) checks every line
+   against a fixed rule and writes nothing else:
+   - the destination is `BUNDLE/NAME.ca/main.caml` or `BUNDLE/NAME.ca/assets/X.png`, NAME.ca one of the
+     three above, X without `/`, control characters or a leading dot, and `assets/X.HEIC` must exist;
+   - the `.ca` directory and its `main.caml` must exist (no directory is made); owner and mode are
+     copied from that `main.caml`;
+   - each file goes to `DST.ocean-new`, fsync, rename (atomic); a file that already holds the same
+     bytes is left alone (`wallpaper: unchanged ...`), so the same payload can stay in every boot;
+   - before a `main.caml` is replaced the first time, the original is copied to
+     `/private/var/ocean/orig/NAME.ca.main.caml`. An existing copy is never overwritten, so it stays
+     Apple's file even after later versions.
+   Host tests (`tools/oceandev/host-test.sh`, "wallpaper" lines): install, order, owner/mode, second run,
+   21 destinations refused (other variants, other `.ca` names, `..`, `//`, subdirectories, HEIC names,
+   files without a HEIC twin, the Preferences directory, relative paths), a list with a bad line, a
+   missing bundle, restore.
+
+### 8.3 What is written to the phone
+- New: the five PNGs next to their HEIC files in the bundle's three `assets/` directories (5.08 MB).
+- Replaced: the three `main.caml` files (only the five `src` values differ).
+- New: `/private/var/ocean/orig/` + the three `NAME.ca.main.caml` originals.
+- Not touched: the HEIC files, `Wallpaper.plist`, every other wallpaper and variant, the poster data
+  store (§6.6).
+
+### 8.4 Undo
+- Payload option `--wallpaper-restore` (m9.conf line `wait bin/ocean-putfile --wallpaper-restore`)
+  copies the three saved `main.caml` files back (atomic, owner/mode of the current file). The
+  wallpaper then uses the HEIC files again; the PNG files stay but nothing reads them. Leave out
+  `--wallpaper-png` in that payload, or it puts the PNG version back.
+- By hand (root shell): copy `/private/var/ocean/orig/NAME.ca.main.caml` back to
+  `BUNDLE/NAME.ca/main.caml`, and delete `BUNDLE/NAME.ca/assets/*.png` if wanted.
+- The original files are also in `build/iosroot-next.img` (same bytes, §8.1).
+
+### 8.5 Next boot (main session)
+Boot 134's options with `--wallpaper-png` in front:
+```bash
+tools/oceandev/build.sh
+M9_SHADERS=specialised tools/ocean-devpayload.sh --wallpaper-png build/wallpaper-7400/png --wkfix --m9 \
+    --caenv "backboardd OCEANMETAL_DUMP=0" --caenv "backboardd OCEANMETAL_FRAMELOG_S=2" \
+    --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" --oceanmetal build/devpayload-135.img
+```
+Expected lines, in this order, right after `ocean-devload: running /private/var/ocean/dev/m9.conf` and
+`mgcache` (`/Library/...` is the full bundle path of §8.1):
+```
+ocean-devload: wait bin/ocean-putfile --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt
+ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Head Mask.png
+ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Head.png
+ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/assets/Leg.png
+ocean-putfile: wallpaper: saved the original to /private/var/ocean/orig/7400.WWDC_2022_Background-375w-812h@3x~iphone.ca.main.caml
+ocean-putfile: wallpaper: wrote /Library/.../7400.WWDC_2022_Background-375w-812h@3x~iphone.ca/main.caml
+  (the same for Floating: Arm.png, and Foreground: Body.png)
+ocean-putfile: wallpaper: done: /private/var/ocean/dev/wallpaper/files.txt
+ocean-devload: bin/ocean-putfile exited 0
+```
+On later boots with the same payload: `wallpaper: unchanged ...` for all eight files and no `saved the
+original`. Any `refused` or `failed` line means nothing was written for that file (exit status 1 or 2).
+Then:
+- CollectionsPoster's surfaces: the `0x34323066` (420f) surfaces of the HEIC decode and the
+  `mediaserverd trap` lines should be gone for these layers (PNG decodes in-process in ImageIO) [inf].
+- Screenshot: the wallpaper without blocks. PosterBoard may show its saved snapshot of the old render
+  (`RuntimeSnapshot-lock.atx` in the data store, §6.6) until the poster renders again, so the change
+  may only show on the boot after the files were written, or after the lock screen is redrawn [inf].

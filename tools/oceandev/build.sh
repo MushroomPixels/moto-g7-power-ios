@@ -6,6 +6,9 @@
 #   build/oceandev/ocean-caenv-host.so  the same for this PC (host-test.sh preloads it)
 #   build/oceandev/ocean-wkfix.dylib    arm64 dylib injected into CollectionsPoster (ocean-wkfix.c,
 #                                       docs/wallpaper-statusbar.md section 7)
+#   build/oceandev/ocean-putfile        arm64: payload files into the root (preferences, wallpaper 7400's
+#                                       PNG layers, docs/wallpaper-statusbar.md section 8)
+#   build/oceandev/ocean-putfile-host   the same for this PC (host-test.sh, $OD_ROOT)
 #   tools/oceandev/build.sh [OUTDIR]    (default build/oceandev)
 # Freestanding like tools/oceanmetal: no SDK, prototypes in the source, the one
 # library is the stub libSystem.tbd here (symbols checked with check.sh).
@@ -32,12 +35,14 @@ cc -DOD_HOST -O2 -Wall -Wextra -Werror -shared -fPIC -o "$out/ocean-caenv-host.s
 clang "${cflags[@]}" -c "$here/ocean-wkfix.c" -o "$tmp/ocean-wkfix.o"
 ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-wkfix.dylib \
 	-o "$out/ocean-wkfix.dylib" "$tmp/ocean-wkfix.o" "$here/libSystem.tbd" "$here/libobjc.tbd"
-# ocean-putfile: copies one payload file into /private/var/mobile/Library/Preferences/
+# ocean-putfile: copies payload files into /private/var/mobile/Library/Preferences/ or wallpaper 7400
 clang "${cflags[@]}" -c "$here/ocean-putfile.c" -o "$tmp/ocean-putfile.o"
 ld64.lld "${ldflags[@]}" -o "$out/ocean-putfile" "$tmp/ocean-putfile.o" "$here/libSystem.tbd"
+cc -DOD_HOST -O2 -Wall -Wextra -Werror -o "$out/ocean-putfile-host" "$here/ocean-putfile.c"
 echo "$out/ocean-devload"
 echo "$out/ocean-devload-host"
 echo "$out/ocean-caenv.dylib"
 echo "$out/ocean-caenv-host.so"
 echo "$out/ocean-wkfix.dylib"
 echo "$out/ocean-putfile"
+echo "$out/ocean-putfile-host"

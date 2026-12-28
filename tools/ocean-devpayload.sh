@@ -68,6 +68,17 @@
 #                       lib/ocean-wkfix.dylib CollectionsPoster" (or the listed programs): WallpaperKit
 #                       then loads the @3x-only wallpaper bundles (only the 375w-812h@3x variant).
 #                       Give it before --m9, so the inject line is not behind --m9's waitgpu.
+#   --wallpaper-png DIR wallpaper 7400's layers as PNG (docs/wallpaper-statusbar.md section 8): DIR from
+#                       python3 -I tools/wallpaper-heic2png.py --out DIR (NAME.ca/main.caml and
+#                       NAME.ca/assets/*.png of the 375w-812h@3x bundle only) -> wallpaper/, the list
+#                       wallpaper/files.txt (PNGs first, each main.caml last), build/oceandev/ocean-putfile
+#                       ($OCEANDEV_DIR) -> bin/, and the m9.conf line "wait bin/ocean-putfile
+#                       --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt": writes them into
+#                       the bundle's .ca directories (owner/mode of the main.caml there; originals of
+#                       main.caml saved once to /private/var/ocean/orig/; unchanged files skipped).
+#                       Give it before --wkfix and --m9 (ahead of waitgpu, before the poster starts).
+#   --wallpaper-restore the m9.conf line "wait bin/ocean-putfile --wallpaper-restore": the saved
+#                       main.caml files back (undoes --wallpaper-png; the PNG files stay, unused)
 #   --leanallow NAMES   NAME[,NAME]: the line "leanallow NAMES" right after mgcache, at the top of
 #                       m9.conf (repeatable, names merged): the payload's loader adds them to the
 #                       kernel's kern.ocean_lean_allow (ocean 2104), so daemons of the kernel's lean
@@ -96,6 +107,8 @@ out=
 have_bundle=0
 have_caenv=0
 have_wkfix=0
+have_putfile=0
+have_wallpaper=0
 metal_apps=()
 # --m9's CoreAnimation options for backboardd (reasons: docs/m9-bringup.md, section 3)
 M9_CAENV=(CA_DISABLE_PRECOMPILED_PIPELINES=1 CA_DISABLE_TILE_SHADERS=1
@@ -245,7 +258,9 @@ while [ $# -gt 0 ]; do
 plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
                "UIPreferredContentSizeCategoryName": "UICTContentSizeCategoryM"},
               open(sys.argv[1], "wb"), fmt=plistlib.FMT_BINARY)' "$gen/com.apple.UIKit.plist" "$cls"
-		items+=("$putfile:bin/ocean-putfile" "$gen/com.apple.UIKit.plist:prefs/com.apple.UIKit.plist")
+		[ $have_putfile = 1 ] || items+=("$putfile:bin/ocean-putfile")
+		have_putfile=1
+		items+=("$gen/com.apple.UIKit.plist:prefs/com.apple.UIKit.plist")
 		conf+=("wait bin/ocean-putfile /private/var/ocean/dev/prefs/com.apple.UIKit.plist /private/var/mobile/Library/Preferences/com.apple.UIKit.plist 501 501 600")
 		shift ;;
 	--wkfix|--wkfix=*)
@@ -258,6 +273,62 @@ plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
 		have_wkfix=1
 		m9line "inject lib/ocean-wkfix.dylib ${progs//,/ }"
 		shift ;;
+	--wallpaper-png|--wallpaper-restore)
+		putfile=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-putfile
+		[ -f "$putfile" ] || { echo "ocean-devpayload: $putfile missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+		[ $have_putfile = 1 ] || items+=("$putfile:bin/ocean-putfile")
+		have_putfile=1
+		if [ "$1" = --wallpaper-restore ]; then
+			m9line "wait bin/ocean-putfile --wallpaper-restore"
+			shift
+			continue
+		fi
+		[ $# -ge 2 ] && [ -d "$2" ] || { echo "ocean-devpayload: --wallpaper-png DIR: no directory '${2:-}'" >&2; exit 1; }
+		[ $have_wallpaper = 0 ] || { echo "ocean-devpayload: --wallpaper-png given twice" >&2; exit 1; }
+		have_wallpaper=1
+		gen=$(mktemp -d)
+		gens+=("$gen")
+		# the same check as ocean-putfile's: 7400's three .ca directories, main.caml and assets/*.png only
+		python3 -I - "$2" "$gen/files.txt" <<'PY' || exit 1
+import os, re, sys
+src, out = sys.argv[1], sys.argv[2]
+cas = ["7400.WWDC_2022_%s-375w-812h@3x~iphone.ca" % k for k in ("Background", "Floating", "Foreground")]
+lines, total = [], 0
+def bad(m):
+    sys.exit("ocean-devpayload: --wallpaper-png: " + m)
+for d, subdirs, files in os.walk(src):
+    rel = os.path.relpath(d, src)
+    for f in files:
+        r = os.path.normpath(os.path.join(rel, f))
+        parts = r.split(os.sep)
+        if parts[0] not in cas:
+            bad(f"{r}: not in one of wallpaper 7400's .ca directories {cas}")
+        if parts[1:] == ["main.caml"]:
+            if re.search(rb'src="[^"]*\.HEIC"', open(os.path.join(src, r), "rb").read(), re.I):
+                bad(f"{r} still names HEIC files (run tools/wallpaper-heic2png.py --out)")
+            continue
+        if len(parts) != 3 or parts[1] != "assets" or not parts[2].endswith(".png") or parts[2][0] == "." \
+                or len(parts[2]) > 120 or any(ord(c) < 32 or c == "\x7f" for c in parts[2]):
+            bad(f"{r}: only NAME.ca/main.caml and NAME.ca/assets/X.png")
+        if open(os.path.join(src, r), "rb").read(8) != b"\x89PNG\r\n\x1a\n":
+            bad(f"{r}: not a PNG")
+        total += os.path.getsize(os.path.join(src, r))
+        lines.append(r)
+for ca in cas:
+    if os.path.isfile(os.path.join(src, ca, "main.caml")):
+        lines.append(ca + "/main.caml")
+if not lines:
+    bad(f"{src}: nothing to install")
+lines.sort(key=lambda r: (r.split("/")[0], r.endswith("/main.caml"), r))
+with open(out, "w") as f:
+    f.write("\n".join(lines) + "\n")
+print(f"  wallpaper 7400: {len(lines)} files, {total} bytes of PNG", file=sys.stderr)
+if total > 8 << 20:
+    print("ocean-devpayload: note: more than 8 MB of PNG; the payload rides in the boot image and xnu's RAM", file=sys.stderr)
+PY
+		items+=("$2:wallpaper" "$gen/files.txt:wallpaper/files.txt")
+		m9line "wait bin/ocean-putfile --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt"
+		shift 2 ;;
 	--metal-apps)
 		for id in $2; do
 			[[ $id =~ ^[A-Za-z0-9._-]+(\.\*)?$ ]] || { echo "ocean-devpayload: bad --metal-apps entry '$id'" >&2; exit 1; }

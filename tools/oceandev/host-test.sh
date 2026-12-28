@@ -198,6 +198,106 @@ check "leanallow" "$(run)" "leanallow: kern.ocean_lean_allow = biomed,ospredicti
 	|| { echo "FAIL kern.ocean_lean_allow: $(cat "$t/root/sysctl/kern.ocean_lean_allow")"; fail=1; }
 check "leanallow again" "$(run)" "leanallow: nothing new, kern.ocean_lean_allow = biomed,ospredictiond,sleepd,homed"
 
+# wallpaper 7400 (docs/wallpaper-statusbar.md section 8): --wallpaper-png puts PNG layers and the edited
+# main.caml files into the bundle's .ca directories through ocean-putfile, nothing else (fake files only)
+wb=Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper
+w393=Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-393w-852h@3x~iphone.wallpaper
+bg=7400.WWDC_2022_Background-375w-812h@3x~iphone.ca
+fl=7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca
+pf=$t/bin/ocean-putfile-host
+mkdir -p "$t/hostdev" && cp "$pf" "$t/hostdev/ocean-putfile"        # the payload's putfile, host build
+wproot() {        # fake root: the bundle with fake HEIC layers and main.caml files (mode 640), the payload
+	fake none
+	cp "$t/wp.img" "$t/root/dev/md0"; ln -s md0 "$t/root/dev/rmd0"
+	for ca in $bg $fl; do mkdir -p "$t/root/$wb/$ca/assets"; done
+	printf '<caml><contents src="assets/Head%%20Mask.HEIC"/></caml>\n' > "$t/root/$wb/$bg/main.caml"
+	printf '<caml><contents src="assets/Arm.HEIC"/></caml>\n' > "$t/root/$wb/$fl/main.caml"
+	printf 'heic' > "$t/root/$wb/$bg/assets/Head Mask.HEIC"
+	printf 'heic' > "$t/root/$wb/$fl/assets/Arm.HEIC"
+	chmod 640 "$t/root/$wb/$bg/main.caml" "$t/root/$wb/$fl/main.caml"
+	mkdir -p "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/assets"
+	printf 'x' > "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml"
+	cp -R "$t/wsrc" "$t/root/wsrc"        # sources for direct calls ($OD_ROOT prefixes their paths too)
+}
+mkdir -p "$t/wsrc/$bg/assets" "$t/wsrc/$fl/assets"
+printf '\x89PNG\r\n\x1a\nhead mask' > "$t/wsrc/$bg/assets/Head Mask.png"
+printf '\x89PNG\r\n\x1a\narm' > "$t/wsrc/$fl/assets/Arm.png"
+printf '<caml><contents src="assets/Head%%20Mask.png"/></caml>\n' > "$t/wsrc/$bg/main.caml"
+printf '<caml><contents src="assets/Arm.png"/></caml>\n' > "$t/wsrc/$fl/main.caml"
+OCEANDEV_DIR=$t/hostdev OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --wallpaper-png "$t/wsrc" --waitgpu 1 \
+	"$t/wp.img" > "$t/wpbuild.log" 2>&1
+check "wallpaper payload build" "$(cat "$t/wpbuild.log")" "fsck.hfsplus: OK" "wallpaper 7400: 4 files" \
+	"wait bin/ocean-putfile --wallpaper-list /private/var/ocean/dev/wallpaper/files.txt" "/wallpaper/$bg/assets/Head Mask.png"
+grep -A1 '^  mgcache$' "$t/wpbuild.log" | grep -q 'ocean-putfile --wallpaper-list' && echo "ok   wallpaper line before waitgpu" \
+	|| { echo "FAIL wallpaper line is not right after mgcache"; fail=1; }
+mkdir -p "$t/wbad/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca" "$t/wbad2/$fl/assets" "$t/wbad3/$fl"
+cp "$t/wsrc/$fl/main.caml" "$t/wbad/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/"
+printf '\x89PNG\r\n\x1a\n' > "$t/wbad2/$fl/assets/x.HEIC"
+printf '<caml><contents src="assets/Arm.HEIC"/></caml>\n' > "$t/wbad3/$fl/main.caml"
+for b in wbad wbad2 wbad3; do
+	if OCEANDEV_DIR=$t/hostdev OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --wallpaper-png "$t/$b" "$t/bad.img" >/dev/null 2>&1; then
+		echo "FAIL --wallpaper-png took $b"; fail=1
+	else
+		echo "ok   --wallpaper-png refuses $b"
+	fi
+done
+wproot
+out=$(run)
+check "wallpaper install" "$out" "wallpaper: saved the original to /private/var/ocean/orig/$bg.main.caml" \
+	"wallpaper: wrote /$wb/$bg/assets/Head Mask.png" "wallpaper: wrote /$wb/$fl/main.caml" \
+	"wallpaper: done: /private/var/ocean/dev/wallpaper/files.txt" "bin/ocean-putfile exited 0"
+grep "wallpaper: wrote" <<<"$out" | grep -A1 "Arm.png" | grep -q "$fl/main.caml" && echo "ok   PNG written before its main.caml" \
+	|| { echo "FAIL write order"; fail=1; }
+cmp -s "$t/wsrc/$bg/assets/Head Mask.png" "$t/root/$wb/$bg/assets/Head Mask.png" && cmp -s "$t/wsrc/$fl/main.caml" "$t/root/$wb/$fl/main.caml" \
+	&& [ "$(cat "$t/root/private/var/ocean/orig/$fl.main.caml")" = '<caml><contents src="assets/Arm.HEIC"/></caml>' ] \
+	&& [ "$(cat "$t/root/$wb/$fl/assets/Arm.HEIC")" = heic ] && echo "ok   wallpaper files, original saved, HEIC kept" \
+	|| { echo "FAIL wallpaper files"; fail=1; }
+[ "$(stat -c %a "$t/root/$wb/$fl/assets/Arm.png")" = 640 ] && [ "$(stat -c %a "$t/root/$wb/$bg/main.caml")" = 640 ] \
+	&& echo "ok   wallpaper mode taken from main.caml" || { echo "FAIL wallpaper mode $(stat -c %a "$t/root/$wb/$fl/assets/Arm.png")"; fail=1; }
+find "$t/root" -name '*.ocean-new' | grep -q . && { echo "FAIL temporary file left"; fail=1; } || echo "ok   no temporary files left"
+out=$(run)
+check "wallpaper install again" "$out" "wallpaper: unchanged /$wb/$fl/main.caml" "wallpaper: unchanged /$wb/$bg/assets/Head Mask.png"
+grep -q "saved the original" <<<"$out" && { echo "FAIL original saved twice"; fail=1; } || echo "ok   original saved once"
+# a newer main.caml: the saved original stays the first one
+printf '<caml><contents src="assets/Arm.png"/><!-- v2 --></caml>\n' > "$t/root/wsrc/$fl/main.caml"
+check "wallpaper: newer main.caml" "$(OD_ROOT=$t/root "$pf" --wallpaper "/wsrc/$fl/main.caml" "/$wb/$fl/main.caml" 2>&1)" \
+	"original kept from an earlier run" "wallpaper: wrote /$wb/$fl/main.caml"
+grep -q HEIC "$t/root/private/var/ocean/orig/$fl.main.caml" && echo "ok   first original kept" || { echo "FAIL original overwritten"; fail=1; }
+# the path restriction: every one refused (exit 2), nothing written
+echo x > "$t/root/x.png"
+nbad=0 ntried=0
+for d in "/private/var/mobile/Library/Preferences/x.png" "/$wb/x.png" "/$wb/Wallpaper.plist" "/$wb/$fl/x.png" \
+	"/$wb/$fl/assets/x.png" "/$wb/$fl/assets/Arm.HEIC" "/$wb/$fl/assets/../main.caml" "/$wb/$fl/assets/sub/Arm.png" \
+	"/$wb/$fl/assets/.Arm.png" "/$wb/$fl/index.xml" "/$wb/$fl/../$bg/main.caml" "/$wb/7400.WWDC_2022_Other-375w-812h@3x~iphone.ca/main.caml" \
+	"/$wb/../7400.WWDC_2022-393w-852h@3x~iphone.wallpaper/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml" \
+	"/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml" "/$wb/$fl/assets/Arm.png/" "/$wb/$fl" \
+	"$wb/$fl/main.caml" "//$wb/$fl/main.caml" "/$wb/$fl//main.caml" "/$wb/$fl/main.caml.png" "/$wb/$fl/assets/A$(printf '\t')rm.png"; do
+	ntried=$((ntried + 1))
+	rc=0; OD_ROOT=$t/root "$pf" --wallpaper /x.png "$d" 2>/dev/null || rc=$?
+	if [ $rc != 2 ]; then echo "FAIL --wallpaper took $d (exit $rc)"; fail=1; nbad=$((nbad + 1)); fi
+done
+[ $nbad = 0 ] && echo "ok   --wallpaper refuses $ntried destinations outside 7400's .ca files"
+[ "$(cat "$t/root/$w393/7400.WWDC_2022_Floating-393w-852h@3x~iphone.ca/main.caml")" = x ] && ! find "$t/root/Library" "$t/root/private" -name x.png | grep -q . \
+	&& echo "ok   nothing written by the refused ones" || { echo "FAIL a refused file was written"; fail=1; }
+printf '%s\n' "$fl/assets/Arm.png" "../$fl/main.caml" > "$t/root/wsrc/bad-list.txt"
+out=$(OD_ROOT=$t/root "$pf" --wallpaper-list /wsrc/bad-list.txt 2>&1) && { echo "FAIL list with a bad line passed"; fail=1; }
+check "wallpaper list with a bad line" "$out" "wallpaper: unchanged /$wb/$fl/assets/Arm.png" \
+	"refused (not in one of 7400's three .ca directories): ../$fl/main.caml" "done, with errors"
+rm -rf "${t:?}/root/$wb/$bg"
+check "wallpaper missing on the root" "$(OD_ROOT=$t/root "$pf" --wallpaper "/wsrc/$bg/main.caml" "/$wb/$bg/main.caml" 2>&1)" \
+	"refused, no such wallpaper on this root"
+[ ! -e "$t/root/$wb/$bg" ] && echo "ok   no directory made" || { echo "FAIL a directory was made"; fail=1; }
+# undo
+check "wallpaper restore" "$(OD_ROOT=$t/root "$pf" --wallpaper-restore 2>&1)" "wallpaper: restored the original /$wb/$fl/main.caml" \
+	"no main.caml to restore at /$wb/$bg/main.caml"
+[ "$(cat "$t/root/$wb/$fl/main.caml")" = '<caml><contents src="assets/Arm.HEIC"/></caml>' ] && [ "$(stat -c %a "$t/root/$wb/$fl/main.caml")" = 640 ] \
+	&& echo "ok   original main.caml back" || { echo "FAIL restore"; fail=1; }
+OCEANDEV_DIR=$t/hostdev OCEANDEV_LOADER=$loader "$root/tools/ocean-devpayload.sh" --wallpaper-restore "$t/wr.img" > "$t/wrbuild.log" 2>&1
+check "wallpaper restore payload" "$(cat "$t/wrbuild.log")" "fsck.hfsplus: OK" "wait bin/ocean-putfile --wallpaper-restore"
+# the preferences mode still refuses everything outside Preferences/
+rc=0; OD_ROOT=$t/root "$pf" /x.png "/$wb/$fl/main.caml" 0 0 644 2>/dev/null || rc=$?
+[ $rc = 2 ] && echo "ok   preferences mode refuses the wallpaper" || { echo "FAIL preferences mode (exit $rc)"; fail=1; }
+
 # ocean-caenv (host build, preloaded into sh): only its own program's and "*" lines
 printf 'caenv sh CA_A=1\ncaenv backboardd CA_B=1\ncaenv * OM=2\n  # caenv sh CA_C=1\ncaenv sh bad\n' > "$t/caenv.conf"
 out=$(OCEAN_CAENV_CONF=$t/caenv.conf LD_PRELOAD=$t/bin/ocean-caenv-host.so sh -c 'echo "got CA_A=$CA_A CA_B=${CA_B-unset} OM=$OM CA_C=${CA_C-unset}"' 2>&1)

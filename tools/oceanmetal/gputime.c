@@ -23,6 +23,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "om_obj.h"
+#include "m8.h"
 
 #define GT_SLOTS        2048u   /* 16 bytes each: start, end */
 #define GT_EVENT_RB_DONE_TS 0x16u
@@ -109,6 +110,8 @@ om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h)
 		c->gt_lost = 1;
 		return;
 	}
+	c->gt_pass[c->ngt] = (struct om_gt_pass){ NULL, 0, (uint16_t)(w > 0xffffu ? 0xffffu : w),
+		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0 };
 	c->gt_slot[c->ngt++] = (uint16_t)s;
 	c->gt_gen = g_gt_gen;
 	c->gt_px += (uint64_t)w * h;
@@ -127,6 +130,156 @@ om_gt_pass_end(struct om_cb *c)
 	}
 }
 
+/* render.c, after each M8 draw: the open pass's draw count and its longest fragment shader
+ * (the generic fallback counts as "generic": 21k instructions, the slowest there is) */
+static const char g_generic[] = "generic";
+
+void
+om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback)
+{
+	struct om_cb *c = om_gt_enabled() && cb ? ST(cb, K_CB) : NULL;
+	if (c == NULL || !c->gt_open || c->ngt == 0) {
+		return;
+	}
+	struct om_gt_pass *p = &c->gt_pass[c->ngt - 1];
+	p->draws += p->draws < 0xffffu;
+	if (fallback) {
+		p->fallback += p->fallback < 0xffffu;
+		fs = g_generic;
+	}
+	if (fs && (p->fs == NULL || (p->fs != g_generic && (fallback || fs_instrs > p->fs_instrs)))) {
+		p->fs = fs;
+		p->fs_instrs = fs_instrs;
+	}
+}
+
+/*
+ * The "GPU passes" line: one per frame-line window (cmdbuf.c fl_emit calls om_gt_window_emit
+ * after the frame line), from the timed command buffers that retired in it:
+ *   GPU passes: N timed, X ms/frame; fallback passes F ms/frame (K); by FS: name A, name B, ...
+ *   (ms/frame); slowest: T ms WxH D draws [G fallback] name(instructions), ...
+ * "by FS" sorts each pass by its longest fragment shader (a pass of blur steps is its blur
+ * shader, a layer pass is fixed_frag_lph_cph, "generic" when it had a fallback draw, "clear"
+ * when it only cleared) and adds up the passes' GPU time per name: where the GPU time goes.
+ */
+#define GW_CATS 12u
+#define GW_SLOW 3u
+static os_unfair_lock g_gw_lock;
+static struct {
+	uint64_t frames, ticks, fb_ticks, fb_passes, other;
+	struct { const char *fs; uint64_t ticks; uint32_t passes; } cat[GW_CATS];
+	uint32_t ncat;
+	struct { uint64_t ticks; struct om_gt_pass p; } slow[GW_SLOW];
+} g_gw;
+
+/* lock held: pass P took T ticks */
+static void
+gw_pass(const struct om_gt_pass *p, uint64_t t)
+{
+	const char *fs = p->fs ? p->fs : "clear";
+	g_gw.ticks += t;
+	if (p->fallback) {
+		g_gw.fb_ticks += t;
+		g_gw.fb_passes++;
+	}
+	uint32_t i = 0;
+	while (i < g_gw.ncat && g_gw.cat[i].fs != fs && !om_streq(g_gw.cat[i].fs, fs)) {
+		i++;
+	}
+	if (i == g_gw.ncat && g_gw.ncat < GW_CATS) {
+		g_gw.cat[g_gw.ncat++] = (__typeof__(g_gw.cat[0])){ fs, 0, 0 };
+	}
+	if (i < g_gw.ncat) {
+		g_gw.cat[i].ticks += t;
+		g_gw.cat[i].passes++;
+	} else {
+		g_gw.other += t;
+	}
+	for (uint32_t k = 0; k < GW_SLOW; k++) {
+		if (t > g_gw.slow[k].ticks) {
+			for (uint32_t m = GW_SLOW - 1; m > k; m--) {
+				g_gw.slow[m] = g_gw.slow[m - 1];
+			}
+			g_gw.slow[k].ticks = t;
+			g_gw.slow[k].p = *p;
+			break;
+		}
+	}
+}
+
+/* 19.2 MHz ticks as milliseconds with two decimals */
+static void
+put_gms(struct line *l, uint64_t ticks)
+{
+	uint64_t us = (ticks * 10u + 96u) / 192u;
+	char b[4] = { '.', (char)('0' + us % 1000 / 100), (char)('0' + us % 100 / 10), 0 };
+	put_u(l, us / 1000);
+	put_s(l, b);
+}
+
+void
+om_gt_window_emit(void)
+{
+	if (!om_gt_enabled()) {
+		return;
+	}
+	os_unfair_lock_lock(&g_gw_lock);
+	uint64_t n = g_gw.frames;
+	if (n) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "GPU passes: ");
+		put_u(&l, n);
+		put_s(&l, " timed, ");
+		put_gms(&l, g_gw.ticks / n);
+		put_s(&l, " ms/frame; fallback passes ");
+		put_gms(&l, g_gw.fb_ticks / n);
+		put_s(&l, " ms/frame (");
+		put_u(&l, g_gw.fb_passes);
+		put_s(&l, "); by FS (ms/frame):");
+		uint8_t done[GW_CATS] = { 0 };
+		for (uint32_t k = 0; k < 6 && k < g_gw.ncat; k++) {   /* the 6 largest */
+			uint32_t b = GW_CATS;
+			for (uint32_t i = 0; i < g_gw.ncat; i++) {
+				if (!done[i] && (b == GW_CATS || g_gw.cat[i].ticks > g_gw.cat[b].ticks)) {
+					b = i;
+				}
+			}
+			done[b] = 1;
+			put_s(&l, k ? ", " : " ");
+			put_s(&l, g_gw.cat[b].fs);
+			put_s(&l, " ");
+			put_gms(&l, g_gw.cat[b].ticks / n);
+		}
+		put_s(&l, "; slowest:");
+		for (uint32_t k = 0; k < GW_SLOW && g_gw.slow[k].ticks; k++) {
+			const struct om_gt_pass *p = &g_gw.slow[k].p;
+			put_s(&l, k ? ", " : " ");
+			put_gms(&l, g_gw.slow[k].ticks);
+			put_s(&l, " ms ");
+			put_u(&l, p->w);
+			put_s(&l, "x");
+			put_u(&l, p->h);
+			put_s(&l, " ");
+			put_u(&l, p->draws);
+			put_s(&l, " draws ");
+			if (p->fallback) {
+				put_u(&l, p->fallback);
+				put_s(&l, " fallback ");
+			}
+			put_s(&l, p->fs ? p->fs : "clear");
+			if (p->fs) {
+				put_s(&l, "(");
+				put_u(&l, p->fs_instrs);
+				put_s(&l, ")");
+			}
+		}
+		line_emit(&l);
+	}
+	om_memset(&g_gw, 0, sizeof(g_gw));
+	os_unfair_lock_unlock(&g_gw_lock);
+}
+
 /* at retirement: c->gt_exec = the sum of the passes' GPU ticks (19.2 MHz), 0 if any is missing */
 void
 om_gt_finish(struct om_cb *c, int ok)
@@ -141,6 +294,14 @@ om_gt_finish(struct om_cb *c, int ok)
 		sum += b - a;
 	}
 	c->gt_exec = good ? sum : 0;
+	if (good) {
+		os_unfair_lock_lock(&g_gw_lock);
+		g_gw.frames++;
+		for (uint32_t i = 0; i < c->ngt; i++) {
+			gw_pass(&c->gt_pass[i], g_gt_cpu[2 * c->gt_slot[i] + 1] - g_gt_cpu[2 * c->gt_slot[i]]);
+		}
+		os_unfair_lock_unlock(&g_gw_lock);
+	}
 }
 
 static double

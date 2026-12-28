@@ -289,6 +289,12 @@ struct om_step {
 };
 
 #define OM_GT_PASSES 48u     /* render passes timed per command buffer */
+/* gputime.c: what a timed pass drew (for the "GPU passes" line) */
+struct om_gt_pass {
+	const char *fs;         /* its longest fragment shader (cache name), NULL: no M8 draw */
+	uint32_t fs_instrs;     /* that shader's length (instructions, the cache's INSTRLEN) */
+	uint16_t w, h, draws, fallback;
+};
 struct om_cb {
 	int status;
 	id queue;               /* retained */
@@ -350,6 +356,7 @@ struct om_cb {
 	uint32_t ngt, gt_gen;
 	int gt_open, gt_lost;
 	uint64_t gt_px, gt_exec;
+	struct om_gt_pass gt_pass[OM_GT_PASSES];
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
@@ -359,6 +366,7 @@ int om_gt_enabled(void);
 void om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h);
 void om_gt_pass_end(struct om_cb *c);
 void om_gt_finish(struct om_cb *c, int ok);
+void om_gt_window_emit(void);   /* the "GPU passes" line of the frame-line window, then a new window */
 int om_gt_init(Class cb, Class dev);
 
 /* objects.c's encoder and other users */

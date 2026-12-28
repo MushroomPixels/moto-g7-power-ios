@@ -1396,6 +1396,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		return;
 	}
 	om_cb_stream_done(cb, start + r.n);
+	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
+		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
+	}
 	st->cont_end = start + r.n;
 	st->cont_steps = nsteps;
 	st->cont_pipe = P->serial;

@@ -1130,6 +1130,7 @@ fl_emit(uint64_t now)
 		}
 		line_emit(&l);
 	}
+	om_gt_window_emit();    /* gputime.c: the window's "GPU passes" line (OCEANMETAL_GPU_TIME), a new window */
 	/* omperf.c: the window's per-frame CPU breakdown (frame CPU: ...), the next window's start */
 	om_perf_window(g_fl.frames, g_fl.nenc ? g_fl.enc / g_fl.nenc : 0);
 	uint64_t every = g_fl.every;

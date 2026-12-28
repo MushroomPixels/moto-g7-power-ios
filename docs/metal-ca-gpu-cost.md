@@ -211,3 +211,74 @@ before the viewport (Mesa emits it only when the viewport changes; dropping it w
 viewport does not change saves a pipeline drain per draw, 120 per Control Center frame, at most ~0.5 ms;
 it changes the M8 multi-draw streams and needs the emitter to know the previous draw's viewport), the
 post-GPU invalidate (§2, needs a kernel hook), the clock (kernel).
+
+## 9. Boot 119: the blur screens' 60 ms is the generic fallback
+
+Log `device-info/logs/live-20261228-080721.txt`, UI run `device-info/ui-runs/20261228-081022/`, with
+`OCEANMETAL_GPU_TIME=1` (§2). Frame-line windows (GPU exec = the passes' GPU time):
+
+| screen | passes/frame | target kpx/frame | draws/frame | fallback draws/frame | GPU exec avg |
+|---|---|---|---|---|---|
+| lock screen, static | 1 | 1094 | 3 | 0 | 3.8 ms |
+| Settings, scrolling | 17-20 | 8400-8700 | 90-120 | 1 | 9.0-9.8 ms |
+| keyboard | 18 | 8666 | 104 | 1 | 10.3 ms |
+| home pages / App Library | 8-10 | 3800-3900 | 48-70 | 1-2 | 47-70 ms |
+| Control Center, Notification Center | 19-35 | 7500-15300 | 150-170 | 7 | 68-73 ms |
+| app switcher | 10-13 | 4300-6800 | 60-100 | 1-5 | 63-69 ms |
+
+The pixels do not explain it: Settings pushes twice the target pixels of a home page in a seventh of the
+time (≈ 1.1 ms per Mpx of pass target), and the blur screens carry a nearly constant ≈ 55-60 ms extra
+whether they have 1 or 7 fallback draws a frame. What they share: every frame there has a draw through
+the **generic fallback** (11 fc-miss sets this boot, all `fixed_frag_lph_cph` with
+`fc_framebuffer_fetch=1`; blend 54/46/41/26). The big one is CA's material composite (blend 54,
+`fc_has_lod_bias=1`, one texture: the blurred backdrop sampled with a LOD bias through a colour matrix,
+digest `caafeda9a3fdf8c2`), a full-screen draw on the App Library, Today view, Control Center,
+Notification Center and the switcher. The blur passes themselves (downsample_4/8, narrow_blur_*) were
+all specialised (no miss) and are at 1/16 of the screen.
+
+What the fallback costs, measured (boot 117 `live-20261228-074130.txt`, mtl-probe "CA frame timing", the
+same 50-layer 720x1520 frame): specialised 7.3 ms GPU, generic fallback **534 ms**: 73x. From the
+cache's work files (`shstats.py`):
+
+| FS | issue slots | branches | full / half vec4 | fibres in flight |
+|---|---|---|---|---|
+| generic fallback (`fixed_frag_lph_cpf` generic, entry 984) | 21558 | 1035 | 16 / 48 | 32 |
+| the 11 boot 119 misses, specialised | 27-188 | 0-2 | 2 / 2-18 | 160-640 |
+| `caafeda9a3fdf8c2` (the material composite) | 41 | 0 | 2 / 6 | 384 |
+
+One 720x1520 draw through the generic shader is thus ≈ 50 ms by itself, which is the extra. The 11
+digests are in the cache now (`ocean-variants-update.py`, 2659 entries; both `cph` and `cpf` forms), so
+on the next boot these draws run 41-188-slot shaders: expected **GPU exec on the blur screens ≈ 5-17
+ms** (home pages ≈ 5 ms at 3.9 Mpx, Control Center ≈ 16 ms at 15 Mpx, at Settings' ≈ 1.1 ms/Mpx).
+Every new screen can bring new misses: each one that covers much of the screen costs tens of ms until
+the miss loop adds it, so the miss loop after every UI run stays the first lever.
+
+Not the cost (checked): the blur shaders' code (§1: f16 sums, bilinear tap pairs, 96-384 fibres), the
+framebuffer-fetch emulation (one `CCU_FLUSH_COLOR_TS` + `WAIT_FOR_IDLE` per fetching draw, a few µs),
+clears and Load passes (sysmem: a Load costs nothing, a clear one write of the target).
+
+Seen on the screenshots (not a speed issue, for the texture agents): the App Library background
+(`03-home-pages-page2.png`) shows the blurred wallpaper in ≈ 16-pixel blocks, i.e. the low-resolution
+blur result magnified without filtering. It was drawn by the generic fallback; check whether the
+specialised composite (sampler `s#0`, `samb` with the LOD bias, texture view with one level) is smooth.
+
+**New: the "GPU passes" line** (gputime.c, with `OCEANMETAL_GPU_TIME=1`), after each frame line:
+
+```
+GPU passes: N timed, X ms/frame; fallback passes F ms/frame (K); by FS (ms/frame): generic 55.10,
+  fixed_frag_lph_cph 4.20, narrow_blur_23_frag_lph 0.60, ...; slowest: 58.20 ms 720x1520 6 draws
+  1 fallback generic(21568), 3.10 ms 720x1520 40 draws fixed_frag_lph_cph(96), ...
+```
+
+Each timed pass is filed under its longest fragment shader (cache name and instruction count; "generic"
+when it had a fallback draw, "clear" when it only cleared) and the window adds up the GPU time per name;
+"slowest" lists the window's three longest passes with their target size and draws. What to read on the
+next boot:
+- `fallback passes` should be 0.00 on the screens above; if not, the miss lines name the sets (run
+  the miss loop) and the "slowest" entry says how big the draw's pass is;
+- blur screens: GPU exec should fall from 60-70 ms to ≈ 5-17 ms; the "by FS" list then says whether
+  the rest is layer passes (`fixed_frag_lph_cph`: sysmem bandwidth, §3-4) or the blur steps
+  (`downsample_8_frag_lph`, `narrow_blur_27_frag_lph`: fetch-bound, §6);
+- Control Center at 35 passes and 15 Mpx of targets is the one that will still be near 16 ms; GMEM (§4)
+  for its layer passes and dirty regions (§7: imports are now reused, 11 created for 736 commits, so
+  `M9_DIRTY_REGIONS=1` is worth a run) are the next levers.

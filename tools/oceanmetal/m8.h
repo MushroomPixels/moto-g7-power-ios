@@ -44,6 +44,9 @@ int om_cb_stream_next(id cb);
 /* the stream now holds N dwords (the last ones a new draw) */
 void om_cb_stream_done(id cb, uint32_t n);
 void om_cb_fail(id cb, const char *why);
+/* gputime.c (OCEANMETAL_GPU_TIME): an M8 draw went into CB's open pass, its fragment shader FS
+ * (cache name) of FS_INSTRS instructions, through the generic fallback or not */
+void om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback);
 /* a texture the GPU reads in this command buffer (uploaded if the CPU changed it) */
 int om_cb_use_texture(id cb, id tex);
 /* a buffer the GPU reads in this command buffer (M10: synced or copied before

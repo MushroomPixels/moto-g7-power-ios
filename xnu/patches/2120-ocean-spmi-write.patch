@@ -1,0 +1,73 @@
+ocean: SPMI channel write (EXT_WRITEL) under the arbiter lock, for the torch
+
+ocean_spmi_chnl_write(): one-byte write on an APID's channel in the PMIC
+arbiter's "chnls" region (stock DT spmi@200f000 reg-name chnls 0x2400000,
+0x8000 * APID for EE 0). Linux spmi-pmic-arb.c v2 layout: WDATA0 (0x10)
+first, then the command (0x00, opcode 0 EXT_WRITEL, addr << 4, byte count
+0), STATUS (0x08) polled for DONE with no FAILURE/DENIED/DROPPED bit. It
+takes the same kernel-wide spin flag with interrupts off as
+ocean_spmi_obs_read(), so it never overlaps the keys thread's PON reads or
+the S5 readback. No caller yet: bsd/dev/ocean_torch.c (next patch) is the
+only user, and it checks that the apps EE owns the channel and reads every
+written register back.
+
+
+diff --git a/bsd/dev/ocean_keys.c b/bsd/dev/ocean_keys.c
+index 08475e1..3108793 100644
+--- a/bsd/dev/ocean_keys.c
++++ b/bsd/dev/ocean_keys.c
+@@ -143,6 +143,54 @@ ocean_spmi_obs_read(vm_offset_t obs, uint8_t addr, uint8_t *out, uint32_t *statu
+ 	return ok;
+ }
+ 
++/*
++ * One channel write (EXT_WRITEL, 1 byte) under the same kernel-wide lock as
++ * the observer reads. chnl is the APID's channel in the arbiter's "chnls"
++ * region (stock DT reg-name chnls 0x2400000, 0x8000 * APID for EE 0; Linux
++ * spmi-pmic-arb.c v2: WDATA0 at 0x10 written first, then the command at 0x00
++ * = opcode 0 << 27 | addr << 4 | byte count - 1, STATUS at 0x08: bit 0 DONE,
++ * 1 FAILURE, 2 DENIED, 3 DROPPED). The arbiter only executes writes on a
++ * channel the apps EE owns (cnfg 0x700 + 4 * APID, owner bits 2:0 == 0):
++ * callers check that before mapping the channel. Returns true only for a
++ * DONE status with no error bit; the caller reads the register back.
++ * Used by bsd/dev/ocean_torch.c only.
++ */
++bool ocean_spmi_chnl_write(vm_offset_t chnl, uint8_t addr, uint8_t val, uint32_t *status);
++
++bool
++ocean_spmi_chnl_write(vm_offset_t chnl, uint8_t addr, uint8_t val, uint32_t *status)
++{
++	bool ok = false;
++	uint32_t st = 0;
++	if (chnl == 0) {
++		return false;
++	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	while (__atomic_exchange_n(&ok_spmi_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
++		while (__atomic_load_n(&ok_spmi_lock, __ATOMIC_RELAXED) != 0) {
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(chnl + 0x10) = val;                          /* WDATA0 */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)chnl = ((uint32_t)addr << 4);                 /* EXT_WRITEL, 1 byte */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (unsigned i = 0; i < 1000; i++) {
++		delay(1);
++		st = ok_rd(chnl, 0x08);
++		if (st & 1u) {
++			ok = (st & 0x0eu) == 0;
++			break;
++		}
++	}
++	__atomic_store_n(&ok_spmi_lock, 0u, __ATOMIC_RELEASE);
++	ml_set_interrupts_enabled(istate);
++	if (status) {
++		*status = st;
++	}
++	return ok;
++}
++
+ static bool
+ ok_read(uint8_t addr, uint8_t *out)
+ {

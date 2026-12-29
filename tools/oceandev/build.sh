@@ -6,6 +6,8 @@
 #   build/oceandev/ocean-caenv-host.so  the same for this PC (host-test.sh preloads it)
 #   build/oceandev/ocean-wkfix.dylib    arm64 dylib injected into CollectionsPoster (ocean-wkfix.c,
 #                                       docs/wallpaper-statusbar.md section 7)
+#   build/oceandev/ocean-torch.dylib    arm64 dylib injected into mediaserverd: the flashlight
+#                                       server on kern.ocean_torch (ocean-torch.c, docs/flashlight.md)
 #   build/oceandev/ocean-putfile        arm64: payload files into the root (preferences, wallpaper 7400's
 #                                       PNG layers, docs/wallpaper-statusbar.md section 8)
 #   build/oceandev/ocean-putfile-host   the same for this PC (host-test.sh, $OD_ROOT)
@@ -35,6 +37,11 @@ cc -DOD_HOST -O2 -Wall -Wextra -Werror -shared -fPIC -o "$out/ocean-caenv-host.s
 clang "${cflags[@]}" -c "$here/ocean-wkfix.c" -o "$tmp/ocean-wkfix.o"
 ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-wkfix.dylib \
 	-o "$out/ocean-wkfix.dylib" "$tmp/ocean-wkfix.o" "$here/libSystem.tbd" "$here/libobjc.tbd"
+# ocean-torch.dylib: mediaserverd's flashlight server on kern.ocean_torch (docs/flashlight.md)
+clang "${cflags[@]}" -c "$here/ocean-torch.c" -o "$tmp/ocean-torch.o"
+ld64.lld "${ldflags[@]}" -dylib -install_name /private/var/ocean/dev/lib/ocean-torch.dylib \
+	-o "$out/ocean-torch.dylib" "$tmp/ocean-torch.o" "$here/libSystem.tbd" "$here/CoreFoundation.tbd" \
+	"$here/CoreMedia.tbd"
 # ocean-putfile: copies payload files into /private/var/mobile/Library/Preferences/ or wallpaper 7400
 clang "${cflags[@]}" -c "$here/ocean-putfile.c" -o "$tmp/ocean-putfile.o"
 ld64.lld "${ldflags[@]}" -o "$out/ocean-putfile" "$tmp/ocean-putfile.o" "$here/libSystem.tbd"
@@ -44,5 +51,6 @@ echo "$out/ocean-devload-host"
 echo "$out/ocean-caenv.dylib"
 echo "$out/ocean-caenv-host.so"
 echo "$out/ocean-wkfix.dylib"
+echo "$out/ocean-torch.dylib"
 echo "$out/ocean-putfile"
 echo "$out/ocean-putfile-host"

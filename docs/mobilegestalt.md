@@ -146,7 +146,7 @@ Our ADT has its own `/`, `/chosen`, `/cpus`, `/arm-io` (gic, wdt, disp0 only), `
 ### 3.3 Hardware exists, no driver: the answer is false, which is what iOS can use [obs]
 | key (source) | iPhone X | ours | phone |
 | --- | --- | --- | --- |
-| still-camera, RearCameraCapability (`/arm-io/isp camera-rear`), front-facing-camera, camera-flash, auto-focus, all `/product/camera` keys | true | false (no node) | rear and front cameras, flash (`qcom,camera`, `qcom,camera-flash` in device-info/ocean.dts): no camera driver |
+| still-camera, RearCameraCapability (`/arm-io/isp camera-rear`), front-facing-camera, camera-flash, auto-focus, all `/product/camera` keys | true | false (no node) | rear and front cameras, flash (`qcom,camera`, `qcom,camera-flash` in device-info/ocean.dts): no camera driver. camera-flash (presence of `/product/camera flash`) becomes true with `OCEAN_CAMERA_FLASH=1`, set by mkboot-xnu.sh for boot-arg `oceantorch=N` (docs/flashlight.md) |
 | DeviceSupportsHaptics (node `/product/haptics`), haptics (3rd party), closed-loop | true | false | awinic aw8624 LRA, no driver: UIKit feedback generators do nothing |
 | PearlIDCapability (BiometricKit at run time), get_pearlCameraCapability | true | false [inf: no SEP/pearl device] | no Face ID; also makes CADeviceHasNotch false, which QuartzCore only uses to place its debug overlay |
 | touch-id (`/arm-io mesa`) | false | false | fpc1020 fingerprint, no driver |

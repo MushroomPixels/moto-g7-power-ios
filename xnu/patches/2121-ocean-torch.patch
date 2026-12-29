@@ -1,0 +1,544 @@
+ocean: torch-only driver for the PMI632 flash LED (kern.ocean_torch), boot-arg oceantorch
+
+bsd/dev/ocean_torch.c drives LED1 (torch_0) of the PMI632 flash module
+(stock DT qcom,qpnp-flash-led-v2 at SPMI SID 3 0xd300) as a torch, through
+ocean_spmi_chnl_write() (previous patch) and observer reads. Register
+facts from Linux leds-qpnp-flash-v2.c and schgm-flash.h (facts only); on
+and off follow its switch_set order: IRES 12.5 mA, software strobe,
+TGR_CURRENT, safety timer off (0x13, torch), MOD_CTRL enable, wait for the
+charger flash block's VREG_OK (SID 2 0xa607 bit 4, 60 x 5 ms), EN_LED_CTRL;
+off is the reverse. Every write is read back.
+
+Limits: never above 200 mA (code 15), the lowest stock DT torch value
+(qcom,current 200; current-ma 300, max-current 500); torch only, LED1
+only. A thread checks every 500 ms while on and turns the LED off on a
+fault (INT_RT_STS bit 0, EN/current not what was written; VREG_OK only checked while enabling)
+and after oceantorchto seconds (default 300, 10..1800).
+
+Boot-arg oceantorch=0 (default): nothing is touched, the sysctls answer
+ENODEV. oceantorch=1: cap 100 mA; oceantorch=MA (25..200): cap MA.
+oceantorchtest=1: one 3 s blink at half the cap 20 s after start (no
+userland needed, for the first hardware check). At
+start the driver checks the apps EE owns the flash APID, logs the
+module's registers ("OCEAN TORCH: flash apid ..."), forces the off state
+and logs "OCEAN TORCH: ready".
+
+kern.ocean_torch (int): level in permille of the cap, 0 = off; written by
+root or by mediaserverd (uid 501), where tools/oceandev/ocean-torch.dylib
+serves com.apple.coremedia.flashlight (docs/flashlight.md).
+kern.ocean_torch_state (read only): 1 available, 2 on, 4 fault, 8 timed
+out, cap mA / 4 in bits 15:8. Started from ocean_keys_init() (ocean only).
+
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0fc9c06..32f9a95 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/topaz_sta.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/ocean_keys.c			standard
++bsd/dev/ocean_torch.c			standard
+ bsd/dev/ocean_rpm.c			standard
+ bsd/dev/ocean_scm.c			standard
+ bsd/dev/ocean_touch.c			standard
+diff --git a/bsd/dev/ocean_keys.c b/bsd/dev/ocean_keys.c
+index 3108793..4101514 100644
+--- a/bsd/dev/ocean_keys.c
++++ b/bsd/dev/ocean_keys.c
+@@ -26,6 +26,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ void ocean_keys_init(void);
++void ocean_torch_init(void);                 /* bsd/dev/ocean_torch.c */
+ 
+ #define OK_CORE_PA      0x0200f000u
+ #define OK_OBS_PA       0x02c00000u
+@@ -236,6 +237,7 @@ ocean_keys_init(void)
+ 		return;
+ 	}
+ 	started = true;
++	ocean_torch_init();     /* boot-arg oceantorch=, independent of oceankeys */
+ 	(void)PE_parse_boot_argn("oceankeys", &on, sizeof(on));
+ 	if (!on) {
+ 		return;
+diff --git a/bsd/dev/ocean_torch.c b/bsd/dev/ocean_torch.c
+new file mode 100644
+index 0000000..4b9ded7
+--- /dev/null
++++ b/bsd/dev/ocean_torch.c
+@@ -0,0 +1,474 @@
++/*
++ * ocean (Moto G7 Power, SDM632): the rear flash LED as a torch only.
++ *
++ * Hardware (stock DT, device-info/ocean.dts): PMI632 flash LED module
++ * "qcom,qpnp-flash-led-v2" at SPMI SID 3, base 0xd300 (PPID 0x3d3); the
++ * camera's flash node (qcom,camera-flash) uses torch_0 (LED1, id 0) through
++ * switch_0. torch_0: qcom,max-current 500 mA, qcom,current-ma 300 mA,
++ * qcom,current 200 mA, qcom,ires-ua 12500, hdrm 400 mV / window 100 mV.
++ * The module is powered from the PMI632 charger's flash block (SID 2,
++ * schgm-flash@a600), whose STATUS_2 (0xa607) bit 4 is VREG_OK.
++ *
++ * Register facts (Linux leds-qpnp-flash-v2.c / schgm-flash.h, facts only),
++ * offsets from 0xd300, per-LED registers at + id:
++ *   0x08/0x09 LED_STATUS1/2, 0x10 INT_RT_STS (bit 0: led-fault irq, stock DT
++ *   interrupt 0 of peripheral 0xd3), 0x40 SAFETY_TMR (0x13 = timer off, the
++ *   torch value), 0x43 TGR_CURRENT (bits 6:0, code = mA * 1000 / ires_ua - 1),
++ *   0x46 MOD_CTRL (bit 7 module enable), 0x47 IRES (2 bits per LED, 0 =
++ *   12.5 mA steps), 0x49 STROBE_CTRL (bit 2 0 = software strobe), 0x4c
++ *   EN_LED_CTRL (bit id), 0x4d HDRM_PRGM.
++ * Torch on (Linux qpnp_flash_led_switch_set order): IRES, STROBE_CTRL,
++ * TGR_CURRENT, SAFETY_TMR, MOD_CTRL enable, PMI632: wait for VREG_OK (60 x
++ * 5 ms), EN_LED_CTRL. Off: EN_LED_CTRL 0, MOD_CTRL 0, TGR_CURRENT 0,
++ * SAFETY_TMR 0x13. Nothing else of the PMIC is written: no charger, thermal,
++ * mitigation or flash-mode register; the hardware's own thermal derating and
++ * fault detection stay at their reset defaults.
++ *
++ * Safety: torch only (safety timer off, never a flash pulse), LED1 only,
++ * 12.5 mA IRES, and the current never above 200 mA (code 15; the lowest of
++ * the stock DT torch values, below its 300 mA default and 500 mA maximum).
++ * Every write is read back; any failure turns the LED off. A kernel thread
++ * turns it off after oceantorchto seconds (default 300) and on a fault
++ * (INT_RT_STS bit 0, EN_LED_CTRL or TGR_CURRENT no longer what was written;
++ * no VREG_OK while enabling refuses the on, a later loss is only logged).
++ * A panic or reboot drops PS_HOLD, which resets the PMIC (LED off).
++ *
++ * Boot-args: oceantorch=0 (default) nothing is touched, the sysctls answer
++ * ENODEV. oceantorch=1: on, at most 100 mA. oceantorch=MA (25..200): at most
++ * MA. oceantorchto=SECONDS (10..1800, default 300): auto-off.
++ * oceantorchtest=1: one 3 s blink at half the cap 20 s after start (no userland).
++ *
++ * Interface (userland: tools/oceandev/ocean-torch.c in mediaserverd,
++ * docs/flashlight.md):
++ *   kern.ocean_torch        int, level in permille of the cap (0 = off).
++ *                           Written by root or by mediaserverd (uid 0/501).
++ *   kern.ocean_torch_state  int, read only: bit 0 available, bit 1 on,
++ *                           bit 2 fault (latched until the next on), bit 3
++ *                           the last on ended by the timeout; bits 15:8 cap mA / 4.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern bool ocean_spmi_obs_read(vm_offset_t obs, uint8_t addr, uint8_t *out, uint32_t *status);
++extern bool ocean_spmi_chnl_write(vm_offset_t chnl, uint8_t addr, uint8_t val, uint32_t *status);
++void ocean_torch_init(void);
++
++#define TL_CORE_PA      0x0200f000u
++#define TL_CHNLS_PA     0x02400000u
++#define TL_OBS_PA       0x02c00000u
++#define TL_CNFG_PA      0x0200a000u
++#define TL_MAX_APID     512u
++#define TL_NO_APID      0xffffu
++
++#define TL_FLASH_PPID   0x3d3u          /* SID 3, peripheral 0xd3 (0xd300) */
++#define TL_SCHGM_PPID   0x2a6u          /* SID 2, peripheral 0xa6 (0xa600) */
++#define TL_LED          0u              /* LED1, torch_0 */
++
++#define R_TYPE          0x04
++#define R_SUBTYPE       0x05
++#define R_STATUS1       0x08
++#define R_STATUS2       0x09
++#define R_INT_RT_STS    0x10
++#define R_SAFETY_TMR    (0x40 + TL_LED)
++#define R_TGR_CURRENT   (0x43 + TL_LED)
++#define R_MOD_CTRL      0x46
++#define R_IRES          0x47
++#define R_STROBE_CTRL   (0x49 + TL_LED)
++#define R_EN_LED_CTRL   0x4c
++#define R_HDRM_PRGM     (0x4d + TL_LED)
++#define SCHGM_STATUS2   0x07            /* 0xa607, bit 4 VREG_OK */
++#define SCHGM_STATUS3   0x08            /* 0xa608, bits 2:0 flash state, 7 = error */
++
++#define TL_SAFETY_OFF   0x13            /* safety timer disabled: torch */
++#define TL_MOD_EN       0x80
++#define TL_HDRM         0xb4            /* ((400 - 125) / 25) << 4 | 100 / 25 */
++#define TL_IRES_UA      12500u
++#define TL_CEIL_MA      200u            /* never more, whatever the boot-args say */
++#define TL_CEIL_CODE    15u             /* 200 mA / 12.5 mA - 1 */
++
++#define TL_ST_AVAIL     0x1
++#define TL_ST_ON        0x2
++#define TL_ST_FAULT     0x4
++#define TL_ST_TIMEOUT   0x8
++
++static LCK_GRP_DECLARE(tl_grp, "ocean_torch");
++static LCK_MTX_DECLARE(tl_lock, &tl_grp);
++
++static vm_offset_t tl_obs, tl_chnl, tl_schgm;
++static bool tl_avail;
++static unsigned tl_cap_ma = 100, tl_timeout_s = 300;
++static int tl_level;                    /* permille, 0 = off */
++static uint8_t tl_code;                 /* TGR_CURRENT while on */
++static unsigned tl_flags;               /* TL_ST_FAULT | TL_ST_TIMEOUT */
++static uint64_t tl_deadline;            /* mach_absolute_time() of the auto-off */
++static int tl_chan;
++static bool tl_vreg_logged;             /* VREG_OK loss reported for this on */
++static unsigned tl_selftest;            /* boot-arg oceantorchtest */
++
++static void
++tl_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&tl_sleep_ms, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++tl_rd(vm_offset_t obs, uint8_t reg, uint8_t *out)
++{
++	for (int i = 0; i < 3; i++) {
++		if (ocean_spmi_obs_read(obs, reg, out, NULL)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* write, then read back: (back & mask) must equal (val & mask) */
++static bool
++tl_wr(uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t cur = 0, back = 0;
++	uint32_t st = 0;
++	if (mask != 0xff) {
++		if (!tl_rd(tl_obs, reg, &cur)) {
++			printf("OCEAN TORCH: read of %#x failed\n", 0xd300 + reg);
++			return false;
++		}
++		val = (uint8_t)((cur & ~mask) | (val & mask));
++	}
++	if (!ocean_spmi_chnl_write(tl_chnl, reg, val, &st)) {
++		printf("OCEAN TORCH: write %#x = %#x failed, arbiter status %#x\n", 0xd300 + reg, val, st);
++		return false;
++	}
++	if (!tl_rd(tl_obs, reg, &back) || (back & mask) != (val & mask)) {
++		printf("OCEAN TORCH: %#x reads back %#x after writing %#x\n", 0xd300 + reg, back, val);
++		return false;
++	}
++	return true;
++}
++
++/* LED off; every step tried even if one fails. Called with tl_lock held. */
++static bool
++tl_off(const char *why)
++{
++	bool ok = tl_wr(R_EN_LED_CTRL, 0x03, 0x00);
++	ok = tl_wr(R_MOD_CTRL, TL_MOD_EN, 0x00) && ok;
++	ok = tl_wr(R_TGR_CURRENT, 0x7f, 0x00) && ok;
++	ok = tl_wr(R_SAFETY_TMR, 0xff, TL_SAFETY_OFF) && ok;
++	if (tl_level != 0 || why[0] == '!') {
++		printf("OCEAN TORCH: off (%s)%s\n", why[0] == '!' ? why + 1 : why, ok ? "" : ", NOT all writes confirmed");
++	}
++	tl_level = 0;
++	tl_code = 0;
++	return ok;
++}
++
++static unsigned
++tl_code_for(int permille)
++{
++	unsigned ua = tl_cap_ma * (unsigned)permille;      /* uA: cap mA * permille / 1000 * 1000 */
++	unsigned code = ua < TL_IRES_UA ? 0 : (ua + TL_IRES_UA / 2) / TL_IRES_UA - 1;
++	unsigned max = (tl_cap_ma * 1000u + TL_IRES_UA / 2) / TL_IRES_UA - 1;
++	if (code > max) {
++		code = max;
++	}
++	return code > TL_CEIL_CODE ? TL_CEIL_CODE : code;
++}
++
++/* Called with tl_lock held. */
++static int
++tl_set(int permille)
++{
++	if (permille <= 0) {
++		return tl_off("request") ? 0 : EIO;
++	}
++	if (permille > 1000) {
++		permille = 1000;
++	}
++	uint8_t code = (uint8_t)tl_code_for(permille);
++	if (tl_level != 0) {
++		/* already on: only the current changes */
++		if (!tl_wr(R_TGR_CURRENT, 0x7f, code)) {
++			tl_flags |= TL_ST_FAULT;
++			tl_off("!current change failed");
++			return EIO;
++		}
++	} else {
++		tl_flags = 0;
++		tl_vreg_logged = false;
++		uint8_t v = 0, s3 = 0;
++		bool ok = tl_wr(R_HDRM_PRGM, 0xff, TL_HDRM) &&
++		    tl_wr(R_IRES, 0x03 << (2 * TL_LED), 0x00) &&               /* 12.5 mA steps */
++		    tl_wr(R_STROBE_CTRL, 0x04, 0x00) &&                        /* software strobe */
++		    tl_wr(R_TGR_CURRENT, 0x7f, code) &&
++		    tl_wr(R_SAFETY_TMR, 0xff, TL_SAFETY_OFF) &&                /* torch: no flash timer */
++		    tl_wr(R_MOD_CTRL, TL_MOD_EN, TL_MOD_EN);
++		if (ok) {
++			ok = false;
++			for (int i = 0; i < 60 && !ok; i++) {
++				tl_sleep_ms(5);
++				ok = tl_rd(tl_schgm, SCHGM_STATUS2, &v) && (v & 0x10);
++			}
++			if (!ok) {
++				(void)tl_rd(tl_schgm, SCHGM_STATUS3, &s3);
++				printf("OCEAN TORCH: no VREG_OK from the charger's flash block (status2 %#x status3 %#x)\n", v, s3);
++			}
++		}
++		ok = ok && tl_wr(R_EN_LED_CTRL, 0x03, 1u << TL_LED);
++		if (!ok) {
++			tl_flags |= TL_ST_FAULT;
++			tl_off("!enable failed");
++			return EIO;
++		}
++		uint64_t now = mach_absolute_time(), iv;
++		nanoseconds_to_absolutetime((uint64_t)tl_timeout_s * NSEC_PER_SEC, &iv);
++		tl_deadline = now + iv;
++	}
++	tl_level = permille;
++	tl_code = code;
++	printf("OCEAN TORCH: on, level %d/1000, code %u = %u.%u mA (cap %u mA), auto-off in %u s\n",
++	    permille, code, (code + 1u) * 125u / 10u, (code + 1u) * 125u % 10u, tl_cap_ma, tl_timeout_s);
++	thread_wakeup(&tl_chan);
++	return 0;
++}
++
++static void
++tl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	if (tl_selftest) {
++		/* oceantorchtest=1: a 3 s blink at half the cap, 20 s into boot, no userland needed */
++		tl_sleep_ms(20000);
++		lck_mtx_lock(&tl_lock);
++		printf("OCEAN TORCH: self-test: on for 3 s at 500/1000\n");
++		int err = tl_set(500);
++		lck_mtx_unlock(&tl_lock);
++		if (err == 0) {
++			tl_sleep_ms(3000);
++		}
++		lck_mtx_lock(&tl_lock);
++		(void)tl_set(0);
++		printf("OCEAN TORCH: self-test %s\n", err ? "FAILED to turn on" : "done");
++		lck_mtx_unlock(&tl_lock);
++	}
++	for (;;) {
++		lck_mtx_lock(&tl_lock);
++		if (tl_level != 0) {
++			uint8_t rt = 0, en = 0, cur = 0, s1 = 0, s2 = 0, v = 0;
++			bool rok = tl_rd(tl_obs, R_INT_RT_STS, &rt) && tl_rd(tl_obs, R_EN_LED_CTRL, &en) &&
++			    tl_rd(tl_obs, R_TGR_CURRENT, &cur) && tl_rd(tl_schgm, SCHGM_STATUS2, &v);
++			if (rok && !(v & 0x10) && !tl_vreg_logged) {
++				/* Linux polls VREG_OK only while enabling: logged, not a fault */
++				printf("OCEAN TORCH: VREG_OK dropped while on (schgm status2 %#x), LED left on\n", v);
++				tl_vreg_logged = true;
++			}
++			if (!rok || (rt & 0x01) || !(en & 0x01) || (cur & 0x7f) != tl_code) {
++				(void)tl_rd(tl_obs, R_STATUS1, &s1);
++				(void)tl_rd(tl_obs, R_STATUS2, &s2);
++				printf("OCEAN TORCH: fault: reads %s, rt_sts %#x en %#x current %#x (want %#x) vreg %#x "
++				    "status1 %#x status2 %#x\n", rok ? "ok" : "FAILED", rt, en, cur, tl_code, v, s1, s2);
++				tl_flags |= TL_ST_FAULT;
++				tl_off("fault");
++			} else if (mach_absolute_time() >= tl_deadline) {
++				tl_flags |= TL_ST_TIMEOUT;
++				tl_off("auto-off timeout");
++			}
++		}
++		bool on = tl_level != 0;
++		if (on) {
++			uint64_t deadline;
++			clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&tl_chan, THREAD_UNINT, deadline);
++		} else {
++			(void)assert_wait(&tl_chan, THREAD_UNINT);
++		}
++		lck_mtx_unlock(&tl_lock);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* root, or mediaserverd (uid 501 or 0): the injected ocean-torch.dylib */
++static bool
++tl_may_write(void)
++{
++	char name[MAXCOMLEN + 1];
++	if (kauth_cred_issuser(kauth_cred_get())) {
++		return true;
++	}
++	proc_selfname(name, sizeof(name));
++	return strcmp(name, "mediaserverd") == 0 && kauth_cred_getuid(kauth_cred_get()) == 501;
++}
++
++static int
++sysctl_ocean_torch SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int error, changed = 0, value;
++	if (!tl_avail) {
++		return ENODEV;
++	}
++	lck_mtx_lock(&tl_lock);
++	value = tl_level;
++	lck_mtx_unlock(&tl_lock);
++	error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++	if (error || !changed || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (!tl_may_write()) {
++		char name[MAXCOMLEN + 1];
++		proc_selfname(name, sizeof(name));
++		printf("OCEAN TORCH: write refused for %s[%d] (root or mediaserverd only)\n", name, proc_selfpid());
++		return EPERM;
++	}
++	if (value < 0 || value > 1000) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&tl_lock);
++	error = tl_set(value);
++	lck_mtx_unlock(&tl_lock);
++	return error;
++}
++/* readable by all; writes checked in the handler (tl_may_write) */
++SYSCTL_PROC(_kern, OID_AUTO, ocean_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_ocean_torch, "I", "ocean torch level, permille of the cap (0 = off)");
++
++static int
++sysctl_ocean_torch_state SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static int last_pid = -1;
++	int value, pid = proc_selfpid();
++	if (!tl_avail) {
++		return ENODEV;
++	}
++	lck_mtx_lock(&tl_lock);
++	if (pid != last_pid) {
++		/* once per new reader: shows that mediaserverd's ocean-torch.dylib got here */
++		char name[MAXCOMLEN + 1];
++		proc_selfname(name, sizeof(name));
++		printf("OCEAN TORCH: state read by %s[%d]\n", name, pid);
++		last_pid = pid;
++	}
++	value = (int)(TL_ST_AVAIL | (tl_level ? TL_ST_ON : 0) | tl_flags | ((tl_cap_ma / 4u) << 8));
++	lck_mtx_unlock(&tl_lock);
++	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, ocean_torch_state, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_ocean_torch_state, "I", "ocean torch: 1 available, 2 on, 4 fault, 8 timed out; cap mA/4 << 8");
++
++static uint16_t
++tl_find_apid(vm_offset_t core, vm_offset_t cnfg, uint16_t ppid, uint32_t *owner)
++{
++	uint16_t found = TL_NO_APID;
++	for (uint32_t n = 0; n < TL_MAX_APID; n++) {
++		uint32_t map = *(volatile uint32_t *)(core + 0x800u + 4u * n);
++		if (((map >> 8) & 0xfffu) != ppid) {
++			continue;
++		}
++		uint32_t own = *(volatile uint32_t *)(cnfg + 0x700u + 4u * n) & 7u;
++		if (found == TL_NO_APID || own == 0) {
++			found = (uint16_t)n;
++			*owner = own;
++		}
++	}
++	return found;
++}
++
++/* from ocean_keys_init() (ocean only), thread context */
++void
++ocean_torch_init(void)
++{
++	static bool started;
++	unsigned arg = 0, to = 300;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("oceantorch", &arg, sizeof(arg));
++	if (arg == 0) {
++		printf("OCEAN TORCH: off (boot-arg oceantorch=1 enables the torch, at most 100 mA)\n");
++		return;
++	}
++	tl_cap_ma = arg == 1 ? 100u : arg;
++	if (tl_cap_ma < 25u) {
++		tl_cap_ma = 25u;
++	}
++	if (tl_cap_ma > TL_CEIL_MA) {
++		printf("OCEAN TORCH: oceantorch=%u above the %u mA ceiling, using %u\n", arg, TL_CEIL_MA, TL_CEIL_MA);
++		tl_cap_ma = TL_CEIL_MA;
++	}
++	(void)PE_parse_boot_argn("oceantorchto", &to, sizeof(to));
++	tl_timeout_s = to < 10u ? 10u : to > 1800u ? 1800u : to;
++	(void)PE_parse_boot_argn("oceantorchtest", &tl_selftest, sizeof(tl_selftest));
++
++	vm_offset_t core = ml_io_map(TL_CORE_PA, 0x1000);
++	vm_offset_t cnfg = ml_io_map(TL_CNFG_PA, 0x1000);
++	if (!core || !cnfg) {
++		printf("OCEAN TORCH: MMIO mapping failed\n");
++		return;
++	}
++	uint32_t owner = 7, sowner = 7;
++	uint16_t apid = tl_find_apid(core, cnfg, TL_FLASH_PPID, &owner);
++	uint16_t sapid = tl_find_apid(core, cnfg, TL_SCHGM_PPID, &sowner);
++	if (apid == TL_NO_APID || sapid == TL_NO_APID) {
++		printf("OCEAN TORCH: no arbiter channel (flash apid %u, schgm apid %u): disabled\n", apid, sapid);
++		return;
++	}
++	if (owner != 0) {
++		printf("OCEAN TORCH: flash LED apid %u is owned by EE %u, not apps: disabled\n", apid, owner);
++		return;
++	}
++	tl_obs = ml_io_map(TL_OBS_PA + 0x8000u * apid, 0x1000);
++	tl_chnl = ml_io_map(TL_CHNLS_PA + 0x8000u * apid, 0x1000);
++	tl_schgm = ml_io_map(TL_OBS_PA + 0x8000u * sapid, 0x1000);
++	if (!tl_obs || !tl_chnl || !tl_schgm) {
++		printf("OCEAN TORCH: channel mapping failed\n");
++		return;
++	}
++	uint8_t r[12] = { 0 };
++	static const uint8_t regs[12] = { R_TYPE, R_SUBTYPE, R_STATUS1, R_STATUS2, R_INT_RT_STS, R_SAFETY_TMR,
++		                          R_TGR_CURRENT, R_MOD_CTRL, R_IRES, R_STROBE_CTRL, R_EN_LED_CTRL, R_HDRM_PRGM };
++	bool ok = true;
++	for (int i = 0; i < 12; i++) {
++		ok = tl_rd(tl_obs, regs[i], &r[i]) && ok;
++	}
++	uint8_t v = 0;
++	ok = tl_rd(tl_schgm, SCHGM_STATUS2, &v) && ok;
++	printf("OCEAN TORCH: flash apid %u (owner %u), schgm apid %u: type %#x subtype %#x status %#x/%#x rt %#x "
++	    "safety %#x current %#x mod %#x ires %#x strobe %#x en %#x hdrm %#x; schgm status2 %#x; reads %s\n",
++	    apid, owner, sapid, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], v,
++	    ok ? "ok" : "FAILED");
++	if (!ok || r[0] == 0 || r[0] == 0xff) {
++		printf("OCEAN TORCH: flash LED peripheral not readable: disabled\n");
++		return;
++	}
++	lck_mtx_lock(&tl_lock);
++	if (!tl_off("!initial state")) {
++		lck_mtx_unlock(&tl_lock);
++		printf("OCEAN TORCH: could not confirm the off state: disabled\n");
++		return;
++	}
++	tl_avail = true;
++	lck_mtx_unlock(&tl_lock);
++	if (kernel_thread_start(tl_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	printf("OCEAN TORCH: ready, cap %u mA (ceiling %u), auto-off %u s; kern.ocean_torch\n",
++	    tl_cap_ma, TL_CEIL_MA, tl_timeout_s);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

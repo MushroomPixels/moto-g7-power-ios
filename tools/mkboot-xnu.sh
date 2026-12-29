@@ -36,6 +36,13 @@ mkdir -p "$root/build"
 # The dev payload's "mgcache" line moves MobileGestalt's cache aside when it changes
 # (docs/mobilegestalt.md). An oceanmg= already in the boot-args is kept.
 fbargs=$(tr ' ' '\n' <<<"$args" | grep '^sweetfb_' | sort | tr '\n' ' ' || true)
+# oceantorch=N (N != 0, the kernel's torch, docs/flashlight.md): the ADT gets /product/camera
+# "flash" (MobileGestalt camera-flash, the Control Center flashlight) unless OCEAN_CAMERA_FLASH
+# is set already. It changes the MobileGestalt hash, so the payload's mgcache line rebuilds the cache.
+case " $args " in
+*" oceantorch=0 "*) ;;
+*" oceantorch="*) export OCEAN_CAMERA_FLASH=${OCEAN_CAMERA_FLASH:-1} ;;
+esac
 mghash=$(OCEAN_MG_HASH_EXTRA="$fbargs" python3 -I "$root/tools/mkadt_ocean.py" "$root/build/ocean.adt" --mg-hash)
 case " $args " in
 *" oceanmg="*) echo "MobileGestalt ADT hash $mghash (boot-args keep their own oceanmg=)" ;;

@@ -644,3 +644,11 @@ measurement payload (no per-frame dump/wait, stats every 2 s).
   per-command-buffer stream). Kernel SWEET FPS: most frames late, gaps of 250-466 ms. CA still creates a
   new swap surface for most frames (freed now). Agents on: growable command buffers, frame pacing,
   blur/material GPU cost, surface reuse.
+
+## Flashlight (2026-12-28, not booted yet): torch on the PMI632 flash LED
+Kernel 2120 (SPMI channel write) + 2121 (bsd/dev/ocean_torch.c, kern.ocean_torch), ocean-torch.dylib
+in mediaserverd (dev payload --torch), ADT /product/camera "flash" for boot-arg oceantorch=N.
+docs/flashlight.md: hardware facts (SID 3 0xd300 LED1, stock torch 200/300/500 mA), the iOS path
+(AVFlashlight -> FigXPC com.apple.coremedia.flashlight -> FigFlashlight -> ISP capture stream, so no
+small IOKit service fits), the design (cap 100 mA default, 200 mA ceiling, auto-off), and the boot test
+(`oceantorch=1 oceantorchtest=1 oceantorchto=60`, 47 bytes; Control Center from the second boot).

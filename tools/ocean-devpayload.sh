@@ -68,6 +68,12 @@
 #                       lib/ocean-wkfix.dylib CollectionsPoster" (or the listed programs): WallpaperKit
 #                       then loads the @3x-only wallpaper bundles (only the 375w-812h@3x variant).
 #                       Give it before --m9, so the inject line is not behind --m9's waitgpu.
+#   --torch             flashlight (docs/flashlight.md): build/oceandev/ocean-torch.dylib ($OCEANDEV_DIR)
+#                       -> lib/, and the m9.conf lines "inject lib/ocean-torch.dylib mediaserverd",
+#                       "kickstart com.apple.mediaserverd", "watch mediaserverd 900 4": mediaserverd
+#                       serves com.apple.coremedia.flashlight from the kernel's kern.ocean_torch.
+#                       Needs boot-arg oceantorch=1 (tools/mkboot-xnu.sh then also puts
+#                       /product/camera "flash" into the ADT: MobileGestalt camera-flash).
 #   --wallpaper-png DIR wallpaper 7400's layers as PNG (docs/wallpaper-statusbar.md section 8): DIR from
 #                       python3 -I tools/wallpaper-heic2png.py --out DIR (NAME.ca/main.caml and
 #                       NAME.ca/assets/*.png of the 375w-812h@3x bundle only) -> wallpaper/, the list
@@ -110,6 +116,7 @@ out=
 have_bundle=0
 have_caenv=0
 have_wkfix=0
+have_torch=0
 have_putfile=0
 have_wallpaper=0
 metal_apps=()
@@ -280,6 +287,16 @@ plistlib.dump({"UIStatusBarVisualProviderClassName": sys.argv[2],
 		[ $have_wkfix = 1 ] || items+=("$lib:lib/ocean-wkfix.dylib")
 		have_wkfix=1
 		m9line "inject lib/ocean-wkfix.dylib ${progs//,/ }"
+		shift ;;
+	--torch)
+		lib=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-torch.dylib
+		[ -f "$lib" ] || { echo "ocean-devpayload: $lib missing (run tools/oceandev/build.sh)" >&2; exit 1; }
+		[ $have_torch = 0 ] || { echo "ocean-devpayload: --torch given twice" >&2; exit 1; }
+		have_torch=1
+		items+=("$lib:lib/ocean-torch.dylib")
+		m9line "inject lib/ocean-torch.dylib mediaserverd"
+		m9line "kickstart com.apple.mediaserverd"
+		m9line "watch mediaserverd 900 4"
 		shift ;;
 	--wallpaper-png|--wallpaper-restore)
 		putfile=${OCEANDEV_DIR:-$root/build/oceandev}/ocean-putfile

@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:           4
+targets:               [ arm64-ios ]
+install-name:          '/System/Library/Frameworks/CoreMedia.framework/CoreMedia'
+current-version:       1
+compatibility-version: 1
+exports:
+  - targets:           [ arm64-ios ]
+    symbols:           [ _FigXPCServerStart, _FigXPCMessageGetOpCode, _FigXPCServerAssociateObjectWithConnection,
+                         _FigXPCServerDisassociateObjectWithConnection, _CMNotificationCenterGetDefaultLocalCenter,
+                         _CMNotificationCenterPostNotification ]
+...

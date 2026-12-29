@@ -93,6 +93,9 @@ PRODUCT_OVERRIDES = {
 # OCEAN_CORNER_RADIUS_PX=0 leaves the property out (the 39-point fallback).
 CORNER_RADIUS_PX = int(os.environ.get('OCEAN_CORNER_RADIUS_PX', '48'))
 
+# /product/camera "flash" (MobileGestalt camera-flash) for the torch (docs/flashlight.md)
+CAMERA_FLASH = os.environ.get('OCEAN_CAMERA_FLASH', '0') == '1'
+
 # /chosen display-scale (docs/display-scaling.md). OCEAN_DISPLAY_SCALE=3 restores the
 # iPhone X value (240x506 points on the 720x1520 panel).
 DISPLAY_SCALE = int(os.environ.get('OCEAN_DISPLAY_SCALE', '2'))
@@ -255,6 +258,12 @@ def build(seed=None):
     # build/ (Apple firmware, never committed). Optional.
     # PRODUCT_OVERRIDES replaces D22AP values that are wrong for this panel.
     product = []
+    # OCEAN_CAMERA_FLASH=1 (tools/mkboot-xnu.sh sets it for boot-arg oceantorch=N, N != 0):
+    # /product/camera with only "flash", whose presence is MobileGestalt camera-flash
+    # (handler 0x19c563598): +[AVFlashlight hasFlashlight] and the Control Center
+    # FlashlightModule (UIRequiredDeviceCapabilities camera-flash). The other
+    # /product/camera keys stay absent (false), as without the node. docs/flashlight.md.
+    camera = [node('camera', [ph(), ('flash', u32(1))])] if CAMERA_FLASH else []
     if os.path.exists(D22AP_ADT):
         r, _ = adt.parse(open(D22AP_ADT, 'rb').read())
         for c in r.children:
@@ -263,7 +272,7 @@ def build(seed=None):
                          if not f and k not in ('name', 'AAPL,phandle')]
                 if CORNER_RADIUS_PX > 0 and 'display-corner-radius' not in dict(props):
                     props.append(('display-corner-radius', u32(CORNER_RADIUS_PX, DISPLAY_SCALE)))
-                product = [node('product', [ph()] + props)]
+                product = [node('product', [ph()] + props, camera)]
     else:
         print(f'note: {D22AP_ADT} missing, no /product node', file=sys.stderr)
 

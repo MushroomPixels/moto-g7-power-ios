@@ -218,7 +218,7 @@ build(struct scene *S, const struct osc_file *f, const uint8_t *pl, size_t pln, 
 		ds->fs.buffers[2] = (struct oa5_buffer){ A(B_ARENA, 0x300), m8_lodbias, sizeof(m8_lodbias) };
 		uint32_t pitch = ((M8_TEX_W + 63) & ~63u) * 4;       /* objects.c's texture layout */
 		S->t16 = (struct oa5_texture){ 70, 2, M8_TEX_W, M8_TEX_H, 1, 1, pitch, om_m8_layer_size(pitch, M8_TEX_H), 0,
-			A(B_TEX, 0) };
+			A(B_TEX, 0), 0 };
 		ds->fs.textures[3] = &S->t16;
 		/* [[MTLSamplerDescriptor alloc] init] */
 		om_m8_sampler_init(&S->smp, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);

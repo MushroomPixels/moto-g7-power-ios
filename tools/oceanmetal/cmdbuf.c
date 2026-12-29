@@ -263,6 +263,9 @@ cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes)
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->targets[i] == r) {
 			c->target_written[i] |= (uint8_t)(gpu_writes != 0);
+			if (gpu_writes) {
+				om_tl_cb_write(c, i, r);        /* tiled.c: a pending write of a texture with a copy */
+			}
 			return 1;
 		}
 	}
@@ -273,6 +276,9 @@ cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes)
 	c->targets[i] = r;
 	c->target_objs[i] = objc_retain(obj);
 	c->target_written[i] = (uint8_t)(gpu_writes != 0);
+	if (gpu_writes) {
+		om_tl_cb_write(c, i, r);
+	}
 	struct om_res *root = om_root(r);
 	if (root->surf) {       /* "in use" while this command buffer may touch it (CA's buffer reuse test) */
 		IOSurfaceIncrementUseCount(root->surf);
@@ -689,6 +695,7 @@ cb_emit(struct om_cb *c, const struct om_draw *d)
 static void
 step_drop(struct om_step *st)
 {
+	om_tl_step_end(st);     /* never ran (or ran: nothing left) */
 	if (st->drop) {
 		st->drop(st);
 	}
@@ -712,6 +719,7 @@ cb_add_step(struct om_cb *c, struct om_step *st)
 	}
 	st->next = NULL;
 	st->dw_end = cb_dw_pos(c);
+	om_tl_step_begin(c, st);        /* tiled.c: its destination's write is pending until it runs */
 	*c->steps_tail = st;
 	c->steps_tail = &st->next;
 	c->nsteps++;
@@ -1394,6 +1402,10 @@ static void
 cb_finish(struct om_cb *c, int ok, int async)
 {
 	id objs[CB_MAXTARGETS];
+	if (!ok) {
+		om_tl_cb_failed(c);     /* tiled.c: copies this command buffer built hold anything */
+	}
+	c->ntl_bld = 0;         /* their textures are released below */
 	dump_targets(c, ok);
 	os_unfair_lock_lock(&g_sched_lock);     /* commitAndWaitUntilSubmitted reads the list under it */
 	uint32_t n = c->ntargets;
@@ -1647,6 +1659,7 @@ run_step(struct om_cb *c, struct om_step *st)
 		}
 	}
 	st->run(st);
+	om_tl_step_end(st);
 	struct om_res *d = ST(st->obj[1], K_TEX);
 	if (d) {
 		om_surf_cpu_wrote(d);   /* an IOSurface destination: its seed (seed_skip) */
@@ -2410,6 +2423,7 @@ cb_commit(id self, SEL _cmd)
 	}
 	/* life.c: the import cache's clock, the usage line, OCEANMETAL_TEST_HANG_AT (appends to the stream) */
 	uint64_t tp = mach_absolute_time();
+	om_tl_cb_end(c, !c->bad);       /* tiled.c: its writes are in submission order now, its copies made */
 	publish_emit(c);        /* the display's scanout surface: its GPU publish ends the stream */
 	om_life_commit(c, wait_room());
 	c->self = self;
@@ -2656,6 +2670,7 @@ cb_dealloc(id self, SEL _cmd)
 	struct om_cb *c = ST(self, K_CB);
 	if (c) {
 		om_ev_cb_dealloc(c);
+		om_tl_cb_end(c, 0);     /* never committed: its pending writes and copies go */
 		for (int k = 0; k < 2; k++) {   /* handlers never dispatched (a command buffer never committed) */
 			struct om_hlist *hl = k ? &c->sched : &c->done;
 			void **v = om_hlist_items(hl);

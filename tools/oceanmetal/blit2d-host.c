@@ -160,8 +160,33 @@ main(void)
 	check(om_b2d_image(&s, 4, ps, pd, 2900, 720, 1520) != 0 && om_b2d_image(&s, 4, ps + 4, pd, 2880, 720, 1520) != 0 &&
 	    om_b2d_image(&s, 3, ps, pd, 2880, 720, 1520) != 0 && om_b2d_image(&s, 4, ps, pd, 2880, 721, 1520) != 0,
 	    "publish: an odd pitch, base, texel size or a row wider than the pitch is refused (CPU copy)");
+	/* tiled.c's copies: a linear 1271x1823 BGRA8 texture into a TILE5_3 image (fd5_blitter.c emit_blit
+	 * with dtile = TILE5_3: TILE_MODE [9:8] of RB_2D_DST_INFO and GRAS_2D_DST_INFO, the source linear) */
+	uint64_t ts0 = 0x40000000ull, td0 = 0x50000000ull;
+	s.n = 0;
+	g_nblit = 0;
+	memset(g_reg, 0, sizeof(g_reg));
+	check(om_b2d_tile_image(&s, 4, ts0, 5120, td0, 5120, 1824, 1271, 1823) == 0 && s.n == OM_B2D_RECT_DW,
+	    "tiled copy: one rectangle (OM_B2D_RECT_DW)");
+	check(walk(dw, s.n, &bad) == 0 && g_nblit == 1, "tiled copy: headers, one CP_BLIT");
+	check(g_reg[OM_B2D_REG_RB_2D_DST_INFO] == (0x30u | 3u << 8) && g_reg[OM_B2D_REG_GRAS_2D_DST_INFO] == (0x30u | 3u << 8),
+	    "tiled copy: destination R8G8B8A8, TILE5_3 in RB_2D_DST_INFO and GRAS_2D_DST_INFO, swap WZYX");
+	check(g_reg[OM_B2D_REG_RB_2D_SRC_INFO] == 0x30u && g_reg[OM_B2D_REG_GRAS_2D_SRC_INFO] == 0x30u &&
+	    g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO] == 0x30u, "tiled copy: the source linear");
+	check(g_reg[OM_B2D_REG_RB_2D_DST_INFO + 1] == (uint32_t)td0 && (g_reg[OM_B2D_REG_RB_2D_DST_INFO + 3] & 0xffffu) == 80u &&
+	    (g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 3] & 0xffffu) == 80u, "tiled copy: addresses, pitch 5120 >> 6 both");
+	check(g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 1] == (1271u | 1823u << 15) && g_blit[0][2] == (1270u | 1822u << 16) &&
+	    g_blit[0][4] == (1270u | 1822u << 16), "tiled copy: the whole image, (0, 0)-(1270, 1822)");
+	s.n = 0;
+	check(om_b2d_tile_image(&s, 1, ts0, 1280, td0, 1280, 1824, 1271, 1823) == 0 && g_reg[OM_B2D_REG_RB_2D_DST_INFO] != 0 &&
+	    walk(dw, s.n, &bad) == 0 && g_reg[OM_B2D_REG_RB_2D_DST_INFO] == (OM_B2D_RB5_R8_UNORM | 3u << 8), "tiled copy: R8");
+	check(om_b2d_tile_image(&s, 8, ts0, 10240, td0, 10240, 1824, 1271, 1823) != 0 &&
+	    om_b2d_tile_image(&s, 4, ts0, 5120, td0 + 64, 5120, 1824, 1271, 1823) != 0 &&
+	    om_b2d_tile_image(&s, 4, ts0, 5120, td0, 5120, 1800, 1271, 1823) != 0 &&
+	    om_b2d_tile_image(&s, 4, ts0, 5000, td0, 5120, 1824, 1271, 1823) != 0,
+	    "tiled copy: 8-byte texels, a destination not 4 KB aligned, too few rows, a narrow pitch are refused");
 	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals, "
-	    "display publish: %s\n",
+	    "display publish, tiled copies: %s\n",
 	    g_bad ? "FAILED" : "ok");
 	return g_bad;
 }

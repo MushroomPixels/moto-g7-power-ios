@@ -57,6 +57,9 @@
 # - GMEM render passes (gmem.c, gmem-host.c, docs/metal-gmem.md): gmem_regs.h is what gen-a5xx-regs.py
 #   makes, freedreno's bin layout, the GMEM stream's bins / restores / clears / IB2s / resolves, the
 #   sysmem form; m8-check's pass: a recorded draw is the continued draw without its fini;
+# - tiled copies of large static textures (om_tl.h, tl-host.c): in random orders of encodes, commits,
+#   GPU runs, CPU writes and CPU steps no draw samples a copy older than its texture; the layout and
+#   TEX_CONST words of a copy; blit2d-host.c the 2D engine's linear -> TILE5_3 copy;
 # - the crash guard's decision and record format (guard-host.c, om_guard.c);
 # - CoreAnimation's limits-word fix acts only at its call site (calimits-host.c, om_calimits.h);
 # - om_note's bookkeeping (notecore.h) makes the old om_note's logging decisions with dladdr
@@ -253,6 +256,17 @@ else
 fi
 rm -rf "$b2tmp"
 python3 -I "$here/b2d-check.py" "$re_root/build/mesa" || fail=1
+
+echo "== tiled copies of static textures (om_tl.h, tl-host.c): never sampled stale in any commit / write order, layout, TEX_CONST words"
+tltmp=$(mktemp -d)
+if cc -std=c11 -O1 -Wall -Wextra -Werror -I "$here" -I "$here/../metalsh" "$here/tl-host.c" "$here/../metalsh/ocean_a5xx_emit.c" \
+	-o "$tltmp/tl-host"; then
+	"$tltmp/tl-host" || fail=1
+else
+	echo "  tl-host did not build"
+	fail=1
+fi
+rm -rf "$tltmp"
 
 echo "== GMEM render passes (gmem.c, gmem-host.c; gmem_regs.h against a5xx.xml, docs/metal-gmem.md)"
 gmtmp=$(mktemp -d)

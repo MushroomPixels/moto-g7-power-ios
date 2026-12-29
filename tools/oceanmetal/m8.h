@@ -56,8 +56,13 @@ int om_enc_gm_next(id enc);
 /* gputime.c (OCEANMETAL_GPU_TIME): an M8 draw went into CB's open pass, its fragment shader FS
  * (cache name) of FS_INSTRS instructions, through the generic fallback or not */
 void om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback);
-/* gputime.c: the open pass's last draw sampled TEX_KB of fragment textures, BLEND: blending on */
-void om_gt_draw_mem(id cb, uint32_t tex_kb, int blend);
+/* gputime.c: the open pass's last draw sampled TEX_KB of fragment textures, BLEND: blending on,
+ * TILED of them from a TILE5_3 copy (tiled.c), ANISO fragment samplers with maxAnisotropy > 1 */
+void om_gt_draw_mem(id cb, uint32_t tex_kb, int blend, uint32_t tiled, uint32_t aniso);
+/* tiled.c: a draw of CB samples TEX (descriptor *T, as texture_view made it): 1 = *T now describes
+ * its TILE5_3 copy, object *SOBJ, which the caller keeps with the command buffer */
+struct oa5_texture;
+int om_tl_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
 /* a texture the GPU reads in this command buffer (uploaded if the CPU changed it) */
 int om_cb_use_texture(id cb, id tex);
 /* a buffer the GPU reads in this command buffer (M10: synced or copied before

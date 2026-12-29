@@ -17,6 +17,7 @@
 #include "om_pm4.h"
 #include "m10core.h"
 #include "om_hlist.h"
+#include "om_tl.h"
 
 /* Metal enums (MTLPixelFormat, MTLTextureType, ...) */
 #define MTL_PF_A8UNORM          1
@@ -254,6 +255,14 @@ struct om_res {
 	void *nocopy_block;     /* newTextureWithBytesNoCopy: deallocator (copied block) */
 	void *nocopy_ptr;
 	uint64_t nocopy_len;
+	/* tiled.c (om_tl.h): a texture's TILE5_3 copy for fragment sampling, roots only (tiled.c's lock):
+	 * its bookkeeping, the copy (a texture object of the driver's own, retained; its state), and
+	 * TL_SHADOW on the copy itself */
+	struct om_tl tl;
+	id tl_obj;
+	struct om_res *tl_res;
+	int tl_shadow;
+	uint32_t tl_open;       /* uncommitted command buffers whose draws sampled the copy */
 };
 
 /* views resolve to the resource that owns the memory */
@@ -355,6 +364,7 @@ struct om_step {
 	void (*drop)(struct om_step *st);       /* releases what the step holds */
 	id obj[2];              /* retained */
 	uint64_t a[16];
+	int tl_dst;             /* tiled.c: obj[1]'s pending write is counted (om_tl_step_*) */
 };
 
 #define OM_GT_PASSES 48u     /* render passes timed per command buffer */
@@ -368,6 +378,8 @@ struct om_gt_pass {
 	uint8_t surf;           /* its texture is an IOSurface (CoreAnimation's swap surfaces), else offscreen */
 	uint32_t tex_kb;        /* the draws' fragment textures, KB summed per draw (OCEANMETAL_PASSLOG) */
 	uint32_t blend;         /* draws with blending on (OCEANMETAL_PASSLOG) */
+	uint32_t tiled;         /* draws that sampled a TILE5_3 copy (tiled.c, OCEANMETAL_PASSLOG) */
+	uint32_t aniso;         /* draws with an anisotropic fragment sampler (OCEANMETAL_PASSLOG) */
 };
 struct om_cb {
 	int status;
@@ -438,6 +450,16 @@ struct om_cb {
 	 * and that blit's timestamp slot */
 	uint32_t scan_pub, scan_slot;
 	uint32_t gm_passes;     /* render passes run in GMEM (objects.c gm_finish) */
+	/* tiled.c: targets whose pending GPU write is counted (om_tl_cb_write), this command buffer's
+	 * id for om_tl.h, the tiled copies its stream builds (roots, kept alive by the list) */
+	uint8_t target_tl[CB_MAXTARGETS];
+	uint64_t tl_id;
+	struct om_res *tl_bld[8];
+	uint32_t ntl_bld;
+	struct om_res *tl_use[8];       /* roots whose copy its draws sampled (tl_open counted) */
+	uint32_t ntl_use;
+	uint32_t ntl_w;         /* target_tl entries set */
+	int tl_ended;           /* om_tl_cb_end ran */
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
@@ -526,5 +548,30 @@ int om_compute_init(Class dev);       /* compute.c (M11) */
 int om_tile_init(Class dev);          /* tile.c: tile shaders unsupported (docs/metal-tile-shaders.md) */
 struct om_cb *om_enc_cb(id enc);      /* objects.c: a render encoder's command buffer state, NULL if none */
 int om_surface_init(Class dev);
+
+/* tiled.c: TILE5_3 copies of large static textures for fragment sampling (om_tl.h,
+ * OCEANMETAL_TILED=1). blit.c's 2D copy into such a copy: */
+int om_blit_tile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint64_t dga, uint32_t dpitch, uint32_t drows,
+    uint32_t w, uint32_t h);
+int om_tl_init(Class dev);
+/* cmdbuf.c cb_use: C lists R (target index I) as written by its GPU work */
+void om_tl_cb_write(struct om_cb *c, uint32_t i, struct om_res *r);
+/* C committed (OK 1) or went away uncommitted (OK 0): its writes counted, its builds settled */
+void om_tl_cb_end(struct om_cb *c, int ok);
+/* cb_finish: C's GPU work failed: the copies its stream built may hold anything */
+void om_tl_cb_failed(struct om_cb *c);
+/* a CPU step writing ST->obj[1] is recorded / ran or was dropped */
+void om_tl_step_begin(struct om_cb *c, struct om_step *st);
+void om_tl_step_end(struct om_step *st);
+/* the driver's CPU wrote texture R (replaceRegion:, a CPU blit step) */
+void om_tl_cpu_wrote(struct om_res *r);
+/* objects.c: a render pass of C starts (nothing of it in the stream yet): queued copies are built */
+void om_tl_pass_start(struct om_cb *c);
+/* render.c: a draw of command buffer CB samples TEX, whose descriptor *T texture_view filled; 1: *T now
+ * describes the tiled copy, which *SOBJ is (the caller keeps it with the command buffer) */
+struct oa5_texture;
+int om_tl_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
+/* res_destroy: R's copy goes with it */
+void om_tl_res_destroy(struct om_res *r);
 
 #endif

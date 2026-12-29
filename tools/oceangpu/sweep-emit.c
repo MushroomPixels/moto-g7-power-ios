@@ -130,7 +130,7 @@ emit_once(const struct osc_file *f, const struct se_scene *s, const struct layou
          if (ss->tex[i].bound) {
             const struct se_tex *t = &ss->tex[i];
             uint32_t pitch = tex_pitch(s, t);
-            tex[st][i] = (struct oa5_texture){t->fmt, 2, t->w, t->h, 1, 1, pitch, pitch * t->h, 0, A(L->tex[st][i])};
+            tex[st][i] = (struct oa5_texture){t->fmt, 2, t->w, t->h, 1, 1, pitch, pitch * t->h, 0, A(L->tex[st][i]), 0};
             b->textures[i] = &tex[st][i];
          }
       }

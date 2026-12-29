@@ -376,6 +376,49 @@ SAMP(id o)
 	return *(struct m8_samp **)((char *)o + g_samp_ivoff);
 }
 
+/*
+ * Anisotropic samplers (docs/60fps-plan.md section 9): CoreAnimation sets maxAnisotropy on some
+ * sampler states. texture_view binds level 0 only, so an anisotropic sampler is up to that many
+ * bilinear taps at level 0 along the footprint's long axis for a minified texture. The first
+ * few are logged; OCEANMETAL_ANISO_MAX=N (1..16, default 16: as asked) caps them (1: plain
+ * bilinear, cheaper and less sharp for a texture squeezed more one way than the other).
+ */
+static void
+aniso_cap(struct oa5_sampler *s)
+{
+	static int cap = -1;
+	static uint32_t nlog;
+	if (cap < 0) {
+		const char *e = getenv("OCEANMETAL_ANISO_MAX");
+		int v = 0;
+		for (; e && *e >= '0' && *e <= '9' && v < 100; e++) {
+			v = v * 10 + (*e - '0');
+		}
+		cap = v >= 1 && v <= 16 ? v : 16;
+	}
+	if (s->max_anisotropy <= 1) {
+		return;
+	}
+	if (__atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 8) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "sampler with maxAnisotropy ");
+		put_u(&l, s->max_anisotropy);
+		put_s(&l, " (min / mag / mip filter ");
+		put_u(&l, s->min_filter);
+		put_s(&l, " / ");
+		put_u(&l, s->mag_filter);
+		put_s(&l, " / ");
+		put_u(&l, s->mip_filter);
+		put_s(&l, "; the first 8 logged)");
+		put_s(&l, cap < s->max_anisotropy ? ": capped by OCEANMETAL_ANISO_MAX" : "");
+		line_emit(&l);
+	}
+	if (cap < s->max_anisotropy) {
+		s->max_anisotropy = (uint8_t)cap;
+	}
+}
+
 static id
 dev_newSamplerStateWithDescriptor(id self, SEL _cmd, id d)
 {
@@ -392,6 +435,7 @@ dev_newSamplerStateWithDescriptor(id self, SEL _cmd, id d)
 		    (uint32_t)m_u64(d, "compareFunction"), m_bool(d, "normalizedCoordinates"),
 		    (uint32_t)m_u64(d, "borderColor"), m_float(d, "lodMinClamp"), m_float(d, "lodMaxClamp"));
 		m_set(&S->label, m_id(d, "label"));
+		aniso_cap(&S->s);
 	} else {
 		/* MTLSamplerDescriptor defaults */
 		om_m8_sampler_init(&S->s, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0.0f, 3.40282347e38f);
@@ -1045,6 +1089,10 @@ texture_view(id cb, struct m8_enc *st, id tex, struct oa5_texture *t)
 	t->pitch = v.pitch;
 	t->layer_size = om_m8_layer_size(v.pitch, v.h);
 	t->base = ga_addr(v.ga);
+	id sobj = NULL;
+	if (om_tl_sample(cb, tex, t, &sobj) && !keep(cb, st, sobj, 1)) {     /* tiled.c: its TILE5_3 copy */
+		return 0;
+	}
 	return keep(cb, st, tex, 1);
 }
 
@@ -1238,15 +1286,18 @@ gm_draw_rect(const struct oa5_draw_state *ds, uint32_t w, uint32_t h, uint32_t r
 	r[3] = sy1 < vy1 ? sy1 : vy1;
 }
 
-/* the fragment textures a draw with state DS samples, in KB (level 0, every bound slot) */
+/* the fragment textures a draw with state DS samples, in KB (level 0, every bound slot); *TILED of
+ * them from a TILE5_3 copy */
 static uint32_t
-gt_tex_kb(const struct oa5_draw_state *ds)
+gt_tex_kb(const struct oa5_draw_state *ds, uint32_t *tiled)
 {
 	uint64_t b = 0;
+	*tiled = 0;
 	for (int i = 0; i < 31; i++) {
 		const struct oa5_texture *t = ds->fs.textures[i];
 		if (t) {
 			b += (uint64_t)t->layer_size;
+			*tiled += t->tile_mode != 0;
 		}
 	}
 	return (uint32_t)(b >> 10);
@@ -1308,6 +1359,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	}
 
 	static struct oa5_draw_state ds;        /* large: one draw at a time (lock) */
+	static uint32_t g_draw_aniso;           /* this draw's anisotropic FS samplers (lock) */
 	static struct oa5_texture texs[2][31];
 	static os_unfair_lock lock;
 	os_unfair_lock_lock(&lock);
@@ -1319,6 +1371,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		g_ds0_ok = 1;
 	}
 	memcpy(&ds, &g_ds0, sizeof(ds));
+	g_draw_aniso = 0;
 	if (st->vp_set) {
 		oa5_viewport_from_metal(&ds, st->vp[0], st->vp[1], st->vp[2], st->vp[3], st->vp[4], st->vp[5]);
 	} else {
@@ -1363,6 +1416,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			struct m8_samp *S = SAMP(st->samp[s][i]);
 			if (S) {
 				b->samplers[i] = &S->s;
+				g_draw_aniso += s == 1 && S->s.max_anisotropy > 1;     /* the pass log (ds lock held) */
 			}
 		}
 	}
@@ -1459,11 +1513,12 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 		if (placed) {
-			uint32_t tkb = gt_tex_kb(&ds);
+			uint32_t ttl, an = g_draw_aniso;
+			uint32_t tkb = gt_tex_kb(&ds, &ttl);
 			os_unfair_lock_unlock(&lock);
 			if (p.fs.e) {
 				om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
-				om_gt_draw_mem(cb, tkb, p.blend[0].enable);
+				om_gt_draw_mem(cb, tkb, p.blend[0].enable, ttl, an);
 			}
 			if (fetch) {
 				OM_PERF_ADD(fb_barriers, 1);
@@ -1514,7 +1569,8 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		}
 		OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
 	}
-	uint32_t tkb = fail ? 0 : gt_tex_kb(&ds);
+	uint32_t ttl = 0, an = g_draw_aniso;
+	uint32_t tkb = fail ? 0 : gt_tex_kb(&ds, &ttl);
 	os_unfair_lock_unlock(&lock);
 	if (fail) {
 		logm("draw: ", fail, ": the command buffer will fail");
@@ -1525,7 +1581,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	om_cb_stream_done(cb, start + r.n);
 	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
 		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
-		om_gt_draw_mem(cb, tkb, p.blend[0].enable);
+		om_gt_draw_mem(cb, tkb, p.blend[0].enable, ttl, an);
 	}
 	if (om_m8_fb_barrier(&p)) {
 		OM_PERF_ADD(fb_barriers, 1);    /* this draw drains the GPU first (the frames2 line) */

@@ -1008,7 +1008,11 @@ tex_words(struct oa5_ring *r, const struct oa5_texture *t, uint32_t d[12])
       return;
    }
    unsigned levels = t->mip_levels ? t->mip_levels : 1;
-   d[0] = F5_A5XX_TEX_CONST_0_TILE_MODE(A5E_TILE5_LINEAR) | F5_A5XX_TEX_CONST_0_SWIZ_X(tex_swiz(f, t->swizzle, 0)) |
+   if (t->tile_mode != A5E_TILE5_LINEAR && t->tile_mode != 3) {
+      fail(r, "texture tile mode %u not supported", t->tile_mode);
+      return;
+   }
+   d[0] = F5_A5XX_TEX_CONST_0_TILE_MODE(t->tile_mode) | F5_A5XX_TEX_CONST_0_SWIZ_X(tex_swiz(f, t->swizzle, 0)) |
           F5_A5XX_TEX_CONST_0_SWIZ_Y(tex_swiz(f, t->swizzle, 1)) |
           F5_A5XX_TEX_CONST_0_SWIZ_Z(tex_swiz(f, t->swizzle, 2)) |
           F5_A5XX_TEX_CONST_0_SWIZ_W(tex_swiz(f, t->swizzle, 3)) | F5_A5XX_TEX_CONST_0_MIPLVLS(levels - 1) |
@@ -1032,6 +1036,16 @@ tex_words(struct oa5_ring *r, const struct oa5_texture *t, uint32_t d[12])
       return;
    }
    unsigned pitchalign = t->pitch % (64u << f->cpp_shift) ? 0 : f->cpp_shift;
+   if (t->tile_mode) {
+      /* fdl5_layout_image: a tiled level's pitch is aligned to 1 << (cpp_shift + 6), + 7 below
+       * 4-byte texels; the field is that log2 - 6 (fd5_texture.c) */
+      pitchalign = f->cpp_shift + (f->cpp_shift < 2 ? 1u : 0u);
+      if (t->pitch % (64u << pitchalign) || (t->base.offset & 4095)) {
+         fail(r, "tiled texture: pitch %u not a multiple of %u bytes, or base not 4 KB aligned", t->pitch,
+              64u << pitchalign);
+         return;
+      }
+   }
    d[2] = F5_A5XX_TEX_CONST_2_PITCHALIGN(pitchalign) | F5_A5XX_TEX_CONST_2_PITCH(t->pitch) |
           F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D);
    d[3] = F5_A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer_size);

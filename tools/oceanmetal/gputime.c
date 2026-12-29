@@ -112,7 +112,7 @@ om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h)
 		return;
 	}
 	c->gt_pass[c->ngt] = (struct om_gt_pass){ NULL, 0, (uint16_t)(w > 0xffffu ? 0xffffu : w),
-		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0, 0, 0, 0, 0, 0 };
+		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	c->gt_slot[c->ngt++] = (uint16_t)s;
 	c->gt_gen = g_gt_gen;
 	c->gt_px += (uint64_t)w * h;
@@ -176,7 +176,7 @@ om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback)
 static void put_gms(struct line *l, uint64_t ticks);
 
 void
-om_gt_draw_mem(id cb, uint32_t tex_kb, int blend)
+om_gt_draw_mem(id cb, uint32_t tex_kb, int blend, uint32_t tiled, uint32_t aniso)
 {
 	struct om_cb *c = om_gt_enabled() && cb ? ST(cb, K_CB) : NULL;
 	if (c == NULL || !c->gt_open || c->ngt == 0) {
@@ -185,12 +185,15 @@ om_gt_draw_mem(id cb, uint32_t tex_kb, int blend)
 	struct om_gt_pass *p = &c->gt_pass[c->ngt - 1];
 	p->tex_kb = p->tex_kb + tex_kb < p->tex_kb ? ~0u : p->tex_kb + tex_kb;
 	p->blend += blend != 0;
+	p->tiled += tiled != 0;
+	p->aniso += aniso != 0;
 }
 
 /*
  * OCEANMETAL_PASSLOG=K (0 or unset: off): every K-th timed command buffer, a line (and continuation
  * lines, "frame passes (cont.):") with each of its passes in order (docs/60fps-plan.md section 8, where a frame's GPU time goes):
- *   frame passes: N, exec X ms, span Y ms: T ms WxH LS D draws (B blended, K KB tex) fs(instrs); ...
+ *   frame passes: N, exec X ms, span Y ms: T ms WxH LS D (B bl, K KB[, N tl][, A an]) fs(instrs); ...
+ * (N tl: draws that sampled a TILE5_3 copy, tiled.c; A an: draws with an anisotropic sampler)
  * span is first start to last end (exec plus the gaps between passes: barriers, blits not timed,
  * CPU steps, the publish); "tex" sums each draw's fragment textures (level 0) as a bandwidth hint.
  */
@@ -259,7 +262,18 @@ passlog(const struct om_cb *c, uint64_t sum)
 		put_u(&l, p->blend);
 		put_s(&l, " bl, ");
 		put_u(&l, p->tex_kb);
-		put_s(&l, " KB) ");
+		put_s(&l, " KB");
+		if (p->tiled) {         /* draws that sampled a TILE5_3 copy (tiled.c) */
+			put_s(&l, ", ");
+			put_u(&l, p->tiled);
+			put_s(&l, " tl");
+		}
+		if (p->aniso) {         /* draws with an anisotropic sampler (render.c aniso_cap) */
+			put_s(&l, ", ");
+			put_u(&l, p->aniso);
+			put_s(&l, " an");
+		}
+		put_s(&l, ") ");
 		if (p->gm_bins) {
 			put_s(&l, "gmem");
 			put_u(&l, p->gm_bins);

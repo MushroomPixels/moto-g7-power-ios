@@ -96,7 +96,7 @@ m7(const struct osc_file *f, const char *scene, bool compat)
       ds.vs.buffers[i].gpu = ds.fs.buffers[i].gpu = ds.vertex_buffers[i].gpu = A(OA5_NO_BO, 0);
    ds.vs.buffers[2] = (struct oa5_buffer){A(OA5_NO_BO, 0), MVP, sizeof(MVP)};
    ds.vertex_buffers[0] = (struct oa5_buffer){A(B_VBUF, 0), NULL, stride * 3};
-   static struct oa5_texture t16 = {70, 2, 16, 16, 1, 1, 256, 8192, 0, {B_TEX, 0, 0}};
+   static struct oa5_texture t16 = {70, 2, 16, 16, 1, 1, 256, 8192, 0, {B_TEX, 0, 0}, 0};
    static struct oa5_sampler nearest = {0, 0, 0, 0, 0, 0, 1, 0, false, false, 0, 0.0f, 1e30f};
    if (tex) {
       ds.vs.buffers[3] = (struct oa5_buffer){A(OA5_NO_BO, 0), TEXMAT, sizeof(TEXMAT)};
@@ -154,7 +154,7 @@ pairs(const struct osc_file *f, bool vtx)
    static uint8_t table[2][4096];
    static uint8_t border[64 * OA5_BORDER_COLOR_SIZE];
    static uint8_t cpubuf[4096];
-   static const struct oa5_texture tex = {80, 2, 64, 64, 1, 1, 256, 256 * 64, 0, {B_TEX, 0, 0}};
+   static const struct oa5_texture tex = {80, 2, 64, 64, 1, 1, 256, 256 * 64, 0, {B_TEX, 0, 0}, 0};
    static const struct oa5_sampler smp = {1, 1, 0, 0, 0, 0, 1, 0, false, false, 0, 0.0f, 1e30f};
    unsigned n = 0, skipped = 0, failed = 0, vtx_ok = 0;
    char msg[192];

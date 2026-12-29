@@ -270,6 +270,28 @@ om_blit_publish(struct om_cb *c, uint32_t bpp, uint64_t src, uint64_t dst, uint3
 	return 1;
 }
 
+/*
+ * tiled.c's copies (om_tl.h): level 0 of linear texture S (W x H, BPP 1, 2 or 4, pitch SPITCH at
+ * SGA) into the TILE5_3 image at DGA (DPITCH, DROWS), in C's stream before a render pass (a
+ * "blit" in the pass log); the caller lists both resources. 1 emitted, 0 not (nothing written).
+ */
+int
+om_blit_tile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint64_t dga, uint32_t dpitch, uint32_t drows,
+    uint32_t w, uint32_t h)
+{
+	uint32_t tmp[64];
+	struct om_pm4 probe = { tmp, 0, 64, 0 };
+	uint64_t scratch;
+	if (om_b2d_tile_image(&probe, bpp, sga, spitch, dga, dpitch, drows, w, h) != 0 ||
+	    !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, 0)) {
+		return 0;
+	}
+	(void)om_b2d_tile_image(&c->s, bpp, sga, spitch, dga, dpitch, drows, w, h);
+	om_b2d_end(&c->s, scratch);
+	om_gt_pass_end(c);
+	return 1;
+}
+
 /* src / dst listed with the command buffer (read / written); 0 when the list is full */
 static int
 gpu_use(struct om_cb *c, id src, struct om_res *s, id dst, struct om_res *d)

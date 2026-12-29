@@ -952,6 +952,7 @@ res_destroy(struct om_res *r)
 	if (r->on_destroy) {    /* surface.c: IOSurface release, NoCopy deallocator */
 		r->on_destroy(r);
 	}
+	om_tl_res_destroy(r);   /* tiled.c: its TILE5_3 copy */
 	if (r->base || r->surf) {       /* a view or an IOSurface texture: no memory of its own */
 		set_obj(&r->parent, NULL);
 		set_obj(&r->label, NULL);
@@ -1452,6 +1453,7 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 			cb_fail(c, "no GPU memory for the render target (/dev/oceangpu not open yet?)");
 			return 0;
 		}
+		om_tl_pass_start(c);    /* tiled.c: queued TILE5_3 copies, before anything of this pass */
 		if (!cb_add_target(c, e->tex, e->rt)) {
 			cb_fail(c, "more than 512 resources that need sync in one command buffer");
 			return 0;
@@ -2336,6 +2338,7 @@ om_objects_init(Class dev)
 	ok &= om_add(dev, "oceanPerfCounters", (void *)dev_oceanPerfCounters, "^v16@0:8");
 	ok &= om_add(dev, "oceanSetGMEM:", (void *)dev_oceanSetGMEM, "v20@0:8i16");
 	ok &= om_add(dev, "oceanGMEMCounters:count:", (void *)dev_oceanGMEMCounters, "I28@0:8^Q16I24");
+	ok &= om_tl_init(dev);  /* tiled.c: oceanSetTiled:, oceanTiledCounters:count: */
 	ok &= om_add(dev, "oceanSetGMEMFetchTest:", (void *)dev_oceanSetGMEMFetchTest, "v20@0:8I16");
 	/* M8: libraries/functions, pipelines from the shader cache, samplers,
 	 * render encoder state and draws (library.c, render.c) */

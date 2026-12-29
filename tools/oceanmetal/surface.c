@@ -1419,6 +1419,7 @@ tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice,
 void
 om_surf_cpu_wrote(struct om_res *r)
 {
+	om_tl_cpu_wrote(r);     /* tiled.c: a TILE5_3 copy of it is out of date */
 	r = om_root(r);
 	if (r && r->surf && r->surf_mode != OM_SURF_SCANOUT && om_seed_skip_on()) {
 		(void)IOSurfaceLock(r->surf, 0, NULL);

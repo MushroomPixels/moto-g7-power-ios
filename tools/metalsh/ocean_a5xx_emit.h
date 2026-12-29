@@ -152,6 +152,9 @@ struct oa5_texture {
    uint32_t layer_size;     /* bytes */
    uint32_t swizzle;        /* MTLTextureSwizzleChannels packed r|g<<8|b<<16|a<<24, 0 = identity */
    struct oa5_addr base;
+   /* 0: TILE5_LINEAR; 3: TILE5_3 (fd5_texture.c: a tiled slice, pitch aligned as fd5_layout's
+    * fdl5_layout_image: 64 texels for 4-byte texels, 128 below; tools/oceanmetal/om_tl.h) */
+   uint32_t tile_mode;
 };
 
 struct oa5_sampler {

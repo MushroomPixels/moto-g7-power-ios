@@ -97,13 +97,19 @@
  *     default.metallib (TimgA2Xhfc_Iybr/A1) with BT.601 full / video and BT.709
  *     matrices into BGRA8, every pixel against a CPU reference.
  *     "mtl-probe: YCBCR PASS" or "YCBCR FAIL".
+ * 13b. TILED (after YCBCR, unless --no-tiled; mtl-probe-tiled.c, docs/60fps-plan.md
+ *     section 9): a 1271x1823 BGRA8 and an R8 texture drawn 4 times a frame into
+ *     720x1520 through CoreAnimation's image-layer pipeline, sampled linear and from
+ *     the driver's TILE5_3 copy (-oceanSetTiled:): GPU time per frame of both, every
+ *     pixel tiled against linear, a CPU bilinear reference, an update while the copy
+ *     is current. "mtl-probe: TILED PASS" or "TILED FAIL".
  * 14. --soak FRAMES only (mtl-probe-soak.c, docs/metal-m10.md "Long runs"): FRAMES
  *     CoreAnimation-like frames (a new IOSurface most frames, layer surfaces
  *     wrapped anew), statuses, pixels, the driver's usage counters every 1000
  *     frames (with a simulated memory warning) and at the end (imports gone,
  *     handles back); --soak-hang=M: every Mth frame hangs (oceanrecover=1).
  *     "mtl-probe: soak PASS" or "soak FAIL".
- * The exit status follows M6, M8, M9, M10, M11, the drawable, CA frame, SURF, BIGTEX and YCBCR tests (and robust, soak).
+ * The exit status follows M6, M8, M9, M10, M11, the drawable, CA frame, SURF, BIGTEX, YCBCR and TILED tests (and robust, soak).
  *
  * Output goes to /dev/console (or stdout with --stdout); the bundle's own log
  * lines (prefix "oceanmetal[pid mtl-probe]") go to /dev/console. Freestanding:
@@ -1242,6 +1248,7 @@ int mtl_probe_drawable(id dev, int gpu, void (*say)(const char *));
 int mtl_probe_ca(id dev, void (*say)(const char *));
 int mtl_probe_surf(id dev, void (*say)(const char *));
 int mtl_probe_big(id dev, void (*say)(const char *));
+int mtl_probe_tiled(id dev, void (*say)(const char *));
 int mtl_probe_ycbcr(id dev, void (*say)(const char *));
 int mtl_probe_soak(id dev, uint64_t frames, uint32_t hang_every, void (*say)(const char *));
 extern int g_ca_timing;         /* mtl-probe-ca.c */
@@ -1262,7 +1269,7 @@ test_pool_pop(void *pool, const char *name)
 int
 main(int argc, char **argv)
 {
-	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, ca_run = 1, surf_run = 1, big_run = 1, ycbcr_run = 1,
+	int direct = 1, to_stdout = 0, m6_run = 1, m8_run = 1, m11_run = 1, drawable_run = 1, ca_run = 1, surf_run = 1, big_run = 1, ycbcr_run = 1, tiled_run = 1,
 	    robust_run = 0;
 	unsigned delay = 0, gpu_wait = 600;
 	uint64_t soak = 0;
@@ -1290,6 +1297,8 @@ main(int argc, char **argv)
 			big_run = 0;
 		} else if (streq(argv[i], "--no-ycbcr")) {
 			ycbcr_run = 0;
+		} else if (streq(argv[i], "--no-tiled")) {
+			tiled_run = 0;
 		} else if (streq(argv[i], "--no-ca-timing")) {
 			g_ca_timing = 0;
 		} else if (streq(argv[i], "--robust")) {
@@ -1389,6 +1398,9 @@ main(int argc, char **argv)
 			{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_ca(dev, say);   /* mtl-probe-ca.c: boot 94's first frame */ test_pool_pop(tp, "CA frame"); }
 			if (ycbcr_run) {
 				{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_ycbcr(dev, say); /* mtl-probe-ycbcr.c */ test_pool_pop(tp, "YCBCR"); }
+			}
+			if (tiled_run) {
+				{ void *tp = objc_autoreleasePoolPush(); ok &= mtl_probe_tiled(dev, say); /* mtl-probe-tiled.c */ test_pool_pop(tp, "TILED"); }
 			}
 		}
 	}

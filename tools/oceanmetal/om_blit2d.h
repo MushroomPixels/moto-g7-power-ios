@@ -110,20 +110,32 @@ om_b2d_begin(struct om_pm4 *s)
 	R(s, OM_B2D_REG_GRAS_CL_CNTL, 0x00000181u);
 }
 
-/* source / destination registers of one blit (emit_blit / emit_blit_buffer): FMT both sides */
+/* a5xx_2d_surf_info with a tile mode (TILE_MODE [9:8]; WZYX swap 0: fd5_blitter.c uses WZYX on both
+ * sides as soon as either is tiled, which a bit copy does anyway) */
+static inline uint32_t om_b2d_info_t(uint32_t fmt, uint32_t tile) { return (fmt & 0xffu) | (tile & 3u) << 8; }
+
+/* source / destination registers of one blit (emit_blit / emit_blit_buffer): FMT both sides,
+ * STILE / DTILE their a5xx_tile_mode (0 linear, 3 TILE5_3: tiled.c's copies) */
+static inline void
+om_b2d_surfaces_t(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, uint32_t stile,
+                  const struct om_b2d_surf *dst, uint32_t dtile)
+{
+	P7(s, OM_CP_SET_RENDER_MODE, OM_B2D_BLIT2D);
+	R(s, OM_B2D_REG_RB_2D_SRC_INFO, om_b2d_info_t(fmt, stile), OM_LO(src->ga), OM_HI(src->ga),
+	    om_b2d_size(src->pitch, src->array_pitch), 0u, 0u, 0u, 0u, 0u);
+	R(s, OM_B2D_REG_GRAS_2D_SRC_INFO, om_b2d_info_t(fmt, stile));
+	R(s, OM_B2D_REG_RB_2D_DST_INFO, om_b2d_info_t(fmt, dtile), OM_LO(dst->ga), OM_HI(dst->ga),
+	    om_b2d_size(dst->pitch, dst->array_pitch), 0u, 0u, 0u, 0u, 0u);
+	R(s, OM_B2D_REG_GRAS_2D_DST_INFO, om_b2d_info_t(fmt, dtile));
+	R(s, OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO, om_b2d_info_t(fmt, stile), (src->w & 0x7fffu) | (src->h & 0x7fffu) << 15,
+	    OM_LO(src->ga), OM_HI(src->ga), (src->pitch >> 6 & 0x7fffu) << 9);
+	R(s, OM_B2D_REG_SP_A2D_OUTPUT_INFO, (fmt & 0xffu) << 3);     /* OUTPUT_IFMT_2D_FLOAT, no half precision */
+}
+
 static inline void
 om_b2d_surfaces(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, const struct om_b2d_surf *dst)
 {
-	P7(s, OM_CP_SET_RENDER_MODE, OM_B2D_BLIT2D);
-	R(s, OM_B2D_REG_RB_2D_SRC_INFO, om_b2d_info(fmt), OM_LO(src->ga), OM_HI(src->ga),
-	    om_b2d_size(src->pitch, src->array_pitch), 0u, 0u, 0u, 0u, 0u);
-	R(s, OM_B2D_REG_GRAS_2D_SRC_INFO, om_b2d_info(fmt));
-	R(s, OM_B2D_REG_RB_2D_DST_INFO, om_b2d_info(fmt), OM_LO(dst->ga), OM_HI(dst->ga),
-	    om_b2d_size(dst->pitch, dst->array_pitch), 0u, 0u, 0u, 0u, 0u);
-	R(s, OM_B2D_REG_GRAS_2D_DST_INFO, om_b2d_info(fmt));
-	R(s, OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO, om_b2d_info(fmt), (src->w & 0x7fffu) | (src->h & 0x7fffu) << 15,
-	    OM_LO(src->ga), OM_HI(src->ga), (src->pitch >> 6 & 0x7fffu) << 9);
-	R(s, OM_B2D_REG_SP_A2D_OUTPUT_INFO, (fmt & 0xffu) << 3);     /* OUTPUT_IFMT_2D_FLOAT, no half precision */
+	om_b2d_surfaces_t(s, fmt, src, 0u, dst, 0u);
 }
 
 static inline void
@@ -154,6 +166,27 @@ om_b2d_rect(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, uint3
 	}
 	om_b2d_surfaces(s, fmt, src, dst);
 	om_b2d_cp_blit(s, sx, sy, dx, dy, w, h);
+	return 0;
+}
+
+/* a whole W x H image of BPP-byte texels (1, 2 or 4: one 2D texel each, the tiled layout depends on
+ * the texel size) from linear SRC (SPITCH bytes a row) into a TILE5_3 image at DST (DPITCH bytes a
+ * row, DROWS rows: om_tl.h om_tl_layout); -1 (nothing emitted) when the engine cannot address it */
+static inline int
+om_b2d_tile_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitch, uint64_t dst, uint32_t dpitch,
+                  uint32_t drows, uint32_t w, uint32_t h)
+{
+	uint32_t fmt, k;
+	if ((bpp != 1 && bpp != 2 && bpp != 4) || !om_b2d_fmt(bpp, &fmt, &k) || k != 1 || (uint64_t)w * bpp > spitch ||
+	    (uint64_t)w * bpp > dpitch || h > drows || (dst & 4095u)) {
+		return -1;
+	}
+	struct om_b2d_surf ss = { src, spitch, w, h, spitch * h }, ds = { dst, dpitch, w, drows, dpitch * drows };
+	if (!om_b2d_surf_ok(&ss, 0, 0, w, h) || !om_b2d_surf_ok(&ds, 0, 0, w, h)) {
+		return -1;
+	}
+	om_b2d_surfaces_t(s, fmt, &ss, 0u, &ds, 3u);
+	om_b2d_cp_blit(s, 0, 0, 0, 0, w, h);
 	return 0;
 }
 

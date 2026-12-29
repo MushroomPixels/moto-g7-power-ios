@@ -666,3 +666,23 @@ small IOKit service fits), the design (cap 100 mA default, 200 mA ceiling, auto-
   43.3 38.6 31.4 34.3 (mean 29.9 -> 33.5). GPU exec is again 21-28 ms on most steps: the GPU is
   back in the critical path. `oceangold=1804` is used for test boots; tools/mkboot-xnu.sh keeps 1401.
 - All 8 cores need the 4 KB-page kernel (Silver has no 16 KB granule): docs/eight-cores.md (agent).
+
+## DDR / BIMC clock (xnu 2175-2176, not booted yet)
+Details: docs/60fps-plan.md §11.
+- **Votes today.** At 560-725 MHz the GPU already votes the stock grp3d top vector: ib 7449.6 MB/s,
+  clk2 931200 kHz. Boot 156 logged it as ACKed. That vector is the stock ceiling, so the 650 MHz hold
+  cannot vote higher. The **real** DDR rate is unknown:
+  - XNU never sends the RPM clock-scaling enable that Linux sends (clk0 id 2 `Enab`);
+  - nothing on the apps side had ever measured a bus clock.
+- **2175, `oceanbus=1`.** Measures bimc, gcc_bimc_gpu/gfx, snoc, sysmmnoc and pcnoc with the GCC debug
+  mux counter. A one-time probe switches the GPU's vote between vectors 3 and 10 and says whether the
+  RPM follows it. After that: 10 s reports and one report per level change. Every apps BIMC vote is
+  clamped to 931.2 MHz.
+- **2176, `oceanbus=2` / `=3`.** The GPU levels' bus vector goes one stock step up, or to the DT's
+  bus-max. This changes only 510 MHz and below (governor only). A NACK returns to stock for the boot.
+- **Boot A.** Boot 156's args plus `oceanbus=1`. Read the `OCEAN BUS: probe:` verdict and the
+  `OCEAN BUS: GPU level 1: bimc ...` lines:
+  - "follows" (bimc ≈ 931.2): the DDR is already at the stock top, and the fps work is fewer bytes
+    (tiled target, GMEM, mipmaps);
+  - "does NOT follow": the RPM scaling enable with keep-alive votes is the next (separate) change.
+  - Stop on `?` measurements, any RPM NACK, or display / USB / eMMC errors after the probe.

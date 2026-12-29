@@ -1,0 +1,392 @@
+ocean: bus: measure the BIMC / DDR clock and log the apps' bus votes (oceanbus=1)
+
+The GPU at 650 / 725 MHz already votes the stock grp3d top vector (index
+10: ib 7449.6 MB/s, clk2 931200 kHz) and the RPM ACKs it, but nothing says
+the DDR really runs there: the RPM's clock scaling enable (clk0 id 2
+"Enab", which Linux sends) is never sent, and an ACK only means the
+request was accepted. oceanbus=1 measures it:
+- the GCC debug mux and its frequency counter (facts from downstream
+  clock-gcc-8953 / clock-local2 / the 8953 hwio header: GCC_DEBUG_CLK_CTL
+  0x1874000, FRQ_MEASURE_CTL / STATUS +4 / +8, GCC_XO_DIV4_CBCR 0x1830034;
+  bimc_clk 0x15a, gcc_bimc_gpu 0x157, gcc_bimc_gfx 0x2d, snoc 0, sysmmnoc
+  1, pcnoc 8). Only the mux, the counter and the XO/4 branch are written;
+  the mux and the branch are restored after each measurement.
+- once, before the GPU's first level (hold, sweep votes, governor start):
+  the six clocks as the boot left them, then bimc with the GPU client's
+  vote at vector 3 (3072 MB/s) and vector 10 (7449.6 MB/s), then the vote
+  back; "OCEAN BUS: probe: ...: the RPM follows / does NOT follow the
+  apps' clk2 vote".
+- bimc and gcc_bimc_gpu every 10 s and after each logged GPU level change,
+  from a thread call (never under the GPU's or the RPM's lock), with the
+  aggregator's votes and whether bimc is below / at / above the clk2 vote.
+Every apps BIMC vote is now clamped to the stock top (ib 7449.6 MB/s,
+931.2 MHz), checked at compile time. oceanbus=0 (default) changes nothing.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -2427,6 +2427,9 @@
+  */
+ extern int ocean_rpm_cx_level(uint32_t lvl);
+ extern int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
++extern uint32_t ocean_rpm_bus_mode(void);
++extern void ocean_rpm_bus_probe(void);
++extern void ocean_rpm_bus_report_async(unsigned gpu_level);
+ uint32_t ocean_gpufreq_mode(void);
+ unsigned ocean_gpufreq_cap(void);
+ int ocean_gpufreq_set(unsigned lvl);
+@@ -3026,6 +3029,7 @@
+ 		(void)og_set_level_locked(OG_PARK, OG_SL_QUIET);
+ 		return EIO;
+ 	}
++	ocean_rpm_bus_report_async(n);          /* patch 2175, oceanbus >= 1: the BIMC clock measured for this level */
+ 	return 0;
+ }
+ 
+@@ -3061,6 +3065,7 @@
+ 	if (og_freq_mode < 2) {
+ 		return EPERM;
+ 	}
++	ocean_rpm_bus_probe();                  /* patch 2175, oceanbus >= 1: once, before the first level */
+ 	lck_mtx_lock(&og_freq_lock);
+ 	int e = og_set_level_locked(og_cur_level, OG_SL_FORCE);
+ 	lck_mtx_unlock(&og_freq_lock);
+@@ -3143,6 +3148,7 @@
+ 	}
+ 	int dc = 0;
+ 	(void)ocean_gpu_temp(&dc);              /* marks TSENS as seen when it reads valid */
++	ocean_rpm_bus_probe();                  /* patch 2175, oceanbus >= 1: once, before the first level */
+ 	return ocean_gpufreq_set(lvl);
+ }
+ 
+@@ -3457,6 +3463,7 @@
+ 	}
+ 	int dc = 0;
+ 	(void)ocean_gpu_temp(&dc);              /* marks TSENS as seen when it reads valid */
++	ocean_rpm_bus_probe();                  /* patch 2175, oceanbus >= 1: once, before the first level */
+ 	lck_mtx_lock(&og_freq_lock);
+ 	if (og_gov_on) {
+ 		lck_mtx_unlock(&og_freq_lock);
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -42,6 +42,7 @@
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_param.h>
+ #include <kern/locks.h>
++#include <kern/thread_call.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int ocean_rpm_open(void);
+@@ -50,6 +51,9 @@
+ int ocean_rpm_cx_level(uint32_t lvl);
+ int ocean_rpm_bimc_vote(unsigned client, uint64_t ab, uint64_t ib);
+ void ocean_rpm_set_quiet(bool quiet);
++uint32_t ocean_rpm_bus_mode(void);
++void ocean_rpm_bus_probe(void);
++void ocean_rpm_bus_report_async(unsigned gpu_level);
+ 
+ #define OR_SMEM_PA      0x86300000u
+ #define OR_SMEM_SIZE    0x100000u
+@@ -386,6 +390,8 @@
+ #define OR_CLIENTS      2u              /* 0 crypto, 1 GPU */
+ #define OR_CRYPTO_AB    393600000ull
+ #define OR_CRYPTO_IB    3936000000ull
++#define OR_BUS_MAX_IB   7449600000ull   /* bytes/s: the DT's grp3d vector 10 (0x71ac00 KB/s), the stock ceiling */
++_Static_assert(OR_CRYPTO_IB <= OR_BUS_MAX_IB && OR_BUS_MAX_IB / 8u / 1000u == 931200u, "BIMC ceiling 931.2 MHz");
+ static uint64_t or_ab[OR_CLIENTS], or_ib[OR_CLIENTS];
+ static uint64_t or_sent_bw = ~0ull;
+ static uint32_t or_sent_khz = ~0u;
+@@ -513,6 +519,9 @@
+ 		lck_mtx_unlock(&or_lock);
+ 		return r;
+ 	}
++	/* patch 2175: never above the stock table's top (grp3d vector 10: 931.2 MHz BIMC) */
++	ib = MIN(ib, OR_BUS_MAX_IB);
++	ab = MIN(ab, ib);
+ 	uint64_t old_ab = or_ab[client], old_ib = or_ib[client];
+ 	or_ab[client] = ab;
+ 	or_ib[client] = ib;
+@@ -547,4 +556,282 @@
+ 	    rc == 0 ? "ack" : "NACK", us_clk);
+ 	return r;
+ }
++
++/*
++ * Patch 2175: what the DDR / BIMC clock really is (docs/60fps-plan.md 11).
++ * Boot-arg oceanbus (default 0: nothing new, the votes as before):
++ *   1  measure, with the GCC debug mux and its frequency counter (facts
++ *      from downstream msm-4.9 clock-gcc-8953 / clock-local2 / the 8953
++ *      hwio header): GCC_DEBUG_CLK_CTL 0x1874000 select [8:0], post-divider
++ *      [15:12] (0 here), enable bit 16; CLOCK_FRQ_MEASURE_CTL +4 = ticks,
++ *      bit 20 starts; CLOCK_FRQ_MEASURE_STATUS +8 bit 25 done, [24:0] the
++ *      count; GCC_XO_DIV4_CBCR 0x1830034 bit 0 the 4.8 MHz reference. A
++ *      0x1000-tick run, then 0x10000 ticks (~13.7 ms); equal counts = the
++ *      clock is off; Hz = (count x 10 + 15) x 4.8 MHz / (ticks x 10 + 35).
++ *      Selectors: bimc_clk 0x15a, gcc_bimc_gpu 0x157, gcc_bimc_gfx 0x2d,
++ *      snoc 0x0, sysmmnoc 0x1, pcnoc 0x8. Only the mux, the counter and the
++ *      XO/4 branch are written, the mux and the branch restored afterwards.
++ *      Once, before the GPU's first level (ocean_rpm_bus_probe): the six
++ *      clocks as the boot left them, then bimc with the GPU client's vote
++ *      at stock grp3d vector 3 (3072 MB/s) and at vector 10 (7449.6 MB/s =
++ *      clk2 931200 kHz), then that vote back to what it was. Then bimc and
++ *      gcc_bimc_gpu every 10 s and after each logged GPU level change (a
++ *      thread call: never under the GPU's or the RPM's lock).
++ *   2  1, plus each GPU level's bus vote one stock step up (ocean_gpu.c)
++ *   3  1, plus each GPU level's stock qcom,bus-max (ocean_gpu.c)
++ * Every apps BIMC vote is clamped to OR_BUS_MAX_IB in ocean_rpm_bimc_vote.
++ * The RPM's clock scaling enable (clk0 id 2 "Enab", which Linux sends) is
++ * NOT sent: the probe says first whether the RPM follows our clk2 at all.
++ */
++#define OB_DBG_PA       0x01874000u     /* GCC_DEBUG_CLK_CTL; +4 FRQ_MEASURE_CTL, +8 FRQ_MEASURE_STATUS */
++#define OB_XO4_PA       0x01830034u     /* GCC_XO_DIV4_CBCR */
++#define OB_SEL_BIMC     0x15au
++#define OB_SEL_BIMC_GPU 0x157u
++#define OB_SEL_BIMC_GFX 0x02du
++#define OB_SEL_SNOC     0x000u
++#define OB_SEL_SYSMMNOC 0x001u
++#define OB_SEL_PCNOC    0x008u
++#define OB_TICKS        0x10000u
++#define OB_REPORT_S     10u
++#define OB_NONE         (~0u)
++
++static uint32_t ob_mode = OB_NONE;
++static vm_offset_t ob_dbg, ob_xo4;
++static bool ob_map_failed, ob_probed;
++static LCK_MTX_DECLARE(ob_lock, &or_lck_grp);
++static thread_call_t ob_tc;
++static unsigned ob_tc_level = OB_NONE;  /* the GPU level the next report names (OB_NONE: the 10 s tick) */
++
++uint32_t
++ocean_rpm_bus_mode(void)
++{
++	if (ob_mode == OB_NONE) {
++		uint32_t m = 0;
++		(void)PE_parse_boot_argn("oceanbus", &m, sizeof(m));
++		if (m > 3) {
++			printf("OCEAN BUS: oceanbus=%u not understood (0-3): 0\n", m);
++			m = 0;
++		}
++		ob_mode = m;
++	}
++	return ob_mode;
++}
++
++/* ob_lock held: wait for STATUS bit 25 == want, up to max_us; false on a timeout */
++static bool
++ob_wait(uint32_t want, uint32_t max_us)
++{
++	for (uint32_t us = 0; us <= max_us; us += 10) {
++		if (((or_r(ob_dbg + 8u) >> 25) & 1u) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++/* ob_lock held: one counter run of ticks; OB_NONE on a timeout */
++static uint32_t
++ob_run(uint32_t ticks)
++{
++	or_w(ob_dbg + 4u, ticks);                       /* stop, load the XO/4 start value */
++	if (!ob_wait(0, 5000)) {
++		return OB_NONE;
++	}
++	or_w(ob_dbg + 4u, (1u << 20) | ticks);
++	if (!ob_wait(1, 50000)) {
++		or_w(ob_dbg + 4u, ticks);
++		return OB_NONE;
++	}
++	return or_r(ob_dbg + 8u) & 0x1ffffffu;
++}
++
++/* the clock behind debug mux selector sel, in kHz; 0 = off, OB_NONE = no answer / not mapped */
++static uint32_t
++ob_measure_khz(uint32_t sel)
++{
++	lck_mtx_lock(&ob_lock);
++	if (ob_dbg == 0 && !ob_map_failed) {
++		vm_offset_t d = ml_io_map(OB_DBG_PA & ~0x3fffu, 0x4000), x = ml_io_map(OB_XO4_PA & ~0x3fffu, 0x4000);
++		if (d == 0 || x == 0) {
++			ob_map_failed = true;
++			printf("OCEAN BUS: GCC debug mux mapping failed\n");
++		} else {
++			ob_dbg = d + (OB_DBG_PA & 0x3fffu);
++			ob_xo4 = x + (OB_XO4_PA & 0x3fffu);
++		}
++	}
++	if (ob_dbg == 0) {
++		lck_mtx_unlock(&ob_lock);
++		return OB_NONE;
++	}
++	uint32_t ctl0 = or_r(ob_dbg), xo0 = or_r(ob_xo4);
++	or_w(ob_dbg, (ctl0 & ~(0x1ffu | 0xf000u)) | (sel & 0x1ffu) | (1u << 16));
++	or_w(ob_xo4, xo0 | 1u);
++	uint32_t c_short = ob_run(0x1000u);
++	uint32_t c_full = c_short == OB_NONE ? OB_NONE : ob_run(OB_TICKS);
++	or_w(ob_xo4, xo0);
++	or_w(ob_dbg, ctl0);
++	lck_mtx_unlock(&ob_lock);
++	if (c_full == OB_NONE) {
++		return OB_NONE;
++	}
++	if (c_full == c_short) {
++		return 0;
++	}
++	uint64_t hz = ((uint64_t)c_full * 10u + 15u) * 4800000u / ((uint64_t)OB_TICKS * 10u + 35u);
++	return (uint32_t)(hz / 1000u);
++}
++
++static void
++ob_khz_str(char *b, size_t n, uint32_t khz)
++{
++	if (khz == OB_NONE) {
++		snprintf(b, n, "?");
++	} else if (khz == 0) {
++		snprintf(b, n, "off");
++	} else {
++		snprintf(b, n, "%u.%03u", khz / 1000u, khz % 1000u);
++	}
++}
++
++/* the votes as the aggregator holds them; *sent_khz: the last ACKed clk2 (OB_NONE: none / unknown) */
++static void
++ob_votes_str(char *b, size_t n, uint32_t *sent_khz)
++{
++	lck_mtx_lock(&or_lock);
++	uint64_t ab0 = or_ab[0], ib0 = or_ib[0], ab1 = or_ab[1], ib1 = or_ib[1], bw = or_sent_bw;
++	uint32_t khz = or_sent_khz, cx = or_cx_sent;
++	lck_mtx_unlock(&or_lock);
++	if (sent_khz != NULL) {
++		*sent_khz = khz;
++	}
++	snprintf(b, n, "votes: crypto ab %llu ib %llu MB/s, gpu ab %llu ib %llu MB/s; ACKed slv-ebi bw %lld MB/s, clk2 %d kHz, "
++	    "cx %#x", ab0 / 1000000u, ib0 / 1000000u, ab1 / 1000000u, ib1 / 1000000u,
++	    bw == ~0ull ? -1ll : (long long)(bw / 1000000u), khz == ~0u ? -1 : (int)khz, cx);
++}
++
++static const char *
++ob_verdict(uint32_t bimc, uint32_t sent)
++{
++	if (bimc == OB_NONE || bimc == 0 || sent == ~0u || sent == 0) {
++		return "";
++	}
++	return (uint64_t)bimc * 10u < (uint64_t)sent * 9u ? " (BELOW the clk2 vote)" :
++	       (uint64_t)bimc * 10u > (uint64_t)sent * 11u ? " (above the clk2 vote)" : " (= the clk2 vote)";
++}
++
++/* bimc + gcc_bimc_gpu now, with the votes; OB_NONE level = the 10 s tick */
++static void
++ob_report(unsigned gpu_level)
++{
++	uint32_t bimc = ob_measure_khz(OB_SEL_BIMC), gpu = ob_measure_khz(OB_SEL_BIMC_GPU), sent = ~0u;
++	char a[16], g[16], v[192], w[24] = "10 s";
++	ob_khz_str(a, sizeof(a), bimc);
++	ob_khz_str(g, sizeof(g), gpu);
++	ob_votes_str(v, sizeof(v), &sent);
++	if (gpu_level != OB_NONE) {
++		snprintf(w, sizeof(w), "GPU level %u", gpu_level);
++	}
++	printf("OCEAN BUS: %s: bimc %s MHz%s, gcc_bimc_gpu %s MHz; %s\n", w, a, ob_verdict(bimc, sent), g, v);
++}
++
++static void
++ob_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	unsigned lvl = ob_tc_level;
++	ob_tc_level = OB_NONE;
++	ob_report(lvl);
++	uint64_t deadline;
++	clock_interval_to_deadline(OB_REPORT_S, NSEC_PER_SEC, &deadline);
++	(void)thread_call_enter_delayed(ob_tc, deadline);
++}
++
++/* oceanbus >= 1: a report in 2 ms (after a GPU level change); never blocks */
++void
++ocean_rpm_bus_report_async(unsigned gpu_level)
++{
++	if (ocean_rpm_bus_mode() == 0 || ob_tc == NULL) {
++		return;
++	}
++	ob_tc_level = gpu_level;
++	uint64_t deadline;
++	clock_interval_to_deadline(2, NSEC_PER_MSEC, &deadline);
++	(void)thread_call_enter_delayed(ob_tc, deadline);       /* replaces the pending 10 s tick */
++}
++
++/*
++ * oceanbus >= 1, once, before the GPU's first level change (the caller
++ * holds no lock; ~0.2 s): six clocks as the boot left them, then bimc with
++ * the GPU client's vote at grp3d vectors 3 and 10, then that vote back.
++ */
++void
++ocean_rpm_bus_probe(void)
++{
++	static const struct {
++		uint32_t sel;
++		const char *name;
++	} clk[] = {
++		{ OB_SEL_BIMC, "bimc" }, { OB_SEL_BIMC_GPU, "gcc_bimc_gpu" }, { OB_SEL_BIMC_GFX, "gcc_bimc_gfx" },
++		{ OB_SEL_SNOC, "snoc" }, { OB_SEL_SYSMMNOC, "sysmmnoc" }, { OB_SEL_PCNOC, "pcnoc" },
++	};
++	static const uint64_t pib[2] = { 3072000000ull, OR_BUS_MAX_IB };       /* grp3d vectors 3 and 10, bytes/s */
++	if (ocean_rpm_bus_mode() == 0 || ob_probed) {
++		return;
++	}
++	ob_probed = true;
++	char line[256], k[16], v[192];
++	size_t o = 0;
++	line[0] = 0;
++	for (unsigned i = 0; i < sizeof(clk) / sizeof(clk[0]) && o + 1 < sizeof(line); i++) {
++		ob_khz_str(k, sizeof(k), ob_measure_khz(clk[i].sel));
++		int n = snprintf(line + o, sizeof(line) - o, "%s%s %s", i ? ", " : "", clk[i].name, k);
++		o = MIN(o + (size_t)MAX(n, 0), sizeof(line) - 1);
++	}
++	ob_votes_str(v, sizeof(v), NULL);
++	printf("OCEAN BUS: oceanbus=%u: as the boot left them (MHz): %s; %s\n", ob_mode, line, v);
++
++	if (ocean_rpm_open() != 0) {
++		printf("OCEAN BUS: probe: no RPM channel (oceanrpm=1 or oceangpufreq >= 2 opens it): measurement only\n");
++	} else {
++		lck_mtx_lock(&or_lock);
++		uint64_t ab1 = or_ab[1], ib1 = or_ib[1];
++		lck_mtx_unlock(&or_lock);
++		uint32_t m[2], sent[2];
++		int r[2];
++		char a[2][16], b[16], s[2][24];
++		for (unsigned i = 0; i < 2; i++) {
++			r[i] = ocean_rpm_bimc_vote(1, pib[i] / 4u, pib[i]);
++			ob_votes_str(v, sizeof(v), &sent[i]);
++			delay(2000);                    /* the RPM's switch after its ACK */
++			m[i] = ob_measure_khz(OB_SEL_BIMC);
++			ob_khz_str(a[i], sizeof(a[i]), m[i]);
++			snprintf(s[i], sizeof(s[i]), "%d", sent[i] == ~0u ? -1 : (int)sent[i]);
++		}
++		int rb = ocean_rpm_bimc_vote(1, ab1, ib1);
++		delay(2000);
++		uint32_t back = ob_measure_khz(OB_SEL_BIMC);
++		ob_khz_str(b, sizeof(b), back);
++		bool measured = m[0] != OB_NONE && m[1] != OB_NONE && m[0] != 0 && m[1] != 0;
++		bool follows = r[0] == 0 && r[1] == 0 && measured && sent[0] != sent[1] && sent[1] != ~0u &&
++		    (uint64_t)m[1] * 10u >= (uint64_t)sent[1] * 9u && (uint64_t)m[1] * 10u <= (uint64_t)sent[1] * 11u &&
++		    m[1] > m[0];
++		const char *what = follows ? "the RPM follows the apps' clk2 vote" :
++		    r[0] != 0 || r[1] != 0 ? "a vote was NACKed: not decided" :
++		    !measured ? "the measurement failed: not decided" :
++		    sent[0] == sent[1] ? "the same clk2 both times (a higher vote of ours): not decided" :
++		    "the RPM does NOT follow the apps' clk2 vote";
++		printf("OCEAN BUS: probe: gpu ib 3072 MB/s (%s, clk2 %s kHz): bimc %s MHz; gpu ib 7449.6 MB/s (%s, clk2 %s kHz): "
++		    "bimc %s MHz; back to gpu ib %llu MB/s (%s): bimc %s MHz: %s\n", r[0] == 0 ? "ack" : "NACK", s[0], a[0],
++		    r[1] == 0 ? "ack" : "NACK", s[1], a[1], ib1 / 1000000u, rb == 0 ? "ack" : "NACK", b, what);
++	}
++	ob_tc = thread_call_allocate(ob_tick, NULL);
++	if (ob_tc == NULL) {
++		printf("OCEAN BUS: no thread call: no 10 s reports\n");
++		return;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(OB_REPORT_S, NSEC_PER_SEC, &deadline);
++	(void)thread_call_enter_delayed(ob_tc, deadline);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

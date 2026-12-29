@@ -778,3 +778,109 @@ If anything is wrong: `OCEANMETAL_EMIT_SCRATCH=0`, `OCEANMETAL_SCANOUT_DIRTY=0`,
 the command for the dirty publish): `left out K of M` in the luma lines, the `luma_boost_lph` passes gone
 from `frame passes:`, idle frames' GPU exec ~4.1 → ~2 ms, busy frames −2 to −4 ms; screenshots slightly
 darker in dark areas (the boost no longer lifts them), nothing else different.
+
+## 11. The DDR / BIMC clock under XNU, and the bus vote (xnu 2175-2176, not booted yet)
+
+§8 item 2 and §10.4 put most of the 21-28 ms GPU exec on home, Control Center and notifications down
+to DRAM traffic. The question here: what clock do DDR / BIMC actually run at, and does a higher bus vote help?
+
+### 11.1 What is sent today
+
+- **The GPU's vote is already the stock maximum at 560, 650 and 725 MHz.** ocean_gpu.c's level table uses
+  the stock grp3d vectors (kgsl-3d0 `qcom,msm-bus,vectors-KBps`, 11 vectors, master 26 → slave 512) by
+  each `qcom,gpu-pwrlevel`'s `qcom,bus-freq`. Levels 0-2 use vector 10: ib 7449.6 MB/s, which is BIMC
+  931.2 MHz at the 8-byte bus width. That is the top of the stock table, and the DT's `qcom,bus-max` is
+  10 for those levels.
+- ocean_rpm.c sends the aggregate of two apps clients (crypto, GPU):
+  - `bslv 0` (slv-ebi) `bw` = sum of ab;
+  - `clk2 0` (BIMC) `KHz` = max ib / 8.
+- Boot 156 (`oceangpufreq=301 oceangpumax=1 oceanrpm=1`) logged:
+  `bimc client 1 ab 1862400000 ib 7449600000: bw 2256000000 ack, clk2 931200 kHz ack`.
+  With `qcom,util-fact` 153 on fab-bimc, 1.53 × sum(ab) = 3.45 GB/s, which is below the ib. So ib sets
+  the clock, and a higher ab would not raise it.
+- **Within the stock limits, the 650 MHz hold cannot get a higher bus vote.** Vector 10 is the ceiling
+  (the hard rule: never above the stock table's top for the GPU's top level). 2175 now clamps every
+  apps BIMC vote to it, checked at compile time.
+- Only the lower levels have room, up to their `bus-max`:
+  - 510 MHz: vector 9 → 10;
+  - 400 MHz: 7 → 8;
+  - 320 MHz: 4 → 6;
+  - 200 and 133 MHz: 3 → 4.
+  This only matters under the governor (`oceangpufreq=4`).
+
+### 11.2 What the rate really is: unknown, and it may not be 931.2 MHz
+
+- An RPM ACK means the request was accepted. It does not mean the clock changed.
+- Linux's clock driver does two things at boot (facts from downstream msm-4.9 clock-gcc-8953.c and
+  clock-rpm.c):
+  - its probe first votes BIMC to the maximum (`vote_bimc(&bimc_clk, INT_MAX)`);
+  - it then sends the RPM **clock scaling enable** (`clk0` id 2, key `Enab` = 1, to the sleep set and
+    then the active set).
+- XNU has never sent the scaling enable. If the RPM only honours apps clock votes after it, our
+  `clk2 931200` is ACKed but ignored. The DDR then stays wherever the bootloader and the RPM's own
+  defaults left it. That could be the top rate or a much lower one.
+- The apps side has never measured any bus clock. The current rate is therefore **unknown**:
+  - **931.2 MHz** if the RPM follows apps votes without the scaling enable;
+  - **the boot rate** otherwise.
+  Both are plausible.
+- A second, unaddressed difference: the GPU master `mas-oxili` is AP-owned (`qcom,ap-owned`, BIMC QoS
+  port 2, `qos-mode fixed`, priority 0). Linux programs that QoS port itself, and XNU leaves it as the
+  boot left it. 2175 does not change it.
+
+### 11.3 The kernel change
+
+**2175, `oceanbus=1` (measurement):**
+- The GCC debug mux and its frequency counter. The facts come from downstream clock-gcc-8953 and
+  clock-local2, and the hwio header confirms the offsets:
+  - `GCC_DEBUG_CLK_CTL` 0x1874000: select [8:0], enable bit 16;
+  - the counter at +4 / +8;
+  - the 4.8 MHz reference `GCC_XO_DIV4_CBCR` 0x1830034;
+  - a ~13.7 ms count.
+- Selectors: bimc_clk 0x15a, gcc_bimc_gpu 0x157, gcc_bimc_gfx 0x2d, snoc 0, sysmmnoc 1, pcnoc 8.
+- Only the mux, the counter and the XO/4 branch are written. The mux and the branch are restored after
+  each measurement. No clock, no PLL and no RPM state changes because of a measurement.
+- Once, before the GPU's first level, the probe:
+  1. measures all six clocks as the boot left them;
+  2. measures bimc with the GPU client's vote at vector 3 (3072 MB/s; the aggregate clk2 is 492000 kHz
+     with the crypto vote) and then at vector 10 (931200 kHz);
+  3. puts that vote back.
+  It concludes whether the RPM follows the apps' clk2 vote.
+- After that, bimc and gcc_bimc_gpu are measured every 10 s and after each logged GPU level change. The
+  measurement runs in a thread call, never under the GPU or RPM lock. Each line carries the aggregator's
+  votes and a verdict: below / = / above the clk2 vote.
+
+**2176, `oceanbus=2` / `=3` (bus step):**
+- `oceanbus=2`: each GPU level's vector goes one stock step up. `oceanbus=3`: each level uses its
+  `bus-max`. Both are capped by the DT's `bus-max` and by vector 10.
+- Compile-time checks: bus-freq ≤ bus-max ≤ 10. At start, each bus-freq vector is checked against the
+  level's table ib; if one differs, the steps stay off.
+- A NACKed raised vote returns to the stock vectors for the rest of the boot.
+- Both modes include `oceanbus=1`'s measurements.
+
+**Not implemented: the RPM scaling enable.** Once it is sent, the RPM may also scale down or switch off
+every RPM clock that apps has not voted for. Linux votes all of these: pcnoc and snoc keepalive,
+sysmmnoc, the XO buffers (bb_clk, rf_clk for WCNSS), qdss, ipa and others. Sending it without those
+votes risks a bus or eMMC hang. It is the next step only if boot A says the RPM ignores our vote, and it
+then needs keep-alive votes at the rates boot A measured. That is a separate change with its own review.
+
+### 11.4 Boot plan (one stage per boot; the main session boots)
+
+Base: boot 156's boot-args, including `oceangpufreq=301 oceangpumax=1 oceanrpm=1`. A kernel with 2175
+and 2176 and **no other change**.
+
+| boot | boot-args added | read | stop / decide |
+|---|---|---|---|
+| A | `oceanbus=1` | `OCEAN BUS: oceanbus=1: as the boot left them (MHz): bimc X, gcc_bimc_gpu, gcc_bimc_gfx, snoc, sysmmnoc, pcnoc ...`; `OCEAN BUS: probe: gpu ib 3072 MB/s (ack, clk2 492000 kHz): bimc Y MHz; gpu ib 7449.6 MB/s (ack, clk2 931200 kHz): bimc Z MHz; ...: <verdict>`; `OCEAN BUS: GPU level 1: bimc ... (= / BELOW the clk2 vote)`; `OCEAN BUS: 10 s: ...` during the UI scenario | Stop on any `?` (the counter timed out) or `GCC debug mux mapping failed`; then drop oceanbus. Stop on any `OCEAN RPM: ... NACK` / `no ACK`, or on display, USB or eMMC errors right after the probe. If Z ≈ 931.2 and the verdict is "follows": **the DDR already runs at the stock top**. The bus vote cannot help the 650 MHz hold, so the bandwidth work is fewer bytes (§10.4 tiled target, GMEM, mipmaps, dirty regions). If Z ≈ Y ≈ X and the verdict is "does NOT follow": the DDR is at the boot rate X. Write the scaling-enable change (§11.3) before anything else. |
+| B (only with the governor) | `oceangpufreq=4 oceangpumax=1 oceanbus=2` instead of `oceangpufreq=301` | `OCEAN BUS: oceanbus=2: GPU bus vector per level ...: 725 10, 650 10, 560 10, 510 10*, 400 8*, 320 5*, 200 4*, 133 4*`; the 10 s lines (bimc per load); `gov: 10 s:` time per level against boot S8's | Stop on `the raised bus vote (vector N) was NACKed` (the kernel has already gone back to stock) or any RPM NACK. Useful only if A said "follows". |
+| C | as B with `oceanbus=3` | `... 320 6*` | as B |
+
+Boots B and C change nothing at the 650 MHz hold: `oceanbus=2/3` with `oceangpufreq=301` logs the same
+votes as `oceanbus=1`. The frame-time question for the hold is answered by boot A alone.
+
+Risks:
+- The probe briefly lowers the GPU client's vote (vector 3) while the GPU is still at XO. Display scanout
+  needs about 0.3 GB/s, far below 492 MHz BIMC.
+- The probe measurement busy-waits about 0.15 s once at boot. Each report busy-waits about 28 ms in a
+  thread call every 10 s, on whichever CPU runs it.
+- A wrong selector would only report a different clock. The mux register is restored after each
+  measurement.

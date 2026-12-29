@@ -1,0 +1,119 @@
+ocean: bus: GPU bus vote one stock step up (oceanbus=2) or at the level's bus-max (oceanbus=3)
+
+The GPU levels' bus votes come from the stock grp3d vectors (kgsl-3d0
+qcom,msm-bus,vectors-KBps) indexed by each qcom,gpu-pwrlevel's
+qcom,bus-freq; this makes the index explicit with the level's
+qcom,bus-max next to it (compile-time: bus-freq <= bus-max <= vector 10,
+the 931.2 MHz ceiling; at start: each bus-freq vector equals the level's
+table ib, else the steps stay off):
+- oceanbus=2: each level's vector one up, never above its bus-max;
+- oceanbus=3: each level's bus-max.
+Levels 0-2 (725 / 650 / 560 MHz) are at vector 10 already, so only 510 MHz
+and below change (510: 9 -> 10; 400: 7 -> 8; 320: 4 -> 5 / 6; 200 and
+133: 3 -> 4). A NACKed raised vote returns to the stock vectors for the
+rest of the boot. Logged once: "OCEAN BUS: oceanbus=N: GPU bus vector per
+level ...". Both include oceanbus=1's measurements.
+
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -2881,10 +2881,82 @@
+ 	}
+ }
+ 
++/*
++ * Patch 2176: the GPU's bus vote per level, oceanbus=2 / 3. The stock grp3d
++ * vectors (kgsl-3d0 qcom,msm-bus,vectors-KBps ib, KB/s; index 10 = 931.2 MHz
++ * BIMC is the ceiling) and each qcom,gpu-pwrlevel's qcom,bus-freq / bus-max.
++ * oceanbus 0 / 1: bus-freq (as before); 2: one vector up, never above the
++ * level's bus-max; 3: bus-max. Levels 0-2 are at vector 10 already, so only
++ * 510 MHz and below change. A NACKed raised vote goes back to bus-freq for
++ * the rest of the boot.
++ */
++#define OG_BUS_N        11u
++static const uint32_t og_bus_kbps[OG_BUS_N] = {
++	0u, 1689600u, 2227200u, 3072000u, 3379200u, 4454400u, 5376000u, 6144000u, 6451200u, 6758400u, 7449600u,
++};
++#define OG_BUS_LEVELS(X) \
++	X(0, 10u, 10u) X(1, 10u, 10u) X(2, 10u, 10u) X(3, 9u, 10u) X(4, 7u, 8u) X(5, 4u, 6u) X(6, 3u, 4u) X(7, 3u, 4u) \
++	X(8, 0u, 0u)
++#define OG_BUS_FREQ(n, f, m)    f,
++#define OG_BUS_MAX(n, f, m)     m,
++#define OG_BUS_CHECK(n, f, m) \
++	_Static_assert((n) < OG_NLVL && (f) <= (m) && (m) < OG_BUS_N, "GPU level " #n ": bus-freq <= bus-max <= vector 10");
++OG_BUS_LEVELS(OG_BUS_CHECK)
++static const uint8_t og_bus_freq[OG_NLVL] = { OG_BUS_LEVELS(OG_BUS_FREQ) };
++static const uint8_t og_bus_max[OG_NLVL] = { OG_BUS_LEVELS(OG_BUS_MAX) };
++static unsigned og_bus_step;            /* 0 stock, 1 one vector up, 2 bus-max */
++
++static unsigned
++og_bus_idx(unsigned lvl, unsigned step)
++{
++	unsigned i = og_bus_freq[lvl];
++	return step == 2 ? og_bus_max[lvl] : step == 1 ? MIN(i + 1u, (unsigned)og_bus_max[lvl]) : i;
++}
++
+ static uint64_t
+ og_bus_ib(unsigned lvl)
+ {
+-	return (uint64_t)MAX(og_lvl[lvl].ib_kbps, OG_BUS_MIN_KBPS) * 1000u;
++	return (uint64_t)MAX(og_bus_kbps[og_bus_idx(lvl, og_bus_step)], OG_BUS_MIN_KBPS) * 1000u;
++}
++
++/* og_freq_lock held: a raised vote was NACKed: stock votes for the rest of the boot */
++static void
++og_bus_nack(unsigned lvl)
++{
++	if (og_bus_step != 0) {
++		printf("OCEAN BUS: level %u: the raised bus vote (vector %u) was NACKed: stock votes (bus-freq) for the rest of "
++		    "the boot\n", lvl, og_bus_idx(lvl, og_bus_step));
++		og_bus_step = 0;
++	}
++}
++
++/* at start: oceanbus -> og_bus_step, after checking the table against og_lvl's ib */
++static void
++og_bus_setup(void)
++{
++	uint32_t mode = ocean_rpm_bus_mode();
++	for (unsigned l = 0; l < OG_NLVL; l++) {
++		if (og_bus_kbps[og_bus_freq[l]] != og_lvl[l].ib_kbps) {
++			printf("OCEAN BUS: level %u: bus-freq vector %u (%u KB/s) is not the level's ib %u KB/s: oceanbus steps off\n",
++			    l, og_bus_freq[l], og_bus_kbps[og_bus_freq[l]], og_lvl[l].ib_kbps);
++			mode = MIN(mode, 1u);
++		}
++	}
++	og_bus_step = mode >= 2 ? mode - 1u : 0u;
++	if (mode == 0 || og_freq_mode < 2) {
++		return;
++	}
++	char line[192];
++	size_t o = 0;
++	line[0] = 0;
++	for (unsigned l = 0; l < OG_NLVL - 1 && o + 1 < sizeof(line); l++) {
++		unsigned i = og_bus_idx(l, og_bus_step);
++		int n = snprintf(line + o, sizeof(line) - o, "%s%u %u%s", l ? ", " : "", og_lvl[l].hz / 1000000u, i,
++		    i != og_bus_freq[l] ? "*" : "");
++		o = MIN(o + (size_t)MAX(n, 0), sizeof(line) - 1);
++	}
++	printf("OCEAN BUS: oceanbus=%u: GPU bus vector per level (MHz vector; * = above the stock bus-freq, never above "
++	    "bus-max; 10 = 7449.6 MB/s, 931.2 MHz BIMC): %s\n", mode, line);
+ }
+ 
+ /* the votes for level a after the clock has come down to it: mem-acc, CX, bus */
+@@ -2977,6 +3049,7 @@
+ 	if (up) {
+ 		if (ocean_rpm_bimc_vote(1, ib / 4u, ib) != 0) {
+ 			printf("OCEAN GPUFREQ: level %u -> %u: bus vote NACKed, staying at level %u\n", o, n, o);
++			og_bus_nack(n);                 /* patch 2176 */
+ 			return EIO;
+ 		}
+ 		if (ocean_rpm_cx_level(cx) != 0) {
+@@ -3745,6 +3818,7 @@
+ 		cap = OG_DEFAULT_CAP;
+ 	}
+ 	og_cap_boot = cap;
++	og_bus_setup();                         /* patch 2176: oceanbus */
+ 	if (og_freq_mode >= 2) {
+ 		printf("OCEAN GPUFREQ: fastest level %u (%u MHz)%s\n", cap, og_lvl[cap].hz / 1000000,
+ 		    cap == OG_DEFAULT_CAP ? " (default; oceangpumax=3..0 allows the GPLL3 levels 510-725 MHz)" : " (oceangpumax)");

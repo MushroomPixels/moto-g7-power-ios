@@ -169,7 +169,7 @@ run_pass(const char *name, int load, uint32_t x0, uint32_t y0, uint32_t x1, uint
 	p.fb.width = 720;
 	p.fb.height = 1520;
 	p.fb.nr_cbufs = 1;
-	p.fb.cbuf[0] = (struct oa5_surface){ 80, 720, 1520, 2880, 2880 * 1520, { 0, 0, 0x30000000ull } };
+	p.fb.cbuf[0] = (struct oa5_surface){ 80, 720, 1520, 2880, 2880 * 1520, { 0, 0, 0x30000000ull }, 0 };
 	p.load = load;
 	double cc[4] = { 1.0, 0.0, 0.25, 1.0 };
 	(void)om_gm_clear_value(80, cc, p.clear);
@@ -260,7 +260,7 @@ main(void)
 		p.fb.width = 720;
 		p.fb.height = 1520;
 		p.fb.nr_cbufs = 1;
-		p.fb.cbuf[0] = (struct oa5_surface){ 80, 720, 1520, 2880, 2880 * 1520, { 0, 0, 0x30000000ull } };
+		p.fb.cbuf[0] = (struct oa5_surface){ 80, 720, 1520, 2880, 2880 * 1520, { 0, 0, 0x30000000ull }, 0 };
 		p.seg = seg;
 		p.nseg = 2;
 		p.scratch = (struct oa5_addr){ 0, 0, 0x1000 };

@@ -725,7 +725,9 @@ oa5_emit_sysmem_prep(struct oa5_ring *r, const struct oa5_framebuffer *fb)
          fail(r, "render target %u: pixel format %u not supported", i, s->pixel_format);
       if (f) {
          pkt4(r, REG5_RB_MRT_BUF_INFO(i), 5);
-         out(r, F5_RB_MRT_BUF_INFO_COLOR_FORMAT(f->rb) | F5_RB_MRT_BUF_INFO_COLOR_TILE_MODE(A5E_TILE5_LINEAR) |
+         if (s->tile_mode != A5E_TILE5_LINEAR && s->tile_mode != 3)
+            fail(r, "render target %u: tile mode %u not supported", i, s->tile_mode);
+         out(r, F5_RB_MRT_BUF_INFO_COLOR_FORMAT(f->rb) | F5_RB_MRT_BUF_INFO_COLOR_TILE_MODE(s->tile_mode) |
                    F5_RB_MRT_BUF_INFO_COLOR_SWAP(f->swap) | F5_RB_MRT_BUF_INFO_COLOR_SRGB(f->srgb));
          out(r, F5_RB_MRT_PITCH(s->pitch));
          out(r, F5_RB_MRT_ARRAY_PITCH(s->layer_size ? s->layer_size : s->pitch * s->height));
@@ -1109,11 +1111,14 @@ fb_read_words(struct oa5_ring *r, const struct oa5_framebuffer *fb, unsigned rt,
       return;
    }
    d[0] = F5_A5XX_TEX_CONST_0_FMT(f->tex) | F5_A5XX_TEX_CONST_0_SAMPLES(A5E_MSAA_ONE) |
-          F5_A5XX_TEX_CONST_0_SRGB(f->srgb) | F5_A5XX_TEX_CONST_0_TILE_MODE(A5E_TILE5_LINEAR) |
+          F5_A5XX_TEX_CONST_0_SRGB(f->srgb) | F5_A5XX_TEX_CONST_0_TILE_MODE(s->tile_mode) |
           F5_A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) | F5_A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) |
           F5_A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | F5_A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]);
    d[1] = F5_A5XX_TEX_CONST_1_WIDTH(fb->width) | F5_A5XX_TEX_CONST_1_HEIGHT(fb->height);
-   d[2] = F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D) | F5_A5XX_TEX_CONST_2_PITCH(s->pitch);
+   /* a tiled target: PITCHALIGN as tex_words gives a tiled texture (fdl5_layout_image) */
+   unsigned pa = s->tile_mode ? f->cpp_shift + (f->cpp_shift < 2 ? 1u : 0u) : 0u;
+   d[2] = F5_A5XX_TEX_CONST_2_TYPE(A5E_A5XX_TEX_2D) | F5_A5XX_TEX_CONST_2_PITCH(s->pitch) |
+          F5_A5XX_TEX_CONST_2_PITCHALIGN(pa);
    d[3] = F5_A5XX_TEX_CONST_3_ARRAY_PITCH(s->layer_size ? s->layer_size : s->pitch * s->height);
    d[5] = F5_A5XX_TEX_CONST_5_DEPTH(1);
 }

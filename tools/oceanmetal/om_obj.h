@@ -186,6 +186,9 @@ void om_clear_fs_unpin(uint32_t slot);
 
 struct om_res {
 	int is_tex;
+	/* 3: a TILE5_3 render target (mtl-probe's tiled-target timing, -oceanSetTiledTarget:): the
+	 * draws write it tiled, only the 2D engine (-oceanUntileTexture:toTexture:) reads it linear */
+	uint8_t rt_tile;
 	uint32_t h;             /* OGPU handle, 0 until the GPU allocation exists */
 	uint64_t ga, gsize;
 	uint8_t *cpu;           /* the GPU memory (mapped), the shadow, or the IOSurface plane (surf) */

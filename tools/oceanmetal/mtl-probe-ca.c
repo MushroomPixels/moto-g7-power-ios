@@ -945,6 +945,100 @@ ca_scan_dirty(id dev, id q, id ps, const struct ct_scene *sc)
 	return result("scanout dirty publish", ok);
 }
 
+/*
+ * "tiled target" (docs/60fps-plan.md section 10): boot 151 measured ~1 ms per full-screen draw of
+ * render-target fill / blend into the linear 720x1520 sysmem target. The same 50-layer frame
+ * (loadAction DontCare, the opaque wallpaper first) drawn into a 768x1536 BGRA8 texture of our own,
+ * linear, and into one made a TILE5_3 render target (-oceanSetTiledTarget:), with blending on
+ * (source-over) and off; GPU ms per frame for each. Then the tiled frame is untiled by the 2D
+ * engine (-oceanUntileTexture:toTexture:) and compared pixel for pixel with the linear one.
+ */
+static double
+ct_gpu_frames(id q, id tex, id ps, const struct ct_scene *sc, int frames, uint64_t *status)
+{
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	double gpu = 0, e1;
+	for (int f = 0; f < frames; f++) {
+		void *pool = objc_autoreleasePoolPush();
+		id cb = ct_frame_ex(q, tex, ps, sc, &e1, 0 /* DontCare */, NULL);
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		gpu += (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+		if (msg_u64(cb, "status") != 4) {
+			*status = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+	}
+	return gpu / frames;
+}
+
+static int
+ca_tiled_target(id dev, id q, id ps_blend, const struct ct_scene *sc)
+{
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetTiledTarget:"))) {
+		return result("tiled target (no -oceanSetTiledTarget:)", 0);
+	}
+	id ps_opaque = image_layer_pipeline(dev, 0, 0);
+	id lin = new_tex(dev, PF_BGRA8, 768, 1536, 0), til = new_tex(dev, PF_BGRA8, 768, 1536, 0);
+	id unt = new_tex(dev, PF_BGRA8, 768, 1536, 0);
+	BOOL tiled = til && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), til);
+	int ok = ps_opaque && lin && til && unt && tiled;
+	uint64_t st = 4;
+	double t[4] = { 0, 0, 0, 0 };
+	uint64_t bad = 0, n = 0;
+	if (ok) {
+		(void)ct_gpu_frames(q, lin, ps_blend, sc, 1, &st);      /* warm up */
+		(void)ct_gpu_frames(q, til, ps_blend, sc, 1, &st);
+		t[0] = ct_gpu_frames(q, lin, ps_opaque, sc, 10, &st);
+		t[1] = ct_gpu_frames(q, til, ps_opaque, sc, 10, &st);
+		t[2] = ct_gpu_frames(q, lin, ps_blend, sc, 10, &st);
+		t[3] = ct_gpu_frames(q, til, ps_blend, sc, 10, &st);
+		/* the last frames of both were the blended one: untile and compare */
+		void *pool = objc_autoreleasePoolPush();
+		id cb = msg_id(q, "commandBuffer");
+		id be = msg_id(cb, "blitCommandEncoder");
+		((void (*)(id, SEL, id, id))objc_msgSend)(be, S("oceanUntileTexture:toTexture:"), til, unt);
+		msg_v(be, "endEncoding");
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		if (msg_u64(cb, "status") != 4) {
+			st = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+		uint32_t *a = malloc((size_t)CT_W * 4u), *b = malloc((size_t)CT_W * 4u);
+		for (uint32_t y = 0; a && b && y < CT_H; y++) {
+			struct region rg = { 0, y, 0, CT_W, 1, 1 };
+			((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(lin,
+			    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), a, (uint64_t)CT_W * 4u, rg, 0);
+			((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(unt,
+			    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), b, (uint64_t)CT_W * 4u, rg, 0);
+			for (uint32_t x = 0; x < CT_W; x++) {
+				bad += a[x] != b[x];
+				n++;
+			}
+		}
+		free(a);
+		free(b);
+	}
+	say("mtl-probe: CA frame: tiled target: 50 layers into 768x1536 BGRA8, GPU per frame: opaque linear");
+	say_ms3(" ", t[0]);
+	say_ms3(" / tiled", t[1]);
+	say_ms3(" ms, source-over linear", t[2]);
+	say_ms3(" / tiled", t[3]);
+	sayu(" ms; untiled tiled frame against the linear one: ", n - bad);
+	sayu("/", n);
+	sayu(" pixels equal, status ", st);
+	say(tiled ? "\n" : " (-oceanSetTiledTarget: refused)\n");
+	ok &= st == 4 && n && bad == 0;
+	id objs[] = { ps_opaque, lin, til, unt };
+	for (unsigned i = 0; i < 4; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return result("tiled target", ok);
+}
+
 /* the driver's CPU counters (om_perf.h, -oceanPerfCounters), NULL if the device has none */
 static const struct om_perf *
 perf_live(id dev)
@@ -1647,6 +1741,7 @@ ca_timing(id dev, id q)
 	} else {
 		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
 		ok &= ca_scan_dirty(dev, q, ps, &sc);
+		ok &= ca_tiled_target(dev, q, ps, &sc);
 		/* the same draws with the old draw path (restore, prep and program per draw): isolates
 		 * the continued-pass / prebaked-program stream (render.c, OCEANMETAL_DRAW_FULL) */
 		BOOL full = msg_b_sel(dev, "respondsToSelector:", S("oceanSetDrawFull:"));

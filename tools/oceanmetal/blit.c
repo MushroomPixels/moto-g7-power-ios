@@ -18,6 +18,7 @@
  */
 #include "om_obj.h"
 #include "om_blit2d.h"
+#include "om_tl.h"         /* om_tl_layout: the tiled-target probe */
 #include "ocean_a5xx_emit.h"
 
 uint64_t om_gpu_scratch(void);  /* objects.c (m8.h) */
@@ -931,11 +932,61 @@ blit_generateMipmaps(id self, SEL _cmd, id tex)
 
 #define ORG "{?=QQQ}"
 
+/*
+ * mtl-probe's tiled-render-target timing (docs/60fps-plan.md section 10): -[device
+ * oceanSetTiledTarget:] makes a 2D BGRA8 / RGBA8 texture of the driver's own memory (not an IOSurface,
+ * one level, its linear pitch and rows already what om_tl_layout gives a tiled image: e.g. 768x1536)
+ * a TILE5_3 render target: the draws write it tiled (RB_MRT_BUF_INFO COLOR_TILE_MODE 3, Mesa's
+ * fd5_gmem.c emit_mrt for a tiled resource in sysmem), framebuffer fetch reads it tiled. Nothing
+ * else understands it: only for the probe, which reads it back through
+ * -[blit encoder oceanUntileTexture:toTexture:] (the 2D engine, tiled -> linear bit copy).
+ */
+static BOOL
+dev_oceanSetTiledTarget(id self, SEL _cmd, id tex)
+{
+	NOTE(self, _cmd);
+	struct om_res *r = ST(tex, K_TEX);
+	uint32_t pitch = 0, rows = 0, pa = 0;
+	if (r == NULL || r != om_root(r) || r->surf || r->levels != 1 || (om_bpp(r) != 4) || !res_gpu(r) || !r->ga ||
+	    (r->ga & 4095u) || !om_tl_layout(r->w, r->ht, 4, &pitch, &rows, &pa) || r->level_pitch[0] != pitch ||
+	    r->ht != rows) {
+		om_log("oceanSetTiledTarget: ", "needs a 2D 4-byte texture of our own, width a multiple of 64, height of 32");
+		return NO;
+	}
+	r->rt_tile = 3;
+	return YES;
+}
+
+static void
+blit_untile(id self, SEL _cmd, id src, id dst)
+{
+	NOTE(self, _cmd);
+	struct om_cb *c = blit_cb(self);
+	struct om_res *s = ST(src, K_TEX), *d = ST(dst, K_TEX);
+	uint32_t fs, ks, fd, kd;
+	struct om_b2d_surf ss, ds;
+	uint64_t scratch;
+	if (c == NULL || s == NULL || d == NULL || !s->rt_tile || om_bpp(s) != 4 || om_bpp(d) != 4 ||
+	    !tex_surf(s, 0, 0, &fs, &ks, &ss) || !tex_surf(d, 0, 0, &fd, &kd, &ds) || d->w < s->w || d->ht < s->ht) {
+		om_log("oceanUntileTexture:toTexture: ", "needs a TILE5_3 target and a linear 4-byte texture as large: ignored");
+		return;
+	}
+	uint32_t tmp[64];
+	struct om_pm4 probe = { tmp, 0, 64, 0 };
+	if (om_b2d_untile_image(&probe, 4, ss.ga, ss.pitch, s->ht, ds.ga, ds.pitch, s->w, s->ht) != 0 ||
+	    !gpu_use(c, src, s, dst, d) || !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, 0)) {
+		cb_fail(c, "oceanUntileTexture:toTexture: the 2D engine cannot do it");
+		return;
+	}
+	(void)om_b2d_untile_image(&c->s, 4, ss.ga, ss.pitch, s->ht, ds.ga, ds.pitch, s->w, s->ht);
+	gpu_end(c, scratch, "oceanUntileTexture:toTexture:");
+}
+
 int
 om_blit_init(Class dev)
 {
-	(void)dev;
 	int ok = 1;
+	ok &= om_add(dev, "oceanSetTiledTarget:", (void *)dev_oceanSetTiledTarget, "B24@0:8@16");
 	Class c = g_cls[K_CB];
 	ok &= om_add(c, "blitCommandEncoder", (void *)cb_blitCommandEncoder, "@16@0:8");
 	ok &= om_add(c, "blitCommandEncoderWithDescriptor:", (void *)cb_blitCommandEncoderWithDescriptor, "@24@0:8@16");
@@ -948,6 +999,7 @@ om_blit_init(Class dev)
 	ok &= om_add(c, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
 	    (void *)blit_copy_tex, "v136@0:8@16Q24Q32" ORG "40" ORG "64@88Q96Q104" ORG "112");
 	ok &= om_add(c, "copyFromTexture:toTexture:", (void *)blit_copy_tex_all, "v32@0:8@16@24");
+	ok &= om_add(c, "oceanUntileTexture:toTexture:", (void *)blit_untile, "v32@0:8@16@24");
 	ok &= om_add(c, "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
 	    (void *)blit_copy_tex_levels, "v80@0:8@16Q24Q32@40Q48Q56Q64Q72");
 	ok &= om_add(c, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", (void *)blit_copy_buf,

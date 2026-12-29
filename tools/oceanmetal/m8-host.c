@@ -199,7 +199,7 @@ build(struct scene *S, const struct osc_file *f, const uint8_t *pl, size_t pln, 
 	fb->width = M8_W;
 	fb->height = M8_H;
 	fb->nr_cbufs = 1;
-	fb->cbuf[0] = (struct oa5_surface){ 70, M8_W, M8_H, 256, 256 * M8_H, A(B_RT, 0) };
+	fb->cbuf[0] = (struct oa5_surface){ 70, M8_W, M8_H, 256, 256 * M8_H, A(B_RT, 0), 0 };
 
 	/* encoder state */
 	struct oa5_draw_state *ds = &S->ds;

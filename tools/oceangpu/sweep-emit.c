@@ -111,7 +111,7 @@ emit_once(const struct osc_file *f, const struct se_scene *s, const struct layou
    memset(&fb, 0, sizeof(fb));
    fb.width = s->W, fb.height = s->H, fb.nr_cbufs = s->nrt;
    for (unsigned i = 0; i < s->nrt; i++)
-      fb.cbuf[i] = (struct oa5_surface){70, s->W, s->H, L->pitch, L->pitch * s->H, A(L->rt[i])};
+      fb.cbuf[i] = (struct oa5_surface){70, s->W, s->H, L->pitch, L->pitch * s->H, A(L->rt[i]), 0};
    struct oa5_draw_state ds;
    memset(&ds, 0, sizeof(ds));
    oa5_viewport_from_metal(&ds, s->vp[0], s->vp[1], s->vp[2], s->vp[3], s->vp[4], s->vp[5]);

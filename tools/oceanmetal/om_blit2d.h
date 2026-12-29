@@ -190,6 +190,25 @@ om_b2d_tile_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitch,
 	return 0;
 }
 
+/* the reverse: a TILE5_3 image at SRC (SPITCH bytes a row, SROWS rows) into linear DST (DPITCH) */
+static inline int
+om_b2d_untile_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitch, uint32_t srows, uint64_t dst,
+                    uint32_t dpitch, uint32_t w, uint32_t h)
+{
+	uint32_t fmt, k;
+	if ((bpp != 1 && bpp != 2 && bpp != 4) || !om_b2d_fmt(bpp, &fmt, &k) || k != 1 || (uint64_t)w * bpp > spitch ||
+	    (uint64_t)w * bpp > dpitch || h > srows || (src & 4095u)) {
+		return -1;
+	}
+	struct om_b2d_surf ss = { src, spitch, w, srows, spitch * srows }, ds = { dst, dpitch, w, h, dpitch * h };
+	if (!om_b2d_surf_ok(&ss, 0, 0, w, h) || !om_b2d_surf_ok(&ds, 0, 0, w, h)) {
+		return -1;
+	}
+	om_b2d_surfaces_t(s, fmt, &ss, 3u, &ds, 0u);
+	om_b2d_cp_blit(s, 0, 0, 0, 0, w, h);
+	return 0;
+}
+
 /* dwords one om_b2d_rect emits */
 #define OM_B2D_RECT_DW  (2u + 10u + 2u + 10u + 2u + 6u + 2u + 6u + 2u)
 #define OM_B2D_BEGIN_DW (2u + 2u + 1u + 11u * 2u)

@@ -24,6 +24,7 @@ struct om_res_view {
 	uint32_t w, h, pitch;   /* textures */
 	uint64_t fmt;           /* MTLPixelFormat (textures) */
 	int is_tex;
+	uint32_t tile;          /* render target tile mode (0 linear, 3 TILE5_3: om_res rt_tile) */
 };
 int om_res_view(id obj, struct om_res_view *v);
 /* begin the encoder's pass if needed (its loadAction clear goes first);

@@ -76,6 +76,9 @@ struct oa5_surface {
    uint32_t pitch;          /* bytes, multiple of 64 */
    uint32_t layer_size;     /* bytes (array pitch) */
    struct oa5_addr base;
+   /* 0: TILE5_LINEAR; 3: TILE5_3, rendered in sysmem as Mesa's fd5_gmem.c emit_mrt does for a
+    * tiled resource (RB_MRT_BUF_INFO COLOR_TILE_MODE), pitch and rows as om_tl.h om_tl_layout */
+   uint32_t tile_mode;
 };
 
 struct oa5_framebuffer {

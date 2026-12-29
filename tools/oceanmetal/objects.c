@@ -1460,6 +1460,10 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 		}
 		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
 		om_gt_pass_load(c, (uint32_t)e->load, om_root(e->rt)->surf != NULL);
+		if (om_root(e->rt)->rt_tile && e->load == MTL_LOAD_CLEAR) {
+			cb_fail(c, "loadAction Clear on a TILE5_3 render target (the clear quad writes linear)");
+			return 0;
+		}
 		if (gm && gm_eligible(e, c)) {
 			e->gm = 1;
 			e->gm_x0 = e->gm_y0 = ~0u;
@@ -1559,7 +1563,7 @@ gm_eligible(struct om_enc *e, struct om_cb *c)
 {
 	int m = gm_mode();
 	struct oa5_color_fmt cf;
-	return m && !e->gm_off && g_gmem_bytes >= 64u * 1024u && oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 &&
+	return m && !e->gm_off && !om_root(e->rt)->rt_tile && g_gmem_bytes >= 64u * 1024u && oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 &&
 	       cf.cpp <= 8 && (m == 2 || (uint64_t)e->rt_w * e->rt_h >= OM_GM_MIN_PX) && cb_stream(c) && gm_chunk_ok(c);
 }
 
@@ -1724,7 +1728,7 @@ gm_finish(struct om_enc *e, struct om_cb *c)
 	p.fb.height = e->rt_h;
 	p.fb.nr_cbufs = 1;
 	p.fb.cbuf[0] = (struct oa5_surface){ (uint32_t)e->rt->fmt, e->rt_w, e->rt_h, e->rt_pitch, e->rt_pitch * e->rt_h,
-		{ 0, 0, e->rt->ga + e->rt_off } };
+		{ 0, 0, e->rt->ga + e->rt_off }, 0 };
 	p.seg = e->gm_seg;
 	p.nseg = e->gm_nseg;
 	p.scratch = (struct oa5_addr){ 0, 0, om_gpu_scratch() };
@@ -1943,6 +1947,7 @@ om_res_view(id obj, struct om_res_view *v)
 	v->pitch = r->gpitch ? r->gpitch : r->pitch;   /* the GPU's pitch (a repacked IOSurface plane: its copy's) */
 	v->fmt = r->fmt;
 	v->is_tex = r->is_tex;
+	v->tile = om_root(r)->rt_tile;
 	return 1;
 }
 

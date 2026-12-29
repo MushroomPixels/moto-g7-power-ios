@@ -87,7 +87,7 @@ m7(const struct osc_file *f, const char *scene, bool compat)
    p.attr[3] = (struct oa5_vertex_attr){9, tex ? 24 : 16, 0}; /* UChar4Normalized colour */
    p.layout[0] = (struct oa5_vertex_layout){stride, 1, 1};
 
-   struct oa5_framebuffer fb = {64, 64, 1, {{70, 64, 64, 256, 256 * 64, A(B_RT, 0)}}};
+   struct oa5_framebuffer fb = {64, 64, 1, {{70, 64, 64, 256, 256 * 64, A(B_RT, 0), 0}}};
    struct oa5_draw_state ds;
    memset(&ds, 0, sizeof(ds));
    ds.vp_translate[0] = 32, ds.vp_scale[0] = 32, ds.vp_translate[1] = 32, ds.vp_scale[1] = -32;
@@ -194,7 +194,7 @@ pairs(const struct osc_file *f, bool vtx)
       for (unsigned a = 0; a < 31; a++)
          p.attr[a] = (struct oa5_vertex_attr){31, 0, 0};
       p.layout[0] = (struct oa5_vertex_layout){16, 1, 1};
-      struct oa5_framebuffer fb = {64, 64, 1, {{p.color_format[0], 64, 64, 512, 512 * 64, A(B_RT, 0)}}};
+      struct oa5_framebuffer fb = {64, 64, 1, {{p.color_format[0], 64, 64, 512, 512 * 64, A(B_RT, 0), 0}}};
       struct oa5_draw_state ds;
       memset(&ds, 0, sizeof(ds));
       oa5_viewport_from_metal(&ds, 0, 0, 64, 64, 0, 1);

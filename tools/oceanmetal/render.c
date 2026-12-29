@@ -1518,6 +1518,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	fb.cbuf[0].pitch = rt.pitch;
 	fb.cbuf[0].layer_size = rt.pitch * rt.h;
 	fb.cbuf[0].base = ga_addr(rt.ga);
+	fb.cbuf[0].tile_mode = rt.tile;
 	if (P->p.color_format[0] != rt.fmt) {
 		fail = "the pipeline's colour attachment 0 format differs from the render pass texture";
 	}

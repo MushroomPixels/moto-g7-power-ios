@@ -24,6 +24,7 @@ There are two separate problems. Neither is a GPU problem.
 | WWDC 2022 wallpaper drawn with tile-shaped blocks missing or garbled (boots 131 and 134) | its layers are 512x512-tiled HEIC images, decoded in software on the phone (no HEVC hardware) | lossless PNG copies of the five layers and `main.caml` pointed at them, written by the dev payload (`--wallpaper-png`, §8) |
 | the same blocks in boots 136 and 137 although the `/Library` files were patched | CollectionsPoster does not draw the patched `/Library` bundle but (most likely) its copies in PosterBoard's data store (descriptor and configuration contents), and boot 136's writes were lost in the HFS journal replay (§8.6) | `ocean-putfile --wallpaper-list` also patches every data-store copy and commits the journal (`F_FULLFSYNC`, `sync`) (§8.2, §8.5) |
 | black wallpaper with lean on, boots 126-128 (`--wkfix`, run-time allow lists) | PosterBoard stops after the provider `exec`s (no sel 17). 15 lean daemons that clients keep asking for were never allowed (nanoregistryd first), and six RunAtLoad-only ones are refused before the payload sets `kern.ocean_lean_allow` and are never retried (§7.8) | boot 129: the 493-character allow list plus `oceanleanallow=biomed,duetexpertd,peopled,nanoprefsyncd`, then bisect (§7.8) |
+| the same blocks still in boots 181-182, PNG route blocked by the root's write failures (§8.7) | the kernel's IOSurface use count traps did nothing, so `IOSurfaceIsInUse` always said no and CMPhoto's surface pool handed out tile and image surfaces that were still in use (§9) | xnu patch 2190 (use counts in the state page), no root write (§9.4) |
 
 PosterBoard and the poster extensions do not crash in the current boots (boots 94 and 95). They
 also need no Metal device for the default poster (§4).
@@ -1001,3 +1002,107 @@ Next boot: the command of §8.5 (`build/devpayload-139.img`).
   fresh copy of the phone's root (`docs/display-scaling.md` describes the copy and sync steps).
 - If the writes work: the lines of §8.5, with `skipped, incomplete` for the descriptor's versions 11
   and 12 and `poster data store copy:` for version 13; on the boot after, all `unchanged`.
+
+## 9. The tile blocks are surfaces reused while in use: IOSurface use counts (xnu 2190, 2026-12-29)
+Boots 181 and 182 still draw wallpaper 7400 with 512x512 blocks (`device-info/ui-runs/20261229-180012/10-back-home-home.png`:
+some black, some showing another tile's pixels, some right). The PNG route of §8 cannot work while
+the root refuses writes (§8.7). This section finds the cause in the kernel instead; the fix needs no
+write to the phone's root.
+
+Sources: `live-20261229-175542.txt` (boot 181), `live-20261229-180426.txt` (boot 182), IOSurface,
+CMPhoto and CoreVideo in the 20H392 dyld cache (`build/dyld/20H392__iPhone10,3_6`, symbols from
+`build/dyld/a2s.txt`, disassembled with `rz-asm` in scratch), SweetSurface.cpp of the ios-topaz base
+with our patches applied (facts only).
+
+### 9.1 What the logs show [obs]
+- The decode surfaces are made by CollectionsPoster itself (`SWEET SURF: CollectionsPoster create ...`),
+  not by mediaserverd. Per tiled layer there is exactly **one** 512x512 `420f` surface and one 512x512
+  `BGRA` surface, next to the layer's full-size `L008` and `BGRA` (boot 182, lines 4299-4362: Arm
+  1326x1326 ids 21-24, Body 1271x1823 ids 25-28, Leg 1326x1160 ids 35-38). Head (1105x1160, 3x3 tiles)
+  gets a full-size `420f` (id 34) and no tile surface of its own; backboardd samples id 34 directly
+  (`newTextureWithDescriptor:iosurface:plane: ... surface 34 '420f' plane 0/1`).
+- Nine to twelve tiles per layer went through one tile surface. Correct output would need the tiles
+  decoded strictly one after another; the screen shows tiles with other tiles' pixels and black tiles,
+  i.e. tile surfaces overwritten (or not yet written) while still being read.
+
+### 9.2 Why: the use count traps did nothing [obs: code; inf: that this is the whole cause]
+- IOSurface.framework keeps a use count per `IOSurfaceClient` and category at client + 8 (two u32).
+  `IOSurfaceClientIncrementUseCountForCategory` (`0x1a3986ad4`) calls `iokit_user_client_trap` index 0
+  with (surface id at client + 0x80, category) only when that count goes 0 -> 1;
+  `...DecrementUseCountForCategory` (`0x1a3986c30`) calls index 1 when it goes 1 -> 0. Category must
+  be 0 or 1.
+- `IOSurfaceIsInUse` -> `IOSurfaceClientIsInUse` (`0x1a39832d0`) reads the **u64 at +0x18 of the shared
+  state page** (client + 0x70 = lock result + 8) and answers `!= 0`;
+  `IOSurfaceClientIsInUseForCategory` (`0x1a3986dfc`) reads one u32 of it. That word is the count of
+  all tasks: only the kernel can keep it. `IOSurfaceGetUseCount` returns the local count (client + 8).
+- SweetSurface's traps 0 and 1 (`trapUseCount`) returned success and did nothing. The word only
+  moved with SweetFramebuffer's display holds (`sweet_hold`, +1 while a surface is on the panel), so
+  every other surface always read as **not in use**.
+- Who depends on it: CMPhoto's surface pool, `CMPhotoSurfacePoolCreateImageSurfaceWithAlignment`
+  (`0x1a5db1fe4`-`0x1a5db202c`): for each pooled surface on its free list, skip it if
+  `IOSurfaceIsInUse`, else reuse it when the size matches. `Pool_MarkBufferAsUsed` increments the use
+  count of a surface it hands out, `CMPhotoCreateCGImageWithPixelBuffer` increments it for the
+  CGImage it wraps around a surface, and the tiled-layer decode
+  (`-[CMPhotoTiledLayer _decodeImageRectangle:...]` block) increments it too. CoreVideo's
+  `CVPixelBufferBacking::okToReuse` (`0x1a1ec09ac`) and `CVDataBufferBacking::okToReuse` make
+  CVPixelBufferPool behave the same way. QuartzCore and VideoToolbox increment and test it as well.
+- So a tile (or image) surface returned to the pool while a decode, a conversion or a CGImage still
+  held it was handed out again at once: one tile surface per layer, tiles overwritten. This matches
+  §9.1 [inf: not traced at run time]. The earlier PNG twins (§8) would have avoided CMPhoto, which is
+  why they were expected to help.
+
+### 9.3 The fix: xnu patch 2190 [obs: the change; it is not booted yet]
+`xnu/patches/2190-ocean-surface-use-count.patch` (SweetSurface.cpp only):
+- Each view (`SweetSurfaceRef`, one task's mapping of a surface) counts the uses it holds per
+  category. Trap 0 adds 1 to the view and atomically to the state page u32 at +0x18 + 4 x category;
+  trap 1 takes 1 off both. Trap 1 for a category the task does not hold changes nothing (logged).
+  The non-detached view is used; while the framework releases a view (trap 4 seen) the detached one.
+- A view gives back what it still holds when it is released (trap 5) or freed (its task's user
+  client closes), so a task that dies holding a surface does not leave it in use forever.
+- The display's holds use the same word (64-bit add on the low u32) and are unchanged.
+- boot-arg `sweetsurf_use=0`: both traps do nothing again (the old behaviour).
+- Builds: push to main (16 KB, with 2180-2182, run 52636366003), and branch `bisect/4k-no2180-2190`
+  = `bisect/4k-no2180` (boot 182's kernel: no 2180-2182) + 2190, 4 KB (run 52636417831,
+  `gh workflow run xnu.yml --ref bisect/4k-no2180-2190 -f pages=4k`). 2190 touches only
+  SweetSurface.cpp, 2180-2182 only SweetFramebuffer.cpp.
+
+### 9.4 Next boot (main session)
+Same payload as boot 182 (no new payload option; `--wkfix` stays, no `--wallpaper-png`), only the
+kernel changes:
+```bash
+gh run download 52636417831 -n xnu-kernel-4k -D build/xnu/out-4k-2190/xnu-kernel-4k
+mkdir -p build/xnu/out-4k-2190/xnu-kernel && cp build/xnu/out-4k-2190/xnu-kernel-4k/* build/xnu/out-4k-2190/xnu-kernel/
+KERNEL=build/xnu/out-4k-2190 build/boot-ui.sh 183      # same environment as boot 182 (8 cores)
+```
+(For the 16 KB kernel instead: `gh run download 52636366003 -n xnu-kernel -D build/xnu/out-2190` and
+`KERNEL=build/xnu/out-2190`.)
+
+Expected lines:
+```
+SWEET SURF: IOCoreSurfaceRoot registered
+SWEET SURF: use counts kept (state page +0x18, patch 2190; boot-arg sweetsurf_use=0 turns them off)
+SWEET SURF: use: backboardd +1 id N category 0 -> 1 (this task 1)        (OceanMetal command buffers)
+SWEET SURF: use: backboardd -1 id N category 0 -> 0 (this task 0)
+SWEET SURF: use: CollectionsPoster +1 id N category 0 -> 1 (this task 1)  (CMPhoto's pool)
+```
+(the first 4 changes of each of the first 12 process names, 64 lines at most), and up to 16
+`SWEET SURF: use: id N released with A/B uses held, given back -> X/Y`.
+- In CollectionsPoster's create lines: **more than one** 512x512 `0x34323066` surface per tiled layer
+  (one per tile in flight) [inf]. Still exactly one per layer means the decode does not go through
+  the in-use test, and the cause is elsewhere (then look at the order of the tile writes).
+- Screenshot: the wallpaper without blocks.
+- `no such surface in this task` or `none held by this task` lines in numbers point at a view
+  bookkeeping problem (they should be rare: a lookup racing a release).
+
+Risks: surfaces now really read as in use, so CoreAnimation, CMPhoto and CoreVideo allocate a new
+buffer instead of reusing one that is held: more surfaces alive (watch the `census` lines and wired
+MB). Anything that increments and never decrements now keeps its surface out of reuse (before, such
+leaks were invisible); backboardd's leaked swap textures (`swap surfaces: still alive ... (leaked)`)
+are the candidate. If frames stall or memory grows, boot with `XARGS="sweetsurf_use=0"` to compare.
+
+Undo: boot a kernel without 2190 (`out-4k-no2180`, `out-2182`), or `sweetsurf_use=0`. Nothing is
+written to the phone.
+
+Not done: the "redirect the HEIC reads to PNGs in ocean-wkfix" route (B). It needs no kernel, but
+only hides the bug from this one wallpaper (Photos, CMPhoto thumbnails and every pooled CVPixelBuffer
+user have the same problem). Keep it for the case where 2190 does not change the picture.

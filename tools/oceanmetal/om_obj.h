@@ -271,6 +271,13 @@ struct om_res {
 	struct om_res *tl_res;
 	int tl_shadow;
 	uint32_t tl_open;       /* uncommitted command buffers whose draws sampled the copy */
+	/* tscan.c (OCEANMETAL_TILED_SCANOUT): the scanout private copy (OM_SURF_SCANOUT, roots only) has a
+	 * TILE5_3 form the render passes draw into (TSC_OBJ, a texture of the driver's own; its state);
+	 * TSC_STATE (OM_TSC_*, in encode order, tscan.c's lock) says which form holds the newest pixels */
+	uint8_t tsc_on;
+	uint8_t tsc_state;
+	id tsc_obj;
+	struct om_res *tsc_res;
 };
 
 /* views resolve to the resource that owns the memory */
@@ -477,6 +484,9 @@ struct om_cb {
 	uint32_t ntl_use;
 	uint32_t ntl_w;         /* target_tl entries set */
 	int tl_ended;           /* om_tl_cb_end ran */
+	/* tscan.c: this stream retiles the scanout copy's linear form (L -> T) / untiles it (T -> L): a
+	 * failure puts the state back (om_tsc_cb_failed); NOPUB: an untile for a CPU reader (no publish) */
+	uint8_t tsc_tiled, tsc_untiled, tsc_nopub;
 };
 /* OBJ (resource R) stays alive until C retired and is synced as cb_use_read says; 0: the list is full */
 int cb_hold(struct om_cb *c, id obj, struct om_res *r);
@@ -593,5 +603,54 @@ struct oa5_texture;
 int om_tl_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
 /* res_destroy: R's copy goes with it */
 void om_tl_res_destroy(struct om_res *r);
+
+/*
+ * tscan.c: the scanout private copy drawn in the TILE5_3 layout (OCEANMETAL_TILED_SCANOUT=1,
+ * docs/60fps-plan.md section 10.4). Two forms of one image: L, the linear private copy (r->ga,
+ * r->cpu: what every CPU reader and the CPU publish see) and T (tsc_res: render passes, sampling, GPU
+ * blits). OM_TSC_L: L is newer, OM_TSC_T: T is newer, OM_TSC_BOTH: equal.
+ */
+enum { OM_TSC_L, OM_TSC_T, OM_TSC_BOTH };
+static inline int om_tsc(const struct om_res *r) { r = om_root((struct om_res *)r); return r && r->tsc_on; }
+/* OCEANMETAL_TILED_SCANOUT (or mtl-probe's -oceanSetTiledScanout:) for scanout copies made from now on */
+int om_tsc_mode(void);
+/* surface.c scan_alloc: R's private copy (fresh, or again after a re-open) takes part; L holds the pixels */
+void om_tsc_init_res(struct om_res *r);
+/* objects.c: a render pass of C into level LEVEL / slice SLICE of R (TEX) starts: 1 = it draws into
+ * T at *GA, *PITCH (TILE5_3; T made, retiled from L first if L is newer); 0 = linear (not a tiled
+ * scanout copy); -1 = the command buffer fails (why logged) */
+int om_tsc_pass_begin(struct om_cb *c, id tex, struct om_res *r, uint32_t level, uint32_t slice, uint64_t *ga,
+    uint32_t *pitch);
+/* render.c texture_view: a draw samples TEX: 1 = *T now describes T (TILE5_3), *SOBJ to keep */
+int om_tsc_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
+/* blit.c gpu_tex_region: the 2D-engine surface of R's LEVEL for a copy reading (WRITE 0) or writing
+ * it; EMIT 1: the copy is emitted now (state follows). 1 = *S is T and *TILE 3; 0 = leave *S (linear,
+ * or not a tiled scanout copy); -1 = the 2D engine cannot do it (CPU path) */
+struct om_b2d_surf;
+int om_tsc_blit_surf(struct om_cb *c, struct om_res *r, uint32_t level, int write, int emit, struct om_b2d_surf *s,
+    uint32_t *tile);
+/* cmdbuf.c cb_add_step, before the step's place in the stream: a CPU step reading or writing the tiled
+ * scanout copy gets L untiled first (in the GPU range before it); a write leaves L the newer form */
+void om_tsc_step(struct om_cb *c, struct om_step *st);
+/* surface.c publish: 1 = publish from T (*GA, *PITCH, *ROWS; listed with C), 0 = from L */
+int om_tsc_publish_src(struct om_cb *c, struct om_res *r, uint64_t *ga, uint32_t *pitch, uint32_t *rows);
+/* the GPU publish was not emitted: untile T into L at the end of C's stream for the CPU publish; 1 done */
+int om_tsc_linearize(struct om_cb *c, id tex, struct om_res *r);
+/* a GPU publish from T was emitted (PART: a dirty rectangle) */
+void om_tsc_published(int part);
+/* cmdbuf.c: the caller is the completion thread (it must not wait for a command buffer) */
+int om_on_completion_thread(void);
+/* surface.c tex_copy (getBytes:, replaceRegion:): L made current first (a command buffer of its own,
+ * waited for) if T is newer; WRITE: L is the newer form afterwards */
+void om_tsc_cpu_access(struct om_res *r, int write);
+/* cmdbuf.c cb_finish / commit of a bad command buffer: what its stream did to the forms did not happen */
+void om_tsc_cb_failed(struct om_cb *c);
+void om_tsc_res_destroy(struct om_res *r);
+/* surface.c's publish line: the tiled scanout counters */
+void om_tsc_put_counters(struct line *l);
+int om_tsc_init(Class dev);
+/* blit.c: T (SGA, SPITCH, SROWS) -> linear DGA (DPITCH), RECT or the whole W x H; TS timestamps (0: none) */
+int om_blit_untile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint32_t srows, uint64_t dga, uint32_t dpitch,
+    uint32_t w, uint32_t h, const uint32_t *rect, uint64_t ts);
 
 #endif

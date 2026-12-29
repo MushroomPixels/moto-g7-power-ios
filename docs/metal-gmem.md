@@ -247,3 +247,21 @@ Next boot: leave GMEM off (default). The probe's new timing lines (they run on e
 GMEM against memory with working timestamps; `M9_GMEM=1` now keeps only fetch-free, restore-free passes
 of at most 96 draw-bins in GMEM (blur steps, small offscreen targets) and should be neutral; run it once
 only to confirm that.
+
+## 9. Small offscreen targets (OCEANMETAL_GMEM_SMALL, written, not booted)
+
+§8's losses are all per bin: every draw replayed in 36 bins, a resolve of 36 bins per fetch draw, a restore of
+the whole swap surface. A target that fits in GMEM has none of them. `OCEANMETAL_GMEM_SMALL=N` (1..8, default
+0; `-[MTLDevice oceanSetGMEMSmall:]`), with any `OCEANMETAL_GMEM` mode, 0 included: a pass into an offscreen
+texture (not an IOSurface: no swap surface, no scanout copy) whose draws' area needs at most N bins is
+recorded and runs in GMEM. Load is allowed (one restore of a small target), framebuffer fetch only in a single
+bin (one resolve of the small target per fetch draw), no draws x bins limit (N bounds the replay). The other
+modes' rules are unchanged for every other pass. Counters: `-oceanGMEMCounters:count:` entries 8 and 9
+(passes taken by this rule, their bins). Bins (§3.2): 128x256 BGRA8 is one, 256x256 two, 720x1520 / 4 =
+180x380 three.
+
+mtl-probe `GMEM small` (mtl-probe-ca.c `ca_gmem_small`) compares in memory against the rule at N = 2 for
+128x256, 180x190, 256x256 and 360x380 BGRA8 (a Clear and a Load pass of 50 layers each, 0 pixels may differ;
+the last size is left in memory by the rule) and times both. docs/60fps-plan.md §10.6 has the expected gain
+and the A/B.
+

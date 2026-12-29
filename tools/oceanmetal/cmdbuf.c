@@ -748,6 +748,7 @@ cb_add_step(struct om_cb *c, struct om_step *st)
 		return 0;
 	}
 	st->next = NULL;
+	om_tsc_step(c, st);     /* tscan.c: the tiled scanout copy untiled for it first (in the range before) */
 	st->dw_end = cb_dw_pos(c);
 	om_tl_step_begin(c, st);        /* tiled.c: its destination's write is pending until it runs */
 	*c->steps_tail = st;
@@ -981,6 +982,9 @@ post_targets(struct om_cb *c)
 static void
 publish_targets(struct om_cb *c, int ok)
 {
+	if (c->tsc_nopub) {
+		return;         /* tscan.c: an untile for a CPU reader, not a frame */
+	}
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->scan_pub == i + 1) {
 			om_surf_published(c->targets[i], c->scan_slot, ok);
@@ -997,7 +1001,7 @@ static void
 publish_emit(struct om_cb *c)
 {
 	c->scan_pub = 0;
-	for (uint32_t i = 0; !c->bad && i < c->ntargets; i++) {
+	for (uint32_t i = 0; !c->bad && !c->tsc_nopub && i < c->ntargets; i++) {
 		struct om_res *r = om_root(c->targets[i]);
 		if (c->target_written[i] && r->surf_mode == OM_SURF_SCANOUT) {
 			if (om_surf_publish_emit(c, r, &c->scan_slot)) {
@@ -1492,6 +1496,7 @@ cb_finish(struct om_cb *c, int ok, int async)
 	id objs[CB_MAXTARGETS];
 	if (!ok) {
 		om_tl_cb_failed(c);     /* tiled.c: copies this command buffer built hold anything */
+		om_tsc_cb_failed(c);    /* tscan.c: its retile / untile of the scanout copy did not happen */
 	}
 	c->ntl_bld = 0;         /* their textures are released below */
 	dump_targets(c, ok);
@@ -2447,6 +2452,12 @@ async_drain(void)
 	}
 }
 
+
+int
+om_on_completion_thread(void)
+{
+	return __atomic_load_n(&g_thread_state, __ATOMIC_RELAXED) > 0 && pthread_self() == g_ct_thread;
+}
 
 /* handle / memory pressure (life.c om_life_relief): wait at most MS for the command buffers in
  * flight now to retire (each releases the resources it used); how many did. Never on the

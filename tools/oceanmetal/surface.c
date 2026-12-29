@@ -682,6 +682,7 @@ scan_log(uint32_t n, uint32_t sid)
 	put_s(&l, ", failed command buffers ");
 	put_u(&l, __atomic_load_n(&g_scan_nfailed, __ATOMIC_RELAXED));
 	put_s(&l, om_scan_gpu() ? " (OCEANMETAL_SCANOUT_PUBLISH=gpu)" : " (OCEANMETAL_SCANOUT_PUBLISH=cpu)");
+	om_tsc_put_counters(&l);
 	line_emit(&l);
 }
 
@@ -817,6 +818,9 @@ scan_alloc(struct om_res *r)
 	r->scan_written = 0;
 	r->gen = g_gpu_gen;
 	r->dirty = 1;           /* cleaned before the first GPU use */
+	if (om_scan_gpu()) {
+		om_tsc_init_res(r);     /* tscan.c: OCEANMETAL_TILED_SCANOUT, the private copy drawn in TILE5_3 */
+	}
 	return 1;
 }
 
@@ -930,6 +934,7 @@ om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
 	uint64_t t0 = mach_absolute_time(), ts = 0;
 	const char *why = NULL;
 	if (!scan_import(r)) {
+		(void)om_tsc_linearize(c, NULL, r);     /* tscan.c: the CPU publish reads the linear form */
 		return 0;               /* logged once by scan_import */
 	} else if (!scan_ts_slot(slot, &ts)) {
 		why = "no GPU buffer for its timestamps; IOSurface id ";
@@ -947,9 +952,20 @@ om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
 		}
 		part = rect[0] || rect[1] || rect[2] != r->w || rect[3] != r->ht;
 	}
+	/* tscan.c: the frame is in the copy's TILE5_3 form: untiled into the panel's memory */
+	uint64_t tga = 0;
+	uint32_t tpitch = 0, trows = 0;
+	int tsc = why ? 0 : om_tsc_publish_src(c, r, &tga, &tpitch, &trows);
 	if (why) {
-	} else if (!om_blit_publish(c, om_bpp(r), r->ga, r->scan_ga, r->pitch, r->w, r->ht, part ? rect : NULL, ts)) {
+	} else if (tsc < 0) {
+		why = "more than 512 resources in the command buffer (the tiled form); IOSurface id ";
+	} else if (tsc ? !om_blit_untile(c, om_bpp(r), tga, tpitch, trows, r->scan_ga, r->pitch, r->w, r->ht, part ? rect : NULL, ts)
+		       : !om_blit_publish(c, om_bpp(r), r->ga, r->scan_ga, r->pitch, r->w, r->ht, part ? rect : NULL, ts)) {
 		why = "the 2D engine cannot address it, or no room in the command stream; IOSurface id ";
+	}
+	if (why && !om_tsc_linearize(c, NULL, r)) {
+		why = "the 2D engine cannot address it, or no room in the command stream (and the tiled form could not be "
+		      "untiled for the CPU copy: it publishes an older frame); IOSurface id ";
 	}
 	if (why) {
 		__atomic_add_fetch(&g_scan_nfall, 1, __ATOMIC_RELAXED);
@@ -963,6 +979,9 @@ om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
 	__atomic_add_fetch(&g_scan_px, (uint64_t)(rect[2] - rect[0]) * (rect[3] - rect[1]), __ATOMIC_RELAXED);
 	if (part) {
 		__atomic_add_fetch(&g_scan_npart, 1, __ATOMIC_RELAXED);
+	}
+	if (tsc) {
+		om_tsc_published(part);
 	}
 	return 1;
 }
@@ -1446,6 +1465,7 @@ tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice,
 	if (r == NULL || user == NULL || level >= r->levels || rg.s.w == 0 || rg.s.h == 0) {
 		return 0;
 	}
+	om_tsc_cpu_access(r, to_tex);   /* tscan.c: the tiled scanout copy untiled into its linear form first */
 	(void)res_cpu_view(r);  /* the GPU's last write, if its invalidate was left out (res_after_gpu) */
 	uint32_t lv = (uint32_t)level, bpp = om_bpp(r);
 	uint64_t lw = om_lvl(r->w, lv), lh = om_lvl(r->ht, lv);

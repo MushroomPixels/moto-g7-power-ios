@@ -296,6 +296,34 @@ om_blit_tile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint6
 	return 1;
 }
 
+/*
+ * tscan.c (OCEANMETAL_TILED_SCANOUT): the scanout private copy's TILE5_3 form at SGA (SPITCH bytes a
+ * row, SROWS rows) untiled into linear DGA (DPITCH): RECT ([x0, x1) x [y0, y1)) or, NULL, the whole
+ * W x H image of BPP-byte texels. TS (0: none): GPU timestamps before and after as om_blit_publish
+ * (the publish into the panel's memory). The caller lists both sides. 1 emitted, 0 not.
+ */
+int
+om_blit_untile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint32_t srows, uint64_t dga, uint32_t dpitch,
+    uint32_t w, uint32_t h, const uint32_t *rect, uint64_t ts)
+{
+	uint32_t tmp[64];
+	struct om_pm4 probe = { tmp, 0, 64, 0 };
+	uint64_t scratch;
+	uint32_t x = rect ? rect[0] : 0, y = rect ? rect[1] : 0;
+	uint32_t rw = rect ? rect[2] - rect[0] : w, rh = rect ? rect[3] - rect[1] : h;
+	if (om_b2d_untile_rect(&probe, bpp, sga, spitch, srows, dga, dpitch, w, h, x, y, rw, rh) != 0 ||
+	    !gpu_begin_ts(c, OM_B2D_RECT_DW + (ts ? OM_B2D_TS_DW : 0u), &scratch, ts)) {
+		return 0;
+	}
+	(void)om_b2d_untile_rect(&c->s, bpp, sga, spitch, srows, dga, dpitch, w, h, x, y, rw, rh);
+	om_b2d_end(&c->s, scratch);
+	if (ts) {
+		om_b2d_timestamp(&c->s, ts + 8u);
+	}
+	om_gt_pass_end(c);
+	return 1;
+}
+
 /* src / dst listed with the command buffer (read / written); 0 when the list is full */
 static int
 gpu_use(struct om_cb *c, id src, struct om_res *s, id dst, struct om_res *d)
@@ -316,12 +344,18 @@ gpu_tex_region(struct om_cb *c, int emit, struct om_res *s, uint32_t ssl, uint32
 	for (uint64_t z = 0; z < nz; z++) {
 		uint32_t si = (uint32_t)(s->type == MTL_TEX_3D ? so.z + z : ssl), di = (uint32_t)(d->type == MTL_TEX_3D ? dor.z + z : dsl);
 		struct om_b2d_surf ss, ds;
-		uint32_t fmt, k, fmt2, k2;
-		if (!tex_surf(s, slv, si, &fmt, &k, &ss) || !tex_surf(d, dlv, di, &fmt2, &k2, &ds) || fmt != fmt2 || k != k2 ||
-		    !om_b2d_surf_ok(&ss, so.x * k, so.y, sz.w * k, sz.h) || !om_b2d_surf_ok(&ds, dor.x * k, dor.y, sz.w * k, sz.h)) {
+		uint32_t fmt, k, fmt2, k2, st = 0, dt = 0;
+		if (!tex_surf(s, slv, si, &fmt, &k, &ss) || !tex_surf(d, dlv, di, &fmt2, &k2, &ds) || fmt != fmt2 || k != k2) {
 			return 0;
 		}
-		if (emit && om_b2d_rect(&c->s, fmt, &ss, (uint32_t)(so.x * k), (uint32_t)so.y, &ds, (uint32_t)(dor.x * k),
+		/* tscan.c: the tiled scanout copy's current form (its TILE5_3 one: a tiled side) */
+		if (om_tsc_blit_surf(c, s, slv, 0, emit, &ss, &st) < 0 || om_tsc_blit_surf(c, d, dlv, 1, emit, &ds, &dt) < 0) {
+			return 0;
+		}
+		if (!om_b2d_surf_ok(&ss, so.x * k, so.y, sz.w * k, sz.h) || !om_b2d_surf_ok(&ds, dor.x * k, dor.y, sz.w * k, sz.h)) {
+			return 0;
+		}
+		if (emit && om_b2d_rect_t(&c->s, fmt, &ss, st, (uint32_t)(so.x * k), (uint32_t)so.y, &ds, dt, (uint32_t)(dor.x * k),
 		        (uint32_t)dor.y, (uint32_t)(sz.w * k), (uint32_t)sz.h) != 0) {
 			return 0;
 		}
@@ -452,8 +486,9 @@ gpu_buf_tex(id self, id bobj, id tobj, const uint64_t *a)
 	uint64_t boff = a[0], bpr = a[1], bpi = a[2], w = a[3], h = a[4], nz = a[5] ? a[5] : 1;
 	uint32_t slice = (uint32_t)a[6], level = (uint32_t)a[7];
 	uint64_t ox = a[8], oy = a[9], oz = a[10];
-	if (c == NULL || b == NULL || t == NULL || w == 0 || h == 0 || nz > 64 || !res_gpu(b) || !b->ga || res_stale(b)) {
-		return 0;
+	if (c == NULL || b == NULL || t == NULL || w == 0 || h == 0 || nz > 64 || !res_gpu(b) || !b->ga || res_stale(b) ||
+	    om_tsc(t)) {
+		return 0;       /* the tiled scanout copy (tscan.c): a CPU step, which untiles it first */
 	}
 	uint64_t row = w * om_bpp(t);
 	bpr = bpr ? bpr : row;

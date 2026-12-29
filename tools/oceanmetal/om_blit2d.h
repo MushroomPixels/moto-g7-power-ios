@@ -209,6 +209,39 @@ om_b2d_untile_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitc
 	return 0;
 }
 
+/* om_b2d_rect with a tile mode per side (STILE / DTILE: 0 linear, 3 TILE5_3); a tiled side's image
+ * starts on a 4 KB boundary (as om_b2d_tile_image wants); -1 (nothing emitted) as om_b2d_rect */
+static inline int
+om_b2d_rect_t(struct om_pm4 *s, uint32_t fmt, const struct om_b2d_surf *src, uint32_t stile, uint32_t sx, uint32_t sy,
+              const struct om_b2d_surf *dst, uint32_t dtile, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h)
+{
+	if (!om_b2d_surf_ok(src, sx, sy, w, h) || !om_b2d_surf_ok(dst, dx, dy, w, h) || (stile && (src->ga & 4095u)) ||
+	    (dtile && (dst->ga & 4095u)) || (stile != 0 && stile != 3) || (dtile != 0 && dtile != 3)) {
+		return -1;
+	}
+	om_b2d_surfaces_t(s, fmt, src, stile, dst, dtile);
+	om_b2d_cp_blit(s, sx, sy, dx, dy, w, h);
+	return 0;
+}
+
+/* the RW x RH rectangle at (X, Y) of a W x H image of BPP-byte texels (1, 2 or 4) from a TILE5_3 image
+ * at SRC (SPITCH bytes a row, SROWS rows: om_tl_layout) to the same place of linear DST (DPITCH): the
+ * tiled scanout copy's publish and its untiles for CPU readers (tscan.c); the whole image is
+ * om_b2d_untile_image's stream. -1 (nothing emitted) when the engine cannot address it. */
+static inline int
+om_b2d_untile_rect(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitch, uint32_t srows, uint64_t dst,
+                   uint32_t dpitch, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh)
+{
+	uint32_t fmt, k;
+	if ((bpp != 1 && bpp != 2 && bpp != 4) || !om_b2d_fmt(bpp, &fmt, &k) || k != 1 || (uint64_t)w * bpp > spitch ||
+	    (uint64_t)w * bpp > dpitch || h > srows || (src & 4095u) || !rw || !rh || (uint64_t)x + rw > w ||
+	    (uint64_t)y + rh > h) {
+		return -1;
+	}
+	struct om_b2d_surf ss = { src, spitch, w, srows, spitch * srows }, ds = { dst, dpitch, w, h, dpitch * h };
+	return om_b2d_rect_t(s, fmt, &ss, 3u, x, y, &ds, 0u, x, y, rw, rh);
+}
+
 /* dwords one om_b2d_rect emits */
 #define OM_B2D_RECT_DW  (2u + 10u + 2u + 10u + 2u + 6u + 2u + 6u + 2u)
 #define OM_B2D_BEGIN_DW (2u + 2u + 1u + 11u * 2u)

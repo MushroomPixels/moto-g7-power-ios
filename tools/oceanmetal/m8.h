@@ -66,6 +66,8 @@ void om_gt_draw_mem(id cb, uint32_t tex_kb, int blend, uint32_t tiled, uint32_t 
  * its TILE5_3 copy, object *SOBJ, which the caller keeps with the command buffer */
 struct oa5_texture;
 int om_tl_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
+/* tscan.c: the same for the scanout copy's TILE5_3 form (OCEANMETAL_TILED_SCANOUT) */
+int om_tsc_sample(id cb, id tex, struct oa5_texture *t, id *sobj);
 /* a texture the GPU reads in this command buffer (uploaded if the CPU changed it) */
 int om_cb_use_texture(id cb, id tex);
 /* a buffer the GPU reads in this command buffer (M10: synced or copied before

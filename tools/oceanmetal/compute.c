@@ -530,6 +530,9 @@ use_texture(struct om_cenc *e, struct om_cb *c, unsigned i, int writes, struct o
 	if (r->type != MTL_TEX_2D) {
 		return "compute textures: 2D only";
 	}
+	if (om_tsc(r)) {
+		return "compute on the scanout copy drawn in TILE5_3 (OCEANMETAL_TILED_SCANOUT=0 draws it linear)";
+	}
 	if (!ocs_format_ok((uint32_t)v.fmt, writes)) {
 		return writes ? "writable texture: pixel format not supported" : "texture: pixel format not supported";
 	}

@@ -1144,7 +1144,11 @@ texture_view(id cb, struct m8_enc *st, id tex, struct oa5_texture *t)
 	t->layer_size = om_m8_layer_size(v.pitch, v.h);
 	t->base = ga_addr(v.ga);
 	id sobj = NULL;
-	if (om_tl_sample(cb, tex, t, &sobj) && !keep(cb, st, sobj, 1)) {     /* tiled.c: its TILE5_3 copy */
+	if (om_tsc_sample(cb, tex, t, &sobj)) {        /* tscan.c: the scanout copy's TILE5_3 form */
+		if (!keep(cb, st, sobj, 1)) {
+			return 0;
+		}
+	} else if (om_tl_sample(cb, tex, t, &sobj) && !keep(cb, st, sobj, 1)) {      /* tiled.c: its TILE5_3 copy */
 		return 0;
 	}
 	return keep(cb, st, tex, 1);

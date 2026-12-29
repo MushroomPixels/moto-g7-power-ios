@@ -46,6 +46,9 @@ struct om_draw {
 	uint64_t vs, fs;        /* one 16-instruction unit each */
 	uint64_t scratch;       /* 16 bytes for the CCU flush timestamps */
 	int viewport;           /* OM_VP_* */
+	/* RB_MRT_BUF_INFO COLOR_TILE_MODE: 0 linear (the M5 stream), 3 TILE5_3 (a tiled render target in
+	 * sysmem, as Mesa's fd5_gmem.c emit_mrt; RT and PITCH are then the tiled image's) */
+	uint32_t tile;
 };
 
 static inline uint32_t
@@ -225,7 +228,8 @@ om_emit_draw(struct om_pm4 *s, const struct om_draw *d)
 	R(s, 0xe1c1, 0);                                /* RB_STENCIL_INFO */
 	for (uint32_t i = 0; i < 8; i++) {
 		if (i == 0) {   /* linear (RGBA8 by default); pitches in 64-byte units */
-			R(s, 0xe152, FMT | d->swap << 13 | SRGB << 15, PITCH >> 6, (PITCH * H) >> 6, OM_LO(rt), OM_HI(rt));
+			R(s, 0xe152, FMT | (d->tile & 3u) << 8 | d->swap << 13 | SRGB << 15, PITCH >> 6, (PITCH * H) >> 6, OM_LO(rt),
+			    OM_HI(rt));
 			R(s, 0xe5d3, FMT | SRGB << 10);         /* SP_FS_MRT[0].REG */
 		} else {
 			R(s, 0xe152 + 7 * i, 0, 0, 0, 0, 0);    /* RB_MRT[i].BUF_INFO.. */

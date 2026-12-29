@@ -198,8 +198,44 @@ main(void)
 	    om_b2d_tile_image(&s, 4, ts0, 5120, td0, 5120, 1800, 1271, 1823) != 0 &&
 	    om_b2d_tile_image(&s, 4, ts0, 5000, td0, 5120, 1824, 1271, 1823) != 0,
 	    "tiled copy: 8-byte texels, a destination not 4 KB aligned, too few rows, a narrow pitch are refused");
+	/* tscan.c: the tiled scanout copy (720x1520 BGRA8, TILE5_3 pitch 3072, 1536 rows) untiled into the
+	 * panel's memory (pitch 2880): the whole image is om_b2d_untile_image's stream word for word, a dirty
+	 * rectangle the same registers with the rectangle's corners on both sides */
+	uint64_t tt = 0x60000000ull, tp = 0x70000040ull;
+	static uint32_t dw2[256];
+	struct om_pm4 s2 = { dw2, 0, 256, 0 };
+	s.n = 0;
+	check(om_b2d_untile_image(&s, 4, tt, 3072, 1536, tp, 2880, 720, 1520) == 0 &&
+	    om_b2d_untile_rect(&s2, 4, tt, 3072, 1536, tp, 2880, 720, 1520, 0, 0, 720, 1520) == 0 && s.n == s2.n &&
+	    s.n == OM_B2D_RECT_DW && memcmp(dw, dw2, s.n * 4u) == 0, "tiled scanout publish: the whole image = om_b2d_untile_image");
+	g_nblit = 0;
+	memset(g_reg, 0, sizeof(g_reg));
+	s2.n = 0;
+	check(om_b2d_untile_rect(&s2, 4, tt, 3072, 1536, tp, 2880, 720, 1520, 64, 96, 128, 32) == 0 && walk(dw2, s2.n, &bad) == 0 &&
+	    g_nblit == 1, "tiled scanout publish, a rectangle: headers, one CP_BLIT");
+	check(g_reg[OM_B2D_REG_RB_2D_SRC_INFO] == (0x30u | 3u << 8) && g_reg[OM_B2D_REG_GRAS_2D_SRC_INFO] == (0x30u | 3u << 8) &&
+	    g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO] == (0x30u | 3u << 8) && g_reg[OM_B2D_REG_RB_2D_DST_INFO] == 0x30u &&
+	    g_reg[OM_B2D_REG_GRAS_2D_DST_INFO] == 0x30u, "tiled scanout publish: source TILE5_3 (RB / GRAS / TPL1), destination linear");
+	check((g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 3] & 0xffffu) == 3072u >> 6 && (g_reg[OM_B2D_REG_RB_2D_DST_INFO + 3] & 0xffffu) == 2880u >> 6 &&
+	    g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 1] == (720u | 1536u << 15) && g_reg[OM_B2D_REG_RB_2D_SRC_INFO + 1] == (uint32_t)tt &&
+	    g_reg[OM_B2D_REG_RB_2D_DST_INFO + 1] == (uint32_t)tp, "tiled scanout publish: pitches 3072 / 2880, the tiled image's rows");
+	check(g_blit[0][1] == (64u | 96u << 16) && g_blit[0][2] == (191u | 127u << 16) && g_blit[0][3] == (64u | 96u << 16) &&
+	    g_blit[0][4] == (191u | 127u << 16), "tiled scanout publish: the rectangle, the same place on both sides");
+	check(om_b2d_untile_rect(&s2, 4, tt + 64, 3072, 1536, tp, 2880, 720, 1520, 0, 0, 8, 8) != 0 &&
+	    om_b2d_untile_rect(&s2, 4, tt, 3072, 1536, tp, 2880, 720, 1520, 700, 0, 21, 8) != 0 &&
+	    om_b2d_untile_rect(&s2, 4, tt, 3072, 1500, tp, 2880, 720, 1520, 0, 0, 8, 8) != 0,
+	    "tiled scanout publish: a tiled base not 4 KB aligned, a rectangle past the image, too few rows are refused");
+	/* gpu_tex_region on the tiled form: om_b2d_rect_t's tile modes land in the right registers */
+	struct om_b2d_surf tsf = { tt, 3072, 720, 1520, 3072u * 1536u }, ls = { tp, 2880, 720, 1520, 2880u * 1520u };
+	memset(g_reg, 0, sizeof(g_reg));
+	g_nblit = 0;
+	s2.n = 0;
+	check(om_b2d_rect_t(&s2, 0x30u, &ls, 0, 1, 2, &tsf, 3, 5, 6, 10, 10) == 0 && walk(dw2, s2.n, &bad) == 0 &&
+	    g_reg[OM_B2D_REG_RB_2D_SRC_INFO] == 0x30u && g_reg[OM_B2D_REG_RB_2D_DST_INFO] == (0x30u | 3u << 8) &&
+	    g_blit[0][1] == (1u | 2u << 16) && g_blit[0][3] == (5u | 6u << 16), "a blit into the tiled form: destination TILE5_3");
+	check(om_b2d_rect_t(&s2, 0x30u, &ls, 0, 0, 0, &tsf, 2, 0, 0, 8, 8) != 0, "tile mode 2 is refused");
 	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals, "
-	    "display publish, tiled copies: %s\n",
+	    "display publish, tiled copies, the tiled scanout publish: %s\n",
 	    g_bad ? "FAILED" : "ok");
 	return g_bad;
 }

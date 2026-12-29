@@ -745,7 +745,8 @@ blit encoder's `-oceanUntileTexture:toTexture:` untiles it on the 2D engine. mtl
 ms; untiled tiled frame against the linear one: N/N pixels equal`. If tiled is clearly faster and the
 pixels are equal: a tiled scanout private copy, untiled by the publish blit (and the CPU readers of the
 private copy: getBytes / CPU blit steps / the CPU publish through a 2D untile first), is the next step; the
-clear quad and the first-frame copy of the panel would need the tiled form too.
+clear quad and the first-frame copy of the panel would need the tiled form too. That next step is now
+written (§10.6), opt-in, so the probe's numbers and backboardd's can come from the same boot.
 
 ### 10.5 Also fixed in this round
 
@@ -778,6 +779,103 @@ If anything is wrong: `OCEANMETAL_EMIT_SCRATCH=0`, `OCEANMETAL_SCANOUT_DIRTY=0`,
 the command for the dirty publish): `left out K of M` in the luma lines, the `luma_boost_lph` passes gone
 from `frame passes:`, idle frames' GPU exec ~4.1 → ~2 ms, busy frames −2 to −4 ms; screenshots slightly
 darker in dark areas (the boost no longer lifts them), nothing else different.
+
+### 10.6 Tiled scanout copy and GMEM for small offscreen targets (written, opt-in, not booted)
+
+Latest data (boots 155-156, 650 MHz, Gold 1804 MHz): GPU exec 21-28 ms per frame on home / switcher, the GPU
+the bottleneck again; fill / blend into the linear sysmem target ~1 ms per full-screen draw. Two switches,
+both off by default, both with an mtl-probe case that runs on every boot (the probe switches the modes at run
+time, so it measures them whatever the payload sets).
+
+**`OCEANMETAL_TILED_SCANOUT=1`** (tools/oceanmetal/tscan.c). The scanout private copy (§10.2) gets a second,
+TILE5_3 form (om_tl_layout: 720x1520 -> pitch 3072, 1536 rows, 4.6 MB more, a texture of the driver's own).
+Every render pass into the copy draws into the tiled form (RB_MRT_BUF_INFO COLOR_TILE_MODE 3, as Mesa's
+fd5_gmem.c emit_mrt does in sysmem; the clear quad too: `om_draw.tile`, so the old "loadAction Clear on a
+TILE5_3 render target" refusal is gone, also for the probe's tiled target); the publish blit untiles it into
+the panel's memory (2D engine, RB_2D_SRC_INFO TILE_MODE 3, the dirty rectangle as before). Which form holds
+the newest pixels is tracked in encode order (the GPU's order for the copy: one render thread, one queue),
+and every conversion is a 2D blit in the stream of the command buffer that needs it:
+- a render pass starts with the linear form newer (the first frame's copy of the panel, a CPU write, a CPU
+  step): retile linear -> tiled first, then publish whole;
+- draws sampling the copy: the tiled form (TEX_CONST TILE_MODE 3, as tiled.c's copies);
+- GPU blits (copyFromTexture:): the 2D engine reads / writes the tiled side directly (blit.c
+  `gpu_tex_region` takes a tile mode per side); buffer <-> texture copies of it take the CPU path;
+- CPU blit steps: untile tiled -> linear in the GPU range before the step; a step writing it makes the
+  linear form the newer one;
+- the publish cannot be emitted: tiled -> linear at the end of the stream, for the CPU publish;
+- getBytes: / replaceRegion:: a command buffer of the driver's own untiles it and is waited for (not
+  published: the panel keeps what it shows); never on the completion thread (logged, counted);
+- a view of the copy sampled or drawn into while the tiled form is newer, or compute on it: the command
+  buffer fails with a reason naming the option (CoreAnimation does none of these);
+- a failed command buffer puts the state back (a retile that did not run: the linear form again).
+Off while `OCEANMETAL_DUMP` reads targets back, and with `OCEANMETAL_SCANOUT_PUBLISH=cpu`.
+
+Log lines (backboardd):
+- once: `OCEANMETAL_TILED_SCANOUT=1: the scanout private copy is drawn in TILE5_3 (...): 720x1520, tiled pitch
+  3072 rows 1536, 4608 KB more` (without the option: `display scanout surface: drawn linear
+  (OCEANMETAL_TILED_SCANOUT=1: TILE5_3): 720x1520`);
+- the publish line (`display scanout surface: published N finished frame(s) ...`) ends in `; tiled
+  (OCEANMETAL_TILED_SCANOUT): passes P, retiles R, untiles for CPU steps S / getBytes: G / CPU publish C,
+  GPU blits on it B, draws sampling it D, publishes untiled U (dirty rectangles K), no memory 0, failed
+  command buffers 0, CPU readers of an old frame 0, refused 0`. Expect R small (the first frame, then once
+  after each CPU write), U close to the GPU blit count of the line, the last four 0;
+- `frame passes:` / `GPU passes`: the 720x1520 `LS` passes' ms against boots 155-156; the publish entry
+  (`blit`, ~1.7 ms) about the same (an untile instead of a bit copy).
+
+mtl-probe `tiled scanout` (mtl-probe-ca.c `ca_tiled_scanout`, after `tiled target`): two scanout textures,
+one linear and one tiled, the same sequence (a clear frame, 10 + 10 Load frames, a GPU blit and a CPU step
+from it, one more frame and getBytes:, replaceRegion: and a scissored Load frame):
+
+    mtl-probe: CA frame: tiled scanout: 50 layers into the 720x1520 scanout copy, GPU per frame with the
+      publish: source-over linear X / tiled Y ms, opaque linear X / tiled Y ms; tiled against linear: clear
+      frame 1094400/1094400, Load frames 1094400/1094400, getBytes: 1094400/1094400, GPU blit 65536/65536,
+      CPU step 65536/65536, replaceRegion: frame 1094400/1094400; block on the panel 4096/4096; tiled passes
+      N, retiles N, untiles for steps N / getBytes: N, GPU blits on it N, publishes untiled N; status 4
+    mtl-probe: CA frame: tiled scanout: PASS
+
+Host checks: blit2d-host.c (the untiling publish of the whole image is om_b2d_untile_image's stream word for
+word; a dirty rectangle: source TILE5_3 in RB / GRAS / TPL1, pitches 3072 / 2880, the rectangle's corners on
+both sides; refusals; `om_b2d_rect_t`'s tile modes); pm4-check and m8-check unchanged (tile 0 is the old
+stream).
+
+Expected gain [inf, unmeasured]: the probe's two lines (`tiled target`, `tiled scanout`) of the same boot say
+how much of a full-screen draw's ~1 ms tiling saves. If it is 30-50 %, the 3-5 full-screen passes of 3-14
+draws on home / Control Center save 2-6 ms per frame drawn into the copy. Only frames drawn into the panel's
+own surface go through the private copy; CoreAnimation alternates it with its own swap surface (§10.2), which
+stays linear (the kernel's present copy reads it linear), so on average about half of that, 1-3 ms per frame.
+A retile (~1.5 ms) follows each CPU write of the copy; getBytes: of it costs a waited-for untile.
+
+Risks: TILE5_3 rendering in sysmem, a tiled 2D-engine source and partial rectangles of a tiled surface have
+not run on this GPU except in the probe's tiled-target and TILED cases. A wrong layout shows as a scrambled
+screen, not a hang; the default (off) is the way back. A CPU reader the driver does not route through
+tex_copy, the step hook or the publish would read an old frame (none is known).
+
+**`OCEANMETAL_GMEM_SMALL=N`** (1..8; objects.c `gm_small`; docs/metal-gmem.md §9): with any `OCEANMETAL_GMEM`
+mode, 0 included, a pass into an offscreen texture (not an IOSurface) whose draws' area needs at most N bins
+runs in GMEM (no binning pass: N bounds the replay); Load allowed (one restore), framebuffer fetch in a
+single bin. These are CoreAnimation's material targets (Control Center, dock, keyboard, app switcher: the
+downsampled backdrop copies, blur steps, small groups): 128x256 BGRA8 is one bin (128 KB of the 136 KB),
+256x256 two. Log: `OCEANMETAL_GMEM_SMALL: offscreen passes that fit in GMEM run there (...), bins at most N,
+GMEM bytes 139264` once; `GPU passes` entries tagged `gmem1` / `gmem2`; `-oceanGMEMCounters:count:` entries
+8-9 (passes, bins). mtl-probe `GMEM small` (`ca_gmem_small`, after `tiled scanout`): 128x256, 180x190,
+256x256 and 360x380 BGRA8, a Clear and a Load pass of 50 layers each, in memory and with
+`-oceanSetGMEMSmall:2`: `GPU per command buffer: in memory X / OCEANMETAL_GMEM_SMALL=2 Y ms; passes in GMEM by
+the rule 22 (bins B); pixels equal N/N` (360x380: 0 passes, it needs more than 2 bins). Expected [inf]: the
+material passes' blending stays on chip; CoreAnimation's blur steps are mostly one opaque draw, which GMEM
+does not make cheaper, so the gain is in the few-layer passes over the backdrop: 0.5-2 ms per frame on Control
+Center / app switcher, nothing on home. Risk: the GMEM path's known edges (docs/metal-gmem.md §7); its latch
+turns GMEM off for the process after a failed command buffer.
+
+**How to A/B on the phone** (the main session boots; one change per boot):
+1. The base payload plus `--caenv "backboardd OCEANMETAL_TILED_SCANOUT=1"`. Read mtl-probe `tiled target`
+   (linear / tiled ms), `tiled scanout` (PASS, the two ms pairs) and `GMEM small` (PASS, the ms pairs);
+   backboardd's once-line, the publish line's tiled counters, `frame passes:` for the big `LS` passes and
+   `frames:` GPU exec on home / Control Center / app switcher against boots 155-156 (21-28 ms); screenshots
+   identical. Anything wrong: drop the option.
+2. Then, if the probe's `GMEM small` lines show GMEM faster, the same plus `--caenv "backboardd
+   OCEANMETAL_GMEM_SMALL=2"`: `gmem1` / `gmem2` entries in the `GPU passes` lines on Control Center / app
+   switcher, their ms against the in-memory ones of step 1; screenshots of Control Center and the dock
+   identical.
 
 ## 11. The DDR / BIMC clock under XNU, and the bus vote (xnu 2175-2176, not booted yet)
 

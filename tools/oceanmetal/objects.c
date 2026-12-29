@@ -953,6 +953,7 @@ res_destroy(struct om_res *r)
 		r->on_destroy(r);
 	}
 	om_tl_res_destroy(r);   /* tiled.c: its TILE5_3 copy */
+	om_tsc_res_destroy(r);  /* tscan.c: the scanout copy's TILE5_3 form */
 	if (r->base || r->surf) {       /* a view or an IOSurface texture: no memory of its own */
 		set_obj(&r->parent, NULL);
 		set_obj(&r->label, NULL);
@@ -1256,6 +1257,11 @@ struct om_enc {
 	struct om_gm_seg gm_seg[OM_GM_MAXSEG];
 	uint32_t gm_nseg, gm_draws, gm_fetch;
 	uint32_t gm_x0, gm_y0, gm_x1, gm_y1;    /* what the draws can touch (scissor and viewport) */
+	/* the pass draws into another image than the texture's memory (tscan.c: the tiled form of the
+	 * scanout copy, RT_TGA 0: none; rt_pitch is then its pitch) in tile mode RT_TILE (0 linear,
+	 * 3 TILE5_3: that form, or mtl-probe's tiled target) */
+	uint64_t rt_tga;
+	uint32_t rt_tile;
 };
 
 /* The image of E->rt that the pass draws into: LEVEL, and SLICE (array layer,
@@ -1382,7 +1388,8 @@ enc_draw_params(const struct om_enc *e, int viewport, uint64_t fs)
 		d.srgb = cf.srgb;
 		d.swap = cf.swap;
 	}
-	d.rt = e->rt->ga + e->rt_off;
+	d.rt = e->rt_tga ? e->rt_tga : e->rt->ga + e->rt_off;
+	d.tile = e->rt_tile;
 	d.w = e->rt_w;
 	d.h = e->rt_h;
 	d.pitch = e->rt_pitch;
@@ -1455,16 +1462,22 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 			return 0;
 		}
 		om_tl_pass_start(c);    /* tiled.c: queued TILE5_3 copies, before anything of this pass */
+		/* tscan.c: the scanout copy's TILE5_3 form (retiled from its linear one first if that is newer) */
+		e->rt_tga = 0;
+		e->rt_tile = om_root(e->rt)->rt_tile;
+		int tsc = om_tsc_pass_begin(c, e->tex, e->rt, e->level, e->slice, &e->rt_tga, &e->rt_pitch);
+		if (tsc < 0) {
+			return 0;
+		}
+		if (tsc > 0) {
+			e->rt_tile = 3;
+		}
 		if (!cb_add_target(c, e->tex, e->rt)) {
 			cb_fail(c, "more than 512 resources that need sync in one command buffer");
 			return 0;
 		}
 		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
 		om_gt_pass_load(c, (uint32_t)e->load, om_root(e->rt)->surf != NULL);
-		if (om_root(e->rt)->rt_tile && e->load == MTL_LOAD_CLEAR) {
-			cb_fail(c, "loadAction Clear on a TILE5_3 render target (the clear quad writes linear)");
-			return 0;
-		}
 		if (gm && gm_eligible(e, c)) {
 			e->gm = 1;
 			e->gm_x0 = e->gm_y0 = ~0u;
@@ -1542,6 +1555,49 @@ gm_drawbins(void)
 	return v;
 }
 
+/*
+ * OCEANMETAL_GMEM_SMALL=N (1..8; default 0 off; -[MTLDevice oceanSetGMEMSmall:] at run time), any
+ * OCEANMETAL_GMEM mode: a pass into an offscreen texture (not an IOSurface: no swap surface, no scanout
+ * copy) whose draws' area needs at most N bins runs in GMEM. Boot 142's losses (docs/metal-gmem.md §8)
+ * were all per bin (every draw replayed in 36 bins, a resolve of 36 bins per fetch draw, a restore of the
+ * whole swap surface): a target that fits in GMEM has none of that. CoreAnimation's material passes
+ * (Control Center, dock, keyboard, the app switcher's blur chain: the downsampled backdrop copies, the
+ * blur steps, the small groups) draw a few layers into such targets; in GMEM their blending stays on
+ * chip and each pixel goes to memory once, in the resolve's burst. So: Load allowed (one restore), and
+ * in a single bin framebuffer fetch too (one resolve of the small target per fetch draw); no draws x
+ * bins limit (N bounds the replay). Counted apart (-oceanGMEMCounters:count: entries 8
+ * and 9: passes, bins).
+ */
+static int g_gm_small = -1;
+static uint64_t g_gm_small_ctr[2];
+
+static int
+gm_small(void)
+{
+	int v = __atomic_load_n(&g_gm_small, __ATOMIC_RELAXED);
+	if (v < 0) {
+		const char *s = getenv("OCEANMETAL_GMEM_SMALL");
+		v = s && s[0] >= '1' && s[0] <= '8' && s[1] == 0 ? s[0] - '0' : 0;
+		__atomic_store_n(&g_gm_small, v, __ATOMIC_RELAXED);
+		if (v) {
+			logf2("OCEANMETAL_GMEM_SMALL: offscreen passes that fit in GMEM run there (Load allowed; framebuffer "
+			      "fetch in one bin; docs/metal-gmem.md section 9)", ", bins at most ", (uint64_t)v, ", GMEM bytes ",
+			    g_gmem_bytes);
+		}
+	}
+	return v && !__atomic_load_n(&g_gm_dead, __ATOMIC_RELAXED) ? v : 0;
+}
+
+/* E's target is one the small rule may take: offscreen, and small enough that the whole of it fits in
+ * gm_small() bins' worth of GMEM (the exact bins come from om_gm_layout at gm_finish) */
+static int
+gm_small_target(const struct om_enc *e, uint32_t cpp)
+{
+	int n = gm_small();
+	struct om_res *r = om_root(e->rt);
+	return n && r->surf == NULL && !e->rt_tga && (uint64_t)e->rt_w * e->rt_h * cpp <= (uint64_t)n * g_gmem_bytes;
+}
+
 /* cmdbuf.c cb_finish: a command buffer that ran a GMEM pass failed (not at encode time) */
 void
 om_gm_cb_failed(struct om_cb *c)
@@ -1564,8 +1620,12 @@ gm_eligible(struct om_enc *e, struct om_cb *c)
 {
 	int m = gm_mode();
 	struct oa5_color_fmt cf;
-	return m && !e->gm_off && !om_root(e->rt)->rt_tile && g_gmem_bytes >= 64u * 1024u && oa5_color_format((uint32_t)e->rt->fmt, &cf) == 0 &&
-	       cf.cpp <= 8 && (m == 2 || (uint64_t)e->rt_w * e->rt_h >= OM_GM_MIN_PX) && cb_stream(c) && gm_chunk_ok(c);
+	if (e->gm_off || e->rt_tile || e->rt_tga || g_gmem_bytes < 64u * 1024u || oa5_color_format((uint32_t)e->rt->fmt, &cf) != 0 ||
+	    cf.cpp > 8) {
+		return 0;
+	}
+	int big = m && (m == 2 || (uint64_t)e->rt_w * e->rt_h >= OM_GM_MIN_PX);
+	return (big || gm_small_target(e, cf.cpp)) && cb_stream(c) && gm_chunk_ok(c);
 }
 
 /* the open segment ends: its CP_NOP holds its length (an empty one is taken back) */
@@ -1767,15 +1827,24 @@ gm_finish(struct om_enc *e, struct om_cb *c)
 		ty1 = y1;
 	}
 	struct om_gm_layout l;
-	int m = gm_mode();
-	int gmem = m && gy1 > y0 && om_gm_layout(x0, y0, x1, gy1, cf.cpp, g_gmem_bytes, &l) == 0;
-	/* mode 1, after boot 142 (docs/metal-gmem.md §8): without a visibility (binning) pass every
-	 * draw runs in every bin, about 2 us per draw and bin, and each fetch draw resolves every bin;
-	 * CA's Load passes of 3-70 draws got 25-60 % slower. Only passes with no fetch draw, no
-	 * restore and few draw-bins stay in GMEM. */
-	if (gmem && m == 1) {
-		uint64_t db = (uint64_t)e->gm_draws * l.nbins_x * l.nbins_y;
-		gmem = e->gm_fetch == 0 && p.load != OM_GM_LOAD && db <= gm_drawbins();
+	int m = gm_mode(), small = gm_small_target(e, cf.cpp), by_small = 0;
+	int gmem = (m || small) && gy1 > y0 && om_gm_layout(x0, y0, x1, gy1, cf.cpp, g_gmem_bytes, &l) == 0;
+	if (gmem) {
+		uint64_t bins = (uint64_t)l.nbins_x * l.nbins_y, db = (uint64_t)e->gm_draws * bins;
+		/* OCEANMETAL_GMEM_SMALL: an offscreen target in at most N bins (fetch only in one); no
+		 * draws x bins limit: N bounds the replay to N times the pass's draw packets */
+		by_small = small && bins <= (uint64_t)gm_small() && (e->gm_fetch == 0 || bins == 1);
+		/* mode 1, after boot 142 (docs/metal-gmem.md §8): without a visibility (binning) pass every
+		 * draw runs in every bin, about 2 us per draw and bin, and each fetch draw resolves every bin;
+		 * CA's Load passes of 3-70 draws got 25-60 % slower. Only passes with no fetch draw, no
+		 * restore and few draw-bins stay in GMEM. */
+		if (by_small) {
+		} else if (m == 1) {
+			gmem = e->gm_fetch == 0 && p.load != OM_GM_LOAD && db <= gm_drawbins() &&
+			       (uint64_t)e->rt_w * e->rt_h >= OM_GM_MIN_PX;
+		} else {
+			gmem = m == 2;
+		}
 	}
 	if (!gmem && p.load == OM_GM_CLEAR && !enc_emit_clear(e, c)) {
 		return;
@@ -1805,6 +1874,10 @@ gm_finish(struct om_enc *e, struct om_cb *c)
 		g_gm_ctr[GMC_FETCH] += (uint64_t)bins * fs;
 		g_gm_ctr[GMC_LOAD] += p.load == OM_GM_LOAD;
 		g_gm_ctr[GMC_CLEAR] += p.load == OM_GM_CLEAR;
+		if (by_small) {
+			g_gm_small_ctr[0]++;
+			g_gm_small_ctr[1] += bins;
+		}
 		om_gt_pass_gmem(c, bins);
 	} else {
 		g_gm_ctr[GMC_SYSMEM]++;
@@ -1836,11 +1909,20 @@ static uint32_t
 dev_oceanGMEMCounters(id self, SEL _cmd, uint64_t *out, uint32_t n)
 {
 	NOTE(self, _cmd);
-	uint32_t k = n < 8 ? n : 8;
+	uint32_t k = n < 10 ? n : 10;
 	for (uint32_t i = 0; out && i < k; i++) {
-		out[i] = g_gm_ctr[i];
+		out[i] = i < 8 ? g_gm_ctr[i] : g_gm_small_ctr[i - 8];
 	}
 	return k;
+}
+
+/* -[MTLDevice oceanSetGMEMSmall:(int)n] (mtl-probe): OCEANMETAL_GMEM_SMALL at run time (0 off, 1..8) */
+static void
+dev_oceanSetGMEMSmall(id self, SEL _cmd, int n)
+{
+	NOTE(self, _cmd);
+	(void)gm_small();       /* the environment read (and logged) first */
+	__atomic_store_n(&g_gm_small, n < 0 ? 0 : n > 8 ? 8 : n, __ATOMIC_RELAXED);
 }
 
 static void
@@ -1965,9 +2047,16 @@ om_enc_pass(id enc, id *cb, struct om_res_view *rt)
 		return 0;
 	}
 	/* the pass's image (level, slice) */
-	rt->ga += e->rt_off;
-	rt->cpu = rt->cpu ? rt->cpu + e->rt_off : NULL;
-	rt->len = rt->len > e->rt_off ? rt->len - e->rt_off : 0;
+	if (e->rt_tga) {        /* tscan.c: the tiled form (no CPU view: the GPU's only) */
+		rt->ga = e->rt_tga;
+		rt->cpu = NULL;
+		rt->len = (uint64_t)e->rt_pitch * ((e->rt_h + 31u) & ~31u);
+	} else {
+		rt->ga += e->rt_off;
+		rt->cpu = rt->cpu ? rt->cpu + e->rt_off : NULL;
+		rt->len = rt->len > e->rt_off ? rt->len - e->rt_off : 0;
+	}
+	rt->tile = e->rt_tile;
 	rt->w = e->rt_w;
 	rt->h = e->rt_h;
 	rt->pitch = e->rt_pitch;
@@ -2360,8 +2449,10 @@ om_objects_init(Class dev)
 	ok &= om_add(dev, "oceanAsyncCommits", (void *)dev_oceanAsyncCommits, "B16@0:8");
 	ok &= om_add(dev, "oceanPerfCounters", (void *)dev_oceanPerfCounters, "^v16@0:8");
 	ok &= om_add(dev, "oceanSetGMEM:", (void *)dev_oceanSetGMEM, "v20@0:8i16");
+	ok &= om_add(dev, "oceanSetGMEMSmall:", (void *)dev_oceanSetGMEMSmall, "v20@0:8i16");
 	ok &= om_add(dev, "oceanGMEMCounters:count:", (void *)dev_oceanGMEMCounters, "I28@0:8^Q16I24");
 	ok &= om_tl_init(dev);  /* tiled.c: oceanSetTiled:, oceanTiledCounters:count: */
+	ok &= om_tsc_init(dev); /* tscan.c: oceanSetTiledScanout:, oceanTiledScanoutCounters:count: */
 	ok &= om_add(dev, "oceanSetGMEMFetchTest:", (void *)dev_oceanSetGMEMFetchTest, "v20@0:8I16");
 	/* M8: libraries/functions, pipelines from the shader cache, samplers,
 	 * render encoder state and draws (library.c, render.c) */

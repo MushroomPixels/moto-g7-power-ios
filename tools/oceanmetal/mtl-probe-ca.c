@@ -946,6 +946,365 @@ ca_scan_dirty(id dev, id q, id ps, const struct ct_scene *sc)
 }
 
 /*
+ * "tiled scanout" (tscan.c, OCEANMETAL_TILED_SCANOUT, docs/60fps-plan.md section 10.4): two 720x1520
+ * 'BGRA' IOSurfaces made the display's scanout surface in turn; the first texture's private copy drawn
+ * linear (-oceanSetTiledScanout:NO), the second's in TILE5_3 (YES). Both get the same sequence:
+ *  A  clear + the 50 layers (the clear quad into the tiled form, the first frame's retile of the panel
+ *     copy), published;
+ *  T  10 frames loadAction Load source-over, 10 opaque: GPU ms per frame (the publish included: a bit
+ *     copy linear, an untile tiled);
+ *  B  a GPU blit (copyFromTexture: 256x256 at (100, 200) into a texture: the 2D engine reads the tiled
+ *     form) and a CPU step (copyFromTexture:...toBuffer: 1028 bytes a row: untiled in the range before);
+ *  R  one more Load frame, then getBytes: of the texture (tiled: a command buffer of the driver's own
+ *     untiles it first);
+ *  W  replaceRegion: of a 64x64 block at (300, 600) (the linear form is the newer one), then a frame with
+ *     loadAction Load and scissor 64x64 at (64, 64): retiled, published whole, the block on the panel.
+ * Panels, readbacks and copies must be equal pixel for pixel between the two.
+ */
+struct o3 {
+	uint64_t x, y, z;
+};
+
+static IOSurfaceRef
+ts_surface(void)
+{
+	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", CT_W);
+	dict_set_u32(props, "IOSurfaceHeight", CT_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", CT_W * 4);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+	return IOSurfaceCreate((CFTypeRef)props);
+}
+
+/* one frame into TEX (LOAD, SCISSOR as ct_frame_ex), committed and waited for: GPU ms, *ST its status */
+static double
+ts_frame(id q, id tex, id ps, const struct ct_scene *sc, uint64_t load, const struct sc4 *scissor, uint64_t *st)
+{
+	double e1;
+	void *pool = objc_autoreleasePoolPush();
+	id cb = ct_frame_ex(q, tex, ps, sc, &e1, load, scissor);
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	double g = (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+	if (msg_u64(cb, "status") != CB_COMPLETED) {
+		*st = msg_u64(cb, "status");
+	}
+	objc_autoreleasePoolPop(pool);
+	return g;
+}
+
+/* pixels of A and B (N words) that are equal */
+static uint64_t
+ts_eq(const uint32_t *a, const uint32_t *b, uint64_t n)
+{
+	uint64_t k = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		k += a[i] == b[i];
+	}
+	return k;
+}
+
+/* the panel surface S into OUT (CT_W x CT_H) */
+static void
+ts_panel(IOSurfaceRef s, uint32_t *out)
+{
+	(void)IOSurfaceLock(s, 1, NULL);
+	const uint8_t *base = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	for (uint32_t y = 0; y < CT_H; y++) {
+		const uint32_t *row = (const uint32_t *)(const void *)(base + (size_t)y * bpr);
+		for (uint32_t x = 0; x < CT_W; x++) {
+			out[(size_t)y * CT_W + x] = row[x];
+		}
+	}
+	(void)IOSurfaceUnlock(s, 1, NULL);
+}
+
+#define TS_BLK 256u
+#define TS_BPR (TS_BLK * 4u + 4u)
+enum { TS_A, TS_LOAD, TS_GET, TS_GPUBLIT, TS_STEP, TS_WRITE, TS_N };
+
+static int
+ca_tiled_scanout(id dev, id q, id ps_blend, const struct ct_scene *sc)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetTiledScanout:")) ||
+	    !msg_b_sel(dev, "respondsToSelector:", S("oceanSetScanoutSurfaceID:"))) {
+		return result("tiled scanout (no -oceanSetTiledScanout:)", 0);
+	}
+	id ps_opaque = image_layer_pipeline(dev, 0, 0);
+	IOSurfaceRef s[2] = { ts_surface(), ts_surface() };
+	id tex[2] = { NULL, NULL }, dst[2] = { NULL, NULL }, buf[2] = { NULL, NULL };
+	uint32_t *pix[2][TS_N];
+	uint64_t px = (uint64_t)CT_W * CT_H, st = CB_COMPLETED, ctr[16] = { 0 }, nctr = 0, block_on = 0;
+	double t[2][2] = { { 0, 0 }, { 0, 0 } };
+	int ok = ps_opaque && s[0] && s[1];
+	for (int m = 0; m < 2; m++) {
+		for (int k = 0; k < TS_N; k++) {
+			pix[m][k] = calloc(px, 4);
+			ok &= pix[m][k] != NULL;
+		}
+	}
+	uint32_t *blk = malloc(64u * 64u * 4u);
+	ok &= blk != NULL;
+	for (uint32_t i = 0; blk && i < 64u * 64u; i++) {
+		blk[i] = 0xff000000u | (i * 2654435761u >> 8);  /* opaque, a hash per pixel */
+	}
+	for (int m = 0; ok && m < 2; m++) {
+		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTiledScanout:"), m);
+		((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), IOSurfaceGetID(s[m]));
+		id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+		    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, CT_W, CT_H, NO);
+		msg_v_u64(td, "setUsage:", USAGE_RT_READ);
+		tex[m] = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev,
+		    S("newTextureWithDescriptor:iosurface:plane:"), td, s[m], 0);
+		((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), 0);
+		dst[m] = new_tex(dev, PF_BGRA8, TS_BLK, TS_BLK, 0);
+		buf[m] = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(dev, S("newBufferWithLength:options:"),
+		    (uint64_t)TS_BPR * TS_BLK, 0);
+		ok &= tex[m] && dst[m] && buf[m];
+		if (!ok) {
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTiledScanout:"), -1);
+			break;
+		}
+		/* A: the clear frame, published (the private copy, and with it its form, is made at the first
+		 * GPU use: the mode is reset after it) */
+		(void)ts_frame(q, tex[m], ps_blend, sc, LOAD_CLEAR, NULL, &st);
+		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTiledScanout:"), -1);
+		ts_panel(s[m], pix[m][TS_A]);
+		/* T: timing (one warm-up frame each) */
+		(void)ts_frame(q, tex[m], ps_opaque, sc, 1, NULL, &st);
+		for (int f = 0; f < 10; f++) {
+			t[m][1] += ts_frame(q, tex[m], ps_opaque, sc, 1, NULL, &st) / 10.0;
+		}
+		for (int f = 0; f < 10; f++) {
+			t[m][0] += ts_frame(q, tex[m], ps_blend, sc, 1, NULL, &st) / 10.0;
+		}
+		ts_panel(s[m], pix[m][TS_LOAD]);
+		/* B: a GPU blit and a CPU step reading it */
+		void *pool = objc_autoreleasePoolPush();
+		id cb = msg_id(q, "commandBuffer");
+		id be = msg_id(cb, "blitCommandEncoder");
+		struct o3 so = { 100, 200, 0 }, zo = { 0, 0, 0 }, sz = { TS_BLK, TS_BLK, 1 };
+		((void (*)(id, SEL, id, uint64_t, uint64_t, struct o3, struct o3, id, uint64_t, uint64_t, struct o3))objc_msgSend)(be,
+		    S("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		    tex[m], 0, 0, so, sz, dst[m], 0, 0, zo);
+		((void (*)(id, SEL, id, uint64_t, uint64_t, struct o3, struct o3, id, uint64_t, uint64_t, uint64_t))objc_msgSend)(be,
+		    S("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+		    tex[m], 0, 0, so, sz, buf[m], 0, TS_BPR, (uint64_t)TS_BPR * TS_BLK);
+		msg_v(be, "endEncoding");
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		if (msg_u64(cb, "status") != CB_COMPLETED) {
+			st = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+		struct region br = { 0, 0, 0, TS_BLK, TS_BLK, 1 };
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(dst[m],
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pix[m][TS_GPUBLIT], (uint64_t)TS_BLK * 4u, br, 0);
+		const uint8_t *bc = (const uint8_t *)msg_id(buf[m], "contents");
+		for (uint32_t y = 0; bc && y < TS_BLK; y++) {
+			for (uint32_t x = 0; x < TS_BLK * 4u; x++) {
+				((uint8_t *)pix[m][TS_STEP])[(size_t)y * TS_BLK * 4u + x] = bc[(size_t)y * TS_BPR + x];
+			}
+		}
+		/* R: one more frame (the tiled form the newer again), then getBytes: */
+		(void)ts_frame(q, tex[m], ps_blend, sc, 1, NULL, &st);
+		struct region all = { 0, 0, 0, CT_W, CT_H, 1 };
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(tex[m],
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pix[m][TS_GET], (uint64_t)CT_W * 4u, all, 0);
+		/* W: replaceRegion:, then a scissored Load frame */
+		struct region wr = { 300, 600, 0, 64, 64, 1 };
+		((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(tex[m],
+		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), wr, 0, blk, 64u * 4u);
+		struct sc4 sq = { 64, 64, 64, 64 };
+		(void)ts_frame(q, tex[m], ps_blend, sc, 1, &sq, &st);
+		ts_panel(s[m], pix[m][TS_WRITE]);
+		if (m == 1) {
+			for (uint32_t y = 0; y < 64; y++) {
+				for (uint32_t x = 0; x < 64; x++) {
+					block_on += pix[1][TS_WRITE][(size_t)(600 + y) * CT_W + 300 + x] == blk[y * 64 + x];
+				}
+			}
+		}
+	}
+	if (msg_b_sel(dev, "respondsToSelector:", S("oceanTiledScanoutCounters:count:"))) {
+		nctr = ((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanTiledScanoutCounters:count:"), ctr, 16);
+	}
+	static const char *const what[TS_N] = { "clear frame", "Load frames", "getBytes:", "GPU blit", "CPU step",
+		"replaceRegion: frame" };
+	static const uint64_t n_of[TS_N] = { (uint64_t)CT_W * CT_H, (uint64_t)CT_W * CT_H, (uint64_t)CT_W * CT_H,
+		TS_BLK * TS_BLK, TS_BLK * TS_BLK, (uint64_t)CT_W * CT_H };
+	say("mtl-probe: CA frame: tiled scanout: 50 layers into the 720x1520 scanout copy, GPU per frame with the publish: "
+	    "source-over linear");
+	say_ms3(" ", t[0][0]);
+	say_ms3(" / tiled", t[1][0]);
+	say_ms3(" ms, opaque linear", t[0][1]);
+	say_ms3(" / tiled", t[1][1]);
+	say(" ms; tiled against linear:");
+	for (int k = 0; k < TS_N; k++) {
+		uint64_t e = ok ? ts_eq(pix[0][k], pix[1][k], n_of[k]) : 0;
+		say(k ? ", " : " ");
+		say(what[k]);
+		sayu(" ", e);
+		sayu("/", n_of[k]);
+		ok &= e == n_of[k];
+	}
+	sayu("; block on the panel ", block_on);
+	say("/4096");
+	if (nctr >= 8) {
+		sayu("; tiled passes ", ctr[0]);
+		sayu(", retiles ", ctr[1]);
+		sayu(", untiles for steps ", ctr[2]);
+		sayu(" / getBytes: ", ctr[3]);
+		sayu(", GPU blits on it ", ctr[5]);
+		sayu(", publishes untiled ", ctr[7]);
+	}
+	sayu("; status ", st);
+	say("\n");
+	ok &= st == CB_COMPLETED && block_on == 4096 && nctr >= 8 && ctr[0] > 0 && ctr[1] > 0 && ctr[2] > 0 && ctr[3] > 0 &&
+	      ctr[5] > 0 && ctr[7] > 0;
+	for (int m = 0; m < 2; m++) {
+		for (int k = 0; k < TS_N; k++) {
+			free(pix[m][k]);
+		}
+		id objs[] = { tex[m], dst[m], buf[m] };
+		for (unsigned i = 0; i < 3; i++) {
+			if (objs[i]) {
+				msg_v(objs[i], "release");
+			}
+		}
+		if (s[m]) {
+			CFRelease(s[m]);
+		}
+	}
+	free(blk);
+	if (ps_opaque) {
+		msg_v(ps_opaque, "release");
+	}
+	return result("tiled scanout", ok);
+}
+
+/*
+ * "GMEM small" (objects.c OCEANMETAL_GMEM_SMALL, docs/metal-gmem.md section 9): CoreAnimation's
+ * material passes draw into small offscreen targets. For each size, one command buffer of two passes
+ * (Clear + the 50 layers source-over, then Load + the 50 layers again) into a texture, once with every
+ * pass in memory and once with -oceanSetGMEMSmall:2 (a target of at most 2 bins in GMEM); getBytes:
+ * compared pixel for pixel, GPU ms per command buffer for both (10 each), the passes the rule took.
+ */
+static double
+gs_frame(id q, id tex, uint32_t w, uint32_t h, id ps, const struct ct_scene *sc, uint64_t *st)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id cb = msg_id(q, "commandBuffer");
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_tex)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	void (*draw)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t) =
+	    (void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend;
+	for (int pass = 0; pass < 2; pass++) {
+		id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+		id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+		msg_v_id(ca, "setTexture:", tex);
+		msg_v_u64(ca, "setLoadAction:", pass ? 1 /* Load */ : LOAD_CLEAR);
+		msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+		struct cc4 cc = { 0.1, 0.2, 0.3, 1 };
+		((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), cc);
+		id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+		struct vp6 vp = { 0, 0, w, h, 0, 1 };
+		((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+		msg_v_id(enc, "setRenderPipelineState:", ps);
+		set_buf(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+		set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+		set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+		set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+		set_tex(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+		for (uint64_t d = 0; d < CT_DRAWS; d++) {
+			set_tex(enc, S("setFragmentTexture:atIndex:"), d ? sc->icon[(d + (uint64_t)pass) & 3] : sc->wall, 3);
+			draw(enc, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6,
+			    IDX_UINT16, sc->ib, d * 12);
+		}
+		msg_v(enc, "endEncoding");
+	}
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	double g = (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+	if (msg_u64(cb, "status") != CB_COMPLETED) {
+		*st = msg_u64(cb, "status");
+	}
+	objc_autoreleasePoolPop(pool);
+	return g;
+}
+
+static int
+ca_gmem_small(id dev, id q, id ps, const struct ct_scene *sc)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetGMEMSmall:")) ||
+	    !msg_b_sel(dev, "respondsToSelector:", S("oceanGMEMCounters:count:"))) {
+		return result("GMEM small (no -oceanSetGMEMSmall:)", 0);
+	}
+	static const uint32_t sz[][2] = { { 128, 256 }, { 180, 190 }, { 256, 256 }, { 360, 380 } };
+	int ok = 1;
+	uint64_t st = CB_COMPLETED;
+	for (unsigned i = 0; i < sizeof(sz) / sizeof(sz[0]); i++) {
+		uint32_t w = sz[i][0], h = sz[i][1];
+		id a = new_tex(dev, PF_BGRA8, w, h, 0), b = new_tex(dev, PF_BGRA8, w, h, 0);
+		uint32_t *pa = malloc((size_t)w * h * 4u), *pb = malloc((size_t)w * h * 4u);
+		uint64_t c0[10] = { 0 }, c1[10] = { 0 }, same = 0;
+		double tm = 0, tg = 0;
+		int here = a && b && pa && pb;
+		if (here) {
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), 0);
+			(void)gs_frame(q, a, w, h, ps, sc, &st);
+			for (int f = 0; f < 10; f++) {
+				tm += gs_frame(q, a, w, h, ps, sc, &st) / 10.0;
+			}
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), 2);
+			(void)((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanGMEMCounters:count:"), c0, 10);
+			(void)gs_frame(q, b, w, h, ps, sc, &st);
+			for (int f = 0; f < 10; f++) {
+				tg += gs_frame(q, b, w, h, ps, sc, &st) / 10.0;
+			}
+			(void)((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanGMEMCounters:count:"), c1, 10);
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), -1);
+			struct region rg = { 0, 0, 0, w, h, 1 };
+			((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(a,
+			    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pa, (uint64_t)w * 4u, rg, 0);
+			((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(b,
+			    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pb, (uint64_t)w * 4u, rg, 0);
+			same = ts_eq(pa, pb, (uint64_t)w * h);
+		}
+		uint64_t np = c1[8] - c0[8], nb = c1[9] - c0[9];
+		sayu("mtl-probe: CA frame: GMEM small: ", w);
+		sayu("x", h);
+		say(" BGRA8, Clear + Load pass of 50 layers each, GPU per command buffer: in memory");
+		say_ms3(" ", tm);
+		say_ms3(" / OCEANMETAL_GMEM_SMALL=2", tg);
+		sayu(" ms; passes in GMEM by the rule ", np);
+		sayu(" (bins ", nb);
+		sayu("); pixels equal ", same);
+		sayu("/", (uint64_t)w * h);
+		sayu(", status ", st);
+		say("\n");
+		/* 360x380 needs more than 2 bins: in memory by the rule (0 passes); the others in GMEM (22) */
+		ok &= here && same == (uint64_t)w * h && (w * h * 4u > 2u * 0x22000u ? np == 0 : np == 22);
+		if (a) {
+			msg_v(a, "release");
+		}
+		if (b) {
+			msg_v(b, "release");
+		}
+		free(pa);
+		free(pb);
+	}
+	ok &= st == CB_COMPLETED;
+	return result("GMEM small", ok);
+}
+
+/*
  * "tiled target" (docs/60fps-plan.md section 10): boot 151 measured ~1 ms per full-screen draw of
  * render-target fill / blend into the linear 720x1520 sysmem target. The same 50-layer frame
  * (loadAction DontCare, the opaque wallpaper first) drawn into a 768x1536 BGRA8 texture of our own,
@@ -1742,6 +2101,8 @@ ca_timing(id dev, id q)
 		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
 		ok &= ca_scan_dirty(dev, q, ps, &sc);
 		ok &= ca_tiled_target(dev, q, ps, &sc);
+		ok &= ca_tiled_scanout(dev, q, ps, &sc);
+		ok &= ca_gmem_small(dev, q, ps, &sc);
 		/* the same draws with the old draw path (restore, prep and program per draw): isolates
 		 * the continued-pass / prebaked-program stream (render.c, OCEANMETAL_DRAW_FULL) */
 		BOOL full = msg_b_sel(dev, "respondsToSelector:", S("oceanSetDrawFull:"));

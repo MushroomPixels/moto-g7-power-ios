@@ -691,12 +691,57 @@ om_m8_enc_free(void *p)
 
 static int g_draw_full;         /* OCEANMETAL_DRAW_FULL=1: the complete sequence for every draw */
 
+/*
+ * OCEANMETAL_EMIT_SCRATCH (default 1; 0: the old way). The command stream and the arena (set*Bytes
+ * data, border colours, indirect texture tables) are GPU memory mapped write-combined (cmdbuf.c
+ * stream_get, render.c arena_get). The emitter writes them one dword at a time with computation in
+ * between, and the texture-table code reads back from them (d[5] |= the address high bits: an
+ * uncached load per texture). On the Cortex-A73 such stores leave the store buffer as many small
+ * non-cacheable writes: boot 147's emitter took 28 us per CoreAnimation draw (15.6 in mtl-probe)
+ * against 0.44 us on the PC for the same kind of stream (m8-host bench), i.e. memory-bound. With
+ * this on, each draw is emitted into cached scratch memory (its dwords, its texture tables, its
+ * border colours) and copied once with memcpy (16-byte stores, whole lines) into the stream and
+ * the arena: the same bytes at the same places (r.n dwords at the ring's start).
+ */
+static int g_emit_scratch = 1;
+#define SCRATCH_TT 8192u        /* one stage's indirect texture table (31 x 64 + 16 x 16 bytes fits) */
+#define SCRATCH_BORDER 8192u    /* border colours: 64 entries of OA5_BORDER_COLOR_SIZE */
+#define SCRATCH_DW (DRAW_MAXDW + 256u)
+/* used under m8_draw_body's lock (one draw at a time) */
+static uint32_t g_scr_dw[SCRATCH_DW];
+static uint64_t g_scr_tt[2][SCRATCH_TT / 8], g_scr_border[SCRATCH_BORDER / 8];
+
+/* OCEANMETAL_EMIT_SCRATCH: a draw emitted into cached memory goes out: its R->n dwords to DST (the
+ * stream position the ring would have had), the texture tables and border colours to the arena */
+static void
+emit_scratch_out(uint32_t *dst, const struct oa5_ring *r, uint8_t *const wc_tt[2], const uint32_t n_tt[2],
+    uint8_t *wc_border, uint32_t n_border)
+{
+	memcpy(dst, r->dw, (size_t)r->n * 4u);
+	for (int s = 0; s < 2; s++) {
+		if (wc_tt[s]) {
+			memcpy(wc_tt[s], g_scr_tt[s], n_tt[s]);
+		}
+	}
+	if (wc_border) {
+		memcpy(wc_border, g_scr_border, n_border);
+	}
+}
+
 /* private, for mtl-probe's CA frame diagnostics: OCEANMETAL_DRAW_FULL at run time */
 static void
 dev_oceanSetDrawFull(id self, SEL _cmd, BOOL on)
 {
 	NOTE(self, _cmd);
 	g_draw_full = on ? 1 : 0;
+}
+
+/* private, for mtl-probe's CA frame timing: OCEANMETAL_EMIT_SCRATCH at run time (an A/B of the emitter) */
+static void
+dev_oceanSetEmitScratch(id self, SEL _cmd, BOOL on)
+{
+	NOTE(self, _cmd);
+	g_emit_scratch = on ? 1 : 0;
 }
 
 /* OBJ (a buffer, or a texture when TEX) stays alive with CB until it retired and is in its
@@ -1361,6 +1406,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	static struct oa5_draw_state ds;        /* large: one draw at a time (lock) */
 	static uint32_t g_draw_aniso;           /* this draw's anisotropic FS samplers (lock) */
 	static struct oa5_texture texs[2][31];
+	/* OCEANMETAL_EMIT_SCRATCH: the write-combined destinations of the scratch copies */
+	uint8_t *wc_tt[2] = { NULL, NULL }, *wc_border = NULL;
+	uint32_t n_tt[2] = { 0, 0 }, n_border = 0;
 	static os_unfair_lock lock;
 	os_unfair_lock_lock(&lock);
 	if (!g_ds0_ok) {
@@ -1432,6 +1480,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	uint32_t bsz = fail ? 0 : oa5_border_size(&p, &ds);
 	if (bsz) {
 		if (arena_alloc_aligned(enc, st, bsz, TABLE_ALIGN, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+			if (g_emit_scratch && bsz <= SCRATCH_BORDER) {
+				wc_border = acpu;       /* copied after the emit */
+				n_border = bsz;
+				acpu = (uint8_t *)g_scr_border;
+			}
 			memset(acpu, 0, bsz);
 			ds.border = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), bsz };
 			if (!keep(cb, st, aobj, 0)) {
@@ -1445,6 +1498,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		uint32_t n = oa5_tex_table_size(s ? &p.fs : &p.vs);
 		if (n) {
 			if (arena_alloc_aligned(enc, st, n, TABLE_ALIGN, &aobj, &aoff, &acpu) && om_res_view(aobj, &av) && av.ga) {
+				if (g_emit_scratch && n <= SCRATCH_TT) {
+					wc_tt[s] = acpu;        /* copied after the emit */
+					n_tt[s] = n;
+					acpu = (uint8_t *)g_scr_tt[s];
+				}
 				(s ? &ds.fs : &ds.vs)->tex_table = (struct oa5_mem){ acpu, ga_addr(av.ga + aoff), n };
 				if (!keep(cb, st, aobj, 0)) {
 					fail = "too many resources in the command buffer (texture table)";
@@ -1499,11 +1557,15 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			if (w == NULL) {
 				break;
 			}
-			oa5_ring_init(&gr, w, room, NULL, 0);
+			int scr = g_emit_scratch;
+			oa5_ring_init(&gr, scr ? g_scr_dw : w, scr && room > SCRATCH_DW ? SCRATCH_DW : room, NULL, 0);
 			gr.markers = true;
 			uint64_t e0 = mach_absolute_time();
 			int bad = om_m8_emit_body(&gr, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL,
 			    st->cont_pipe != 0 && st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch));
+			if (!bad && scr) {
+				emit_scratch_out(w, &gr, wc_tt, n_tt, wc_border, n_border);
+			}
 			OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
 			if (!bad) {
 				om_enc_gm_put(enc, gr.n, rect, fetch);
@@ -1554,11 +1616,16 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		om_place_draw(n, cap, nsteps, !g_draw_full && P->baked && st->cont_pipe != 0, st->cont_end, st->cont_steps,
 		    fini, DRAW_MAXDW, &pl);
 		start = pl.start;
-		oa5_ring_init(&r, dw + start, pl.room, NULL, 0);
+		int scr = g_emit_scratch && pl.room <= SCRATCH_DW;
+		oa5_ring_init(&r, scr ? g_scr_dw : dw + start, pl.room, NULL, 0);
 		r.markers = true;
 		uint64_t e0 = mach_absolute_time();
-		if (om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, pl.cont,
-		        st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch)) != 0) {
+		int bad = om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, pl.cont,
+		    st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch));
+		if (!bad && scr) {
+			emit_scratch_out(dw + start, &r, wc_tt, n_tt, wc_border, n_border);
+		}
+		if (bad) {
 			if (om_place_retry(&pl, n, fini, DRAW_MAXDW) &&
 			    (!pl.cont || om_m8_write_fini(dw + start, 1, ga_addr(scratch)) == fini) && om_cb_stream_next(cb) &&
 			    (dw = om_cb_stream(cb, &n, &cap, &nsteps)) != NULL) {
@@ -1715,6 +1782,11 @@ om_m8_init(Class dev, Class renc)
 		g_draw_full = 1;
 		om_log("OCEANMETAL_DRAW_FULL=1: ", "every draw emits the complete sequence (restore, prep, program)");
 	}
+	e = getenv("OCEANMETAL_EMIT_SCRATCH");
+	if (e && e[0] == '0' && e[1] == 0) {
+		g_emit_scratch = 0;
+		om_log("OCEANMETAL_EMIT_SCRATCH=0: ", "draws are emitted straight into the write-combined stream and arena");
+	}
 	e = getenv("OCEANMETAL_FS_TWO_QUADS");
 	if (e && e[0] == '1') {
 		g_compat |= OA5_COMPAT_FS_TWO_QUADS;
@@ -1747,6 +1819,7 @@ om_m8_init(Class dev, Class renc)
 
 	ok &= add(dev, "newSamplerStateWithDescriptor:", (void *)dev_newSamplerStateWithDescriptor, "@24@0:8@16");
 	ok &= add(dev, "oceanSetDrawFull:", (void *)dev_oceanSetDrawFull, "v20@0:8B16");
+	ok &= add(dev, "oceanSetEmitScratch:", (void *)dev_oceanSetEmitScratch, "v20@0:8B16");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)dev_newRPSOptions,
 	    "@48@0:8@16Q24^@32^@40");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:completionHandler:", (void *)dev_newRPSHandler,

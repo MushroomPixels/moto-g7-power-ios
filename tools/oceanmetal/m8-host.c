@@ -491,10 +491,10 @@ bench(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned n)
 	    oa5_prebake(&S.p, &pb, NULL, NULL, msg, sizeof(msg)) != 0) {
 		return 1;
 	}
-	static uint32_t big[1u << 20];
+	static uint32_t big[1u << 20], ref[1u << 20], scr[24u << 10];
 	static struct oa5_reloc rel[DRAW_RELOCS_BENCH];
-	uint32_t fini = om_m8_fini_dwords(1);
-	for (int mode = 0; mode < 2; mode++) {
+	uint32_t fini = om_m8_fini_dwords(1), refn = 0;
+	for (int mode = 0; mode < 3; mode++) {
 		double best = 1e30;
 		uint32_t total = 0;
 		for (int rep = 0; rep < 50; rep++) {
@@ -511,7 +511,7 @@ bench(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned n)
 					}
 					memcpy(big + pos, dw, r.n * 4u);
 					pos += r.n;
-				} else {                /* after: straight into the stream, no relocation table */
+				} else if (mode == 1) { /* after: straight into the stream, no relocation table */
 					oa5_ring_init(&r, big + pos, (1u << 20) - pos, NULL, 0);
 					r.markers = true;
 					if (i) {
@@ -523,6 +523,16 @@ bench(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned n)
 						return 1;
 					}
 					pos = (uint32_t)(r.dw - big) + r.n;
+				} else {                /* render.c OCEANMETAL_EMIT_SCRATCH: into cached scratch, one memcpy */
+					uint32_t start = i ? pos - fini : pos;
+					oa5_ring_init(&r, scr, 24u << 10, NULL, 0);
+					r.markers = true;
+					if (om_m8_emit_ex(&r, &S.fb, &S.p, &pb, i != 0, 1, &S.ds, &S.d, A(B_SCRATCH, 0)) != 0) {
+						fprintf(stderr, "%s\n", r.msg);
+						return 1;
+					}
+					memcpy(big + start, scr, r.n * 4u);
+					pos = start + r.n;
 				}
 			}
 			double t = now_us() - t0;
@@ -531,8 +541,16 @@ bench(const struct osc_file *f, const uint8_t *pl, size_t pln, unsigned n)
 			}
 			total = pos;
 		}
+		if (mode == 1) {
+			memcpy(ref, big, (size_t)total * 4u);
+			refn = total;
+		} else if (mode == 2 && (total != refn || memcmp(ref, big, (size_t)total * 4u) != 0)) {
+			printf("bench: the scratch-and-copy stream differs from the direct one: FAILED\n");
+			return 1;
+		}
 		printf("bench %s: %u draws: %u dwords (%u per draw), %.2f us per draw (host)\n",
-		       mode ? "after (prebaked program, one pass)" : "before (full sequence per draw)", n, total, total / n,
+		       mode == 2 ? "scratch + memcpy (OCEANMETAL_EMIT_SCRATCH; the same stream: checked)"
+		       : mode ? "after (prebaked program, one pass)" : "before (full sequence per draw)", n, total, total / n,
 		       best / n);
 	}
 	return 0;

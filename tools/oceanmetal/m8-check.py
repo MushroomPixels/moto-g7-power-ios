@@ -124,6 +124,14 @@ def main():
         if p.returncode or not p.stdout.rstrip().endswith('pass: ok'):
             print(p.stderr, end='')
             bad += 1
+        # render.c OCEANMETAL_EMIT_SCRATCH: a draw emitted into scratch and copied is the same stream
+        p = subprocess.run([exe, cache, functions, 'bench', '200'], capture_output=True, text=True)
+        for ln in p.stdout.splitlines():
+            if ln.startswith('bench scratch'):
+                print(f'  {ln}')
+        if p.returncode or 'FAILED' in p.stdout:
+            print(p.stdout + p.stderr, end='')
+            bad += 1
     print('M8 stream check passed' if not bad else 'M8 stream check FAILED')
     return 1 if bad else 0
 

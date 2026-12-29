@@ -1333,6 +1333,13 @@ ca_timing(id dev, id q)
 			ok &= ca_timing_run(dev, q, "specialised, OCEANMETAL_DRAW_FULL", ps, &sc, 3);
 			((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetDrawFull:"), NO);
 		}
+		/* the emitter writing the write-combined stream / arena directly (the old way) against
+		 * into scratch + memcpy (the default): the emitter time per frame is the A/B */
+		if (msg_b_sel(dev, "respondsToSelector:", S("oceanSetEmitScratch:"))) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetEmitScratch:"), NO);
+			ok &= ca_timing_run(dev, q, "specialised, OCEANMETAL_EMIT_SCRATCH=0", ps, &sc, 10);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(dev, S("oceanSetEmitScratch:"), YES);
+		}
 		msg_v(ps, "release");
 		/* blending off: the FS output itself lands (texel colours), or 0x00000000 (the FS wrote
 		 * transparent black: the texture read 0), or the clear colour stays (nothing rasterised) */

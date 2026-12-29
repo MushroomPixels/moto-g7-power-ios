@@ -1203,7 +1203,65 @@ put_i(struct line *l, double v)
 	put_u(l, (uint64_t)(v + 0.5));
 }
 
-/* OCEANMETAL_DUMP: one line per draw (the first 8 x N), what decides what it writes */
+/*
+ * The PC's frame grab (xnu 2150, tools/ocean-screenshot.py --grab) counts its requests in
+ * kern.ocean_grab_seq. OCEANMETAL_GRABDUMP=N (default 400, 0 off): once that count changed, the
+ * next N draws are dumped as OCEANMETAL_DUMP's are ("dump draw" lines, with their textures and
+ * samplers, numbered from 1000000 on): the draw lists of the frames the grab copies, e.g. the app
+ * switcher's settled frame. Polled at most every 25 ms; a kernel without the sysctl: never. Unlike
+ * OCEANMETAL_DUMP it changes nothing else (no readback, no waits).
+ */
+static uint32_t
+grab_dump_take(void)
+{
+	static uint32_t lim = ~0u, seq, budget, numbered;
+	static int have = -1;
+	static uint64_t next;
+	if (lim == ~0u) {
+		const char *e = getenv("OCEANMETAL_GRABDUMP");
+		uint64_t k = 0;
+		for (const char *q = e; q && *q >= '0' && *q <= '9' && k < 100000; q++) {
+			k = k * 10 + (uint64_t)(*q - '0');
+		}
+		lim = e && *e ? (uint32_t)k : 400;
+	}
+	if (lim == 0 || have == 0) {
+		return 0;
+	}
+	uint64_t now = mach_absolute_time();
+	if (budget == 0 && now >= next) {
+		static struct mach_timebase_info tb;
+		if (tb.denom == 0) {
+			(void)mach_timebase_info(&tb);
+			if (tb.denom == 0) {
+				tb.numer = tb.denom = 1;
+			}
+		}
+		next = now + 25000000ull * tb.denom / tb.numer;
+		uint32_t v = 0;
+		size_t len = sizeof(v);
+		if (sysctlbyname("kern.ocean_grab_seq", &v, &len, NULL, 0) != 0 || len != sizeof(v)) {
+			have = 0;
+			return 0;
+		}
+		if (have < 0) {
+			have = 1;
+			seq = v;
+		} else if (v != seq) {
+			seq = v;
+			budget = lim;
+			om_log("frame grab seen (kern.ocean_grab_seq): dumping the next draws (OCEANMETAL_GRABDUMP)", "");
+		}
+	}
+	if (budget == 0) {
+		return 0;
+	}
+	budget--;
+	return 1000000u + numbered++;
+}
+
+/* OCEANMETAL_DUMP: one line per draw (the first 8 x N), what decides what it writes; also the
+ * draws after a frame grab (grab_dump_take) */
 static void
 m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipeline *p,
         const struct om_res_view *rt, const struct oa5_draw *d, uint32_t dw)
@@ -1212,7 +1270,10 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 	uint32_t lim = om_dump_limit();
 	uint32_t n = lim ? __atomic_fetch_add(&g_ndump, 1, __ATOMIC_RELAXED) : 0;
 	if (lim == 0 || n >= 8u * lim) {
-		return;
+		n = grab_dump_take();
+		if (n == 0) {
+			return;
+		}
 	}
 	struct line l;
 	line_begin(&l);
@@ -1305,6 +1366,36 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 			om_dump_tex(&l, st->tex[1][i]);
 			line_emit(&l);
 		}
+	}
+	/* the samplers the app bound (MTLSamplerMinMagFilter 0 nearest 1 linear; mip 0 none 1 nearest
+	 * 2 linear; address 0 clamp 2 repeat 4 zero); constexpr ones are in the cache */
+	for (int i = 0; i < 16; i++) {
+		struct m8_samp *S = SAMP(st->samp[1][i]);
+		if (S == NULL) {
+			continue;
+		}
+		line_begin(&l);
+		put_s(&l, "dump draw ");
+		put_u(&l, n);
+		put_s(&l, ": fs sampler ");
+		put_u(&l, (uint64_t)i);
+		put_s(&l, ": min ");
+		put_u(&l, S->s.min_filter);
+		put_s(&l, " mag ");
+		put_u(&l, S->s.mag_filter);
+		put_s(&l, " mip ");
+		put_u(&l, S->s.mip_filter);
+		put_s(&l, " s ");
+		put_u(&l, S->s.s);
+		put_s(&l, " t ");
+		put_u(&l, S->s.t);
+		put_s(&l, " aniso ");
+		put_u(&l, S->s.max_anisotropy);
+		put_s(&l, " lod x100 ");
+		put_u(&l, S->s.lod_min > 0 ? (uint64_t)(S->s.lod_min * 100.0f) : 0);
+		put_s(&l, "..");
+		put_u(&l, S->s.lod_max > 1000.0f ? 100000 : S->s.lod_max > 0 ? (uint64_t)(S->s.lod_max * 100.0f) : 0);
+		line_emit(&l);
 	}
 }
 

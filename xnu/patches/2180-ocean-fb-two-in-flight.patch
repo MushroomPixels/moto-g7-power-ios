@@ -1,0 +1,306 @@
+ocean: display: two frames in flight (oceanfb_depth=2) and the SWEET FPS2 line
+
+Boot 167 (backboardd on OceanMetal, oceanfb_now=1): 25-51 swaps/s, most
+"late", SwapWait avg 1-5 ms max 15-35 ms per call, 2 calls per frame,
+while encode (8-11 ms) and GPU exec (10-14 ms) each fit a 16.7 ms frame.
+The kernel's own early SwapWait lines show the order per frame:
+SwapWait(N-1), SwapWait(N), SwapBegin(N+1), SwapEnd(N+1). The second
+call waits for the swap CoreAnimation made last: until the present
+thread has the frame N on the panel (its GPU work done, for a frame in
+CoreAnimation's own swap surface also the 4.4 MB invalidate and the
+~4.1 ms CPU copy; present latency avg 17-20 ms, max 45-57). So only one
+frame is ever between SwapEnd and the panel, and CoreAnimation can swap
+frame N+1 no sooner than N's present latency after N's SwapEnd: with a
+present latency over 16.7 ms every frame slips and every second or third
+one misses a tick (30-45 fps).
+
+boot-arg oceanfb_depth (default 1: as before):
+- 2: SwapWait of the newest swap (id == the last SwapBegin's) returns at
+  once when that frame reaches the panel in GPU order: every enabled
+  layer is the panel's own surface (OceanMetal draws into its private
+  copy and blits it into the panel memory inside the command buffer), or
+  the frame went to the GPU copy (2092, oceanfbgpu=1) queued behind it on
+  the ring. Whatever CoreAnimation draws next is queued after it, so the
+  surface may be drawn into again at once. CoreAnimation then swaps frame
+  N+1 while N is still on the GPU: two frames in flight. SwapWait of an
+  older swap (the page CoreAnimation is about to draw into) and of any
+  CPU-copied frame waits as before.
+
+SWEET FPS2 (sweetfps=1, after each SWEET FPS line), per second:
+  SWEET FPS2: SwapWait newest swap N, avg U max U us (K at once:
+  oceanfb_depth=D), older M, avg U max U us; newest waited for U us after
+  its SwapEnd; last SwapWait to next SwapEnd avg U max U us; SwapEnd to
+  SwapEnd avg U us (<= 18 ms a, <= 35 ms b, longer c); CPU-path frames
+  P: queued U + GPU fence and invalidate U (max U) + copy U us; replaced
+  before shown R
+The first 8 SwapWait calls also log CoreAnimation's 2nd and 3rd
+arguments ("SWEET FB: SwapWait N: arguments 2 and 3 ...").
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -190,6 +190,48 @@ static bool sweet_present_now;
+ /* patch 2102, for the SWEET FPS line: frames put on the panel, SwapWait calls and their time this second */
+ static uint32_t sweet_fps_shown, sweet_fps_sw_n;
+ static uint64_t sweet_fps_sw_ns, sweet_fps_sw_max;
++/*
++ * Patch 2180, for the SWEET FPS2 line (sweetfps=1; docs/60fps-plan.md section 14): this second's
++ * SwapWait calls split by what they wait for -- [0] the newest swap (the id SwapBegin handed out
++ * last: CoreAnimation waits for the frame it swapped before it swaps the next) and [1] an older one
++ * (a page it is about to draw into again) -- with their time; how long after the SwapEnd of the
++ * newest swap such a wait came and from the last SwapWait's return to the next SwapEnd (where in
++ * CoreAnimation's frame the waits sit); SwapEnd-to-SwapEnd intervals in three bins (a 60 Hz, a
++ * 30 Hz, a slower frame); the present thread's CPU-path frames: queued behind the previous copy,
++ * the GPU fence + cache invalidate, the copy; frames replaced before shown; SwapWaits of the
++ * newest swap answered at once (oceanfb_depth=2). All under sweet_fps2_lock (spin, short).
++ */
++struct sweet_fps2_stats {
++	uint32_t sw_n[2], sw_early, se_n, se_bin[3], pr_n, dropped, after_n;
++	uint64_t sw_ns[2], sw_max[2], se_gap_ns, se_gap_max, se_ns, after_ns, pr_queue_ns, pr_fence_ns, pr_copy_ns,
++	    pr_fence_max;
++	uint64_t last_sw_ret, last_swapend;    /* (kept across seconds) */
++};
++static struct sweet_fps2_stats sweet_fps2;
++static IOSimpleLock *sweet_fps2_lock;
++static uint32_t sweet_fb_depth = 1;     /* patch 2180, boot-arg oceanfb_depth: 2 = SwapWait of the newest GPU-ordered swap at once */
++
++static void
++sweet_fps2_lk(bool on)
++{
++	if (sweet_fps2_lock != NULL) {
++		if (on) {
++			IOSimpleLockLock(sweet_fps2_lock);
++		} else {
++			IOSimpleLockUnlock(sweet_fps2_lock);
++		}
++	}
++}
++
++static uint64_t
++sweet_ns_since(uint64_t t0, uint64_t now)
++{
++	uint64_t ns = 0;
++	if (t0 != 0 && now > t0) {
++		absolutetime_to_nanoseconds(now - t0, &ns);
++	}
++	return ns;
++}
+ 
+ static uint32_t
+ sweet_pstat_every(void)
+@@ -391,11 +433,12 @@ public:
+ 	 * ids of the last GPU copies and their fences. Both under fLock.
+ 	 */
+ 	uint32_t      fCopiedID;
++	uint32_t      fOrderedID;             /* patch 2180: the newest swap if it reaches the panel in GPU order (fLock) */
+ 	uint32_t      fDirectID;              /* topaz: the swap the MDP shows (showDirect) */
+ 	struct { uint32_t id, seq; } fGpuSwaps[8];
+ 	unsigned      fGpuSwapNext;
+ 	void          swapDone(uint32_t id);
+-	IOReturn      swapWait(uint32_t id);
++	IOReturn      swapWait(uint32_t id, uint64_t arg1, uint64_t arg2);
+ 	/* ocean 2150: frame-accurate screenshot ("grab", bsd/dev/sweet_usb.c): copies of whole presented frames */
+ 	void          grabHook(uint32_t id, uint64_t swapAt);
+ 	bool          grabCopy(uint8_t *dst);
+@@ -819,6 +862,13 @@ AppleCLCD::start(IOService *provider)
+ 			fPresentNow = fPresentCall != NULL;
+ 		}
+ 		sweet_present_now = fPresentNow;
++		/* patch 2180: the SWEET FPS2 line's lock; oceanfb_depth (1 default, 2: two frames in flight) */
++		sweet_fps2_lock = IOSimpleLockAlloc();
++		(void)PE_parse_boot_argn("oceanfb_depth", &sweet_fb_depth, sizeof(sweet_fb_depth));
++		IOLog("SWEET FB: oceanfb_depth=%u: %s\n", sweet_fb_depth, sweet_fb_depth >= 2 ?
++		    "SwapWait of the newest swap returns at once when it reaches the panel in GPU order (the panel's own "
++		    "surface, or a GPU copy): two frames in flight" :
++		    "SwapWait waits until the display no longer reads the swap (one frame in flight)");
+ 		IOLog("SWEET FB: ocean frames copied %s; vsync on a fixed 16667 us grid\n", fPresentNow ?
+ 		    "when their GPU work is done (oceanfb_now=1: SwapEnd does not wait, a thread waits for the fence and copies)" :
+ 		    "at the vsync tick (oceanfb_now=0, or sweetfb_hz below 60)");
+@@ -1024,6 +1074,7 @@ AppleCLCD::copyPending(uint32_t gpuWaitM
+ 	memcpy(taken, fPendHold, sizeof(taken));
+ 	bzero(fPendHold, sizeof(fPendHold));
+ 	IOLockUnlock(fLock);
++	uint64_t tTake = mach_absolute_time();  /* patch 2180: the present thread's parts */
+ 	if (gpuWaitMs != 0) {
+ 		for (uint32_t i = 0; i < 4; i++) {
+ 			if (taken[i] != NULL) {
+@@ -1031,6 +1082,7 @@ AppleCLCD::copyPending(uint32_t gpuWaitM
+ 			}
+ 		}
+ 	}
++	uint64_t tFence = mach_absolute_time();
+ 	/*
+ 	 * ocean 2092: a GPU copy queued since this frame was taken is newer: this one is dropped
+ 	 * (fCopyLock: the GPU path queues and takes the pending frame away under it).
+@@ -1056,6 +1108,16 @@ AppleCLCD::copyPending(uint32_t gpuWaitM
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - pendAt, &lat);
+ 		sweet_pstat_add(false, lat, copyNs);
+ 	}
++	if (pendAt != 0 && !stale) {
++		uint64_t fns = sweet_ns_since(tTake, tFence);
++		sweet_fps2_lk(true);
++		sweet_fps2.pr_n++;
++		sweet_fps2.pr_queue_ns += sweet_ns_since(pendAt, tTake);
++		sweet_fps2.pr_fence_ns += fns;
++		sweet_fps2.pr_fence_max = fns > sweet_fps2.pr_fence_max ? fns : sweet_fps2.pr_fence_max;
++		sweet_fps2.pr_copy_ns += copyNs;
++		sweet_fps2_lk(false);
++	}
+ 	if (!stale) {
+ 		__atomic_fetch_add(&sweet_fps_shown, 1u, __ATOMIC_RELAXED);
+ 	}
+@@ -1575,6 +1637,21 @@ sweet_fps_count(void)
+ 		window = now;
+ 		frames = late = 0;
+ 		gap_max = 0;
++		/* patch 2180: where the frame's time goes between CoreAnimation and the panel */
++		sweet_fps2_lk(true);
++		struct sweet_fps2_stats f = sweet_fps2;
++		bzero(&sweet_fps2, __builtin_offsetof(struct sweet_fps2_stats, last_sw_ret));
++		sweet_fps2_lk(false);
++		IOLog("SWEET FPS2: SwapWait newest swap %u, avg %llu max %llu us (%u at once: oceanfb_depth=%u), older %u, avg %llu "
++		    "max %llu us; newest waited for %llu us after its SwapEnd; last SwapWait to next SwapEnd avg %llu max %llu us; "
++		    "SwapEnd to SwapEnd avg %llu us (<= 18 ms %u, <= 35 ms %u, longer %u); CPU-path frames %u: queued %llu + "
++		    "GPU fence and invalidate %llu (max %llu) + copy %llu us; replaced before shown %u\n",
++		    f.sw_n[0], f.sw_n[0] ? f.sw_ns[0] / f.sw_n[0] / 1000 : 0, f.sw_max[0] / 1000, f.sw_early, sweet_fb_depth,
++		    f.sw_n[1], f.sw_n[1] ? f.sw_ns[1] / f.sw_n[1] / 1000 : 0, f.sw_max[1] / 1000,
++		    f.after_n ? f.after_ns / f.after_n / 1000 : 0, f.se_n ? f.se_gap_ns / f.se_n / 1000 : 0, f.se_gap_max / 1000,
++		    f.se_n ? f.se_ns / f.se_n / 1000 : 0, f.se_bin[0], f.se_bin[1], f.se_bin[2], f.pr_n,
++		    f.pr_n ? f.pr_queue_ns / f.pr_n / 1000 : 0, f.pr_n ? f.pr_fence_ns / f.pr_n / 1000 : 0, f.pr_fence_max / 1000,
++		    f.pr_n ? f.pr_copy_ns / f.pr_n / 1000 : 0, f.dropped);
+ 	}
+ }
+ 
+@@ -1583,8 +1660,37 @@ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	sweet_fps_count();
+ 	fSwapAt = mach_absolute_time();
++	sweet_fps2_lk(true);    /* patch 2180: SwapEnd intervals, the last SwapWait's return to this SwapEnd */
++	if (sweet_fps2.last_swapend != 0) {
++		uint64_t d = sweet_ns_since(sweet_fps2.last_swapend, fSwapAt);
++		sweet_fps2.se_n++;
++		sweet_fps2.se_ns += d;
++		sweet_fps2.se_bin[d <= 18000000ull ? 0 : d <= 35000000ull ? 1 : 2]++;
++	}
++	if (sweet_fps2.last_sw_ret != 0) {
++		uint64_t g = sweet_ns_since(sweet_fps2.last_sw_ret, fSwapAt);
++		sweet_fps2.se_gap_ns += g;
++		sweet_fps2.se_gap_max = g > sweet_fps2.se_gap_max ? g : sweet_fps2.se_gap_max;
++		sweet_fps2.last_sw_ret = 0;
++	}
++	sweet_fps2.last_swapend = fSwapAt;
++	sweet_fps2_lk(false);
+ 	SweetSurface *held[4] = {};
+ 	uint32_t mask = get32(rec, 0x104);
++	/*
++	 * Patch 2180: does this frame reach the panel in GPU order? Every enabled layer the panel's own
++	 * surface (OceanMetal draws into its private copy and blits it into the panel memory inside the
++	 * command buffer) or, below, a GPU copy queued behind the frame: anything CoreAnimation draws
++	 * next comes after it on the ring, so SwapWait need not hold its next swap (oceanfb_depth=2).
++	 */
++	bool ordered = (mask & ((1u << SWEET_FB_LAYERS) - 1u)) != 0;
++	uint32_t swapID = get32(rec, 0x50);
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		uint32_t sid = get32(rec, 0x54 + 4 * i);
++		if ((mask & (1u << i)) && sid != 0 && (fSurface == NULL || sid != fSurface->id)) {
++			ordered = false;
++		}
++	}
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+ 		uint32_t sid = get32(rec, 0x54 + 4 * i);
+ 		if ((mask & (1u << i)) && sid != 0 && (held[i] = sweet_surface_copy(sid)) != NULL) {
+@@ -1603,8 +1709,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 * no CPU copy at the next tick. Anything else takes the path below, unchanged.
+ 	 */
+ 	if (gpuPresent(rec, held)) {
++		IOLockLock(fLock);
++		fOrderedID = swapID;    /* patch 2180: the copy is on the ring behind the frame */
++		IOLockUnlock(fLock);
+ 		return;
+ 	}
++	IOLockLock(fLock);
++	fOrderedID = ordered ? swapID : 0;
++	IOLockUnlock(fLock);
+ 	/*
+ 	 * ocean K3 (patch 2084): a surface the GPU still renders into
+ 	 * (/dev/oceangpu SUBMIT2) is not shown before that submit finished:
+@@ -1679,16 +1791,28 @@ AppleCLCD::swapDone(uint32_t id)
+  * recorded as newer than what was shown.
+  */
+ IOReturn
+-AppleCLCD::swapWait(uint32_t id)
++AppleCLCD::swapWait(uint32_t id, uint64_t arg1, uint64_t arg2)
+ {
+-	static uint32_t waits_logged, late;
++	static uint32_t waits_logged, late, args_logged;
+ 	uint64_t t0 = mach_absolute_time();
+ 	AbsoluteTime deadline;
+ 	clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+ 	uint32_t seq = 0;
+-	bool done = false;
++	bool done = false, early = false;
+ 	IOLockLock(fLock);
+-	for (;;) {
++	/*
++	 * Patch 2180: [0] the newest swap (CoreAnimation waits for the frame it swapped last before it
++	 * swaps the next; it draws the next one into the other page) or [1] an older one. oceanfb_depth=2:
++	 * the newest swap's SwapWait returns at once when that frame reaches the panel in GPU order
++	 * (fOrderedID: the panel's own surface, or a GPU copy queued behind it), so CoreAnimation can
++	 * swap its next frame while this one is still on the GPU: two frames in flight instead of one.
++	 * Older swaps (the page CoreAnimation draws into next) wait as before.
++	 */
++	int kind = id != 0 && id == fSwapID ? 0 : 1;
++	if (sweet_fb_depth >= 2 && kind == 0 && id == fOrderedID && !fPowerOff) {
++		done = early = true;
++	}
++	for (; !early;) {
+ 		if (fPowerOff || id == 0 || (int32_t)(id - fCopiedID) <= 0 || (int32_t)(id - fSwapID) > 0) {
+ 			done = true;
+ 			break;
+@@ -1724,6 +1848,23 @@ AppleCLCD::swapWait(uint32_t id)
+ 	}
+ 	__atomic_fetch_add(&sweet_fps_sw_n, 1u, __ATOMIC_RELAXED);
+ 	__atomic_fetch_add(&sweet_fps_sw_ns, ns, __ATOMIC_RELAXED);
++	uint64_t tRet = mach_absolute_time();
++	sweet_fps2_lk(true);
++	sweet_fps2.sw_n[kind]++;
++	sweet_fps2.sw_ns[kind] += ns;
++	sweet_fps2.sw_max[kind] = ns > sweet_fps2.sw_max[kind] ? ns : sweet_fps2.sw_max[kind];
++	sweet_fps2.sw_early += early;
++	if (kind == 0 && sweet_fps2.last_swapend != 0) {
++		sweet_fps2.after_n++;
++		sweet_fps2.after_ns += sweet_ns_since(sweet_fps2.last_swapend, t0);
++	}
++	sweet_fps2.last_sw_ret = tRet;
++	sweet_fps2_lk(false);
++	if (args_logged < 8) {          /* patch 2180: what CoreAnimation passes besides the swap id */
++		args_logged++;
++		IOLog("SWEET FB: SwapWait %u: arguments 2 and 3 %#llx %#llx (%s swap)\n", id, arg1, arg2,
++		    kind == 0 ? "the newest" : "an older");
++	}
+ 	if (ns > __atomic_load_n(&sweet_fps_sw_max, __ATOMIC_RELAXED)) {
+ 		__atomic_store_n(&sweet_fps_sw_max, ns, __ATOMIC_RELAXED);    /* (statistics: a race loses one sample) */
+ 	}
+@@ -1962,6 +2103,11 @@ AppleCLCD::showPending(const uint8_t *re
+ 	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
+ 	memcpy(fPendHold, held, sizeof(held));
+ 	IOLockUnlock(fLock);
++	if (dropped[0] != NULL || dropped[1] != NULL || dropped[2] != NULL || dropped[3] != NULL) {
++		sweet_fps2_lk(true);
++		sweet_fps2.dropped++;   /* patch 2180 */
++		sweet_fps2_lk(false);
++	}
+ 	sweet_hold_set(dropped, false);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+@@ -2691,7 +2837,8 @@ IOMobileFramebufferUserClient::externalM
+ 		break;
+ 	case kSweetFBSwapWait:
+ 		if (args->scalarInputCount >= 1) {
+-			ret = fFB->swapWait((uint32_t)args->scalarInput[0]);
++			ret = fFB->swapWait((uint32_t)args->scalarInput[0], args->scalarInputCount >= 2 ? args->scalarInput[1] : 0,
++			    args->scalarInputCount >= 3 ? args->scalarInput[2] : 0);
+ 		}
+ 		break;
+ 	default:

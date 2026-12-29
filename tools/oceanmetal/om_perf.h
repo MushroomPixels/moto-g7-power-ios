@@ -70,6 +70,10 @@ struct om_perf {
 	 * the kernel's clean because their IOSurface seed had not changed since the last clean
 	 * (OCEANMETAL_SEED_SKIP=1), with their bytes */
 	uint64_t res_read_imports, res_seed_skips, res_seed_skip_bytes;
+	/* render.c m8_draw_body, where a draw's time goes besides the emitter: the bindings (buffer /
+	 * texture views, keeping each resource with the command buffer), the arena tables (border
+	 * colours, texture tables) */
+	uint64_t draw_bind_ticks, draw_table_ticks;
 };
 
 #endif

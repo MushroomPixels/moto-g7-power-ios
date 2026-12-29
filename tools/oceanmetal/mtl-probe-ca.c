@@ -890,6 +890,8 @@ perf_report(const char *what, const struct om_perf *a, const struct om_perf *b, 
 	say_stage(&d, ", encoder", d.renc_new_ticks, frames);
 	say_stage(&d, ", draws", d.draw_ticks, frames);
 	say_stage(&d, " (emitter", d.emit_ticks, frames);
+	say_stage(&d, ", bindings", d.draw_bind_ticks, frames);
+	say_stage(&d, ", tables", d.draw_table_ticks, frames);
 	say(")");
 	say_stage(&d, ", om_note", d.note_ticks, frames);
 	say_per(" (calls ", d.note_calls, frames);

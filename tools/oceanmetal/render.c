@@ -1443,6 +1443,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			ds.scissor[2] = 1;
 		}
 	}
+	uint64_t tb0 = mach_absolute_time();
 	ds.cull_mode = st->cull;
 	ds.front_cw = st->winding == 0;
 	for (int i = 0; i < 4; i++) {
@@ -1479,6 +1480,8 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (P->has_fb && !fail) {
 		fail = fc_fallback_bind(enc, st, cb, &P->fb, &ds.fs);
 	}
+	uint64_t tb1 = mach_absolute_time();
+	OM_PERF_ADD(draw_bind_ticks, tb1 - tb0);
 	/* border colours, indirect texture tables: arena memory */
 	id aobj = NULL;
 	uint64_t aoff = 0;
@@ -1520,6 +1523,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 	}
+	OM_PERF_ADD(draw_table_ticks, mach_absolute_time() - tb1);
 	struct oa5_draw dd = *d;
 	if (ibuf) {
 		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0, NULL, NULL };

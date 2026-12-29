@@ -227,6 +227,8 @@ om_perf_window(uint64_t n, uint64_t enc_ticks)
 		put_ms2(&l, "), draws ", US(draw_ticks));
 		put_per(&l, " x", D(draws), n);
 		put_ms2(&l, " (emitter ", US(emit_ticks));
+		put_ms2(&l, ", bindings ", US(draw_bind_ticks));
+		put_ms2(&l, ", tables ", US(draw_table_ticks));
 		put_ms2(&l, "), om_note ", US(note_ticks));
 		put_per(&l, " x", D(note_calls), n);
 		line_emit(&l);

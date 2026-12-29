@@ -661,3 +661,120 @@ Read:
 - `sampler with maxAnisotropy` lines and `, A an` in the pass log: if the big passes' draws are
   anisotropic, one more boot with `--caenv "backboardd OCEANMETAL_ANISO_MAX=1"` (compare screenshots);
 - screenshots: the wallpaper exactly as before. Anything wrong: drop the option (default off).
+
+## 10. Boot 147: the per-frame fixed costs (luma boost, scanout publish, driver CPU per draw)
+
+Log `device-info/logs/live-20261228-191913.txt`. Even an idle frame is `3.94 720x1520 CS 3 (1 bl, 12 KB)
+luma_boost_lph(32)` + `1.74 blit` (the publish), plus ~1 ms of pre-GPU sync; busy frames end with a 2.3-4 ms
+luma boost pass. Driver CPU: 61 µs per CoreAnimation draw (28 of them the emitter) against 46 (15.6) in
+mtl-probe's 50-layer frame; encode 20-31 ms per frame on home / Control Center.
+
+### 10.1 What the luma boost pass is (QuartzCore 20H392, read-only disassembly; facts only)
+
+- `luma_boost_lph`: `rgb += u.x * u.z * lut(dot(rgb, Rec.709) * u.y)`, alpha kept; `lut` is a 128x1 R8
+  curve (`MetalContext::bind_luma_boost` computes it once); framebuffer fetch, so every pixel of the
+  target is read and written: a full-screen pass every frame.
+- CA draws it in `render_prepared_layers` when `Display::luma_boost_scale()` is not 0 (it skips the draw
+  itself at 0), with `u.x = scale × a global`, `u.y, u.z = 1` or powers of the EDR factor.
+- `IOMFBDisplay::begin_update` sets the scale: only on devices `CADeviceNeedsLumaBoost` lists (22
+  `MGGetProductType` hashes: the OLED iPhones; this phone passes as one), as a function of
+  `sdr_nits × edr_headroom × IOMFB "Brightness_Scale" / reference`: 1 below a low threshold, a polynomial
+  ramp above it, 0 from the upper threshold, faded in / out over frames. So it is CA's low-brightness boost
+  for OLED panels; this phone's LCD does not need it, and the scale says the panel brightness CA believes in
+  is low (nobody sets `sdr_nits`: CoreBrightness's backlight path is off unless `sweetbl=1`).
+- It cannot go into the publish blit: the 2D engine only copies bits. Drawing it straight into the panel
+  surface would need it to be the frame's last full-screen draw and would leave the private copy unboosted
+  (CA's next frame Loads it): not done.
+
+Changes (`tools/oceanmetal/render.c luma_skip`): its uniforms are logged (`luma boost: u (a, b, c) / 1000,
+boost x.z N / 1000: drawn ...; V vertices, viewport WxH, scissor ...; left out K of M`: the first 4 and
+every change, 40 lines); it is left out when `u.x * u.z` is 0 (the identity); `OCEANMETAL_LUMA_BOOST=0`
+leaves every luma boost draw out (not the identity: dark tones are not lifted). Expected with
+`OCEANMETAL_LUMA_BOOST=0`: −2.3 to −4 ms GPU per frame, every frame, and on idle frames most of the 3.94 ms
+pass. A cleaner later fix is on the brightness side (a backlight / nits path CA believes, so its scale
+reaches 0); not attempted without a boot.
+
+### 10.2 Scanout publish
+
+- **The private copy was cleaned before every frame.** `flush_targets` marks every IOSurface target dirty
+  on a command buffer's first range ("anyone may have drawn into them"); the scanout private copy has the
+  panel surface as `r->surf`, so its 4.4 MB were cleaned with OGPU_SYNC before every frame (the
+  `pre-GPU sync 0.92-1.0 ms (1.5-2.5 OGPU_SYNC)` of idle frames). It is our own memory and our CPU writes
+  set `dirty`: no longer marked. `OCEANMETAL_SCAN_CLEAN=1` restores it. Expected: pre-GPU sync ~1 → ~0.05 ms
+  per frame on CA's render thread.
+- **Dirty-rectangle publish** (`OCEANMETAL_SCANOUT_DIRTY`, default on; `=0` whole frames): the 2D blit copies
+  the union of the command buffer's draw rectangles (viewport ∩ scissor) instead of the whole 720x1520;
+  whole after a clear, a GMEM pass, any blit / compute write, a CPU write, an M5 draw, or when nothing was
+  tracked. Correct because the panel holds the last frame shown (ours, or the kernel's copy of the other
+  swap surface: CA alternates IOSurface 1 and its own, e.g. 25) and CA redraws in a surface all that changed
+  since that surface was last drawn. Without CA's dirty regions every frame is full damage: no change; with
+  `M9_DIRTY_REGIONS=1` small updates (clock, cursor, typing) publish a few kpx instead of 1094 (the 1.5-1.8 ms
+  blit scales with the area). Publish line: `dirty rectangles N of M, avg K kpx a publish`.
+  mtl-probe `scanout dirty publish`: frame A, the panel surface scribbled by the CPU, frame B (Load, scissor
+  64x64): only the square republished (inside wrong 0, outside scribble kept = all).
+- Not done: rendering the final pass straight into the panel surface (boot 119's tearing / half-drawn
+  frames; the publish is what makes the panel see only finished frames).
+
+### 10.3 Driver CPU per draw
+
+- **Write-combined memory.** The command stream and the arena (texture tables, border colours) are GPU
+  memory mapped write-combined. The emitter wrote them a dword at a time, and the indirect texture-table code
+  read back from them (`d[5] |= ...`: an uncached load per texture; CA's specialised FS use 31-slot tables,
+  2 KB per stage and draw, plus a 2 KB memset). The PC runs the same emitter at 0.4 µs per draw (m8-host
+  bench): 15.6-28 µs on the phone is memory-bound. Now (`OCEANMETAL_EMIT_SCRATCH`, default on; `=0` the old
+  way) each draw is emitted into cached scratch (dwords, tables, border colours) and copied with one memcpy
+  each. Same bytes at the same place: m8-host's bench compares the scratch-and-copy stream with the direct
+  one (check.sh via m8-check.py). Expected: emitter 28 → ~5-10 µs per draw, i.e. −2 to −4 ms of encode on
+  frames of 80-180 draws [inf: the WC cost per store is not measured]; mtl-probe prints the A/B
+  (`CA frame timing (specialised, OCEANMETAL_EMIT_SCRATCH=0)` against the default run's emitter ms).
+- CA's own buffers (`MetalBufferPool::allocate_buffer`: `newBufferWithLength:options:0`) are cached, so the
+  pushed-constant copies from them are not the WC problem (set*Bytes already uses a cached copy).
+- **Breakdown for the rest**: the `frame CPU` line and the probe's CPU line split draws into `emitter`,
+  `bindings` (buffer / texture views and keeping resources) and `tables` (arena allocations); the remaining
+  ~30 µs per draw outside the emitter is to be located from those.
+
+### 10.4 Tiled render target (measurement first)
+
+Boot 151's TILED timing: ~1 ms per full-screen draw is fill / blend into the linear sysmem target, texture
+fetch ~20 %. Mesa renders TILE5_3 resources in sysmem (fd5_gmem.c `emit_mrt`: COLOR_TILE_MODE from the
+resource when not binning). The emitter now takes a colour buffer tile mode (MRT and the framebuffer-fetch
+descriptor: TILE_MODE, PITCHALIGN as a tiled texture). Probe only: `-oceanSetTiledTarget:` marks a 768x1536
+BGRA8 texture of our own tiled (no clear: the clear quad writes linear; no GMEM; nothing else reads it), the
+blit encoder's `-oceanUntileTexture:toTexture:` untiles it on the 2D engine. mtl-probe `tiled target`:
+`50 layers into 768x1536 BGRA8, GPU per frame: opaque linear X / tiled Y ms, source-over linear X / tiled Y
+ms; untiled tiled frame against the linear one: N/N pixels equal`. If tiled is clearly faster and the
+pixels are equal: a tiled scanout private copy, untiled by the publish blit (and the CPU readers of the
+private copy: getBytes / CPU blit steps / the CPU publish through a 2D untile first), is the next step; the
+clear quad and the first-frame copy of the panel would need the tiled form too.
+
+### 10.5 Also fixed in this round
+
+- mtl-probe `CA frame: generic fallback: FAIL` (every boot since 07:41): the test's miss set
+  (`fc_noise_width` 7 without noise texture / scale) adds NaN and compiles to a constant-0 FS, and it had
+  reached the cache through the console's fc-miss lines; not a driver bug. docs/metal-ca-variants.md §8 has
+  the details; the test now uses `fc_clamp_color` 1 and prints `generic-fallback draws N of M`.
+- `OCEANMETAL_SEED_SKIP=1` (boots 149/150: Control Center cut by a band): some writer changes surfaces
+  without a seed bump. A skip now also needs an unchanged sampled hash of the surface (256 words of the
+  coherent CPU view); a surface caught changing under the same seed is logged (`seed skip: IOSurface N
+  (WxH, K KB) changed without a seed bump`) and never skipped again. Still opt-in (a change between two
+  samples can be missed); the log line says which surfaces the unlocking writer owns (`SWEET SURF: <proc>
+  create id N`).
+
+**Next boot (E)**: the base payload (it already has `OCEANMETAL_PASSLOG=60`); everything above but the luma
+boost skip is default on. Read:
+- `frame CPU ...: draws X xN (emitter E, bindings B, tables T)`: E per draw against boot 147's 28 µs (home,
+  Control Center); mtl-probe `CA frame timing (specialised TimgA2Xhf_Isrc/A1)` emitter ms against
+  `(specialised, OCEANMETAL_EMIT_SCRATCH=0)`;
+- `frames2:` `pre-GPU sync` ~0.05 ms (was 0.9-1.0 on idle frames);
+- `luma boost: u (...)` lines: the scale CA uses and whether it ever reaches 0;
+- `display scanout surface: published ... dirty rectangles N of M, avg K kpx` (full damage: K ≈ 1094);
+- mtl-probe: `scanout dirty publish ... : PASS`, `tiled target: ... ms ... N/N pixels equal`, `generic
+  fallback: PASS` with `generic-fallback draws 50 of 50` (the first real test of the generic shader on the
+  GPU), all other CA frame lines PASS;
+- screenshots unchanged.
+If anything is wrong: `OCEANMETAL_EMIT_SCRATCH=0`, `OCEANMETAL_SCANOUT_DIRTY=0`, `OCEANMETAL_SCAN_CLEAN=1`.
+
+**Then (F)**: E plus `--caenv "backboardd OCEANMETAL_LUMA_BOOST=0"` (and `M9_DIRTY_REGIONS=1` in front of
+the command for the dirty publish): `left out K of M` in the luma lines, the `luma_boost_lph` passes gone
+from `frame passes:`, idle frames' GPU exec ~4.1 → ~2 ms, busy frames −2 to −4 ms; screenshots slightly
+darker in dark areas (the boost no longer lifts them), nothing else different.

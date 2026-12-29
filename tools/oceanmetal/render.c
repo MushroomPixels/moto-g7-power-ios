@@ -1358,7 +1358,7 @@ gt_tex_kb(const struct oa5_draw_state *ds, uint32_t *tiled)
 }
 
 /*
- * CoreAnimation's luma boost (docs/60fps-plan.md section 9): on the devices CADeviceNeedsLumaBoost
+ * CoreAnimation's luma boost (docs/60fps-plan.md section 10): on the devices CADeviceNeedsLumaBoost
  * lists (OLED iPhones; this phone passes as one) CA ends a frame with a full-screen
  * framebuffer-fetch draw of luma_boost_lph: rgb += u.x * u.z * lut(luma(rgb) * u.y), a 128-texel
  * curve; u.x is the display's luma_boost_scale (1 at low panel brightness, 0 from a threshold up,

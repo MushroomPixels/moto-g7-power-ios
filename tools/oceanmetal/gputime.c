@@ -457,6 +457,12 @@ om_gt_finish(struct om_cb *c, int ok)
 		sum += b - a;
 	}
 	c->gt_exec = good ? sum : 0;
+	c->gt_first = c->gt_last = 0;
+	for (uint32_t i = 0; good && i < c->ngt; i++) {         /* cmdbuf.c frames4: where the frame sat on the GPU */
+		uint64_t a = g_gt_cpu[2 * c->gt_slot[i]], b = g_gt_cpu[2 * c->gt_slot[i] + 1];
+		c->gt_first = i == 0 || a < c->gt_first ? a : c->gt_first;
+		c->gt_last = b > c->gt_last ? b : c->gt_last;
+	}
 	if (good) {
 		os_unfair_lock_lock(&g_gw_lock);
 		g_gw.frames++;

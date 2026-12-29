@@ -1181,6 +1181,225 @@ static struct {
 	uint64_t p0[FLP_N];
 } g_fl = { .every = ~0ull };
 
+/*
+ * The frames4 line (docs/60fps-plan.md section 14): the GPU window of the frames whose passes were
+ * timed, cut at the first submit ioctl, the first pass's start and the last pass's end on the GPU
+ * (always-on counter), and the completion thread's OGPU_WAIT:
+ *   frames4: per frame (K of N timed): GPU window W = setup S (resource list, pre-GPU sync, IB copy) +
+ *   submit ioctl I + to the first pass Q (behind earlier GPU work B, in J frames) + passes P (gaps
+ *   between them G) + fence to the completion thread F (of it busy with earlier frames C) + retirement R
+ *   (post-GPU sync, publish, status) ms; in flight at submit avg A max X; GPU idle before a frame avg D
+ *   ms (back to back M); commit to commit avg T ms (<= 18 ms a, <= 35 ms b, longer c); slowest window
+ *   Y = S + I + Q + P + F + R; clock offset from the window's best fence-to-wake (jumps Z)
+ * The GPU clock and the host clock tick from the same 19.2 MHz crystal but from different origins:
+ * the offset is taken as the smallest (completion thread wake - last pass end) of the window, so Q
+ * is too long and F too short by the best wake-up latency (tens of us); Q + F is exact. B: the
+ * previous timed command buffer's last pass ended after this one's submit (it queued behind it). C:
+ * the completion thread entered its OGPU_WAIT after the frame's last pass ended (it was retiring
+ * earlier work). All sums in ns.
+ */
+static struct {
+	uint64_t n, w, s, ioc, q, b, nb, p, g, f, cbusy, r, inflight, inflight_max, idle, nidle, b2b;
+	uint64_t c2c, nc2c, c2c_bin[3], jumps;
+	int64_t sum_a, sum_bq, min_a;                   /* a = wake - last end (host - GPU), bq = first start - ioctl end */
+	uint64_t slow_w, slow_s, slow_i, slow_q, slow_p, slow_f, slow_r;
+} g_f4;
+static struct {
+	uint64_t prev_last, prev_commit;                /* the previous timed frame's last pass end (GPU ticks), commit (host ticks) */
+	int64_t off;                                    /* host ns - GPU ns, the last window's estimate */
+	int off_ok;
+} g_f4p;
+
+static int64_t
+f4_ns(uint64_t host)
+{
+	return (int64_t)(host_seconds(host) * 1e9);
+}
+
+static int64_t
+f4_gns(uint64_t gpu)
+{
+	return (int64_t)(gpu * 625u / 12u);     /* 19.2 MHz ticks: 52.083 ns */
+}
+
+/* g_fl_lock held: a retired frame's timeline (fl_frame) */
+static void
+f4_frame(const struct om_cb *c, uint64_t gwin)
+{
+	if (c->t_kernel_start && g_f4p.prev_commit && c->t_kernel_start > g_f4p.prev_commit) {
+		uint64_t d = (uint64_t)(f4_ns(c->t_kernel_start - g_f4p.prev_commit));
+		g_f4.c2c += d;
+		g_f4.nc2c++;
+		g_f4.c2c_bin[d <= 18000000u ? 0 : d <= 35000000u ? 1 : 2]++;
+	}
+	if (c->t_kernel_start) {
+		g_f4p.prev_commit = c->t_kernel_start;
+	}
+	if (!c->gt_exec || !c->gt_first || c->gt_last <= c->gt_first || !c->t_ioc1 || !c->t_kw ||
+	    c->t_kw < c->t_ioc1 || c->t_gpu_end < c->t_kw || c->t_ioc0 < c->t_gpu_start) {
+		return;
+	}
+	int64_t kw = f4_ns(c->t_kw), kwe = f4_ns(c->t_kwe), ioc1 = f4_ns(c->t_ioc1);
+	int64_t first = f4_gns(c->gt_first), last = f4_gns(c->gt_last);
+	int64_t a = kw - last, bq = first - ioc1;
+	if (!g_f4p.off_ok || a < g_f4p.off - 1000000000ll || a > g_f4p.off + 1000000000ll) {
+		if (g_f4p.off_ok) {
+			g_f4.jumps++;   /* the GPU counter restarted (power collapse?) or nonsense: a new origin */
+		}
+		g_f4p.off = a;
+		g_f4p.off_ok = 1;
+		g_f4p.prev_last = 0;
+		uint64_t c2c = g_f4.c2c, nc2c = g_f4.nc2c, b0 = g_f4.c2c_bin[0], b1 = g_f4.c2c_bin[1], b2 = g_f4.c2c_bin[2];
+		uint64_t jumps = g_f4.jumps;
+		om_memset(&g_f4, 0, sizeof(g_f4));      /* the timeline sums of this window start again */
+		g_f4.c2c = c2c;
+		g_f4.nc2c = nc2c;
+		g_f4.c2c_bin[0] = b0;
+		g_f4.c2c_bin[1] = b1;
+		g_f4.c2c_bin[2] = b2;
+		g_f4.jumps = jumps;
+		g_f4.min_a = a;
+	}
+	if (g_f4.n == 0 || a < g_f4.min_a) {
+		g_f4.min_a = a;
+	}
+	int64_t off = g_f4.min_a < g_f4p.off ? g_f4.min_a : g_f4p.off;
+	g_f4.n++;
+	gwin = (uint64_t)f4_ns(gwin);
+	g_f4.w += gwin;
+	uint64_t s = (uint64_t)f4_ns(c->t_ioc0 - c->t_gpu_start), ioc = (uint64_t)(ioc1 - f4_ns(c->t_ioc0));
+	uint64_t p = (uint64_t)(last - first), x = (uint64_t)f4_gns(c->gt_exec), g = p > x ? p - x : 0;
+	uint64_t r = (uint64_t)f4_ns(c->t_gpu_end - c->t_kw);
+	int64_t q = bq + off, f = a - off;
+	g_f4.s += s;
+	g_f4.ioc += ioc;
+	g_f4.p += p;
+	g_f4.g += g;
+	g_f4.r += r;
+	g_f4.sum_a += a;
+	g_f4.sum_bq += bq;
+	if (g_f4p.prev_last) {
+		int64_t pl = f4_gns(g_f4p.prev_last);
+		if (pl + off > ioc1) {          /* the GPU was still on earlier work when this one was submitted */
+			g_f4.b += (uint64_t)(pl + off - ioc1);
+			g_f4.nb++;
+		}
+		if (first >= pl && first - pl < 1000000000ll) {
+			g_f4.idle += (uint64_t)(first - pl);
+			g_f4.nidle++;
+			g_f4.b2b += first - pl < 200000 ? 1u : 0u;
+		}
+	}
+	g_f4p.prev_last = c->gt_last;
+	if (kwe > last + off) {                 /* the completion thread was not waiting yet: retiring earlier work */
+		int64_t cb = kwe - (last + off);
+		int64_t cbf = cb < f ? cb : (f > 0 ? f : 0);
+		g_f4.cbusy += (uint64_t)cbf;
+	}
+	g_f4.inflight += c->inflight;
+	g_f4.inflight_max = c->inflight > g_f4.inflight_max ? c->inflight : g_f4.inflight_max;
+	if (gwin > g_f4.slow_w) {
+		g_f4.slow_w = gwin;
+		g_f4.slow_s = s;
+		g_f4.slow_i = ioc;
+		g_f4.slow_q = q > 0 ? (uint64_t)q : 0;
+		g_f4.slow_p = p;
+		g_f4.slow_f = f > 0 ? (uint64_t)f : 0;
+		g_f4.slow_r = r;
+	}
+}
+
+/* NS (nanoseconds) as milliseconds with two decimals */
+static void
+put_nms(struct line *l, uint64_t ns)
+{
+	uint64_t us = (ns + 500u) / 1000u;
+	char b[4] = { '.', (char)('0' + us % 1000 / 100), (char)('0' + us % 100 / 10), 0 };
+	put_u(l, us / 1000);
+	put_s(l, b);
+}
+
+static void put_per(struct line *l, uint64_t v, uint64_t n);
+
+/* g_fl_lock held: the frames4 line of the window (N frames), then a new window of it */
+static void
+f4_emit(uint64_t nframes)
+{
+	struct line l;
+	uint64_t n = g_f4.n, k = n ? n : 1;
+	int64_t qa = n ? g_f4.sum_bq / (int64_t)n + g_f4.min_a : 0, fa = n ? g_f4.sum_a / (int64_t)n - g_f4.min_a : 0;
+	line_begin(&l);
+	put_s(&l, "frames4: per frame (");
+	put_u(&l, n);
+	put_s(&l, " of ");
+	put_u(&l, nframes);
+	put_s(&l, " timed): GPU window ");
+	put_nms(&l, g_f4.w / k);
+	put_s(&l, " = setup ");
+	put_nms(&l, g_f4.s / k);
+	put_s(&l, " (resource list, pre-GPU sync, IB copy) + submit ioctl ");
+	put_nms(&l, g_f4.ioc / k);
+	put_s(&l, " + to the first pass ");
+	put_nms(&l, qa > 0 ? (uint64_t)qa : 0);
+	put_s(&l, " (behind earlier GPU work ");
+	put_nms(&l, g_f4.b / k);
+	put_s(&l, ", in ");
+	put_u(&l, g_f4.nb);
+	put_s(&l, " frames) + passes ");
+	put_nms(&l, g_f4.p / k);
+	put_s(&l, " (gaps ");
+	put_nms(&l, g_f4.g / k);
+	put_s(&l, ") + fence to the completion thread ");
+	put_nms(&l, fa > 0 ? (uint64_t)fa : 0);
+	put_s(&l, " (of it busy with earlier frames ");
+	put_nms(&l, g_f4.cbusy / k);
+	put_s(&l, ") + retirement ");
+	put_nms(&l, g_f4.r / k);
+	put_s(&l, " ms; in flight at submit avg ");
+	put_per(&l, g_f4.inflight, k);
+	put_s(&l, " max ");
+	put_u(&l, g_f4.inflight_max);
+	put_s(&l, "; GPU idle before a frame avg ");
+	put_nms(&l, g_f4.nidle ? g_f4.idle / g_f4.nidle : 0);
+	put_s(&l, " ms (back to back ");
+	put_u(&l, g_f4.b2b);
+	put_s(&l, " of ");
+	put_u(&l, g_f4.nidle);
+	put_s(&l, ")");
+	line_emit(&l);
+	line_begin(&l);
+	put_s(&l, "frames4: commit to commit avg ");
+	put_nms(&l, g_f4.nc2c ? g_f4.c2c / g_f4.nc2c : 0);
+	put_s(&l, " ms (<= 18 ms ");
+	put_u(&l, g_f4.c2c_bin[0]);
+	put_s(&l, ", <= 35 ms ");
+	put_u(&l, g_f4.c2c_bin[1]);
+	put_s(&l, ", longer ");
+	put_u(&l, g_f4.c2c_bin[2]);
+	put_s(&l, "); slowest GPU window ");
+	put_nms(&l, g_f4.slow_w);
+	put_s(&l, " = setup ");
+	put_nms(&l, g_f4.slow_s);
+	put_s(&l, " + ioctl ");
+	put_nms(&l, g_f4.slow_i);
+	put_s(&l, " + to the first pass ");
+	put_nms(&l, g_f4.slow_q);
+	put_s(&l, " + passes ");
+	put_nms(&l, g_f4.slow_p);
+	put_s(&l, " + fence to the completion thread ");
+	put_nms(&l, g_f4.slow_f);
+	put_s(&l, " + retirement ");
+	put_nms(&l, g_f4.slow_r);
+	put_s(&l, " ms; GPU clock offset from the best fence-to-wake (clock jumps ");
+	put_u(&l, g_f4.jumps);
+	put_s(&l, ")");
+	line_emit(&l);
+	if (n) {
+		g_f4p.off = g_f4.min_a;
+	}
+	om_memset(&g_f4, 0, sizeof(g_f4));
+}
+
 static void
 fl_perf(uint64_t *v)
 {
@@ -1412,6 +1631,7 @@ fl_emit(uint64_t now)
 		put_u(&l, p[FLP_SWAP_B] / n >> 10);
 		put_s(&l, " KB)");
 		line_emit(&l);
+		f4_emit(n);     /* the frames4 lines: where the GPU window goes, frames in flight, frame pacing */
 	}
 	om_gt_window_emit();    /* gputime.c: the window's "GPU passes" line (OCEANMETAL_GPU_TIME), a new window */
 	/* omperf.c: the window's per-frame CPU breakdown (frame CPU: ...), the next window's start */
@@ -1480,6 +1700,7 @@ fl_frame(struct om_cb *c, int ok)
 		}
 		g_fl.steps += c->t_steps;
 		g_fl.post += c->t_post;
+		f4_frame(c, gpu);
 	}
 	os_unfair_lock_unlock(&g_fl_lock);
 }
@@ -1572,6 +1793,9 @@ static int g_thread_state;              /* 0 not started, 1 running, -1 could no
 static int g_ct_idle;                   /* sched lock: the completion thread sleeps on g_wake (commit signals) */
 static struct om_health g_health;       /* sched lock */
 static uint64_t g_progress_ms;          /* the completion thread's last progress (atomic) */
+/* the frames4 line: when the completion thread entered and left its latest OGPU_WAIT (sched lock;
+ * s_retired copies them into the command buffers that wait retired) */
+static uint64_t g_kwe_at, g_kw_at;
 
 _Static_assert(OM_EIO == 5 && OM_ENXIO == 6 && OM_EBADF == 9 && OM_ENOMEM == 12 && OM_EINVAL == 22 &&
     OM_ENOTTY == 25 && OM_ENOSPC == 28 && OM_ETIMEDOUT == 60, "m10core.h's errno values are Darwin's");
@@ -2241,6 +2465,11 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	OM_PERF_ADD(ioctl_ticks, t3 - t2);
 	OM_PERF_ADD(submits, 1);
 	OM_PERF_ADD(submit_ticks, t3 - t0);
+	if (c->nsubmit == 0) {          /* frames4: the first range's ioctl, and what was in flight then */
+		c->t_ioc0 = t2;
+		c->t_ioc1 = t3;
+		c->inflight = g_sched.njobs;
+	}
 	c->t_ioctl += t3 - t2;
 	c->nsubmit++;
 	c->seq = s;
@@ -2326,6 +2555,8 @@ s_retired(void *ctx, struct om_job *j)
 		}
 	}
 	c->t_gpu_end = mach_absolute_time();
+	c->t_kwe = g_kwe_at;    /* frames4: the OGPU_WAIT that saw it finish */
+	c->t_kw = g_kw_at;
 	int fail = om_job_fail(j, c->bad_fail ? c->bad_fail : OM_FAIL_INTERNAL);
 	if (fail == OM_FAIL_TIMEOUT && j->aborted) {
 		c->why = "the kernel aborted its GPU work: it held the oldest submit when the GPU hung, faulted or ran past "
@@ -2375,8 +2606,12 @@ completion_main(void *arg)
 		OM_PERF_ADD(ct_kwaits, t > 0);
 		/* bounded steps: the kernel ends every submit itself (its time limit), the watchdog covers
 		 * a kernel that does not */
+		uint64_t kwe = mach_absolute_time();
 		int r = t > 0 ? kwait(seq, lim ? 1000u : 0u, &res, &done) : 0;
+		uint64_t kw = mach_absolute_time();
 		os_unfair_lock_lock(&g_sched_lock);
+		g_kwe_at = kwe;
+		g_kw_at = kw;
 		if (t > 0) {
 			if (r != 0 && om_errno_lost(-r)) {
 				health_lose(om_errno_lost(-r), 0);

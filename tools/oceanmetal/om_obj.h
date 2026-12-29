@@ -464,6 +464,13 @@ struct om_cb {
 	struct om_gt_pass gt_pass[OM_GT_PASSES];
 	/* the frames2 line (cmdbuf.c): this command buffer's post-GPU sync and CPU steps (ticks) */
 	uint64_t t_post, t_steps;
+	/* the frames4 line (cmdbuf.c, docs/60fps-plan.md section 14): host ticks around the first
+	 * submit ioctl, when the completion thread entered / left the OGPU_WAIT that saw it finish,
+	 * the command buffers in flight at its first submit (it included), and (gputime.c) its first
+	 * pass's start and last pass's end on the GPU's always-on counter (19.2 MHz; 0: not timed) */
+	uint64_t t_ioc0, t_ioc1, t_kwe, t_kw;
+	uint32_t inflight;
+	uint64_t gt_first, gt_last;
 	/* surface.c's GPU publish of the display's scanout surface: the target (index + 1; 0: none)
 	 * whose finished frame the last GPU work of this command buffer blits into the panel's memory,
 	 * and that blit's timestamp slot */

@@ -1541,8 +1541,9 @@ gt_tex_kb(const struct oa5_draw_state *ds, uint32_t *tiled)
  * curve; u.x is the display's luma_boost_scale (1 at low panel brightness, 0 from a threshold up,
  * CA skips the draw itself at 0). Boot 147: 2.3-4 ms of GPU per frame, every frame. Here:
  *  - u.x * u.z == 0 (in half precision): the draw is the identity, left out;
- *  - OCEANMETAL_LUMA_BOOST=0: every luma boost draw is left out (not the identity: dark tones are
- *    not lifted; the boost compensates an OLED panel at low brightness, this one is an LCD);
+ *  - by default every luma boost draw is left out (not the identity: dark tones are not lifted;
+ *    the boost compensates an OLED panel at low brightness, this one is an LCD; boot 173: GPU exec
+ *    16.7 -> 13.9 ms; the user chose off 2026-12-29). OCEANMETAL_LUMA_BOOST=1 draws it again;
  *  - the uniforms are logged: the first 4 draws and every change (40 lines at most).
  */
 static float
@@ -1566,7 +1567,7 @@ luma_mode(void)
 	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
 	if (o < 0) {
 		const char *e = getenv("OCEANMETAL_LUMA_BOOST");
-		o = !(e && e[0] == '0' && e[1] == 0);
+		o = e && e[0] == '1' && e[1] == 0;     /* default 0: left out */
 		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
 	}
 	return o;
@@ -1617,8 +1618,8 @@ luma_skip(id enc, const struct oa5_draw *d)
 		} else {
 			put_s(&l, "not readable (no FS buffer 1 with a CPU view)");
 		}
-		put_s(&l, skip ? (identity ? ": identity, left out" : ": left out (OCEANMETAL_LUMA_BOOST=0)")
-			      : ": drawn (OCEANMETAL_LUMA_BOOST=0 leaves it out)");
+		put_s(&l, skip ? (identity ? ": identity, left out" : ": left out (default; OCEANMETAL_LUMA_BOOST=1 draws it)")
+			      : ": drawn (OCEANMETAL_LUMA_BOOST=1)");
 		put_s(&l, "; ");
 		put_u(&l, d->vertex_count);
 		put_s(&l, " vertices, viewport ");

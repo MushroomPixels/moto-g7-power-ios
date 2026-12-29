@@ -1785,3 +1785,7 @@ Expected (estimates):
 - `pre` −5 to −15 µs per Clear pass (the clear's WC stores), i.e. −1 to −3 µs per draw at 5-10 draws
   a pass;
 - om_note −0.05 to −0.1 ms per frame (~230 more calls lock-free, 7 in 8 untimed).
+
+**Luma boost default (2026-12-29):** OceanMetal now leaves every luma boost draw out by default (the
+user chose off: this LCD panel does not need the OLED low-brightness lift; boot 173: GPU exec
+16.7 → 13.9 ms). `OCEANMETAL_LUMA_BOOST=1` draws it again; `=0` above is now the default.

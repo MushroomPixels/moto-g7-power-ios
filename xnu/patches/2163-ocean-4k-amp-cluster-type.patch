@@ -1,0 +1,43 @@
+ocean: 4k: CPUs without an ADT cluster-type are P on the AMP kernel (workqueue width was 0)
+
+The 4 KiB kernel (TOPAZ_4K) is built with __ARM_AMP__, so it runs the Edge
+scheduler, whose qos_max_parallelism() is the number of E + P CPUs (E only
+for BG/MT). The Gold-only ADT (cpus=4, no --eight-cores) has no cluster-type
+property, so ml_parse_cpu_topology() left all four CPUs CLUSTER_TYPE_SMP
+(boot 157-159 log: "SWEET CPU: topology cpu=0 ... type=SMP"). Then E + P = 0
+and the workqueue's wq_max_parallelism[] was 0 for every QoS:
+workq_constrained_allowance() never admitted a constrained (non-overcommit)
+thread request, so work sent to a global queue (or a queue targeting one)
+never ran, and every dispatch_sync / XPC / MobileGestalt reply behind it
+waited forever. SpringBoard and lsd had only the main thread and one idle
+workqueue thread; bsdthread_ctl(QOS_MAX_PARALLELISM) also told libdispatch 0.
+
+On the AMP kernel a CPU with no (or an unknown) cluster-type is now P. pset
+creation already treated every non-E CPU as PSET_AMP_P, so this only makes
+the topology counts agree with that. The eight-core ADT (P and E given) and
+the 16 KiB kernel (no __AMP__, Clutch: width = logical CPUs) are unchanged.
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a1f2a91..763032d 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1039,6 +1039,19 @@ ml_parse_cpu_topology(void)
+ 		} else if (cluster_type == 'P') {
+ 			cpu->cluster_type = CLUSTER_TYPE_P;
+ 		}
++#if defined(SWEET) && __AMP__
++		/*
++		 * ocean: an AMP kernel (TOPAZ_4K) only knows E and P clusters.
++		 * The Edge scheduler's qos_max_parallelism() counts E + P CPUs,
++		 * so CPUs left as SMP (an ADT without cluster-type, e.g. the
++		 * 4-CPU Gold-only ADT) give a width of 0 for every QoS, and the
++		 * workqueue then never admits a constrained (non-overcommit)
++		 * thread request. pset creation already treats non-E as P.
++		 */
++		if (cpu->cluster_type == CLUSTER_TYPE_SMP) {
++			cpu->cluster_type = CLUSTER_TYPE_P;
++		}
++#endif
+ 
+ 		topology_info.cluster_type_num_cpus[cpu->cluster_type]++;
+ 

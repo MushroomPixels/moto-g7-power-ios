@@ -24,6 +24,8 @@ same A73/A53 pairing. What ocean adds is listed below.
 | `xnu/patches/2160-ocean-4k-early-console.patch` | The 4 KiB base maps the Redmi splash buffer at 0x5c000000 (VA=PA, Normal-NC), which is not RAM on ocean. It also never mapped `OCEAN_EARLY_FB_BOOT_VA`, which 2004's early console draws through, so the first breadcrumb after the MMU comes on would have faulted. The 4 KiB build now makes the same TTBR0 and KVA aliases as the 16 KiB build, from 2 MB blocks: three blocks for the splash buffer (0x90000000-0x905fffff, Normal-NC) and the block 0xef000000 with the ramoops zone (Device). The 16 KiB code is unchanged. |
 | `xnu/patches/2161-ocean-4k-gpu-user-pages.patch` | On the 4 KiB kernel a 64-bit task's vm_map still uses 16 KiB pages (`mach_loader.c`), so `OGPU_ALLOC` now rounds and aligns to the larger of PAGE_SIZE and the caller's page size (otherwise `OGPU_MAP` would show a task the physical memory next to a 4 KiB buffer). It also fixes TopazAdreno's `table_alloc` (`gpu=1` only), whose 16 KiB-only counter start meant no table chunk was ever allocated on 4 KiB. `ocean_rpm` / `ocean_wcnss` use `trunc_page` instead of a 16 KiB mask. The 16 KiB build gets the same sizes as before. |
 | `xnu/patches/2162-ocean-eight-cores-topology-log.patch` | Logging only. SweetCPU prints one `SWEET CPU: topology cpu=` line per CPU and one `SWEET CPU: cluster` line per cluster. `initCPU` adds MIDR_EL1. The GICv2 interface table is `MAX_CPUS` long. |
+| `xnu/patches/2163-ocean-4k-amp-cluster-type.patch` | **The fix for the 4 KiB UI stall.** On the AMP kernel (`__AMP__`, TOPAZ_4K only), a CPU with no ADT `cluster-type` is P, not SMP. Without it the Edge scheduler gave a workqueue width of 0 for every QoS (see the 4 KiB stall section below). |
+| `xnu/patches/2164-ocean-workq-width-log.patch` | If a workqueue width is still 0, it falls back to the CPU count, which is never needed on 16 KiB. The kernel prints the widths once (`OCEAN WQ: cpus=...`). Failed workqueue stack or thread creations are logged, rate-limited. |
 | `tools/mkadt_ocean.py --eight-cores` (or `OCEAN_EIGHT_CORES=1`) | `/cpus` lists cpu0-3 = Gold 0x100-0x103, `cluster-type` 'P', `l2-cache-id` 0, cpu0 `running`; then cpu4-7 = Silver 0x0-0x3, 'E', `l2-cache-id` 1, `clock-frequency` 800 MHz (descriptive). Without the option the ADT is byte-identical to before (same MobileGestalt hash). |
 | `tools/mkboot-xnu.sh` | Boot-arg `cpus=8`, or `OCEAN_EIGHT_CORES=1` (which also turns the default `cpus=4` into `cpus=8`), builds the eight-core ADT. The script refuses a kernel whose `__TEXT` is not at 0xfffffff0... (a 16 KiB kernel would hang the first Silver core). |
 
@@ -109,7 +111,7 @@ SWEET CPU: cluster 0 type=P cpus=4 mask=0xf first=0
 SWEET CPU: cluster 1 type=E cpus=4 mask=0xf0 first=4
 ```
 
-- `type=SMP` would mean the ADT has no cluster types: the eight-core ADT was not used.
+- Since 2163 the 4 KiB kernel never prints `type=SMP`. A CPU without a cluster type in the ADT is P. So with the 4-CPU ADT (step A) all four Gold CPUs print `type=P` too. If Silver CPUs show `type=P`, the eight-core ADT was not used.
 - Then for each CPU 1-7:
   - `SWEET CPU: cpu=N CPU_ON target=0x... entry_pa=...` and `PSCI CPU_ON rc=0`
   - `SWEET CPU: cpu=N entered initCPU mpidr=0x... midr=0x...` (Gold 0x51af8002; Silver is a different part number)
@@ -171,3 +173,73 @@ SWEET CPU: cluster 1 type=E cpus=4 mask=0xf0 first=4
   change the ADT hash (the payload's mgcache step rebuilds the MG cache once) and the UDID.
 - Still open for 4 KiB: whether the stall is only that slow rebuild (a longer 4 KiB boot would
   finish) or something 4 KiB-specific restarts it on every 4 KiB boot.
+
+## The 4 KiB stall: a workqueue width of 0 (2163, 2164)
+
+**What the logs show.** In the sampler log of a 4 KiB boot (live log 2026-12-29 09:16), SpringBoard and lsd each
+have only two threads: the main thread and one idle workqueue thread parked in `__workq_kernreturn`.
+On 16 KiB, SpringBoard has 14 threads. lsd's main thread waits forever in `dispatch_sync` on
+`_LSPreferences`' queue. SpringBoard waits for backboardd. Nothing panics or crashes.
+
+**Cause** (high confidence, from the code and the boot log):
+1. TOPAZ_4K defines `__ARM_AMP__`, so this kernel runs the Edge scheduler.
+2. The Edge scheduler's `qos_max_parallelism()` counts E + P CPUs (only E CPUs for BG and MT).
+3. Step A boots with the 4-CPU ADT, which has no `cluster-type`. So `ml_parse_cpu_topology()` leaves
+   all four Gold CPUs `CLUSTER_TYPE_SMP`. Our log shows it: `SWEET CPU: topology cpu=0 ... type=SMP`.
+   E + P is then 0.
+4. The workqueue's `wq_max_parallelism[]` is 0 for every QoS. `workq_constrained_allowance()`
+   therefore never admits a constrained (non-overcommit) thread request.
+5. Overcommit and manager requests still get a thread. That is the one idle thread in each sampled
+   process.
+6. Work on a global queue, or on a queue that targets one, never runs. Every `dispatch_sync`, XPC
+   reply or MobileGestalt answer behind such work waits forever. This also explains boots 157-159
+   (launchd bootstrap and MobileGestalt replies that never come).
+7. `bsdthread_ctl(QOS_MAX_PARALLELISM)` also reported 0 to libdispatch.
+8. The 16 KiB kernel is not AMP. It runs Clutch, where the width is the number of logical CPUs, so it
+   never saw this.
+
+Thread stacks and page sizes were checked and are fine:
+- libpthread's `workq_create_threadstack`, `stack_addr_hint` and the guard and `pthread_t` sizes use
+  `vm_map_page_size` / `vm_map_page_mask` of the task map, so they are 16 KiB-correct on the 4 KiB
+  kernel.
+- Its `mach_vm_map` alignment mask is the 4 KiB `page_size - 1`. That is harmless, because the map
+  rounds to its own page size.
+
+**Fix.**
+- **2163:** on the AMP kernel, a CPU with no (or an unknown) `cluster-type` is P. pset creation
+  already treated every non-E CPU as `PSET_AMP_P`. The eight-core ADT and the 16 KiB build are
+  unchanged.
+- **2164:** a second guard. If a width is still 0, the workqueue uses the CPU count. It also adds
+  logging (below).
+
+**What the next 4 KiB boot (step A, cpus=4) should show:**
+- `SWEET CPU: topology cpu=0 mpidr=0x100 cluster=0 type=P ...` (not `type=SMP`), and
+  `SWEET CPU: cluster 0 type=P cpus=4`.
+- Once, at launchd's first `workq_open`:
+  `OCEAN WQ: cpus=4 max parallelism UI IN DF UT BG MT 4 4 4 4 0 0 constrained=... max_threads=...`.
+  BG and MT are E-only on Edge, so with no E cluster they print
+  `OCEAN WQ: qos 1 max parallelism 0, using 4 CPUs` (and qos 2) first and then show 4. If every QoS
+  prints such a line, 2163 did not take effect.
+- On 16 KiB: `OCEAN WQ: cpus=4 max parallelism ... 4 4 4 4 4 4`, and no fallback lines.
+- No `OCEAN WQ: <proc>[pid] thread stack alloc failed` / `thread create failed` lines. If they
+  appear, thread creation is a second, separate problem.
+- With `sweetsample=SpringBoard,lsd,backboardd`, SpringBoard should have about as many threads as on
+  16 KiB (more than 10), and lsd's main thread should no longer sit in `_dispatch_sync_f_slow`.
+- After that, the remaining slow MobileGestalt `UniqueDeviceID` lookups (above) are the same as on
+  16 KiB.
+
+**Other page-size mismatches where user maps are touched (audit; none is a cause here):**
+- `host_page_size()` (osfmk/kern/host.c) returns the kernel PAGE_SIZE, 4 KiB. libSystem's
+  `vm_page_size` comes from the commpage `USER_PAGE_SHIFT_64` = 14, which is right.
+  `vm_kernel_page_size` is 4 KiB, which is true.
+- `map_with_linking_np` (bsd/vm/vm_unix.c) rejects `mwli_page_size != PAGE_SIZE` with
+  KERN_INVALID_ARGUMENT and no log. A 16 KiB dyld then takes its fallback path ("expected on some
+  devices").
+- mach_loader truncates the main thread's stack top with `mach_vm_trunc_page` (4 KiB). The stack
+  mapping itself uses the map mask, and pthread's `stack_addr_hint` re-truncates to 16 KiB.
+- libpthread `workq_create_threadstack` passes `page_size - 1` (4 KiB) as the `mach_vm_map` mask.
+  This is harmless, as noted above.
+- Already handled: topaz 0140 (commpage text leaf aligned to a VM page, shared region CS
+  enforcement off, 16 KiB code directories accepted) and 2161 (OGPU_ALLOC).
+- `hw.pagesize`, mmap/mprotect/msync/mlock, sysv shm segment sizes and the pthread stack paths all
+  use `vm_map_page_size` / `vm_map_page_mask`.

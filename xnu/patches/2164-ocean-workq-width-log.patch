@@ -1,0 +1,92 @@
+ocean: workqueue: never a width of 0, log the widths and thread-creation failures
+
+- workq_open's one-time init: if qos_max_parallelism() gives 0 for a QoS,
+  use the CPU count and print "OCEAN WQ: qos N max parallelism 0, using M
+  CPUs". Then print once "OCEAN WQ: cpus=N max parallelism UI IN DF UT BG MT
+  ... constrained=... max_threads=...". On the 16 KiB kernel the width is
+  never 0 (Clutch: logical CPUs), so only the line is new there.
+- workq_add_new_idle_thread: a failed stack allocation or thread creation
+  prints "OCEAN WQ: <proc>[pid] thread stack alloc failed kr=... (map page
+  ..., nthreads ...)" / "... thread create failed kr=...", without the workq
+  lock, the first 32 and then every 1024th.
+
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index 0fc2bce..f1c333d 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -139,6 +139,20 @@ static uint32_t wq_init_constrained_limit   = 1;
+ static uint16_t wq_death_max_load;
+ static uint32_t wq_max_parallelism[WORKQ_NUM_QOS_BUCKETS];
+ 
++#if defined(SWEET)
++/*
++ * ocean: workqueue thread creation failures, logged without the workq lock:
++ * the first 32, then every 1024th.
++ */
++static uint32_t ocean_wq_fail_logs;
++#define OCEAN_WQ_FAIL_LOG(...) do { \
++	uint32_t __n = os_atomic_inc_orig(&ocean_wq_fail_logs, relaxed); \
++	if (__n < 32 || (__n & 1023) == 0) { \
++	        printf(__VA_ARGS__); \
++	} \
++} while (0)
++#endif
++
+ /*
+  * This is not a hard limit but the max size we want to aim to hit across the
+  * entire cooperative pool. We can oversubscribe the pool due to non-cooperative
+@@ -1052,6 +1066,11 @@ workq_add_new_idle_thread(proc_t p, struct workqueue *wq)
+ 	if (kret != KERN_SUCCESS) {
+ 		WQ_TRACE_WQ(TRACE_wq_thread_create_failed | DBG_FUNC_NONE, wq,
+ 		    kret, 1, 0);
++#if defined(SWEET)
++		OCEAN_WQ_FAIL_LOG("OCEAN WQ: %s[%d] thread stack alloc failed kr=%d"
++		    " (map page %u, nthreads %u)\n", proc_best_name(p), proc_getpid(p),
++		    kret, (unsigned)vm_map_page_size(vmap), wq->wq_nthreads);
++#endif
+ 		goto out;
+ 	}
+ 
+@@ -1059,6 +1078,11 @@ workq_add_new_idle_thread(proc_t p, struct workqueue *wq)
+ 	if (kret != KERN_SUCCESS) {
+ 		WQ_TRACE_WQ(TRACE_wq_thread_create_failed | DBG_FUNC_NONE, wq,
+ 		    kret, 0, 0);
++#if defined(SWEET)
++		OCEAN_WQ_FAIL_LOG("OCEAN WQ: %s[%d] thread create failed kr=%d"
++		    " (nthreads %u)\n", proc_best_name(p), proc_getpid(p), kret,
++		    wq->wq_nthreads);
++#endif
+ 		pthread_functions->workq_destroy_threadstack(p, vmap, th_stackaddr);
+ 		goto out;
+ 	}
+@@ -2062,7 +2086,30 @@ workq_open(struct proc *p, __unused struct workq_open_args *uap,
+ 		for (thread_qos_t qos = WORKQ_THREAD_QOS_MIN; qos <= WORKQ_THREAD_QOS_MAX; qos++) {
+ 			wq_max_parallelism[_wq_bucket(qos)] =
+ 			    qos_max_parallelism(qos, QOS_PARALLELISM_COUNT_LOGICAL);
++#if defined(SWEET)
++			/*
++			 * ocean: a width of 0 means no constrained (non-overcommit)
++			 * thread request is ever admitted: every dispatch_async to a
++			 * global queue waits forever. Never let that happen.
++			 */
++			if (wq_max_parallelism[_wq_bucket(qos)] == 0) {
++				printf("OCEAN WQ: qos %u max parallelism 0, using %u CPUs\n",
++				    qos, num_cpus);
++				wq_max_parallelism[_wq_bucket(qos)] = num_cpus;
++			}
++#endif
+ 		}
++#if defined(SWEET)
++		printf("OCEAN WQ: cpus=%u max parallelism UI IN DF UT BG MT %u %u %u %u %u %u"
++		    " constrained=%u max_threads=%u\n", num_cpus,
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_USER_INTERACTIVE)],
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_USER_INITIATED)],
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_LEGACY)],
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_UTILITY)],
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_BACKGROUND)],
++		    wq_max_parallelism[_wq_bucket(THREAD_QOS_MAINTENANCE)],
++		    wq_max_constrained_threads, wq_max_threads);
++#endif
+ 
+ 		wq_max_cooperative_threads = num_cpus;
+ 

@@ -157,3 +157,17 @@ SWEET CPU: cluster 1 type=E cpus=4 mask=0xf0 first=4
   process's reply (launchd bootstrap, MobileGestalt) never get it. Next: find which MG question lsd
   waits on (sample more processes, e.g. launchd and the MobileGestalt helper), compare with topaz's
   0150/0151 AMFI patches and its 4 KiB notes; then step B (cpus=8).
+- **Boots 161-162 (16 KiB kernel again):** 161 also stalled at the spinner (SpringBoard on the
+  LaunchServices lock, lsd in the same MobileGestalt path); 162 reached the lock screen, home and
+  Settings normally, lsd idle in `_LSServerMain`. So the 4 KiB boots left persistent work behind
+  (most likely a LaunchServices database rebuild), which finished during 161.
+- **Why lsd crawls** (static analysis of 20H392, docs/mobilegestalt.md): `-[ISDefaults init]` asks
+  MobileGestalt `UniqueDeviceID`. With no `/product udid-version`, MG builds the old-style UDID from
+  `WifiAddress` / `BluetoothAddress`; our ADT has no `/chosen mac-address-wifi0` /
+  `mac-address-bluetooth0` and no wlan node, so each lookup waits up to ~5 s for an
+  IONetworkController match that never comes, and the NULL result is not cached. Every LS rebuild
+  step that calls it pays that. Fix candidates: `/chosen mac-address-wifi0` + `mac-address-bluetooth0`
+  (fixed locally administered values) in tools/mkadt_ocean.py, or `/product udid-version = 1`. Both
+  change the ADT hash (the payload's mgcache step rebuilds the MG cache once) and the UDID.
+- Still open for 4 KiB: whether the stall is only that slow rebuild (a longer 4 KiB boot would
+  finish) or something 4 KiB-specific restarts it on every 4 KiB boot.

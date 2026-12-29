@@ -1570,6 +1570,19 @@ gm_drawbins(void)
  */
 static int g_gm_small = -1;
 static uint64_t g_gm_small_ctr[2];
+/* DontCare passes over part of the target run as Load in GMEM (gm_finish); OCEANMETAL_GMEM_DONTCARE_LOAD=1:
+ * every DontCare pass (also one whose viewport covers the target but whose draws may not) */
+static uint64_t g_gm_dc_load;
+static int
+gm_dontcare_load(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("OCEANMETAL_GMEM_DONTCARE_LOAD");
+		v = e && e[0] == '1' && e[1] == 0;
+	}
+	return v;
+}
 
 static int
 gm_small(void)
@@ -1815,6 +1828,15 @@ gm_finish(struct om_enc *e, struct om_cb *c)
 			g_gm_ctr[GMC_SKIPPED]++;        /* no recorded draw touches a pixel (any clear is done) */
 			return;
 		}
+		/* boot 168 (OCEANMETAL_GMEM_SMALL=2, Control Center's modules clipped, a stale strip): a
+		 * DontCare pass whose draws cover part of the target. In memory the pixels the draws leave
+		 * alone keep what the target held; in GMEM the bins cover the draws' area aligned down to
+		 * 64 x 32 and the resolve writes all of it, so the pixels of that area no draw covers became
+		 * whatever GMEM held. Such a pass restores first (Load), as memory would keep them. */
+		if (p.load == OM_GM_DONTCARE && (x0 || y0 || x1 != e->rt_w || y1 != e->rt_h || gm_dontcare_load())) {
+			p.load = OM_GM_LOAD;
+			g_gm_dc_load++;
+		}
 	}
 	/* the restore (mem2gmem) reads in 32 x 32 blocks (fd5_layout.c pads a level's last rows for
 	 * it): a loading pass whose target memory ends before the next 32-row boundary (CA's 720x1520
@@ -1909,9 +1931,9 @@ static uint32_t
 dev_oceanGMEMCounters(id self, SEL _cmd, uint64_t *out, uint32_t n)
 {
 	NOTE(self, _cmd);
-	uint32_t k = n < 10 ? n : 10;
+	uint32_t k = n < 11 ? n : 11;
 	for (uint32_t i = 0; out && i < k; i++) {
-		out[i] = i < 8 ? g_gm_ctr[i] : g_gm_small_ctr[i - 8];
+		out[i] = i < 8 ? g_gm_ctr[i] : i < 10 ? g_gm_small_ctr[i - 8] : g_gm_dc_load;
 	}
 	return k;
 }

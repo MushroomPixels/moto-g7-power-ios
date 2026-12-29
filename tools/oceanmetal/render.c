@@ -1159,6 +1159,10 @@ texture_view(id cb, struct m8_enc *st, id tex, struct oa5_texture *t)
 	t->pitch = v.pitch;
 	t->layer_size = om_m8_layer_size(v.pitch, v.h);
 	t->base = ga_addr(v.ga);
+	if (v.tile == 3) {      /* mtl-probe's TILE5_3 target (-oceanSetTiledTarget:) sampled: its own layout */
+		t->tile_mode = 3;
+		t->layer_size = (uint32_t)v.len;
+	}
 	id sobj = NULL;
 	if (om_tsc_sample(cb, tex, t, &sobj)) {        /* tscan.c: the scanout copy's TILE5_3 form */
 		if (!keep(cb, st, sobj, 1)) {

@@ -163,6 +163,44 @@ bad(const char *what)
 static int g_blit_cpu = -1;
 static uint32_t g_restore_dw;
 
+/* OCEANMETAL_TILE_2D_MODE (om_blit2d.h om_b2d_tile_regs; default 0, as before) and its bit 2 (the
+ * draws into a TILE5_3 target with the 2D engine's RB_MODE_CNTL: ocean_a5xx_emit.c
+ * oa5_tiled_rt_rb_mode_cntl); -[MTLDevice oceanSetTile2DMode:] (mtl-probe "tiled layout") at run time */
+static int g_t2d = -1;
+
+static void
+t2d_apply(int m)
+{
+	oa5_tiled_rt_rb_mode_cntl = (m & 4) ? 0x2u : 0u;      /* fd5_blitter.c emit_setup's: HBB only */
+}
+
+static uint32_t
+t2d_mode(void)
+{
+	int m = __atomic_load_n(&g_t2d, __ATOMIC_RELAXED);
+	if (m < 0) {
+		const char *e = getenv("OCEANMETAL_TILE_2D_MODE");
+		m = e && e[0] >= '0' && e[0] <= '7' && e[1] == 0 ? e[0] - '0' : 0;
+		__atomic_store_n(&g_t2d, m, __ATOMIC_RELAXED);
+		t2d_apply(m);
+		if (m) {
+			logf2("OCEANMETAL_TILE_2D_MODE: tiled 2D copies / tiled render targets with other mode registers "
+			      "(docs/60fps-plan.md section 10.7)", ", mode ", (uint64_t)m, NULL, 0);
+		}
+	}
+	return (uint32_t)m;
+}
+
+static void
+dev_oceanSetTile2DMode(id self, SEL _cmd, int m)
+{
+	NOTE(self, _cmd);
+	(void)t2d_mode();
+	m = m < 0 ? 0 : m & 7;
+	__atomic_store_n(&g_t2d, m, __ATOMIC_RELAXED);
+	t2d_apply(m);
+}
+
 static int
 blit_cpu_only(void)
 {
@@ -227,7 +265,7 @@ gpu_begin_ts(struct om_cb *c, uint64_t body, uint64_t *scratch, uint64_t ts)
 		g_restore_dw = r.n;
 	}
 	/* the gputime.c pass timestamps around it (two CP_EVENT_WRITEs) */
-	uint64_t need = g_restore_dw + OM_B2D_BEGIN_DW + body + OM_B2D_END_DW + 10u + (ts ? 2u * OM_B2D_TS_DW : 0u);
+	uint64_t need = g_restore_dw + OM_B2D_BEGIN_DW + OM_B2D_TILEREG_DW + body + OM_B2D_END_DW + 10u + (ts ? 2u * OM_B2D_TS_DW : 0u);
 	if (need > 0x40000000ull || !cb_stream_room(c, (uint32_t)need) || c->s.overflow) {
 		return 0;       /* more than a stream chunk holds: the CPU path */
 	}
@@ -303,6 +341,7 @@ om_blit_tile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uint6
 	    !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, 0)) {
 		return 0;
 	}
+	om_b2d_tile_regs(&c->s, t2d_mode());
 	(void)om_b2d_tile_image(&c->s, bpp, sga, spitch, dga, dpitch, drows, w, h);
 	om_b2d_end(&c->s, scratch);
 	om_gt_pass_end(c);
@@ -328,6 +367,7 @@ om_blit_untile(struct om_cb *c, uint32_t bpp, uint64_t sga, uint32_t spitch, uin
 	    !gpu_begin_ts(c, OM_B2D_RECT_DW + (ts ? OM_B2D_TS_DW : 0u), &scratch, ts)) {
 		return 0;
 	}
+	om_b2d_tile_regs(&c->s, t2d_mode());
 	(void)om_b2d_untile_rect(&c->s, bpp, sga, spitch, srows, dga, dpitch, w, h, x, y, rw, rh);
 	om_b2d_end(&c->s, scratch);
 	if (ts) {
@@ -368,6 +408,9 @@ gpu_tex_region(struct om_cb *c, int emit, struct om_res *s, uint32_t ssl, uint32
 		if (!om_b2d_surf_ok(&ss, so.x * k, so.y, sz.w * k, sz.h) || !om_b2d_surf_ok(&ds, dor.x * k, dor.y, sz.w * k, sz.h)) {
 			return 0;
 		}
+		if (emit && (st || dt)) {
+			om_b2d_tile_regs(&c->s, t2d_mode());
+		}
 		if (emit && om_b2d_rect_t(&c->s, fmt, &ss, st, (uint32_t)(so.x * k), (uint32_t)so.y, &ds, dt, (uint32_t)(dor.x * k),
 		        (uint32_t)dor.y, (uint32_t)(sz.w * k), (uint32_t)sz.h) != 0) {
 			return 0;
@@ -389,7 +432,7 @@ gpu_copy_tex(id self, id src, id dst, const uint64_t *a)
 		return 0;
 	}
 	uint64_t scratch;
-	if (!gpu_use(c, src, s, dst, d) || !gpu_begin(c, nz * OM_B2D_RECT_DW, &scratch)) {
+	if (!gpu_use(c, src, s, dst, d) || !gpu_begin(c, nz * (OM_B2D_RECT_DW + OM_B2D_TILEREG_DW), &scratch)) {
 		return 0;
 	}
 	(void)gpu_tex_region(c, 1, s, (uint32_t)a[0], (uint32_t)a[1], so, sz, d, (uint32_t)a[8], (uint32_t)a[9], dor);
@@ -439,7 +482,7 @@ gpu_copy_tex_all(id self, id src, id dst, const uint64_t *a)
 	struct om_res *s = ST(src, K_TEX), *d = ST(dst, K_TEX);
 	uint64_t nrect = 0, scratch;
 	if (c == NULL || s == NULL || d == NULL || !gpu_tex_all(c, 0, s, d, a, &nrect) || nrect > 256 ||
-	    !gpu_use(c, src, s, dst, d) || !gpu_begin(c, nrect * OM_B2D_RECT_DW, &scratch)) {
+	    !gpu_use(c, src, s, dst, d) || !gpu_begin(c, nrect * (OM_B2D_RECT_DW + OM_B2D_TILEREG_DW), &scratch)) {
 		return 0;
 	}
 	(void)gpu_tex_all(c, 1, s, d, a, &nrect);
@@ -1043,8 +1086,37 @@ blit_untile(id self, SEL _cmd, id src, id dst)
 		cb_fail(c, "oceanUntileTexture:toTexture: the 2D engine cannot do it");
 		return;
 	}
+	om_b2d_tile_regs(&c->s, t2d_mode());
 	(void)om_b2d_untile_image(&c->s, 4, ss.ga, ss.pitch, s->ht, ds.ga, ds.pitch, s->w, s->ht);
 	gpu_end(c, scratch, "oceanUntileTexture:toTexture:");
+}
+
+/* mtl-probe "tiled layout": -[blit encoder oceanTileTexture:toTexture:] linear 4-byte SRC -> the
+ * TILE5_3 target DST (-oceanSetTiledTarget:), the 2D engine (as tiled.c's copies) */
+static void
+blit_tile(id self, SEL _cmd, id src, id dst)
+{
+	NOTE(self, _cmd);
+	struct om_cb *c = blit_cb(self);
+	struct om_res *s = ST(src, K_TEX), *d = ST(dst, K_TEX);
+	uint32_t fs, ks, fd, kd;
+	struct om_b2d_surf ss, ds;
+	uint64_t scratch;
+	if (c == NULL || s == NULL || d == NULL || !d->rt_tile || s->rt_tile || om_bpp(s) != 4 || om_bpp(d) != 4 ||
+	    !tex_surf(s, 0, 0, &fs, &ks, &ss) || !tex_surf(d, 0, 0, &fd, &kd, &ds) || s->w < d->w || s->ht < d->ht) {
+		om_log("oceanTileTexture:toTexture: ", "needs a linear 4-byte texture and a TILE5_3 target no larger: ignored");
+		return;
+	}
+	uint32_t tmp[64];
+	struct om_pm4 probe = { tmp, 0, 64, 0 };
+	if (om_b2d_tile_image(&probe, 4, ss.ga, ss.pitch, ds.ga, ds.pitch, d->ht, d->w, d->ht) != 0 ||
+	    !gpu_use(c, src, s, dst, d) || !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, 0)) {
+		cb_fail(c, "oceanTileTexture:toTexture: the 2D engine cannot do it");
+		return;
+	}
+	om_b2d_tile_regs(&c->s, t2d_mode());
+	(void)om_b2d_tile_image(&c->s, 4, ss.ga, ss.pitch, ds.ga, ds.pitch, d->ht, d->w, d->ht);
+	gpu_end(c, scratch, "oceanTileTexture:toTexture:");
 }
 
 int
@@ -1052,6 +1124,8 @@ om_blit_init(Class dev)
 {
 	int ok = 1;
 	ok &= om_add(dev, "oceanSetTiledTarget:", (void *)dev_oceanSetTiledTarget, "B24@0:8@16");
+	ok &= om_add(dev, "oceanSetTile2DMode:", (void *)dev_oceanSetTile2DMode, "v20@0:8i16");
+	(void)t2d_mode();       /* OCEANMETAL_TILE_2D_MODE read (and the draws' register set) at start */
 	Class c = g_cls[K_CB];
 	ok &= om_add(c, "blitCommandEncoder", (void *)cb_blitCommandEncoder, "@16@0:8");
 	ok &= om_add(c, "blitCommandEncoderWithDescriptor:", (void *)cb_blitCommandEncoderWithDescriptor, "@24@0:8@16");
@@ -1065,6 +1139,7 @@ om_blit_init(Class dev)
 	    (void *)blit_copy_tex, "v136@0:8@16Q24Q32" ORG "40" ORG "64@88Q96Q104" ORG "112");
 	ok &= om_add(c, "copyFromTexture:toTexture:", (void *)blit_copy_tex_all, "v32@0:8@16@24");
 	ok &= om_add(c, "oceanUntileTexture:toTexture:", (void *)blit_untile, "v32@0:8@16@24");
+	ok &= om_add(c, "oceanTileTexture:toTexture:", (void *)blit_tile, "v32@0:8@16@24");
 	ok &= om_add(c, "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
 	    (void *)blit_copy_tex_levels, "v80@0:8@16Q24Q32@40Q48Q56Q64Q72");
 	ok &= om_add(c, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", (void *)blit_copy_buf,

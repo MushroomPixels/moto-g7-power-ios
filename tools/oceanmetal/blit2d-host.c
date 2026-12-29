@@ -234,8 +234,19 @@ main(void)
 	    g_reg[OM_B2D_REG_RB_2D_SRC_INFO] == 0x30u && g_reg[OM_B2D_REG_RB_2D_DST_INFO] == (0x30u | 3u << 8) &&
 	    g_blit[0][1] == (1u | 2u << 16) && g_blit[0][3] == (5u | 6u << 16), "a blit into the tiled form: destination TILE5_3");
 	check(om_b2d_rect_t(&s2, 0x30u, &ls, 0, 0, 0, &tsf, 2, 0, 0, 8, 8) != 0, "tile mode 2 is refused");
+	/* OCEANMETAL_TILE_2D_MODE: mode 0 emits nothing, bit 0 the draws' RB_MODE_CNTL, bit 1 their TPL1_MODE_CNTL,
+	 * within OM_B2D_TILEREG_DW */
+	for (uint32_t m = 0; m < 4; m++) {
+		memset(g_reg, 0, sizeof(g_reg));
+		g_nblit = 0;
+		s2.n = 0;
+		om_b2d_tile_regs(&s2, m);
+		check(s2.n == (m & 1 ? 2u : 0u) + (m & 2 ? 2u : 0u) && s2.n <= OM_B2D_TILEREG_DW && walk(dw2, s2.n, &bad) == 0 &&
+		    g_reg[OM_B2D_REG_RB_MODE_CNTL] == (m & 1 ? 0x42u : 0u) && g_reg[OM_B2D_REG_TPL1_MODE_CNTL] == (m & 2 ? 0x4c4u : 0u),
+		    "OCEANMETAL_TILE_2D_MODE: the mode registers the draws use, nothing for mode 0");
+	}
 	printf("2D engine copies (om_blit2d.h, blit2d-host.c): packets, surfaces, CP_BLIT corners, buffer rows, refusals, "
-	    "display publish, tiled copies, the tiled scanout publish: %s\n",
+	    "display publish, tiled copies, the tiled scanout publish, the tile mode registers: %s\n",
 	    g_bad ? "FAILED" : "ok");
 	return g_bad;
 }

@@ -286,6 +286,10 @@ uint32_t oa5_tex_table_size(const struct oa5_shader *s);
 /* a constexpr sampler record of the cache (decoded AIR state) -> emitter sampler;
  * 0, or -1 with a message (undecoded bits, bicubic filtering, min/max reduction) */
 int oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *out, char *msg, unsigned msglen);
+/* boot 167 (docs/60fps-plan.md section 10.7): when non-zero, RB_MODE_CNTL is written with this value in
+ * oa5_emit_sysmem_prep of a framebuffer with a TILE5_3 colour buffer (a diagnostic of where the draws'
+ * tiled writes differ from the 2D engine's; 0, the default: nothing extra, the streams as before) */
+extern unsigned oa5_tiled_rt_rb_mode_cntl;
 extern unsigned oa5_csamp_collisions; /* constexpr samplers that met an argument sampler's slot (stale cache) */
 /* the samplers one stage's state holds, by hw slot: the bound ones, and constexpr sampler k
  * (the cache's k-th record, over[k] when set, else store[k] decoded from it) at its hw_index,

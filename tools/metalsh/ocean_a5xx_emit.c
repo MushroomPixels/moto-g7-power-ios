@@ -740,6 +740,13 @@ oa5_emit_sysmem_prep(struct oa5_ring *r, const struct oa5_framebuffer *fb)
       }
       reg(r, REG5_RB_MRT_FLAG_BUFFER_ADDR(i), 4, 0, 0, 0, 0);
    }
+   if (oa5_tiled_rt_rb_mode_cntl) {
+      int tiled = 0;
+      for (unsigned i = 0; i < fb->nr_cbufs && i < 8; i++)
+         tiled |= fb->cbuf[i].tile_mode != A5E_TILE5_LINEAR;
+      if (tiled)
+         reg1(r, REG5_RB_MODE_CNTL, oa5_tiled_rt_rb_mode_cntl);
+   }
    reg(r, REG5_TPL1_TP_RAS_MSAA_CNTL, 2, 0, F5_TPL1_TP_DEST_MSAA_CNTL_SAMPLES(A5E_MSAA_ONE) |
                                                F5_TPL1_TP_DEST_MSAA_CNTL_MSAA_DISABLE(1));
    reg(r, REG5_RB_RAS_MSAA_CNTL, 2, 0, F5_RB_DEST_MSAA_CNTL_SAMPLES(A5E_MSAA_ONE) |
@@ -947,6 +954,7 @@ oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *o, cha
 /* constexpr samplers left out of a slot one of the function's [[sampler(n)]] arguments has (stale caches,
  * oa5_stage_samplers); statistics only, not synchronised */
 unsigned oa5_csamp_collisions;
+unsigned oa5_tiled_rt_rb_mode_cntl;
 
 int
 oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],

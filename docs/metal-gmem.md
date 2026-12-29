@@ -265,3 +265,9 @@ mtl-probe `GMEM small` (mtl-probe-ca.c `ca_gmem_small`) compares in memory again
 the last size is left in memory by the rule) and times both. docs/60fps-plan.md §10.6 has the expected gain
 and the A/B.
 
+Boot 168 (OCEANMETAL_GMEM_SMALL=2 in backboardd): Control Center's modules were clipped. A DontCare pass
+over part of the target lost the pixels its draws leave alone: in GMEM the whole aligned area is resolved.
+Such passes now restore first (`gm_finish`, count in `-oceanGMEMCounters:count:` entry 10;
+`OCEANMETAL_GMEM_DONTCARE_LOAD=1`: every DontCare pass). The probe's `GMEM small` checks a scissored
+DontCare pass and passes into a mip level against memory (docs/60fps-plan.md §10.7).
+

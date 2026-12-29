@@ -1022,6 +1022,256 @@ ts_panel(IOSurfaceRef s, uint32_t *out)
 	(void)IOSurfaceUnlock(s, 1, NULL);
 }
 
+/*
+ * "tiled layout" (boot 167: the draws' TILE5_3 frames came back wrong through the 2D untile, while the
+ * 2D engine's own TILE5_3 copies sample right, mtl-probe TILED). A 768x1536 BGRA8 texture P whose texel
+ * (x, y) holds x | y << 10 (alpha 255) is written TILE5_3 two ways: by a draw (one full-screen quad,
+ * nearest, blending off, into a -oceanSetTiledTarget: texture: RB) and by the 2D engine
+ * (-oceanTileTexture:toTexture:: 2D). Each is read back three ways: raw (getBytes: of the tiled texture
+ * is its memory as it lies), untiled by the 2D engine, and sampled (a draw into a linear texture, TEX
+ * TILE_MODE 3). For OCEANMETAL_TILE_2D_MODE 0..7 (-oceanSetTile2DMode:): which of RB/2D -> untile /
+ * sample are exact, and whether RB's raw memory equals 2D's. Mode 0 (today's) also prints the layouts:
+ * the byte offset of each coordinate bit's texel and the first texels where RB and 2D differ.
+ */
+#define TL_W 768u
+#define TL_H 1536u
+static uint32_t tl_val(uint32_t x, uint32_t y) { return 0xff000000u | y << 10 | x; }
+
+/* one draw (quad 0, full screen) sampling SRC into DST (W x H), blending off, DontCare */
+static uint64_t
+tl_draw(id q, id src, id dst, id ps, const struct ct_scene *sc)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id cb = msg_id(q, "commandBuffer");
+	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", dst);
+	msg_v_u64(ca, "setLoadAction:", 0);
+	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	struct vp6 vp = { 0, 0, TL_W, TL_H, 0, 1 };
+	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+	msg_v_id(enc, "setRenderPipelineState:", ps);
+	((void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend)(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+	set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+	((void (*)(id, SEL, id, uint64_t))objc_msgSend)(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+	((void (*)(id, SEL, id, uint64_t))objc_msgSend)(enc, S("setFragmentTexture:atIndex:"), src, 3);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend)(enc,
+	    S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6, IDX_UINT16, sc->ib, 0);
+	msg_v(enc, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	uint64_t st = msg_u64(cb, "status");
+	objc_autoreleasePoolPop(pool);
+	return st;
+}
+
+/* one blit-encoder call SEL(src, dst) */
+static uint64_t
+tl_blit(id q, const char *sel, id src, id dst)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id cb = msg_id(q, "commandBuffer");
+	id be = msg_id(cb, "blitCommandEncoder");
+	((void (*)(id, SEL, id, id))objc_msgSend)(be, S(sel), src, dst);
+	msg_v(be, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	uint64_t st = msg_u64(cb, "status");
+	objc_autoreleasePoolPop(pool);
+	return st;
+}
+
+static void
+tl_read(id tex, uint32_t *out)
+{
+	struct region rg = { 0, 0, 0, TL_W, TL_H, 1 };
+	((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(tex,
+	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), out, (uint64_t)TL_W * 4u, rg, 0);
+}
+
+/* texels of OUT that hold the pattern */
+static uint64_t
+tl_exact(const uint32_t *out)
+{
+	uint64_t k = 0;
+	for (uint32_t y = 0; y < TL_H; y++) {
+		for (uint32_t x = 0; x < TL_W; x++) {
+			k += out[(size_t)y * TL_W + x] == tl_val(x, y);
+		}
+	}
+	return k;
+}
+
+/* RAW (a tiled image's memory) -> OFF[y * TL_W + x] = byte offset of texel (x, y), ~0u where no dword
+ * holds it; returns the dwords that hold no pattern texel */
+static uint64_t
+tl_map(const uint32_t *raw, uint32_t *off)
+{
+	uint64_t junk = 0, n = (uint64_t)TL_W * TL_H;
+	for (uint64_t i = 0; i < n; i++) {
+		off[i] = ~0u;
+	}
+	for (uint64_t i = 0; i < n; i++) {
+		uint32_t v = raw[i], x = v & 1023u, y = (v >> 10) & 0x3fffu;
+		if ((v >> 24) != 0xffu || x >= TL_W || y >= TL_H) {
+			junk++;
+		} else {
+			off[(size_t)y * TL_W + x] = (uint32_t)(i * 4u);
+		}
+	}
+	return junk;
+}
+
+/* the offsets of texels (1 << b, 0) and (0, 1 << b), and how many texels follow their xor */
+static void
+tl_say_layout(const char *name, const uint32_t *off)
+{
+	say("mtl-probe: CA frame: tiled layout: ");
+	say(name);
+	sayx(": (0,0) at ", off[0]);
+	for (uint32_t b = 0; (1u << b) < TL_W; b++) {
+		sayu(", x", 1u << b);
+		sayx(" ", off[1u << b]);
+	}
+	for (uint32_t b = 0; (1u << b) < TL_H; b++) {
+		sayu(", y", 1u << b);
+		sayx(" ", off[(size_t)(1u << b) * TL_W]);
+	}
+	uint64_t lin = 0;
+	for (uint32_t y = 0; y < TL_H; y++) {
+		for (uint32_t x = 0; x < TL_W; x++) {
+			uint32_t e = off[0];
+			for (uint32_t b = 0; (1u << b) < TL_W; b++) {
+				e ^= (x >> b & 1u) ? off[1u << b] ^ off[0] : 0;
+			}
+			for (uint32_t b = 0; (1u << b) < TL_H; b++) {
+				e ^= (y >> b & 1u) ? off[(size_t)(1u << b) * TL_W] ^ off[0] : 0;
+			}
+			lin += off[(size_t)y * TL_W + x] == e;
+		}
+	}
+	sayu("; texels at the xor of their bits' offsets ", lin);
+	sayu("/", (uint64_t)TL_W * TL_H);
+	say("\n");
+}
+
+static int
+ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetTile2DMode:"))) {
+		return result("tiled layout (no -oceanSetTile2DMode:)", 0);
+	}
+	uint64_t n = (uint64_t)TL_W * TL_H;
+	id ps = image_layer_pipeline(dev, 0, 0);
+	id pat = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0), rb = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0);
+	id b2 = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0), lin = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0);
+	uint32_t *buf = malloc(n * 4u), *raw_rb = malloc(n * 4u), *raw_2d = malloc(n * 4u);
+	uint32_t *off_rb = malloc(n * 4u), *off_2d = malloc(n * 4u);
+	BOOL t1 = rb && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), rb);
+	BOOL t2 = b2 && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), b2);
+	int ok = ps && pat && lin && buf && raw_rb && raw_2d && off_rb && off_2d && t1 && t2;
+	int best = -1;
+	uint64_t st = CB_COMPLETED;
+	for (uint32_t y = 0; ok && y < TL_H; y++) {
+		for (uint32_t x = 0; x < TL_W; x++) {
+			buf[(size_t)y * TL_W + x] = tl_val(x, y);
+		}
+	}
+	if (ok) {
+		struct region all = { 0, 0, 0, TL_W, TL_H, 1 };
+		((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(pat,
+		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), all, 0, buf, (uint64_t)TL_W * 4u);
+		/* the linear draw: the pattern lands exactly at all (or the test itself is wrong) */
+		st |= tl_draw(q, pat, lin, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		uint64_t e = tl_exact(buf);
+		sayu("mtl-probe: CA frame: tiled layout: pattern drawn into a linear texture: exact ", e);
+		sayu("/", n);
+		say("\n");
+		ok &= e == n;
+	}
+	for (int m = 0; ok && m < 8; m++) {
+		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), m);
+		uint64_t e[5];
+		st |= tl_draw(q, pat, rb, ps, sc) ^ CB_COMPLETED;              /* RB writes TILE5_3 */
+		st |= tl_blit(q, "oceanTileTexture:toTexture:", pat, b2) ^ CB_COMPLETED;     /* 2D writes TILE5_3 */
+		tl_read(rb, raw_rb);
+		tl_read(b2, raw_2d);
+		e[4] = ts_eq(raw_rb, raw_2d, n);
+		st |= tl_blit(q, "oceanUntileTexture:toTexture:", rb, lin) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		e[0] = tl_exact(buf);
+		st |= tl_blit(q, "oceanUntileTexture:toTexture:", b2, lin) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		e[1] = tl_exact(buf);
+		st |= tl_draw(q, rb, lin, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		e[2] = tl_exact(buf);
+		st |= tl_draw(q, b2, lin, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		e[3] = tl_exact(buf);
+		sayu("mtl-probe: CA frame: tiled layout: OCEANMETAL_TILE_2D_MODE ", (uint64_t)m);
+		sayu(": RB -> 2D untile ", e[0]);
+		sayu(", 2D -> 2D untile ", e[1]);
+		sayu(", RB -> sampled ", e[2]);
+		sayu(", 2D -> sampled ", e[3]);
+		sayu(", RB memory = 2D memory ", e[4]);
+		sayu(" (of ", n);
+		say(")\n");
+		if (e[0] == n && e[1] == n && e[2] == n && e[3] == n && best < 0) {
+			best = m;
+		}
+		if (m == 0) {
+			uint64_t jr = tl_map(raw_rb, off_rb), j2 = tl_map(raw_2d, off_2d);
+			sayu("mtl-probe: CA frame: tiled layout: mode 0 dwords holding no texel: RB ", jr);
+			sayu(", 2D ", j2);
+			say("\n");
+			tl_say_layout("RB (draw)", off_rb);
+			tl_say_layout("2D engine", off_2d);
+			uint32_t shown = 0;
+			for (uint32_t y = 0; y < TL_H && shown < 8; y += 7) {
+				for (uint32_t x = 0; x < TL_W && shown < 8; x += 13) {
+					uint32_t a = off_rb[(size_t)y * TL_W + x], b = off_2d[(size_t)y * TL_W + x];
+					if (a != b) {
+						sayu(shown ? "; (" : "mtl-probe: CA frame: tiled layout: RB != 2D at (", x);
+						sayu(",", y);
+						sayx("): RB ", a);
+						sayx(" 2D ", b);
+						sayx(" xor ", a ^ b);
+						shown++;
+					}
+				}
+			}
+			say(shown ? "\n" : "mtl-probe: CA frame: tiled layout: RB and 2D place every sampled texel alike\n");
+		}
+	}
+	((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), -1);
+	sayu("mtl-probe: CA frame: tiled layout: status ", st);
+	if (best >= 0) {
+		sayu(", every round trip exact with OCEANMETAL_TILE_2D_MODE=", (uint64_t)best);
+		say("\n");
+	} else {
+		say(", no OCEANMETAL_TILE_2D_MODE makes every round trip exact\n");
+	}
+	id objs[] = { ps, pat, rb, b2, lin };
+	for (unsigned i = 0; i < 5; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	free(buf);
+	free(raw_rb);
+	free(raw_2d);
+	free(off_rb);
+	free(off_2d);
+	return result("tiled layout", ok && st == CB_COMPLETED && best == 0);
+}
+
 #define TS_BLK 256u
 #define TS_BPR (TS_BLK * 4u + 4u)
 enum { TS_A, TS_LOAD, TS_GET, TS_GPUBLIT, TS_STEP, TS_WRITE, TS_N };
@@ -1239,6 +1489,86 @@ gs_frame(id q, id tex, uint32_t w, uint32_t h, id ps, const struct ct_scene *sc,
 	return g;
 }
 
+/* GMEM small, the partial cases (boot 168): TEX (W x H at LEVEL) pre-filled with a hash pattern on every
+ * level, then one pass (LOAD: 0 DontCare, 1 Load) of 3 layers scissored to (37, 45) 40x30 into LEVEL */
+static void
+gs_fill(id tex, uint32_t w, uint32_t h, uint32_t levels)
+{
+	uint32_t *b = malloc((size_t)w * h * 4u);
+	for (uint32_t l = 0; b && l < levels; l++) {
+		uint32_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+		for (uint32_t i = 0; i < lw * lh; i++) {
+			b[i] = 0xff000000u | ((i + l * 7919u) * 2654435761u >> 8);
+		}
+		struct region rg = { 0, 0, 0, lw, lh, 1 };
+		((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(tex,
+		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), rg, l, b, (uint64_t)lw * 4u);
+	}
+	free(b);
+}
+
+static void
+gs_part_pass(id q, id tex, uint32_t level, uint32_t lw, uint32_t lh, uint64_t load, id ps, const struct ct_scene *sc,
+    uint64_t *st)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id cb = msg_id(q, "commandBuffer");
+	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", tex);
+	msg_v_u64(ca, "setLevel:", level);
+	msg_v_u64(ca, "setLoadAction:", load);
+	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	struct vp6 vp = { 0, 0, lw, lh, 0, 1 };
+	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+	struct sc4 sq = { 37, 45, 40, 30 };
+	((void (*)(id, SEL, struct sc4))objc_msgSend)(enc, S("setScissorRect:"), sq);
+	msg_v_id(enc, "setRenderPipelineState:", ps);
+	((void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend)(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+	set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+	((void (*)(id, SEL, id, uint64_t))objc_msgSend)(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+	for (uint64_t d = 0; d < 3; d++) {
+		((void (*)(id, SEL, id, uint64_t))objc_msgSend)(enc, S("setFragmentTexture:atIndex:"), d ? sc->icon[d] : sc->wall, 3);
+		((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend)(enc,
+		    S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6, IDX_UINT16,
+		    sc->ib, d * 12);
+	}
+	msg_v(enc, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	if (msg_u64(cb, "status") != CB_COMPLETED) {
+		*st = msg_u64(cb, "status");
+	}
+	objc_autoreleasePoolPop(pool);
+}
+
+/* every level of A and B equal: texels that are */
+static uint64_t
+gs_levels_eq(id a, id b, uint32_t w, uint32_t h, uint32_t levels, uint64_t *n)
+{
+	uint32_t *pa = malloc((size_t)w * h * 4u), *pb = malloc((size_t)w * h * 4u);
+	uint64_t e = 0;
+	*n = 0;
+	for (uint32_t l = 0; pa && pb && l < levels; l++) {
+		uint32_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+		struct region rg = { 0, 0, 0, lw, lh, 1 };
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(a,
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pa, (uint64_t)lw * 4u, rg, l);
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(b,
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), pb, (uint64_t)lw * 4u, rg, l);
+		e += ts_eq(pa, pb, (uint64_t)lw * lh);
+		*n += (uint64_t)lw * lh;
+	}
+	free(pa);
+	free(pb);
+	return e;
+}
+
 static int
 ca_gmem_small(id dev, id q, id ps, const struct ct_scene *sc)
 {
@@ -1299,6 +1629,45 @@ ca_gmem_small(id dev, id q, id ps, const struct ct_scene *sc)
 		}
 		free(pa);
 		free(pb);
+	}
+	/* the partial cases: a DontCare pass scissored inside a 128x256 target that held a pattern (the
+	 * pixels outside the draws must keep it), and a Load pass into level 1 of a mipmapped 256x256
+	 * (levels 0 and 2 must keep theirs) */
+	static const struct { uint32_t w, h, levels, level; uint64_t load; const char *what; } pc[] = {
+		{ 128, 256, 1, 0, 0, "DontCare pass scissored to 40x30 in 128x256" },
+		{ 256, 256, 3, 1, 1, "Load pass scissored to 40x30 into level 1 (128x128) of a mipmapped 256x256" },
+		{ 256, 256, 3, 1, 0, "DontCare pass scissored to 40x30 into level 1 of a mipmapped 256x256" },
+	};
+	for (unsigned i = 0; i < sizeof(pc) / sizeof(pc[0]); i++) {
+		id a = new_tex(dev, PF_BGRA8, pc[i].w, pc[i].h, pc[i].levels > 1), b = new_tex(dev, PF_BGRA8, pc[i].w, pc[i].h, pc[i].levels > 1);
+		uint64_t c0[11] = { 0 }, c1[11] = { 0 }, e = 0, n = 0;
+		if (a && b) {
+			gs_fill(a, pc[i].w, pc[i].h, pc[i].levels);
+			gs_fill(b, pc[i].w, pc[i].h, pc[i].levels);
+			uint32_t lw = pc[i].w >> pc[i].level, lh = pc[i].h >> pc[i].level;
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), 0);
+			gs_part_pass(q, a, pc[i].level, lw, lh, pc[i].load, ps, sc, &st);
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), 2);
+			(void)((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanGMEMCounters:count:"), c0, 11);
+			gs_part_pass(q, b, pc[i].level, lw, lh, pc[i].load, ps, sc, &st);
+			(void)((uint32_t (*)(id, SEL, uint64_t *, uint32_t))objc_msgSend)(dev, S("oceanGMEMCounters:count:"), c1, 11);
+			((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetGMEMSmall:"), -1);
+			e = gs_levels_eq(a, b, pc[i].w, pc[i].h, pc[i].levels, &n);
+		}
+		say("mtl-probe: CA frame: GMEM small: ");
+		say(pc[i].what);
+		sayu(": passes in GMEM by the rule ", c1[8] - c0[8]);
+		sayu(", DontCare run as Load ", c1[10] - c0[10]);
+		sayu("; texels of every level equal to the in-memory run ", e);
+		sayu("/", n);
+		say("\n");
+		ok &= a && b && n && e == n && c1[8] - c0[8] == 1;
+		if (a) {
+			msg_v(a, "release");
+		}
+		if (b) {
+			msg_v(b, "release");
+		}
 	}
 	ok &= st == CB_COMPLETED;
 	return result("GMEM small", ok);
@@ -2397,6 +2766,7 @@ ca_timing(id dev, id q)
 		ok &= ca_scan_dirty(dev, q, ps, &sc);
 		ok &= ca_tiled_target(dev, q, ps, &sc);
 		ok &= ca_fb_overlap(dev, q, ps, &sc);
+		ok &= ca_tiled_layout(dev, q, &sc);
 		ok &= ca_tiled_scanout(dev, q, ps, &sc);
 		ok &= ca_gmem_small(dev, q, ps, &sc);
 		/* the same draws with the old draw path (restore, prep and program per draw): isolates

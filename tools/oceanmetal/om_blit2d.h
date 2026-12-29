@@ -242,6 +242,30 @@ om_b2d_untile_rect(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint32_t spitch
 	return om_b2d_rect_t(s, fmt, &ss, 3u, x, y, &ds, 0u, x, y, rw, rh);
 }
 
+/*
+ * Boot 167: a frame the draws rendered into a TILE5_3 target, untiled by the 2D engine, was wrong
+ * (196608 of 1094400 pixels right), while the 2D engine's linear -> TILE5_3 copy sampled by the
+ * texture unit was exact (mtl-probe TILED). The two sides run with different mode registers, as Mesa
+ * has them: the draws with fd5_emit_restore's RB_MODE_CNTL 0x40 | HBB and TPL1_MODE_CNTL 0x444 | HBB,
+ * the 2D engine with fd5_blitter.c emit_setup's HBB only and 0x244 | HBB (the 0x40 / 0x200 / 0x400 bits
+ * are not named in a5xx.xml). OCEANMETAL_TILE_2D_MODE (blit.c) bit 0: a 2D copy with a tiled side runs
+ * with the draws' RB_MODE_CNTL, bit 1 with their TPL1_MODE_CNTL; emitted after om_b2d_begin, before the
+ * CP_BLIT. (Bit 2, blit.c: the draws into a tiled target run with the 2D engine's RB_MODE_CNTL.)
+ */
+#define OM_B2D_TILEREG_DW 4u
+#define OM_B2D_DRAW_RB_MODE 0x00000042u        /* fd5_emit_restore, HBB 14 */
+#define OM_B2D_DRAW_TPL1_MODE 0x000004c4u
+static inline void
+om_b2d_tile_regs(struct om_pm4 *s, uint32_t mode)
+{
+	if (mode & 1u) {
+		R(s, OM_B2D_REG_RB_MODE_CNTL, OM_B2D_DRAW_RB_MODE);
+	}
+	if (mode & 2u) {
+		R(s, OM_B2D_REG_TPL1_MODE_CNTL, OM_B2D_DRAW_TPL1_MODE);
+	}
+}
+
 /* dwords one om_b2d_rect emits */
 #define OM_B2D_RECT_DW  (2u + 10u + 2u + 10u + 2u + 6u + 2u + 6u + 2u)
 #define OM_B2D_BEGIN_DW (2u + 2u + 1u + 11u * 2u)

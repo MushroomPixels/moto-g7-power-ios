@@ -877,6 +877,74 @@ turns GMEM off for the process after a failed command buffer.
    switcher, their ms against the in-memory ones of step 1; screenshots of Control Center and the dock
    identical.
 
+### 10.7 Boots 167-168: tiled frames wrong, GMEM small clipped (diagnosis written, not booted)
+
+Boot 167 (`device-info/logs/live-20261229-095519.txt`): tiling is fast but the pixels are wrong.
+- `tiled target`: opaque linear 24.9 / tiled 11.5 ms, source-over 20.7 / 7.7 ms, but the untiled frame
+  had only 196608 of 1094400 pixels right. `tiled scanout`: clear frame 196608 right, everything after 0.
+  The scene is mostly solid colours (the wallpaper texture is one colour), so a pixel can be "right"
+  by coincidence; the round count says little about where the error is.
+- `TILED` (the 2D engine's linear -> TILE5_3 copy, sampled by the texture unit): exact (0 differ, R8 too).
+  So the 2D engine writing TILE5_3 and the texture unit reading it agree. Not verified anywhere: a
+  draw writing TILE5_3 (RB_MRT COLOR_TILE_MODE 3, sysmem) and the 2D engine reading TILE5_3
+  (RB_2D_SRC / TPL1_A2D TILE_MODE 3, the untile). Both failing cases use both, so either can be wrong.
+- The register setup matches Mesa (fd5_gmem.c emit_mrt, fd5_blitter.c emit_blit) except for what Mesa
+  itself does differently between draws and the 2D engine: the draws run with fd5_emit_restore's
+  RB_MODE_CNTL 0x42 and TPL1_MODE_CNTL 0x4c4, the 2D engine with emit_setup's 0x02 and 0x2c4 (the 0x40 /
+  0x200 / 0x400 bits are unnamed in a5xx.xml). Mesa only tiles with FD_MESA_DEBUG=ttile, so it is no
+  proof that sysmem tiled rendering works on an A506.
+- Not the cause: tscan.c (the probe's own tiled target fails the same way without it).
+
+So the fix needs the phone. The next boot finds the broken piece and tests candidate fixes in one run:
+- **mtl-probe `tiled layout`** (mtl-probe-ca.c `ca_tiled_layout`, before `tiled scanout`): a 768x1536
+  texture whose texel (x, y) holds `x | y << 10` is written TILE5_3 by a draw (RB) and by the 2D engine
+  (`-oceanTileTexture:toTexture:`, new). Each is read back three ways: as raw memory (getBytes: of a tiled
+  texture is its memory as it lies), untiled by the 2D engine, and sampled by a draw (render.c now gives
+  a `-oceanSetTiledTarget:` texture its TILE_MODE 3 descriptor). This is done for
+  `OCEANMETAL_TILE_2D_MODE` 0..7 (`-oceanSetTile2DMode:`, blit.c, default 0 = as before):
+  - bit 0: 2D copies with a tiled side use the draws' RB_MODE_CNTL (0x42);
+  - bit 1: they use the draws' TPL1_MODE_CNTL (0x4c4);
+  - bit 2: draws into a tiled target use the 2D engine's RB_MODE_CNTL (0x02; ocean_a5xx_emit.c
+    `oa5_tiled_rt_rb_mode_cntl`).
+  Lines:
+
+      tiled layout: pattern drawn into a linear texture: exact 1179648/1179648      (the test is sound)
+      tiled layout: OCEANMETAL_TILE_2D_MODE M: RB -> 2D untile E, 2D -> 2D untile E, RB -> sampled E,
+        2D -> sampled E, RB memory = 2D memory E (of 1179648)
+      tiled layout: mode 0 dwords holding no texel: RB J, 2D J
+      tiled layout: RB (draw): (0,0) at 0x0, x1 0x.., x2 .., ..., y1024 ..; texels at the xor of their bits' offsets L/1179648
+      tiled layout: 2D engine: (same)
+      tiled layout: RB != 2D at (x,y): RB 0x.. 2D 0x.. xor 0x..; ...
+      tiled layout: status 4, every round trip exact with OCEANMETAL_TILE_2D_MODE=M   (or: no mode ...)
+      tiled layout: PASS                      (PASS only if mode 0 already works)
+
+  How to read it:
+  - "2D -> 2D untile" < all: the untile (tiled 2D source) is the broken piece.
+  - "RB -> sampled" < all while "2D -> sampled" is exact: the draws write another layout.
+  - The per-bit offsets of RB and 2D show how the two layouts differ, e.g. an xor of one address bit
+    for rows with some y bit set (a bank swizzle). That is enough for a CPU model and host check
+    next time.
+  - If a mode makes every round trip exact, use it: `--caenv "backboardd OCEANMETAL_TILE_2D_MODE=M"`,
+    then make it the default.
+- Then `tiled target` and `tiled scanout` should pass in that mode. Until then
+  OCEANMETAL_TILED_SCANOUT stays off (the default).
+
+Boot 168 (`OCEANMETAL_GMEM_SMALL=2`, `device-info/logs/live-20261229-100330.txt`): Control Center's
+modules were clipped and a stale strip of the home screen showed. Likely cause (the probe's GMEM small cases
+only had Clear and full-target Load passes): a **DontCare pass whose draws cover part of the target**. In
+memory, the pixels the draws leave alone keep what the target held. In GMEM, the bins cover the draws' area
+aligned down to 64 x 32, and the resolve writes all of it, so those pixels became whatever GMEM held. Fixed
+(objects.c `gm_finish`): such a pass restores first (runs as Load). The count is `-oceanGMEMCounters:count:`
+entry 10; `OCEANMETAL_GMEM_DONTCARE_LOAD=1` does this for every DontCare pass, also one whose viewport covers
+the target but whose draws might not. mtl-probe `GMEM small` gained three cases:
+- a DontCare pass scissored to 40x30 inside a pre-filled 128x256;
+- a Load pass and a DontCare pass into level 1 of a mipmapped 256x256.
+
+Each compares every level against the in-memory run:
+`GMEM small: <case>: passes in GMEM by the rule 1, DontCare run as Load D; texels of every level equal to
+the in-memory run N/N`. Keep `OCEANMETAL_GMEM_SMALL` off in backboardd until those pass and a Control Center
+screenshot matches boot 167's. fps showed no gain at boot 168 either.
+
 ## 11. The DDR / BIMC clock under XNU, and the bus vote (xnu 2175-2176, not booted yet)
 
 §8 item 2 and §10.4 put most of the 21-28 ms GPU exec on home, Control Center and notifications down

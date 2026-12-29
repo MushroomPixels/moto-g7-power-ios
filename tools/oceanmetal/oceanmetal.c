@@ -1007,6 +1007,7 @@ om_enabled_here(void)
 __attribute__((constructor)) static void
 oceanmetal_init(void)
 {
+	om_ci_guard_install();  /* every process that loads us: CoreImage's GL fallback would crash (docs/apps.md) */
 	const char *off = getenv("OCEANMETAL_DISABLE");
 	if (off && off[0] && !(off[0] == '0' && off[1] == 0)) {
 		om_log("OCEANMETAL_DISABLE set: not registering ", OM_CLASS);

@@ -125,6 +125,32 @@ struct ogpu_submit2 {
 #define OGPU_VA_BASE            0x10000000ull
 #define OGPU_VA_END             0x40000000ull
 
+/*
+ * API 4 (xnu patch 2130, docs/apps.md): OGPU_VERSION answers 4.
+ * OGPU_SURF_WAIT: wait for the SUBMIT2 that last wrote (OGPU_SURF_WAIT_WRITE)
+ * or used an IOSurface, by its global id, from any client (the fence SwapEnd
+ * waits on, for CPU readers of another process's GPU output); with
+ * OGPU_SURF_WAIT_INVAL the surface's CPU caches are cleaned + invalidated once
+ * a recorded GPU write is done. An unknown id answers DONE with seq 0.
+ * The same clients through an IOKit user client: IOServiceOpen(IOAcceleratorES,
+ * mach_task_self(), OGPU_UC_TYPE): external method N = ioctl number N, the
+ * structure as input (IN) and / or output (OUT); an errno E comes back as the
+ * IOReturn OGPU_UC_ERR(E).
+ */
+struct ogpu_surf_wait {
+	uint32_t surface_id;    /* IOSurfaceGetID */
+	uint32_t timeout_ms;    /* 0 just looks, at most 1000 */
+	uint32_t flags;         /* OGPU_SURF_WAIT_WRITE | OGPU_SURF_WAIT_INVAL */
+	uint32_t result;        /* out: OGPU_WAIT_DONE / BUSY / ABORTED */
+	uint32_t seq;           /* out: the submit waited for, 0 when none was recorded */
+	uint32_t done;          /* out: as struct ogpu_wait */
+};
+#define OGPU_SURF_WAIT          OGPU_IOC(OGPU_IN | OGPU_OUT, 14, sizeof(struct ogpu_surf_wait))
+#define OGPU_SURF_WAIT_WRITE    1u
+#define OGPU_SURF_WAIT_INVAL    2u
+#define OGPU_UC_TYPE            0x4f475055u     /* 'OGPU' */
+#define OGPU_UC_ERR(e)          (0xe3ff8000u | (uint32_t)(e))
+
 /* PM4 packet headers (odd parity per field) */
 static inline uint32_t
 ogpu_parity(uint32_t v)

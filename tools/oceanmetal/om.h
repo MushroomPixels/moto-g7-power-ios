@@ -51,6 +51,9 @@ id om_formattedDescription(id self, SEL _cmd, uint64_t indent);
 /* om_gate.c: the per-process gate (an app or program listed in OCEANMETAL_APPS or the apps plist) */
 int om_gate_app(void);
 
+/* om_ciguard.c: CoreImage's OpenGL ES fallback returns nil instead of calling a null GL function */
+void om_ci_guard_install(void);
+
 /* om_guard.c: crash-loop guard */
 int om_guard_allow(void);       /* 0: register no device in this process */
 void om_guard_hook(void);       /* after om_objects_init: count commits */

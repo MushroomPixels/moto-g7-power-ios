@@ -6,7 +6,7 @@
  *        the test tools use today.
  *   uc   an IOKit user client of the IOAcceleratorES service ("sgx", made by
  *        SweetFramebuffer), IOServiceOpen type OGPU_UC_TYPE; ioctl number N is
- *        external method N with the ioctl's structure (PROPOSED, om_tx.h). This
+ *        external method N with the ioctl's structure (xnu 2130, om_tx.h). This
  *        is the route a sandboxed app takes on a kernel with a real app sandbox:
  *        the container profile allows IOKit user clients of the accelerator to
  *        Metal clients and denies arbitrary device nodes.
@@ -189,7 +189,10 @@ om_tx_surf_wait(void *surf)
 	if (surf == NULL || g_fd < 0 || g_api < OGPU_API_SURF_WAIT || nunsup) {
 		return;
 	}
-	struct ogpu_surf_wait w = { IOSurfaceGetID(surf), 100, OGPU_SURF_WAIT_WRITE, OGPU_WAIT_BUSY, 0, 0 };
+	/* INVAL: the copy reads through this process's (cached) mapping of the surface; clean +
+	 * invalidate once the other client's GPU write is done, so no line fetched meanwhile is read */
+	struct ogpu_surf_wait w = { IOSurfaceGetID(surf), 100, OGPU_SURF_WAIT_WRITE | OGPU_SURF_WAIT_INVAL,
+				    OGPU_WAIT_BUSY, 0, 0 };
 	uint64_t t0 = mach_absolute_time();
 	if (om_tx_ioctl(g_fd, OGPU_SURF_WAIT, &w) != 0) {
 		if (*__error() == OM_ENOTTY && nunsup++ == 0) {

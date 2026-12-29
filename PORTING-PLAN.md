@@ -739,3 +739,10 @@ Details: docs/60fps-plan.md §11.
   live-20261229-111851): commit 1.07 ms (was 1.3-2.8), draw 52.8 us (pre 13.6, emitter 16.6, post 11.3),
   encode 6.08 ms; viewport cache PASS; fps 39 30 17 30 45 34 38 29 40 / 37 35 44 32 38. Both now default in
   build/boot-ui.sh.
+- **177** (out-2181 = 2170 + 2175-2176 + 2180-2181, `oceanfb_depth=2`; log live-20261229-113756): depth=2
+  works (`SWEET FPS2: SwapWait newest ... 53 at once`), but the phone hung during mtl-probe's GMEM tests
+  (log stops at line 5852, USB gone, back in Android by itself ~2 min later, no fastboot = no panic path).
+  Sent back to the frame-pacing agent.
+- **178** (out-2170, driver 7d6e272; log live-20261229-114536): no hang; draw 43.5 us (from 52.8), om_note
+  fast 262.8 of 262.8, commit 1.05 ms; fps 37 30 25 26 45 39 31 33 / 38 30 46 30 37. AegirPoster (a wallpaper
+  poster without Metal) crashed 20 times in an uncaught exception: it was not started on earlier boots.

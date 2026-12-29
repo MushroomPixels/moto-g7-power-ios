@@ -700,3 +700,16 @@ Details: docs/60fps-plan.md §11.
   the stock top: bimc 931.2 MHz as the boot left it, gcc_bimc_gpu 465.6, snoc 200, sysmmnoc 320, pcnoc 100.
   The RPM does not follow the apps' clk2 vote (bimc stays 931.2 at a 492 MHz vote), so the bootloader
   leaves BIMC at max. No NACKs, UI fine (22-59 fps). Bandwidth cannot be raised: the fps work is fewer bytes.
+
+## Boots 166-168 (2026-12-29): perf round (xnu 2170, OceanMetal tiled / GMEM-small / fb-overlap / API 5)
+
+- **166**: kernel out-2170 (2170 + 2175-2176) but a stale OceanMetal build (build/oceanmetal is not rebuilt
+  by the payload script; build/boot-ui.sh now runs tools/oceanmetal/build.sh first). UI as before.
+- **167** (out-2170 + driver from main; log live-20261229-095519): no crash. fps 34,35,12,18,48,34,27,35 /
+  switcher 37,30,45,37,34. GPU-only hints on ~0.5 SUBMIT2 entries per frame. `frames3:` shows 0 blocked
+  waitUntilCompleted and 0.03 texture waits per frame, so `M9_RESYNC=0` (item 4) would gain ~nothing: not booted.
+  mtl-probe: fb fetch overlap PASS (no measurable GPU gain, 5.56 vs 5.36 ms); GMEM small PASS;
+  **tiled target FAIL** (tiled 2-3x faster: opaque 24.9 -> 11.5 ms, source-over 20.7 -> 7.7 ms, but only the
+  first 196608 = 768x256 pixels match) and **tiled scanout FAIL** (same 196608 on the clear frame). Agent fixing.
+- **168** (167 + `OCEANMETAL_GMEM_SMALL=2`; log live-20261229-100330): no fps gain, and Control Center tiles
+  are clipped with a stale strip at the top. Stays off; sent back to the agent.

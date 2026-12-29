@@ -746,3 +746,15 @@ Details: docs/60fps-plan.md §11.
 - **178** (out-2170, driver 7d6e272; log live-20261229-114536): no hang; draw 43.5 us (from 52.8), om_note
   fast 262.8 of 262.8, commit 1.05 ms; fps 37 30 25 26 45 39 31 33 / 38 30 46 30 37. AegirPoster (a wallpaper
   poster without Metal) crashed 20 times in an uncaught exception: it was not started on earlier boots.
+
+## Boots 179-182: the 4 KB kernel hang is 2180-2181 (2026-12-29)
+- **179** (4k, 2165 v1 + 2180-2181, 8 cores, default `oceansilver=park`): hung before USB (no
+  enumeration, no log); needed a force restart. 2165 v2 (51171e0) made all Silver work deferred and opt-in.
+- **180** (4k run 52579328767 = 2165 v2 + 2180-2182, 8 cores, no `oceansilver`): hung before USB the
+  same way, so 2165 is not the cause (its no-argument path does nothing).
+- **181** (4k out-4k-2164 = boot 175's kernel, 8 cores; log live-20261229-175542): boots, P+E
+  clusters, WQ 8 8 8 8 4 4, 0 backboardd crashes, switcher 31-42 fps. 8-core boot is reproducible.
+- **182** (4k bisect branch `bisect/4k-no2180`, run 52623468027 = 2165 v2 without 2180-2182, 8 cores;
+  log live-20261229-180426): boots like 181, fps 30-42. **So 2180-2181 hang the 4 KB kernel before
+  USB** (they booted on 16 KB in boot 177). Until fixed, 4k kernels must leave them out.
+- Luma boost is now off by default (d32e143, user's choice); `OCEANMETAL_LUMA_BOOST=1` restores it.

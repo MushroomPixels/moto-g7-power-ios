@@ -929,6 +929,28 @@ So the fix needs the phone. The next boot finds the broken piece and tests candi
 - Then `tiled target` and `tiled scanout` should pass in that mode. Until then
   OCEANMETAL_TILED_SCANOUT stays off (the default).
 
+Boot 169 (`device-info/logs/live-20261229-101909.txt`): `tiled layout` failed its own baseline
+(`pattern drawn into a linear texture: exact 768/1179648`, one row). The cause was the probes, not the
+driver. `fixed_vert_lph_spc` computes `tc = uv * texture_matrix.xy + texture_matrix.zw` (buffer 3,
+docs/metal-m7-validation.md), and the CA-frame scene, `image filter` and mtl-probe-tiled.c passed a 4x4
+identity, whose first float4 is (1, 0, 0, 0). So v was 0 for every pixel. The same bug is why `image filter
+nearest` has shown 1024/4096 on every boot since 2026-12-28, and why `TILED` showed `CPU reference ... 119520
+wrong` and failed `update`. The solid-colour scenes (CA frame, `tiled target`, `tiled scanout`) never
+noticed. Fixed: `texture_matrix` (1, 1, 0, 0) in all three.
+
+`tiled layout` also no longer depends on the draw being exact, because half-precision texcoords over 1536
+rows may not be:
+- RB's runs are compared with what the same draw writes into a linear texture, and RB's memory with the 2D
+  engine's tiling of that linear result;
+- the mode loop always runs;
+- each comparison of mode 0 prints `exact E/N, rows all right R/1536, columns all right C/768; first wrong
+  row Y, column X, texel (x,y): expected 0x.. got 0x.. (pattern texel x',y')`.
+
+On the next boot, read:
+- `image filter linear/nearest`: should now be 4096/4096, PASS;
+- `TILED` fill / fit / update: should now PASS;
+- the `tiled layout` lines, as described above.
+
 Boot 168 (`OCEANMETAL_GMEM_SMALL=2`, `device-info/logs/live-20261229-100330.txt`): Control Center's
 modules were clipped and a stale strip of the home screen showed. Likely cause (the probe's GMEM small cases
 only had Clear and full-target Load passes): a **DontCare pass whose draws cover part of the target**. In

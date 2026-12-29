@@ -386,6 +386,7 @@ mtl_probe_tiled(id dev, void (*say_fn)(const char *))
 	for (int i = 0; i < 16; i++) {
 		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	}
+	sc.texmat[1] = 1.0f; /* fixed_vert_lph_spc: tc = uv * texture_matrix.xy + texture_matrix.zw (buffer 3, docs/metal-m7-validation.md): (1, 1, 0, 0) */
 	id big = pattern_tex(dev, PF_BGRA8, TW, TH, 0);
 	id r8 = pattern_tex(dev, PF_R8, TW, TH, 0);
 	id small = pattern_tex(dev, PF_BGRA8, 256, 256, 1);

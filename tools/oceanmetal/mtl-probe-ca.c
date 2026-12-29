@@ -666,6 +666,7 @@ if_run(id dev, id q, id ps, id src, id vb, id ib, uint64_t filter)
 	for (int i = 0; i < 16; i++) {
 		mvp[i] = texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	}
+	texmat[1] = 1.0f; /* fixed_vert_lph_spc: tc = uv * texture_matrix.xy + texture_matrix.zw (buffer 3, docs/metal-m7-validation.md): (1, 1, 0, 0) */
 	id cb = msg_id(q, "commandBuffer");
 	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
 	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
@@ -1094,19 +1095,6 @@ tl_read(id tex, uint32_t *out)
 	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), out, (uint64_t)TL_W * 4u, rg, 0);
 }
 
-/* texels of OUT that hold the pattern */
-static uint64_t
-tl_exact(const uint32_t *out)
-{
-	uint64_t k = 0;
-	for (uint32_t y = 0; y < TL_H; y++) {
-		for (uint32_t x = 0; x < TL_W; x++) {
-			k += out[(size_t)y * TL_W + x] == tl_val(x, y);
-		}
-	}
-	return k;
-}
-
 /* RAW (a tiled image's memory) -> OFF[y * TL_W + x] = byte offset of texel (x, y), ~0u where no dword
  * holds it; returns the dwords that hold no pattern texel */
 static uint64_t
@@ -1160,6 +1148,71 @@ tl_say_layout(const char *name, const uint32_t *off)
 	say("\n");
 }
 
+/* OUT against REF (NULL: the pattern): texels equal; with SAY, a summary line: rows and columns that are
+ * all right, the first wrong row / column, the first wrong texel (expected / got) */
+static uint64_t
+tl_cmp(const char *what, const uint32_t *out, const uint32_t *ref, int say_it)
+{
+	uint64_t k = 0, rows_ok = 0, cols_ok = 0;
+	uint32_t fx = ~0u, fy = ~0u, frow = ~0u, fcol = ~0u;
+	static uint8_t col_bad[TL_W];
+	for (uint32_t x = 0; x < TL_W; x++) {
+		col_bad[x] = 0;
+	}
+	for (uint32_t y = 0; y < TL_H; y++) {
+		int row_bad = 0;
+		for (uint32_t x = 0; x < TL_W; x++) {
+			size_t i = (size_t)y * TL_W + x;
+			uint32_t want = ref ? ref[i] : tl_val(x, y);
+			if (out[i] == want) {
+				k++;
+				continue;
+			}
+			row_bad = 1;
+			col_bad[x] = 1;
+			if (fx == ~0u) {
+				fx = x, fy = y;
+			}
+		}
+		rows_ok += !row_bad;
+		if (row_bad && frow == ~0u) {
+			frow = y;
+		}
+	}
+	for (uint32_t x = 0; x < TL_W; x++) {
+		cols_ok += !col_bad[x];
+		if (col_bad[x] && fcol == ~0u) {
+			fcol = x;
+		}
+	}
+	if (say_it) {
+		say("mtl-probe: CA frame: tiled layout: ");
+		say(what);
+		sayu(": exact ", k);
+		sayu("/", (uint64_t)TL_W * TL_H);
+		sayu(", rows all right ", rows_ok);
+		sayu("/", TL_H);
+		sayu(", columns all right ", cols_ok);
+		sayu("/", TL_W);
+		if (fx != ~0u) {
+			sayu("; first wrong row ", frow);
+			sayu(", column ", fcol);
+			sayu(", texel (", fx);
+			sayu(",", fy);
+			size_t i = (size_t)fy * TL_W + fx;
+			sayx("): expected ", ref ? ref[i] : tl_val(fx, fy));
+			sayx(" got ", out[i]);
+			if ((out[i] >> 24) == 0xffu) {
+				sayu(" (pattern texel ", out[i] & 1023u);
+				sayu(",", (out[i] >> 10) & 0x3fffu);
+				say(")");
+			}
+		}
+		say("\n");
+	}
+	return k;
+}
+
 static int
 ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 {
@@ -1170,12 +1223,15 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 	id ps = image_layer_pipeline(dev, 0, 0);
 	id pat = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0), rb = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0);
 	id b2 = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0), lin = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0);
-	uint32_t *buf = malloc(n * 4u), *raw_rb = malloc(n * 4u), *raw_2d = malloc(n * 4u);
-	uint32_t *off_rb = malloc(n * 4u), *off_2d = malloc(n * 4u);
+	id lin0 = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0), b2r = new_tex(dev, PF_BGRA8, TL_W, TL_H, 0);
+	uint32_t *buf = malloc(n * 4u), *raw_rb = malloc(n * 4u), *raw_2d = malloc(n * 4u), *raw_2dr = malloc(n * 4u);
+	uint32_t *ref_d = malloc(n * 4u), *ref_dd = malloc(n * 4u), *off_rb = malloc(n * 4u), *off_2d = malloc(n * 4u);
 	BOOL t1 = rb && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), rb);
 	BOOL t2 = b2 && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), b2);
-	int ok = ps && pat && lin && buf && raw_rb && raw_2d && off_rb && off_2d && t1 && t2;
-	int best = -1;
+	BOOL t3 = b2r && ((BOOL (*)(id, SEL, id))objc_msgSend)(dev, S("oceanSetTiledTarget:"), b2r);
+	int ok = ps && pat && lin && lin0 && buf && raw_rb && raw_2d && raw_2dr && ref_d && ref_dd && off_rb && off_2d && t1 &&
+	    t2 && t3;
+	int best = -1, base_exact = 0;
 	uint64_t st = CB_COMPLETED;
 	for (uint32_t y = 0; ok && y < TL_H; y++) {
 		for (uint32_t x = 0; x < TL_W; x++) {
@@ -1186,41 +1242,45 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 		struct region all = { 0, 0, 0, TL_W, TL_H, 1 };
 		((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(pat,
 		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), all, 0, buf, (uint64_t)TL_W * 4u);
-		/* the linear draw: the pattern lands exactly at all (or the test itself is wrong) */
-		st |= tl_draw(q, pat, lin, ps, sc) ^ CB_COMPLETED;
-		tl_read(lin, buf);
-		uint64_t e = tl_exact(buf);
-		sayu("mtl-probe: CA frame: tiled layout: pattern drawn into a linear texture: exact ", e);
-		sayu("/", n);
-		say("\n");
-		ok &= e == n;
+		/* the references the tiled runs are compared with: what the same draw writes into a linear
+		 * texture (REF_D: whatever the sampling does, the tiled target must get the same) and what a draw
+		 * sampling that linear result writes (REF_DD: for the tiled target sampled) */
+		st |= tl_draw(q, pat, lin0, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin0, ref_d);
+		base_exact = tl_cmp("pattern drawn into a linear texture (the draw itself, against the pattern)", ref_d, NULL, 1) == n;
+		st |= tl_draw(q, lin0, lin, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin, ref_dd);
+		(void)tl_cmp("that linear result drawn again (against itself)", ref_dd, ref_d, 1);
+		/* the 2D engine's own round trip on the linear draw's result: the reference of RB's memory */
 	}
 	for (int m = 0; ok && m < 8; m++) {
 		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), m);
 		uint64_t e[5];
-		st |= tl_draw(q, pat, rb, ps, sc) ^ CB_COMPLETED;              /* RB writes TILE5_3 */
-		st |= tl_blit(q, "oceanTileTexture:toTexture:", pat, b2) ^ CB_COMPLETED;     /* 2D writes TILE5_3 */
+		st |= tl_draw(q, pat, rb, ps, sc) ^ CB_COMPLETED;                         /* RB writes TILE5_3 */
+		st |= tl_blit(q, "oceanTileTexture:toTexture:", pat, b2) ^ CB_COMPLETED;   /* 2D writes TILE5_3 */
+		st |= tl_blit(q, "oceanTileTexture:toTexture:", lin0, b2r) ^ CB_COMPLETED; /* 2D tiles the draw's result */
 		tl_read(rb, raw_rb);
 		tl_read(b2, raw_2d);
-		e[4] = ts_eq(raw_rb, raw_2d, n);
+		tl_read(b2r, raw_2dr);
+		e[4] = ts_eq(raw_rb, raw_2dr, n);
 		st |= tl_blit(q, "oceanUntileTexture:toTexture:", rb, lin) ^ CB_COMPLETED;
 		tl_read(lin, buf);
-		e[0] = tl_exact(buf);
+		e[0] = tl_cmp("RB -> 2D untile (against the linear draw)", buf, ref_d, m == 0);
 		st |= tl_blit(q, "oceanUntileTexture:toTexture:", b2, lin) ^ CB_COMPLETED;
 		tl_read(lin, buf);
-		e[1] = tl_exact(buf);
+		e[1] = tl_cmp("2D -> 2D untile (against the pattern)", buf, NULL, m == 0);
 		st |= tl_draw(q, rb, lin, ps, sc) ^ CB_COMPLETED;
 		tl_read(lin, buf);
-		e[2] = tl_exact(buf);
+		e[2] = tl_cmp("RB -> sampled (against the linear draw drawn again)", buf, ref_dd, m == 0);
 		st |= tl_draw(q, b2, lin, ps, sc) ^ CB_COMPLETED;
 		tl_read(lin, buf);
-		e[3] = tl_exact(buf);
+		e[3] = tl_cmp("2D -> sampled (against the linear draw)", buf, ref_d, m == 0);
 		sayu("mtl-probe: CA frame: tiled layout: OCEANMETAL_TILE_2D_MODE ", (uint64_t)m);
 		sayu(": RB -> 2D untile ", e[0]);
 		sayu(", 2D -> 2D untile ", e[1]);
 		sayu(", RB -> sampled ", e[2]);
 		sayu(", 2D -> sampled ", e[3]);
-		sayu(", RB memory = 2D memory ", e[4]);
+		sayu(", RB memory = 2D memory of the same image ", e[4]);
 		sayu(" (of ", n);
 		say(")\n");
 		if (e[0] == n && e[1] == n && e[2] == n && e[3] == n && best < 0) {
@@ -1228,16 +1288,16 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 		}
 		if (m == 0) {
 			uint64_t jr = tl_map(raw_rb, off_rb), j2 = tl_map(raw_2d, off_2d);
-			sayu("mtl-probe: CA frame: tiled layout: mode 0 dwords holding no texel: RB ", jr);
+			sayu("mtl-probe: CA frame: tiled layout: mode 0 dwords holding no pattern texel: RB ", jr);
 			sayu(", 2D ", j2);
-			say("\n");
+			say(base_exact ? "\n" : " (the draw is not exact: RB's map holds only the texels it got right)\n");
 			tl_say_layout("RB (draw)", off_rb);
 			tl_say_layout("2D engine", off_2d);
 			uint32_t shown = 0;
 			for (uint32_t y = 0; y < TL_H && shown < 8; y += 7) {
 				for (uint32_t x = 0; x < TL_W && shown < 8; x += 13) {
 					uint32_t a = off_rb[(size_t)y * TL_W + x], b = off_2d[(size_t)y * TL_W + x];
-					if (a != b) {
+					if (a != b && a != ~0u) {
 						sayu(shown ? "; (" : "mtl-probe: CA frame: tiled layout: RB != 2D at (", x);
 						sayu(",", y);
 						sayx("): RB ", a);
@@ -1247,7 +1307,7 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 					}
 				}
 			}
-			say(shown ? "\n" : "mtl-probe: CA frame: tiled layout: RB and 2D place every sampled texel alike\n");
+			say(shown ? "\n" : "mtl-probe: CA frame: tiled layout: RB and 2D place every texel RB holds alike\n");
 		}
 	}
 	((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), -1);
@@ -1258,8 +1318,8 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 	} else {
 		say(", no OCEANMETAL_TILE_2D_MODE makes every round trip exact\n");
 	}
-	id objs[] = { ps, pat, rb, b2, lin };
-	for (unsigned i = 0; i < 5; i++) {
+	id objs[] = { ps, pat, rb, b2, lin, lin0, b2r };
+	for (unsigned i = 0; i < sizeof(objs) / sizeof(objs[0]); i++) {
 		if (objs[i]) {
 			msg_v(objs[i], "release");
 		}
@@ -1267,6 +1327,9 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 	free(buf);
 	free(raw_rb);
 	free(raw_2d);
+	free(raw_2dr);
+	free(ref_d);
+	free(ref_dd);
 	free(off_rb);
 	free(off_2d);
 	return result("tiled layout", ok && st == CB_COMPLETED && best == 0);
@@ -2182,6 +2245,7 @@ big_frame(id dev, id q)
 	for (int i = 0; i < 16; i++) {
 		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	}
+	sc.texmat[1] = 1.0f; /* fixed_vert_lph_spc: tc = uv * texture_matrix.xy + texture_matrix.zw (buffer 3, docs/metal-m7-validation.md): (1, 1, 0, 0) */
 	int ok = sc.vb && sc.ib && sc.samp;
 	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
 	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, BF_ICON, BF_ICON, NO);
@@ -2756,6 +2820,7 @@ ca_timing(id dev, id q)
 	for (int i = 0; i < 16; i++) {
 		sc.mvp[i] = sc.texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	}
+	sc.texmat[1] = 1.0f; /* fixed_vert_lph_spc: tc = uv * texture_matrix.xy + texture_matrix.zw (buffer 3, docs/metal-m7-validation.md): (1, 1, 0, 0) */
 	int ok = sc.vb && sc.ib && sc.wall && sc.icon[3] && sc.samp;
 	int have = ok;
 	id ps = ok ? image_layer_pipeline(dev, 0, 1) : NULL;

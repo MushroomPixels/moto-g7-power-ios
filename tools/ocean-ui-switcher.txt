@@ -1,0 +1,45 @@
+# App switcher from inside an app (tools/ocean-ui.py run tools/ocean-ui-switcher.txt).
+# Reproduces the multitasking bug: it shows when swiping up on an open app, not from home.
+# Start from the home screen (unlocked). Same coordinates as tools/ocean-ui-default.txt.
+
+set SETTINGS 94 380         # Settings icon on page 1 (check the home shot; override with --set)
+set HOME_SWIPE 360 1515 360 700 250
+
+step open app
+tap $SETTINGS
+wait 3
+shot settings
+
+step swipe up and hold
+note slow swipe up from the home indicator to the middle, finger held: the app becomes a card
+swipe 360 1515 360 900 500 400
+shot right-away
+wait 1.5
+shot settled
+wait 2
+shot later
+
+step back into the app
+tap 360 760                 # the centred card is the app just left
+wait 2
+shot app
+
+step swipe up to home
+note quick flick from inside the app: zoom back to the icon
+swipe $HOME_SWIPE
+shot right-away
+wait 1.5
+shot home
+
+step switcher again from the app
+tap $SETTINGS
+wait 3
+swipe 360 1515 360 900 500 400
+wait 1.5
+shot open
+swipe 360 760 360 100 200   # flick the card up: close the app
+wait 1.5
+shot card-closed
+swipe $HOME_SWIPE
+wait 1.5
+shot home

@@ -235,8 +235,8 @@ M (a few days), L (a week or more).
 |---|---|---|---|---|---|
 | 1 | **Growable command buffers**, plus the texture-table arena, more than 16 completed handlers, and GPU handle pressure | Control Center, Notification Center, Settings and keyboard frames fail: 70-80 draws × ~650 dw overflow the 49 152-dw stream (cb full 93-201 per step). Also 20 `no memory for the texture table`, **130 completed / scheduled handlers dropped** (CA's handlers never run: a correctness bug and a pacing risk), 14 ENOSPC (256 handles) | busy screens from **0 visible fps to the 30-60 of the rest**. Every failed frame also blocks in `commitAndWaitUntilSubmitted` (83-216 waits per step) | S-M. The simplest form splits the stream into a second SUBMIT2 range at a draw boundary (restore + sysmem prep again); an IB chain is the alternative. Make the handler list a growable array. Agent on it | - |
 | 2 | **Frame pacing: xnu 2102** (present on GPU completion, fixed 60 Hz grid) | SwapEnd held CA's render thread 1.7-8.6 ms (GPU wait + invalidate); the tick ran at about 50 Hz and unevenly; 76-100 % of frames late, gaps of 250-498 ms | render thread −5 to −8.6 ms: unlock / home / app switcher / back home go from 30 to the GPU bound (§2) | XS: written, needs a boot. Risk: CA's display link on the new grid; SwapWait now waits for the present thread | - |
-| 3 | **CPU work out of the submit and the GPU window**: a "GPU-only render target" hint in SUBMIT2 (skip the kernel clean + invalidate of a surface the CPU never wrote), no post-GPU `OGPU_SYNC_INVAL` for swap surfaces (the present thread invalidates anyway, and the GPU copy needs none) | submit 1.9-2.6 ms (5.1 in scroll) on the render thread; about 1 ms more in every GPU window | render thread −1 to −2 ms; GPU window −2 to −3 ms | S-M (uapi flag; kernel and driver). Risk: a CPU writer the hint misses. CA's swap surfaces are written only by the GPU (OceanMetal's `replaceRegion:` and CPU blits must clear the hint) | - |
-| 4 | **Drop `CA_FORCE_RESOURCE_SYNC`** (measure first) | `finish_image` waits for completion inside the encode window. Each wait is ≥ 0.3 ms of round trip, plus waiting behind the previous frame's GPU work (up to 16 ms). This is the likeliest reason encode is 10-13 ms in backboardd vs 1.16 ms for mtl-probe's 50 draws | encode −2 to −8 ms if the waits are what they seem [inf: needs the wait counters of §5] | XS (payload option; add `M9_RESYNC=0` to `ocean-devpayload.sh`). Risk: image uploads racing the asynchronous submit (the reason it is on); the driver's rule 3 / 4 ordering should cover CPU blits | - |
+| 3 | **CPU work out of the submit and the GPU window**: a "GPU-only render target" hint in SUBMIT2 (skip the kernel clean + invalidate of a surface the CPU never wrote), no post-GPU `OGPU_SYNC_INVAL` for swap surfaces (the present thread invalidates anyway, and the GPU copy needs none) | submit 1.9-2.6 ms (5.1 in scroll) on the render thread; about 1 ms more in every GPU window | render thread −1 to −2 ms; GPU window −2 to −3 ms | S-M (uapi flag; kernel and driver). Risk: a CPU writer the hint misses. CA's swap surfaces are written only by the GPU (OceanMetal's `replaceRegion:` and CPU blits must clear the hint). **Written: xnu 2170 + driver (API 5), §12.1, not booted** | - |
+| 4 | **Drop `CA_FORCE_RESOURCE_SYNC`** (measure first) | `finish_image` waits for completion inside the encode window. Each wait is ≥ 0.3 ms of round trip, plus waiting behind the previous frame's GPU work (up to 16 ms). This is the likeliest reason encode is 10-13 ms in backboardd vs 1.16 ms for mtl-probe's 50 draws | encode −2 to −8 ms if the waits are what they seem [inf: needs the wait counters of §5] | XS (payload option; add `M9_RESYNC=0` to `ocean-devpayload.sh`). Risk: image uploads racing the asynchronous submit (the reason it is on); the driver's rule 3 / 4 ordering should cover CPU blits. **Payload option and `frames3:` counters written, §12.2, not booted** | - |
 | 5 | **GPU blits instead of CPU blit steps** (texture→texture copies as a textured-quad draw or CP_BLIT, the 2092 sequence) | blit.c runs `copyFromTexture:` on the CPU *between* GPU ranges. The GPU drains, the CPU copies (at about 1-2 GB/s), then the GPU restarts. CA uses `copy_surface` for offscreen and backdrop work (docs/metal-ca-compositing.md §1.5) [inf: backdrops for blur]. Blur screens are the slow ones: Control Center 22 ms, keyboard 42, scroll 24.5 | GPU window −2 to −6 ms on material screens (Control Center, Notification Center, dock, keyboard, app switcher) [inf] | M. Risk: low (same results; the M9 tests cover copies) | counters (§5) to confirm the blit count |
 | 6 | **Fewer per-draw drains**: emit the framebuffer-fetch barrier (CCU flush + WFI + UCHE invalidate + WFI) only if the compiled FS really samples `fb_fetch_tex`, and only if the draw overlaps an earlier draw of the pass | CA's specialised FS take `[[color(0)]]`, so `FB_FETCH` is set even where the code does not read it (`TimgA2Xhf_Isrc` is `bary`, `samb t#3`, `end`). Each barrier drains the GPU: 45-79 draws per frame | GPU −1 to −4 ms (est.: 50 drains × 20-80 µs) | S (offline check with shstats / the cache flags, then an emitter flag). Risk: a missed fb read, which shows up as wrong pixels in the M8/M9 checks | - |
 | 7 | **Surface reuse** (CA's swap pool: 2 surfaces instead of one per frame) | `SWEET SURF: census` +32 made per census window: still a new 720x1520 surface for nearly every frame after 2093. Each frame pays `IOSurfaceCreate` + `OGPU_IMPORT` (1140 SMMU pages) + zero-fill + the K5 clean of fresh pages, outside the measured encode. Handle churn (ENOSPC 14) | render thread −2 to −4 ms [est., unmeasured]; enables item 9 | M (find the key that still mismatches: protection round-trip after 2093, pixel format, the passthrough bit; docs/m9-bringup.md §13). Agent on it | - |
@@ -286,7 +286,7 @@ Run every UI scenario with `tools/ocean-usblog.sh` running. Then:
 | A | xnu 2102 + growable command buffers (when ready) | as boot 115 | §2 table: render thread −SwapEnd; Control Center, Notification Center, Settings and keyboard get ok frames; SWEET FPS late % and gaps fall; fps per step |
 | B | **clock scaling, the F fit** | three boots of the same scenario at `oceangpufreq=304`, `=305` (320 MHz), `=306` (200 MHz) | `tools/ocean-frame-budget.py --compare L4:R4:400 --compare L5:R5:320 --compare L6:R6:200 --md` gives a, b and F per step, and the lowest level ≤ 14 ms. If F > 0.7, prioritise items 3, 5, 6 and the bus vote over the clock |
 | C | S2-S3 (510 MHz) | §3 table; the scenario during S3 | add the 510 run to `--compare`: the fit must predict it within about 10 % |
-| D | `CA_FORCE_RESOURCE_SYNC` off (item 4) | payload `M9_RESYNC=0` (to add) | encode per step; wait counters (below); any image corruption in the step screenshots |
+| D | `CA_FORCE_RESOURCE_SYNC` off (item 4) | payload `M9_RESYNC=0` (§12.2) | encode per step; wait counters (`frames3:`, §12.2); any image corruption in the step screenshots |
 | E | GPU copy (item 11) | `oceanfbgpu=1` | `OCEAN FB: GPU copy self-test ... PASS`, the `by GPU copy` line, GPU per frame (+1.5-2 ms expected), fps on CPU-bound steps |
 | F | S4-S6 (560-725) | §3 table; the scenario at `oceangpufreq=300` | `--compare` with all levels; TSENS over a 10-20 min loop of the scenario |
 | G | dirty regions (item 9), after item 7 | `M9_DIRTY_REGIONS=1` | GPU per frame on the lock screen (clock tick) and the keyboard (typing) |
@@ -884,3 +884,116 @@ Risks:
   thread call every 10 s, on whichever CPU runs it.
 - A wrong selector would only report a different clock. The mux register is restored after each
   measurement.
+
+## 12. Items 3 and 4: GPU-only hints (xnu 2170, API 5) and the CA_FORCE_RESOURCE_SYNC A/B (not booted yet)
+
+### 12.1 Item 3: cache maintenance out of the submit and the GPU window
+
+After §8's deferred invalidates, the driver-private targets (CA's offscreen IOSurfaces of our own, the
+scanout private copy) no longer pay a post-GPU invalidate. CA's **own swap surfaces** still do. CA
+alternates the display's surface 1 (drawn through the private copy) and its own 720x1520 BGRA
+IOSurfaces (e.g. 25); the second kind are OGPU_IMPORTs that the GPU renders into directly. Each frame
+into one of them paid three passes over 4.4 MB, and no CPU ever writes these surfaces:
+1. the kernel's clean + invalidate in OGPU_SUBMIT2, on CA's render thread. mtl-probe prices it at
+   `ioctl 3.24 ms` per surface (§8 item 1);
+2. OceanMetal's OGPU_SYNC_INVAL after the fence, on the completion thread, with the scheduler lock held
+   (`post-GPU sync 3.03 ms` in the probe);
+3. the swap path's own invalidate before the CPU copy (`ocean_gpu_surface_wait`, K3). The GPU copy
+   (`oceanfbgpu=1`) does no maintenance.
+
+Pass 1 is only needed if a CPU dirtied lines (a dirty line evicted later would land on the GPU's data).
+Pass 2 is only needed by a CPU reader, and pass 3 is that reader. The display surface 1 itself is boot
+framebuffer memory with no cached alias, so `ocean_gpu_cache` already skips it.
+
+**Kernel, xnu 2170** (`OGPU_VERSION` 5; docs/gpu-uapi.md "Version 5"):
+- `OGPU_RES_GPU_ONLY` (4) in a SUBMIT2 entry. The kernel leaves the clean out only if:
+  - it did this handle's maintenance itself before (od_buf `cdone`), and
+  - the surface's lock seed is still the one it read then. Any IOSurfaceUnlock that was not read-only
+    bumps it.
+  The first listing of a handle and every seed change still get the full clean.
+- `OGPU_SYNC_SWAP` (4) with `OGPU_SYNC_INVAL` alone. The invalidate is left out if `AppleCLCD::swap` has
+  shown the surface (SweetSurface `oceanSwapped`, set for every layer surface except the panel's own).
+- Backward compatibility:
+  - an API 4 driver sends neither flag, so nothing changes for it;
+  - an API 5 driver sends them only to a kernel that answered 5. An API 4 kernel refuses unknown flags
+    with EINVAL.
+- Boot-arg `oceangpuonly=0` makes the kernel ignore both hints.
+
+**Driver** (OceanMetal; `OCEANMETAL_GPU_ONLY=0` turns it off):
+- A root IOSurface texture becomes "GPU-only" (`om_res.gpu_only`, tied to its import handle and open)
+  when both hold:
+  - it is an import (`OM_SURF_IMPORT`);
+  - a successful SUBMIT2 listed it as written.
+  From then on its entries carry `OGPU_RES_GPU_ONLY`.
+- `om_surf_cpu_wrote` clears the flag and bumps the seed. It runs for `replaceRegion:` (tex_copy) and
+  for the destination of every CPU blit step (run_step: copies, buffer -> texture, CPU mipmaps). So the
+  next listing after a CPU write of ours is not hinted, and the kernel would see the seed change anyway.
+- The post-GPU invalidate of every written import goes out with `OGPU_SYNC_SWAP`, and the texture is
+  marked `gpu_stale`. The driver's own CPU readers (getBytes:, CPU blit sources, the dump) invalidate at
+  access through `res_cpu_view`, which now uses the plane's offset inside an import. That
+  invalidate is a plain `OGPU_SYNC_INVAL`, never skipped.
+- The seed skip (§8, opt-in) no longer hashes GPU-only surfaces: the kernel's hint covers them.
+
+Host checks: `tools/oceanmetal/check.sh` (m8-host bench included) passes. The hint is only set at
+runtime against an API 5 kernel, so no stream changes.
+
+**Expected** (estimates; the share of frames that go into CA's own swap surfaces rather than surface 1 is
+not in the logs):
+- on such a frame: submit ioctl −~3 ms (render thread) and post-GPU sync −~3 ms (GPU window and
+  completion thread);
+- frame-weighted: about −1.5 to −3 ms each if CA alternates the two kinds;
+- render thread −1.5 to −3 ms, GPU window −1.5 to −3 ms, which is the gain §4 item 3 expects.
+Read imports (wallpaper, app surfaces from other processes) are unchanged. Their clean is the seed skip's
+job.
+
+**Risks:**
+- A CPU writer that the seed and the driver miss: one that writes a GPU-only surface without locking it.
+  That would show as stale or wrong pixels in the swap surface (the old frame's lines, or garbage
+  blocks).
+- A CPU reader of a swap surface in some process other than the kernel's swap path, reading without its
+  own invalidate. It would read lines older than the GPU's frame. For example, a CPU snapshot of the
+  screen surface; the USB grab reads the panel memory and is not affected.
+- Turn it off with `--caenv "backboardd OCEANMETAL_GPU_ONLY=0"` (driver) or `oceangpuonly=0` (kernel).
+
+### 12.2 Item 4: dropping CA_FORCE_RESOURCE_SYNC, and the wait counters
+
+- `M9_RESYNC=0` in front of `tools/ocean-devpayload.sh ... --m9 ...` leaves `CA_FORCE_RESOURCE_SYNC=1`
+  out of backboardd's CA options. The default (`1`) stays as before.
+- With the flag, `finish_image` calls the command buffer's `waitUntilCompleted` and the texture's
+  `waitUntilComplete` (resource SPI, docs/metal-ca-compositing.md §1.4).
+- A new `frames3:` line follows every `frames2:` line, per frame over the same window:
+
+      frames3: per frame: waitUntilCompleted C calls (blocked B, of them >= 1 ms L; already completed D),
+      blocked M ms (window max X ms) of encode E ms; texture waitUntilComplete T; command buffers
+      committed K; GPU-only hints (API 5) on: SUBMIT2 entries H (S KB), post-GPU invalidates marked SWAP
+      V (W KB)
+
+  - **B / L / M against E** answer §5's question: is `finish_image` waiting inside the encode window?
+  - **T** > 0 only with `CA_FORCE_RESOURCE_SYNC`. It tells finish_image's waits apart from CA's other
+    `waitUntilCompleted` callers.
+  - `blocked` counts calls that found the command buffer not completed. `already completed` counts the
+    free ones.
+- The GPU-only counters show whether item 3 is active: `off (kernel API < 5)` when the kernel lacks 2170,
+  and `off (OCEANMETAL_GPU_ONLY=0)` when it was turned off.
+- Expected: if M is a real share of E with the flag, `M9_RESYNC=0` cuts encode by about M (§4 item 4
+  guessed −2 to −8 ms). If M is small, the flag costs nothing and can stay.
+- Risk: an image upload racing the asynchronous submit (the reason the flag is on). It would show as
+  flicker or wrong content in the step screenshots. The driver's rule 3 / 4 ordering (CPU steps after
+  earlier GPU work; copied surfaces wait for their writers) should cover it.
+
+### 12.3 Boot plan (the main session boots)
+
+The kernel needs 2170 (and whatever else is on main: 2175-2176 do nothing without `oceanbus=`). Boot-args
+are those of the last good boot, unchanged. The payload base is §8's:
+
+    M9_SHADERS=specialised tools/ocean-devpayload.sh --wkfix --m9 --caenv "backboardd OCEANMETAL_DUMP=0" \
+        --caenv "backboardd OCEANMETAL_FRAMELOG_S=2" --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" \
+        --caenv "backboardd OCEANMETAL_PASSLOG=60" --oceanmetal build/devpayload-NNN.img
+
+| boot | change | read |
+|---|---|---|
+| I1 | new kernel + new bundle, base payload (item 3 on, `CA_FORCE_RESOURCE_SYNC` on) | `/dev/oceangpu open: ... API 5`; `OCEAN GPU: GPU-only hints (API 5, patch 2170) honoured (oceangpuonly=1)`; the first `GPU-only hint (API 5): SUBMIT2 clean left out ...: handle H, 4560 KB` and `OGPU_SYNC invalidate left to the swap path ...` lines, then `GPU-only hints so far: ...` (cleans left out ≫ cleaned; `seed changed` should stay near 0); `frames3:` `GPU-only hints (API 5) on: SUBMIT2 entries` ≈ the share of frames into CA's swap surfaces; `frames2:` `submit ioctl` and `post-GPU sync` against the previous boot's, per step; `frames3:` waitUntilCompleted / texture waitUntilComplete with the flag on (the A side of item 4); the step screenshots unchanged |
+| I0 (only if I1 looks wrong, or for a clean A/B) | I1 plus `--caenv "backboardd OCEANMETAL_GPU_ONLY=0"` (or boot-arg `oceangpuonly=0`: the kernel ignores the hints) | the same lines: `frames3: ... off (OCEANMETAL_GPU_ONLY=0)`, submit ioctl and post-GPU sync back to the old values. If the wrong pixels go away, item 3 missed a CPU writer |
+| J | I1 with `M9_RESYNC=0` in front of the command (`M9_RESYNC=0 M9_SHADERS=specialised tools/ocean-devpayload.sh ...`) | `frames3:` texture waitUntilComplete 0.00, waitUntilCompleted blocked / ms against I1's per step; `frames:` encode avg per step and fps against I1; the step screenshots against I1's (images that flicker, show old content or are half uploaded mean the flag is needed) |
+
+Keep the setting of the faster boot (I1 against I0, J against I1) only if its screenshots match.

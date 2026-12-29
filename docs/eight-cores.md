@@ -139,3 +139,21 @@ SWEET CPU: cluster 1 type=E cpus=4 mask=0xf0 first=4
 - **Thermal.** The thermal guard watches TSENS 5-8 (Gold) only. Silver at 800 MHz is low power.
 - **Memory.** 4 KiB pages mean four times as many page-table and VM-page structures. The lean mode's 1.45 GB budget (2037) may be tighter, so watch the `TOP` memory lines and jetsam.
 - **Fallback.** The 16 KiB Gold-only kernel and ADT are unchanged and stay the default.
+
+## First boots of the 4 KiB kernel (2026-12-29, CI run 52475614653, Gold only, cpus=4)
+- **Boot 157** (dev payload, GPU, `oceangold=1804`): the kernel works. 2160's early aliases hold, 4/4
+  Gold CPUs start, 2155 raises VDD_APC to 990 mV and the PLL to 1804 MHz, launchd runs, no panic,
+  no CS_KILLED. But the UI never draws: the restarted backboardd's main thread is stuck in
+  `_xpc_dyld_image_callback` -> `_xpc_bootstrap_services` (a bundle's dlopen asks launchd for its
+  XPC services; no reply), before OceanMetal is ever loaded. SpringBoard waits on backboardd in
+  `BKSDisplayGetMainScreenInfo`. The system is idle (6.6 s CPU of 120 s x 4).
+- **Boot 158** (default boot-args, software drawing, no payload): Apple logo only, 3 swaps in 12 min.
+  SpringBoard's main thread waits on the LaunchServices context lock; its thread 1 waits on lsd
+  (`_LSCopyServerStore`).
+- **Boot 159** (as 158 + `sweetsample=SpringBoard,lsd,backboardd`): lsd's main thread is stuck in
+  libMobileGestalt (a `dispatch_semaphore_wait` under `-[ISDefaults init]`, IconServices): an MG
+  answer that never comes. Same idle system.
+- So iOS userland stalls on the 4 KiB kernel independently of the GPU: services that wait on another
+  process's reply (launchd bootstrap, MobileGestalt) never get it. Next: find which MG question lsd
+  waits on (sample more processes, e.g. launchd and the MobileGestalt helper), compare with topaz's
+  0150/0151 AMFI patches and its 4 KiB notes; then step B (cpus=8).

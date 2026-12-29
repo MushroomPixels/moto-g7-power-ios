@@ -1161,7 +1161,10 @@ dump_targets(struct om_cb *c, int ok)
 static os_unfair_lock g_fl_lock;
 /* om_perf fields the frames2 line takes per window (deltas) */
 enum { FLP_PASSES, FLP_FB, FLP_BGPU, FLP_BCPU, FLP_STEPS, FLP_STEP_T, FLP_WAITS, FLP_WAIT_T, FLP_DRAW_T, FLP_CB_T,
-       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_RIMP, FLP_SKIP, FLP_SKIP_B, FLP_N };
+       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_RIMP, FLP_SKIP, FLP_SKIP_B,
+       FLP_WAIT_DONE, FLP_WAIT_LONG, FLP_TEX_WAIT, FLP_GO_N, FLP_GO_B, FLP_SWAP_N, FLP_SWAP_B, FLP_COMMITS, FLP_N };
+/* the longest waitUntilCompleted of the window (ticks; cb_wait, reset by fl_emit) */
+static uint64_t g_wait_max;
 static struct {
 	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
 	uint32_t frames, errors;
@@ -1177,7 +1180,9 @@ fl_perf(uint64_t *v)
 	const uint64_t *src[FLP_N] = { &g_perf.renc_new, &g_perf.fb_barriers, &g_perf.blit_gpu, &g_perf.blit_cpu,
 		&g_perf.cpu_steps, &g_perf.cpu_step_ticks, &g_perf.wait_calls, &g_perf.wait_ticks, &g_perf.draw_ticks,
 		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks, &g_perf.flush_ticks,
-		&g_perf.flush_ioctls, &g_perf.res_read_imports, &g_perf.res_seed_skips, &g_perf.res_seed_skip_bytes };
+		&g_perf.flush_ioctls, &g_perf.res_read_imports, &g_perf.res_seed_skips, &g_perf.res_seed_skip_bytes,
+		&g_perf.wait_done_calls, &g_perf.wait_long_calls, &g_perf.tex_wait_calls, &g_perf.go_hinted,
+		&g_perf.go_hint_bytes, &g_perf.go_swap_invals, &g_perf.go_swap_bytes, &g_perf.commits };
 	for (int i = 0; i < FLP_N; i++) {
 		v[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
 	}
@@ -1356,6 +1361,42 @@ fl_emit(uint64_t now)
 		put_u(&l, (lz - lazy0) / n >> 10);
 		lazy0 = lz;
 		put_s(&l, " KB");
+		line_emit(&l);
+
+		/* frames3 (docs/60fps-plan.md section 12): where CPU waits for the GPU sit (item 4:
+		 * CA_FORCE_RESOURCE_SYNC makes finish_image call waitUntilCompleted + the texture's
+		 * waitUntilComplete), and what the API 5 GPU-only hints left to the kernel (item 3) */
+		uint64_t wmax = __atomic_exchange_n(&g_wait_max, 0, __ATOMIC_RELAXED);
+		line_begin(&l);
+		put_s(&l, "frames3: per frame: waitUntilCompleted ");
+		put_per(&l, p[FLP_WAITS] + p[FLP_WAIT_DONE], n);
+		put_s(&l, " calls (blocked ");
+		put_per(&l, p[FLP_WAITS], n);
+		put_s(&l, ", of them >= 1 ms ");
+		put_per(&l, p[FLP_WAIT_LONG], n);
+		put_s(&l, "; already completed ");
+		put_per(&l, p[FLP_WAIT_DONE], n);
+		put_s(&l, "), blocked ");
+		put_ms(&l, p[FLP_WAIT_T] / n);
+		put_s(&l, " ms (window max ");
+		put_ms(&l, wmax);
+		put_s(&l, " ms) of encode ");
+		put_ms(&l, g_fl.nenc ? g_fl.enc / g_fl.nenc : 0);
+		put_s(&l, " ms; texture waitUntilComplete ");
+		put_per(&l, p[FLP_TEX_WAIT], n);
+		put_s(&l, "; command buffers committed ");
+		put_per(&l, p[FLP_COMMITS], n);
+		put_s(&l, "; GPU-only hints (API 5) ");
+		put_s(&l, om_gpu_only_on() ? "on" : g_api >= OGPU_API_GPU_ONLY ? "off (OCEANMETAL_GPU_ONLY=0)" : "off (kernel API < 5)");
+		put_s(&l, ": SUBMIT2 entries ");
+		put_per(&l, p[FLP_GO_N], n);
+		put_s(&l, " (");
+		put_u(&l, p[FLP_GO_B] / n >> 10);
+		put_s(&l, " KB), post-GPU invalidates marked SWAP ");
+		put_per(&l, p[FLP_SWAP_N], n);
+		put_s(&l, " (");
+		put_u(&l, p[FLP_SWAP_B] / n >> 10);
+		put_s(&l, " KB)");
 		line_emit(&l);
 	}
 	om_gt_window_emit();    /* gputime.c: the window's "GPU passes" line (OCEANMETAL_GPU_TIME), a new window */
@@ -1908,6 +1949,7 @@ seed_hash(const struct om_res *r)
 }
 
 static uint32_t g_seed_bad_logged;
+static int gpu_only_ok(const struct om_res *r);
 
 /* sched lock held: before the list is split; SEEDS[i] / HASHES[i] get the seed and the sampled
  * hash of each read import */
@@ -1928,7 +1970,7 @@ seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds, uin
 		OM_PERF_ADD(res_read_imports, 1);
 		uint32_t sd = IOSurfaceGetSeed(r->surf);
 		seeds[i] = sd;
-		if (!on || r->seed_bad) {
+		if (!on || r->seed_bad || gpu_only_ok(r)) {     /* GPU-only: the kernel's hint instead */
 			continue;
 		}
 		uint64_t hs = seed_hash(r);
@@ -1957,6 +1999,83 @@ seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds, uin
 		in[i].import = 0;       /* neither listed nor cleaned by us: nothing changed it */
 		OM_PERF_ADD(res_seed_skips, 1);
 		OM_PERF_ADD(res_seed_skip_bytes, r->len);
+	}
+}
+
+/*
+ * API 5 GPU-only hints (xnu patch 2170; docs/60fps-plan.md section 12; OCEANMETAL_GPU_ONLY=0:
+ * off). CoreAnimation's swap surfaces are written by the GPU only, yet each frame paid the
+ * kernel's clean + invalidate of the 4.4 MB surface inside SUBMIT2 and our OGPU_SYNC_INVAL after
+ * the fence. An import a SUBMIT2 listed as written (so the kernel cleaned it), and that no CPU
+ * write of ours touched since (om_surf_cpu_wrote clears r->gpu_only and bumps the seed), is
+ * listed with OGPU_RES_GPU_ONLY: the kernel then skips the clean if its seed is unchanged too
+ * (a writer elsewhere that locks bumps it). The post-GPU invalidate goes out with
+ * OGPU_SYNC_SWAP (surface.c om_surf_sync): the kernel leaves it out for a display swap surface.
+ */
+int
+om_gpu_only_on(void)
+{
+	static int v = -1;
+	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o < 0) {
+		const char *e = getenv("OCEANMETAL_GPU_ONLY");
+		o = !(e && e[0] == '0' && e[1] == 0);
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o && g_api >= OGPU_API_GPU_ONLY;
+}
+
+static int
+gpu_only_ok(const struct om_res *r)
+{
+	return r->gpu_only && r->import && r->surf && r->surf_mode == OM_SURF_IMPORT && r->h && r->h == r->go_h &&
+	       r->gen == g_gpu_gen && r->go_gen == g_gpu_gen;
+}
+
+/* sched lock held: RES[0..NRES) entries whose every user in IN is a GPU-only import get the hint */
+static void
+gpu_only_hint(struct om_cb *c, const struct om_resin *in, uint32_t nin, struct om_resent *res, int nres)
+{
+	if (!om_gpu_only_on()) {
+		return;
+	}
+	for (int e = 0; e < nres; e++) {
+		int all = 0;
+		uint64_t len = 0;
+		for (uint32_t i = 0; i < nin; i++) {
+			if (!in[i].import || in[i].handle != res[e].handle) {
+				continue;
+			}
+			struct om_res *r = i < c->ntargets ? om_root(c->targets[i]) : NULL;
+			if (r == NULL || !gpu_only_ok(r)) {
+				all = 0;
+				break;
+			}
+			all = 1;
+			len = r->len;
+		}
+		if (all) {
+			res[e].flags |= OGPU_RES_GPU_ONLY;
+			OM_PERF_ADD(go_hinted, 1);
+			OM_PERF_ADD(go_hint_bytes, len);
+		}
+	}
+}
+
+/* after a successful SUBMIT2: the written imports it listed were cleaned by the kernel (or skipped
+ * under the hint): GPU-only from now on, until a CPU write of ours */
+static void
+gpu_only_mark(struct om_cb *c, const struct om_resin *in, uint32_t nin, const uint8_t *drv)
+{
+	for (uint32_t i = 0; i < nin && i < c->ntargets; i++) {
+		if (in[i].import && in[i].written && !drv[i]) {
+			struct om_res *r = om_root(c->targets[i]);
+			if (r->surf && r->surf_mode == OM_SURF_IMPORT) {
+				r->gpu_only = 1;
+				r->go_h = r->h;
+				r->go_gen = g_gpu_gen;
+			}
+		}
 	}
 }
 
@@ -2012,6 +2131,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	uint32_t nin = k2 ? cb_resin(c, in) : 0;
 	seed_skip(c, in, nin, seeds, hashes);
 	int nres = k2 ? om_reslist_split(in, nin, res, OM_MAXRES, drv, &unfenced) : 0;
+	gpu_only_hint(c, in, nin, res, nres);
 	uint32_t *src, ch_h, ch_gen, ch_off;
 	if (!cb_chunk_of(c, sg->from, sg->to, &src, &ch_h, &ch_gen, &ch_off)) {
 		c->why = "a GPU range crosses a command stream chunk (driver bug)";
@@ -2097,6 +2217,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	} else {
 		c->nsubmit2++;
 		seed_cleaned(c, in, nin, seeds, hashes);
+		gpu_only_mark(c, in, nin, drv);
 	}
 	if (!ref) {
 		om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);
@@ -2553,6 +2674,7 @@ cb_wait(id self, SEL _cmd)
 		return;
 	}
 	if (cb_status_get(c) >= CB_COMPLETED) {
+		OM_PERF_ADD(wait_done_calls, 1);
 		return;
 	}
 	/* the fence first (the kernel wakes us at its interrupt; at most the watchdog limit), then the
@@ -2572,8 +2694,15 @@ cb_wait(id self, SEL _cmd)
 	if (c->group) {
 		(void)bounded_group_wait(c, c->group, "waitUntilCompleted");
 	}
+	uint64_t wt = mach_absolute_time() - w0;
 	OM_PERF_ADD(wait_calls, 1);
-	OM_PERF_ADD(wait_ticks, mach_absolute_time() - w0);
+	OM_PERF_ADD(wait_ticks, wt);
+	if (host_seconds(wt) >= 0.001) {
+		OM_PERF_ADD(wait_long_calls, 1);
+	}
+	for (uint64_t m = __atomic_load_n(&g_wait_max, __ATOMIC_RELAXED);
+	     wt > m && !__atomic_compare_exchange_n(&g_wait_max, &m, wt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {
+	}
 }
 
 static void

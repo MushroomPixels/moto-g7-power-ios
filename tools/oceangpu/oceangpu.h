@@ -151,6 +151,19 @@ struct ogpu_surf_wait {
 #define OGPU_UC_TYPE            0x4f475055u     /* 'OGPU' */
 #define OGPU_UC_ERR(e)          (0xe3ff8000u | (uint32_t)(e))
 
+/*
+ * API 5 (xnu patch 2170, docs/60fps-plan.md section 12): OGPU_VERSION answers 5. Two hints a
+ * client may send only to a kernel that answered 5 (an older one refuses them with EINVAL):
+ * OGPU_RES_GPU_ONLY in a SUBMIT2 entry: no CPU wrote the surface since this handle's last SUBMIT2
+ * maintenance; the kernel then leaves the clean (+ invalidate) out if it did that maintenance and
+ * the surface's lock seed is unchanged. OGPU_SYNC_SWAP with OGPU_SYNC_INVAL (alone): the
+ * invalidate is left out for a display swap surface (its swap path invalidates after the GPU
+ * itself). Boot-arg oceangpuonly=0 makes the kernel ignore both.
+ */
+#define OGPU_RES_GPU_ONLY       4u
+#define OGPU_SYNC_SWAP          4u
+#define OGPU_API_GPU_ONLY       5u
+
 /* PM4 packet headers (odd parity per field) */
 static inline uint32_t
 ogpu_parity(uint32_t v)

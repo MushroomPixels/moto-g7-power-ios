@@ -231,6 +231,11 @@ struct om_res {
 	 * contents changed without a seed bump (a writer that does not lock: never skipped again) */
 	uint64_t cl_hash;
 	int seed_bad;
+	/* imports (cmdbuf.c gpu_only_*, API 5): a SUBMIT2 listed handle GO_H (of open GO_GEN) as
+	 * written and no CPU write of the driver came since (om_surf_cpu_wrote clears it): the next
+	 * listings carry OGPU_RES_GPU_ONLY */
+	int gpu_only;
+	uint32_t go_h, go_gen;
 	/* the display's own memory (OM_SURF_SCANOUT, surface.c om_scanout_id): the GPU draws into a
 	 * private copy (r->cpu is its cached mapping), published into the plane when the command
 	 * buffer is done (om_surf_publish) instead of half-drawn frames reaching the panel */
@@ -305,6 +310,10 @@ int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
  * lock and unlock bump the surface's seed, as any IOSurface writer does (cmdbuf.c seed_skip) */
 void om_surf_cpu_wrote(struct om_res *r);
 int om_seed_skip_on(void);           /* cmdbuf.c: OCEANMETAL_SEED_SKIP=1 */
+/* cmdbuf.c: the API 5 GPU-only hints (OCEANMETAL_GPU_ONLY, default on with an API 5 kernel):
+ * SUBMIT2's OGPU_RES_GPU_ONLY for IOSurface render targets only the GPU wrote, OGPU_SYNC_SWAP on
+ * their post-GPU invalidate (docs/60fps-plan.md section 12) */
+int om_gpu_only_on(void);
 /* a command buffer that wrote R is done (retired, or the synchronous commit ran): the display's
  * scanout surface gets the private copy's pixels (OM_SURF_SCANOUT; nothing for any other R) */
 void om_surf_publish(struct om_res *r);

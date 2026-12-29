@@ -359,6 +359,34 @@ CPU read of all 65536 words, FREE and a check that no PTE is left. Expected:
 chance` is added when it is 1). The GPU address may be higher than 0x10000000 if something else holds
 the start of the window.
 
+## Version 5 (patch 2170): GPU-only hints
+
+`OGPU_VERSION` answers 5. Two hints that a client sends only when it read 5 (a version 4 kernel
+refuses the unknown flags with EINVAL); a version 4 client sends neither and sees no change.
+Boot-arg `oceangpuonly=0` makes the kernel ignore both (full maintenance, as version 4). Why and
+what it saves: docs/60fps-plan.md section 12.
+
+- `OGPU_RES_GPU_ONLY` (4) in a `struct ogpu_res` (with READ and / or WRITE): the client says no CPU
+  wrote the surface since this handle's last SUBMIT2 maintenance. The kernel leaves the clean (READ)
+  or clean + invalidate (WRITE) out when it did that maintenance itself (any earlier SUBMIT2 listing
+  of this handle, hinted or not, that was not skipped) and the surface's lock seed is still the one it
+  read before it (every IOSurfaceUnlock that was not read-only bumps the seed). Otherwise the full
+  maintenance runs, as without the hint. The K3 surface fence is recorded either way.
+- `OGPU_SYNC_SWAP` (4) in `OGPU_SYNC`'s `op`, together with `OGPU_SYNC_INVAL` and nothing else: the
+  invalidate is left out when the surface is a display swap surface (one `AppleCLCD::swap` has shown:
+  every kernel reader of it waits for its GPU write and invalidates first, K3; the GPU copy needs no
+  maintenance). Anything else is invalidated as before. The client's own CPU readers must invalidate
+  before they read (OceanMetal: `res_cpu_view`).
+
+Log lines: `OCEAN GPU: GPU-only hints (API 5, patch 2170) honoured (oceangpuonly=1): ...` at start;
+the first 4 of each decision `OCEAN GPU: GPU-only hint (API 5): SUBMIT2 clean left out (cleaned
+before, seed unchanged): handle H, K KB` / `SUBMIT2 cleaned in full (first listing of this handle, or
+its seed changed)` / `OGPU_SYNC invalidate left to the swap path (a display swap surface)` /
+`OGPU_SYNC invalidate done (not a display swap surface yet)`; then every 4096 hinted entries
+`OCEAN GPU: GPU-only hints so far: SUBMIT2 N hinted entries, S cleans left out (M MB), C cleaned
+(first listing F, seed changed G); OGPU_SYNC_SWAP D invalidates left to the swap path (M MB), R done
+(not a swap surface)`.
+
 ## Kernel log lines
 
 - At start: `OCEAN GPU: M4: /dev/oceangpu (major N), API 2: up to 8 clients (root or com.ocean.gpu),

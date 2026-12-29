@@ -1102,7 +1102,8 @@ res_cpu_view(struct om_res *r)
 	if (!o->h || o->gen != g_gpu_gen) {
 		return 1;               /* an old open's memory: nothing to invalidate any more */
 	}
-	return gpu_sync(o->h, o->surf ? 0 : o->soff, o->len, OGPU_SYNC_INVAL);
+	/* an import's plane is at hoff (om_surf_sync, OGPU_SYNC_SWAP left its invalidate out) */
+	return gpu_sync(o->h, o->surf ? (o->import ? o->hoff : 0) : o->soff, o->len, OGPU_SYNC_INVAL);
 }
 
 /* ---- MTLBuffer */

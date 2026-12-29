@@ -74,6 +74,13 @@ struct om_perf {
 	 * texture views, keeping each resource with the command buffer), the arena tables (border
 	 * colours, texture tables) */
 	uint64_t draw_bind_ticks, draw_table_ticks;
+	/* waitUntilCompleted (cb_wait, docs/60fps-plan.md section 12): calls on a command buffer
+	 * already completed (no wait), calls that blocked 1 ms or more; texture waitUntilComplete
+	 * (resource SPI, CoreAnimation's finish_image with CA_FORCE_RESOURCE_SYNC) */
+	uint64_t wait_done_calls, wait_long_calls, tex_wait_calls;
+	/* API 5 GPU-only hints: SUBMIT2 entries sent with OGPU_RES_GPU_ONLY and their bytes; post-GPU
+	 * invalidates sent with OGPU_SYNC_SWAP (the kernel leaves those of swap surfaces out) */
+	uint64_t go_hinted, go_hint_bytes, go_swap_invals, go_swap_bytes;
 };
 
 #endif

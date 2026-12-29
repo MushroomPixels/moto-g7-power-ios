@@ -48,6 +48,10 @@
 #                       entry and is logged (/private/var/tmp/oceanmetal-fc-misses.txt) for the
 #                       next cache (docs/m9-bringup.md section 11). M9_SHADERS=specialised makes
 #                       --m9 do this too (M9_SHADERS=generic, the default, keeps the generic shader).
+#                       More environment for --m9 / --m9-specialised: M9_DIRTY_REGIONS=1 (CA's dirty
+#                       regions on), M9_GPU_TIME=0 (no pass timestamps), M9_GMEM=1|2, M9_RESYNC=0
+#                       (no CA_FORCE_RESOURCE_SYNC: finish_image stops waiting for the GPU;
+#                       docs/60fps-plan.md section 12), M9_WAITGPU=SECONDS.
 #   --uikit-prefs[=CLASS] status bar for the 720x1520 notched panel (docs/display-scaling.md):
 #                       prefs/com.apple.UIKit.plist with UIStatusBarVisualProviderClassName = CLASS
 #                       (default _UIStatusBarVisualProvider_Split1125) and
@@ -238,6 +242,14 @@ while [ $# -gt 0 ]; do
 		[ "${M9_DIRTY_REGIONS:-0}" = 1 ] && caenv=("${caenv[@]/CA_DISABLE_DIRTY_REGIONS=1/}")
 		# M9_GPU_TIME=0: no render pass timestamps (OCEANMETAL_GPU_TIME, docs/metal-ca-gpu-cost.md section 2)
 		[ "${M9_GPU_TIME:-1}" = 0 ] && caenv=("${caenv[@]/OCEANMETAL_GPU_TIME=1/}")
+		# M9_RESYNC=0: leave CA_FORCE_RESOURCE_SYNC out (docs/60fps-plan.md item 4, section 12): CA's
+		# finish_image then no longer waits for the GPU inside the encode window. For an A/B boot
+		# against the default (1: as before); read the frames3 line's waitUntilCompleted counts
+		case ${M9_RESYNC:-1} in
+		0) caenv=("${caenv[@]/CA_FORCE_RESOURCE_SYNC=1/}") ;;
+		1) ;;
+		*) echo "ocean-devpayload: M9_RESYNC=${M9_RESYNC}: 0 or 1" >&2; exit 2 ;;
+		esac
 		# M9_GMEM=1 / 2: OCEANMETAL_GMEM for backboardd (docs/metal-gmem.md; off by default since
 		# boot 142, where GMEM for the large passes made them 25-60 % slower: no binning pass yet)
 		case ${M9_GMEM:-0} in

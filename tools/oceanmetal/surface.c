@@ -1150,6 +1150,16 @@ om_surf_sync(struct om_res *r, int to_gpu)
 	int ok;
 	if (r->import) {
 		struct ogpu_sync sy = { r->h, to_gpu ? OGPU_SYNC_CLEAN : OGPU_SYNC_INVAL, r->hoff, r->len };
+		/* API 5 (docs/60fps-plan.md section 12): after the GPU wrote it, the kernel leaves the
+		 * invalidate out for a display swap surface (its swap path invalidates before it reads);
+		 * our own CPU readers invalidate at their access (gpu_stale, res_cpu_view) */
+		int swap = !to_gpu && om_gpu_only_on();
+		if (swap) {
+			sy.op |= OGPU_SYNC_SWAP;
+			__atomic_store_n(&r->gpu_stale, 1, __ATOMIC_RELEASE);
+			OM_PERF_ADD(go_swap_invals, 1);
+			OM_PERF_ADD(go_swap_bytes, r->len);
+		}
 		ok = ioctl(g_fd, OGPU_SYNC, &sy) == 0;
 	} else if (r->gpitch) {
 		/* repack: the plane's rows (pitch bytesPerRow) <-> the GPU copy's (pitch gpitch) */
@@ -1406,7 +1416,10 @@ TEXGET(oceanResourceBacking, om_root(r)->census ? (uint64_t)"aso"[(om_root(r)->c
 TEXGET(zero, 0)
 static BOOL tex_no(id self, SEL _cmd) { NOTE(self, _cmd); return NO; }
 static BOOL tex_yes(id self, SEL _cmd) { NOTE(self, _cmd); return YES; }
-static void tex_nop(id self, SEL _cmd) { NOTE(self, _cmd); }
+/* -waitUntilComplete (resource SPI): CoreAnimation's finish_image calls it after the command
+ * buffer's waitUntilCompleted when CA_FORCE_RESOURCE_SYNC is set; nothing left to wait for then.
+ * Counted for the frames3 line (docs/60fps-plan.md section 12). */
+static void tex_wait_complete(id self, SEL _cmd) { NOTE(self, _cmd); OM_PERF_ADD(tex_wait_calls, 1); }
 static void *tex_iosurface(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_TEX); return r ? om_root(r)->surf : NULL; }
 static id tex_parentTexture(id self, SEL _cmd) { NOTE(self, _cmd); struct om_res *r = ST(self, K_TEX); return r ? r->parent : NULL; }
 static uint32_t tex_swizzle(id self, SEL _cmd) { NOTE(self, _cmd); return 0x05040302u; /* R G B A */ }
@@ -1478,7 +1491,11 @@ om_surf_cpu_wrote(struct om_res *r)
 {
 	om_tl_cpu_wrote(r);     /* tiled.c: a TILE5_3 copy of it is out of date */
 	r = om_root(r);
-	if (r && r->surf && r->surf_mode != OM_SURF_SCANOUT && om_seed_skip_on()) {
+	if (r) {
+		r->gpu_only = 0;        /* the CPU wrote it: the next SUBMIT2 lists it without OGPU_RES_GPU_ONLY */
+	}
+	/* the seed bump also tells the kernel (patch 2170 compares the seed of its last clean) */
+	if (r && r->surf && r->surf_mode != OM_SURF_SCANOUT && (om_seed_skip_on() || om_gpu_only_on())) {
 		(void)IOSurfaceLock(r->surf, 0, NULL);
 		(void)IOSurfaceUnlock(r->surf, 0, NULL);
 	}
@@ -1856,7 +1873,7 @@ om_surface_init(Class dev)
 	ok &= om_add(c, "isCompressed", (void *)tex_no, "B16@0:8");
 	ok &= om_add(c, "isPurgeable", (void *)tex_no, "B16@0:8");
 	ok &= om_add(c, "isComplete", (void *)tex_yes, "B16@0:8");
-	ok &= om_add(c, "waitUntilComplete", (void *)tex_nop, "v16@0:8");
+	ok &= om_add(c, "waitUntilComplete", (void *)tex_wait_complete, "v16@0:8");
 	ok &= om_add(c, "allowGPUOptimizedContents", (void *)tex_no, "B16@0:8");
 	ok &= om_add(c, "setPurgeableState:", (void *)tex_setPurgeableState, "Q24@0:8Q16");
 	ok &= om_add(c, "setOwnerWithIdentity:", (void *)tex_setOwnerWithIdentity, "i20@0:8I16");

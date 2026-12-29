@@ -32,7 +32,7 @@ same A73/A53 pairing. What ocean adds is listed below.
 ### Unchanged on purpose
 
 - **Boot.** The shim still starts xnu on Gold 0x100 with PSCI CPU_ON and turns its own Silver cpu0 off. xnu starts the Silver cores with PSCI CPU_ON from SweetCPU, exactly like the Gold secondaries.
-- **Clocks and voltages.** Nothing new is written. Silver keeps the clock ABL left: its RCG (0xb111050/54) reads cfg 0x401 = GPLL0/1 = 800 MHz, as patch 2026's probe logs (`OCEAN CPU: c0 RCG cmd ... cfg ...`). `sweet_cpufreq.c` (2155) is untouched.
+- **Clocks and voltages.** Nothing new is written. Silver keeps the clock ABL left: its RCG (0xb111050/54) reads cfg 0x401 = GPLL0/1 = 800 MHz, as patch 2026's probe logs (`OCEAN CPU: c0 RCG cmd ... cfg ...`). (2165 adds an opt-in Silver PLL step, see "Silver clock" below.)
 - **Physical base and memory.** The base stays 0x92000000. It is 32 MB aligned, so also 2 MB aligned (4 KiB start.s maps 2 MB blocks), and the ADT memory range is the same.
 - **Shim and boot image.** The 16 KiB boot_args alignment in `shim/xnu_boot.c` and mkpayload's 32 MB `virt_base` and 16 KiB rounding are multiples of 4 KiB and work as they are.
 - **Dev payload.** Its 16 KiB-multiple images work as they are.
@@ -136,7 +136,7 @@ SWEET CPU: cluster 1 type=E cpus=4 mask=0xf0 first=4
 ## Risks
 
 - **Errata.** The kernel is built with `-mcpu=cortex-a53`, but nothing is known about Kryo 250 Silver-specific errata (A53 835769/843419 workarounds are not passed to clang/ld). topaz runs the same build on its A53s.
-- **DVFS readings.** 2155's thermal thread and `ocean_cpu_mhz()` time the PMU cycle counter on whatever core they run on. With eight cores the `OCEAN CPU: ... core clock X MHz (cpu N)` / `OCEAN GOLD THERM` MHz value can come from a Silver core (800 MHz) and look like a Gold failure. Check `cpu N` (4-7 = Silver) before acting on it. Binding those measurements to a P core needs an edit of `sweet_cpufreq.c`, which is not done here.
+- **DVFS readings.** 2155's thermal thread and `ocean_cpu_mhz()` time the PMU cycle counter on whatever core they run on. With eight cores the `OCEAN CPU: ... core clock X MHz (cpu N)` / `OCEAN GOLD THERM` MHz value can come from a Silver core (800 MHz) and look like a Gold failure. Check `cpu N` (4-7 = Silver) before acting on it. Since 2165 the Gold values are measured on a Gold CPU (see "Silver clock" below).
 - **Shared rail.** VDD_APC is shared by Silver, Gold and CCI. 2155 only raises it, to the Gold corner ceiling (at most 990 mV). That is within Silver's stock range and above what Silver at 800 MHz needs. Nothing here writes a voltage.
 - **Thermal.** The thermal guard watches TSENS 5-8 (Gold) only. Silver at 800 MHz is low power.
 - **Memory.** 4 KiB pages mean four times as many page-table and VM-page structures. The lean mode's 1.45 GB budget (2037) may be tighter, so watch the `TOP` memory lines and jetsam.
@@ -243,3 +243,94 @@ Thread stacks and page sizes were checked and are fine:
   enforcement off, 16 KiB code directories accepted) and 2161 (OGPU_ALLOC).
 - `hw.pagesize`, mmap/mprotect/msync/mlock, sysv shm segment sizes and the pthread stack paths all
   use `vm_map_page_size` / `vm_map_page_mask`.
+
+## Silver clock (2165, not booted yet)
+
+**What boot 175 really shows.** All 8 CPUs run. The line
+`OCEAN CPU: core clock 19 MHz (cpu 3); c1 RCG cmd 0x2 cfg 0 (src 0 div 0)` is **Gold**, not Silver:
+"c1" is Linux cluster 1 = Gold (RCG 0xb011050, PLL 0xb016000), and the line is printed before 2155
+switches Gold. Every boot since boot 32 prints the same line, 16 KiB boots included. ABL never clocks
+Gold, so Gold sits on XO until our probe. The `c1 PLL 00..2c: 80000007 ... 5e` line is the Gold PLL
+locked at L 94 after the switch. **Silver is c0**: RCG 0xb111050, `OCEAN CPU: c0 RCG cmd 0x2 cfg 0x401`
+= GPLL0/1 = 800 MHz, as ABL leaves it. So Silver is most likely at 800 MHz, not 19.2. That has never been
+measured on a Silver core, which 2165 now does. 800 MHz A53-class cores against 1804 MHz Gold still
+explain the fps drop when the Edge scheduler spills work to E.
+
+**Stock plan (device-info/ocean.dts, downstream clock-cpu-sdm632.c; facts only).**
+- Speed bin 6: fuse 0xa4124 = 0x624, bits 10:8.
+- Silver (c0, CPR4 thread 0 `apc0_pwrcl`), stock rate / CPR ceiling:
+
+  | MHz | L | ceiling |
+  |---|---|---|
+  | 614.4 | 32 | 720 mV |
+  | 883.2 | 46 | 790 mV |
+  | 1036.8 | 54 | 865 mV |
+  | 1363.2 | 71 | 865 mV |
+  | 1536.0 | 80 | 920 mV |
+  | 1670.4 | 87 | 990 mV |
+  | 1804.8 | 94 | 1065 mV |
+
+  msm_cpufreq table 0 lists the same seven rates. 800 MHz (GPLL0) is not a stock table rate. It is
+  what ABL and the stock early init (cfg 0x401) leave the mux at, between corners 1 and 2.
+- Gold (thread 1) has the same ceilings: 633.6/720 ... 1401.6/865, 1555.2/920, 1804.8/990.
+- **One rail.** CPR4 threads 0 and 1 share `vdd-supply` (PM8953 S5+S6, VDD_APC), and `vdd-cci` is
+  thread 0's regulator. So VDD_APC is shared by Silver, Gold and the CCI. With `oceangold=1804` it is
+  at 990 mV, which covers Silver up to 1670.4 MHz. With `oceangold=1401` it is at 870 mV, which covers
+  Silver up to 1363.2 MHz. 1804.8 MHz needs 1065 mV and is refused: 990 mV is the code's hard limit.
+- c0 PLL 0xb116000: same offsets (MODE 0, L 8, ALPHA 0x10, USER_CTL 0x18, CONFIG_CTL 0x20/0x24, TEST_CTL
+  0x30/0x34) and same init values (0x200d4828 / 6 / 0x1c000000 / 0x4000) as the Gold PLL. min 614.4 MHz.
+  Mux source 5 = PLL, 4 = GPLL0. The stock boot rate is 1363.2 MHz for Silver and 1401.6 MHz for Gold.
+- mem-acc: corners 3-6 use setting 2, the same as Gold's. The registers must read 0, as 2155 checks.
+- Thermal: Silver has no per-core sensors. TSENS 13 (`cpuss0-usr` / `cpuss0-step`) is the cluster
+  sensor; its stock passive trip is 105 C (15 C hysteresis) on Linux cpu0-3.
+
+**CCI / L2.** The `cci RCG cfg 0x403` = GPLL0 with the half-integer divider 3 = /2 = 400 MHz. The stock
+CCI table (speed 6) runs 307.2-787.2 MHz on thread 0's rail (403.2 MHz = corner 2, 790 mV), so 400 MHz at
+990 mV is safe. It is below what the stock cpufreq->CCI map would pick for fast clusters (691.2 MHz at
+Silver 1363.2, 787.2 MHz at Silver 1670.4 / Gold 1804.8), so it may limit cross-cluster and memory
+traffic. Raising it needs the CCI alpha PLL (0xb1d0000) and is not done here; GPLL0/1 = 800 MHz would
+exceed the stock CCI maximum. The L2s are clocked with their own cluster.
+
+**2165.**
+- `ocean_cluster_mhz()` measures on a CPU of the cluster asked for. It measures inline when already
+  there; otherwise a helper thread is bound to that cluster's first CPU (500 ms timeout).
+- The probe's first line and every Gold `core clock now` value now measure on Gold.
+- `OCEAN SILVER` lines always measure on Silver and print the CPU, with `(Silver)` or a loud
+  `(NOT Silver)` / `NOT MEASURED`.
+- Silver code runs only with the eight-core ADT.
+
+| boot-arg | effect |
+|---|---|
+| `oceansilver=0` | c0 PLL dump + one Silver measurement, nothing written |
+| `oceansilver=park` (default) | mux to GPLL0/1 only if not there already (today: no write) |
+| `oceansilver=614\|883\|1036\|1363\|1536\|1670` | c0 PLL at that rate if VDD_APC (read back) ≥ its ceiling; Silver thermal thread |
+
+**Boot plan, one stage per boot.** Keep the boot-175 args (4 KiB kernel, `cpus=8`, `oceangold=1804`)
+and change only `oceansilver`:
+
+1. **S0: no new arg** (park, the default). Read:
+   - `OCEAN SILVER: c0 PLL before 00..34: ...`, which shows the PLL state ABL left (expect MODE off or
+     locked, CONFIG_CTL 0x200d4828 if ABL set it);
+   - `OCEAN SILVER: as found: c0 mux cmd 0x2 cfg 0x401 (src 4 div 1); core clock ~800 MHz on cpu 4..7 (Silver)`;
+   - `OCEAN SILVER: park: mux already on GPLL0/1 (800 MHz)`;
+   - the first probe line now says `core clock 19 MHz (cpu 0..3)`, which is Gold before the switch, as always.
+
+   If Silver measures 19 MHz here, the diagnosis was right after all. Then the next step is still S1:
+   the mux write moves it to GPLL0.
+2. **S1: `oceansilver=1036`** (L 54, needs 865 mV). Expect `OCEAN SILVER: PLL L 54 locked (mode 0x80000007),
+   mux on it after N us; VDD_APC 990 mV >= 865 mV needed`, then `on the PLL: ... cfg 0x501 ... core
+   clock 1036 MHz on cpu N (Silver)`, and `OCEAN SILVER THERM: cpuss0 ...` every 30 s.
+3. **S2: `oceansilver=1363`** (stock boot rate, 865 mV).
+4. **S3: `oceansilver=1536`** (920 mV).
+5. **S4: `oceansilver=1670`** (990 mV; only with `oceangold=1804`, which holds VDD_APC at 990 mV).
+   Otherwise the code refuses it with `PLL L 87 not started: needs 990 mV`.
+
+Compare the UI fps at each step with boot 175 (12-38) and the 4-core boots (30-44).
+
+**Stop conditions** (go back to the previous stage, or to `oceansilver=0`):
+- any `OCEAN SILVER: ... not started`, `did not lock`, `readback`, `mux did not take`, `NOT Silver`,
+  `NOT MEASURED`;
+- a measured rate more than ~3 % off the target;
+- `OCEAN SILVER THERM: PARKED` (above 85 C), or a cpuss0 peak above 80 C;
+- any panic, hang, watchdog, SError, or a CPU 4-7 that stops answering (e.g. `SGI` / IPI timeouts);
+- UI fps lower than at the previous stage.

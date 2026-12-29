@@ -1,0 +1,447 @@
+ocean: Silver cluster clock (oceansilver=0|park|MHz), cluster-bound core-clock measurement
+
+The "c1" RCG/PLL lines of the probe are Gold (Linux cluster 1); the Silver
+cluster is c0: mux 0xb111050/54 (ABL leaves cfg 0x401 = GPLL0/1 = 800 MHz),
+PLL 0xb116000 (same layout and init values as the Gold PLL, downstream
+clock-cpu-sdm632.c). Only with the eight-core ADT (a CPU with MPIDR < 0x100
+in the topology); the 4-CPU ADT never touches Silver.
+
+- ocean_cluster_mhz(): the PMU cycle count on a CPU of the requested
+  cluster: inline if the caller is on it, otherwise on a helper thread bound
+  to that cluster's first CPU (thread_bind), 500 ms timeout. The probe's
+  first line and every Gold "core clock now" value now measure on Gold and
+  print the CPU they ran on; 16 KiB/4-CPU behaviour is unchanged.
+- oceansilver=0: c0 PLL dump and one measurement, nothing written.
+- oceansilver=park (default): mux to GPLL0/1 if it is not there already.
+- oceansilver=614|883|1036|1363|1536|1670 (stock speed-bin-6 Silver rates):
+  the c0 PLL at L 32/46/54/71/80/87, only if VDD_APC (S5 read back, valid)
+  is already >= the stock CPR thread-0 ceiling of that corner
+  (720/790/865/865/920/990 mV) and <= 990 mV, the APM state matches the
+  voltage and mem-acc reads 0. 1804 (1065 mV) is refused. No voltage is
+  written. Sequence as for Gold: mux to GPLL0, PLL off, init, L, readback,
+  BYPASSNL, RESET_N, lock (MODE bit 31, twice), OUTCTRL, mux 0x501 with
+  readback; any failure leaves the mux on GPLL0.
+- Silver thermal thread (only while on the PLL): TSENS sensor 13 (cpuss0,
+  stock trip 105 C) every 2 s; GPLL0 above 85 C or after 10 s without a
+  valid reading, back below 70 C.
+- Log lines: OCEAN SILVER: ... / OCEAN SILVER THERM: ...
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index df75b22..8b319fd 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -13,6 +13,7 @@
+ #include <kern/cpu_number.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <libkern/OSAtomic.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_cpufreq_max(void);
+@@ -80,6 +81,16 @@
+ 	return ns ? (uint32_t)((c1 - c0) * 1000 / ns) : 0;
+ }
+ 
++/* below: ocean_cpu_mhz() on a CPU of the given cluster (eight cores: the caller may run on either) */
++static uint32_t ocean_cluster_mhz(bool silver, int *cpu_out);
++
++static uint32_t
++ocean_gold_mhz(void)
++{
++	int cpu;
++	return ocean_cluster_mhz(false, &cpu);
++}
++
+ /*
+  * read-only SPMI (PMIC arbiter v2, as bsd/dev/ocean_keys.c): one byte of
+  * PPID's register. The transaction itself is ocean_spmi_obs_read() in
+@@ -434,7 +445,7 @@
+ 			ocean_gold_mux(want_park ? 0x401u : 0x501u);
+ 			parked = want_park;
+ 			printf("OCEAN GOLD THERM: %s at %d.%d C (L %u): now %u MHz\n", parked ? "PARKED on GPLL0" : "back on the PLL",
+-			    hot / 10, hot % 10, ocean_gold_l, ocean_cpu_mhz());
++			    hot / 10, hot % 10, ocean_gold_l, ocean_gold_mhz());
+ 		}
+ 		if (n % 15 == 0) {
+ 			printf("OCEAN GOLD THERM: cpu4-7 max %d.%d C (peak %d.%d), %s\n", hot / 10, hot % 10, peak / 10, peak % 10,
+@@ -534,14 +545,358 @@
+ 	}
+ 	printf("OCEAN CPU: Gold PLL L %u locked (mode %#x), mux cmd %#x cfg %#x after %d us, S5 %u mV; core clock now %u MHz; "
+ 	    "S5 readback try %d of %d, %u read errors\n",
+-	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_cpu_mhz(),
++	    l, p[0], *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54), i, mv, ocean_gold_mhz(),
+ 	    tries, OCEAN_S5_TRIES, ocean_spmi_errors - errors0);
+ }
+ 
++/*
++ * ocean Silver cluster (8-core ADT, 4 KiB kernel only). Facts from the
++ * stock DT (clock_cpu, cpr4 thread 0, msm_cpufreq table 0, thermal zones)
++ * and the downstream clock-cpu-sdm632.c, not code:
++ * - Silver = Linux cluster 0 = "c0" = our cpu4-7 (MPIDR 0x0-0x3). Its mux
++ *   (RCG) is 0xb111050 (CMD) / 0xb111054 (CFG), its PLL 0xb116000 with the
++ *   same register layout and init values as the Gold PLL (0xb016000). Mux
++ *   source 5 = cluster PLL, 4 = GPLL0 (cfg 0x401 = GPLL0/1 = 800 MHz,
++ *   what ABL leaves and what the stock early init writes).
++ * - The "c1" lines of ocean_cpu_probe are Gold (Linux cluster 1), not Silver.
++ * - Speed bin 6 (fuse 0xa4124 bits 10:8): Silver stock rates and CPR
++ *   thread 0 ceilings: 614.4 MHz 720 mV, 883.2 790, 1036.8 865, 1363.2 865,
++ *   1536.0 920, 1670.4 990, 1804.8 1065. One VDD_APC (S5/S6) feeds both
++ *   threads and the CCI. This code never writes a voltage: a rate is used
++ *   only if VDD_APC, read back, is already at or above its corner ceiling
++ *   (and never above OCEAN_APC_MAX_MV). 1804.8 MHz (1065 mV) is refused.
++ * - mem-acc: Silver corners 3-6 use setting 2, the same as the Gold corners
++ *   2155 runs at; corners 1-2 use 1, but the rail is shared and already at
++ *   the Gold level. The mem-acc registers must read 0, as for Gold.
++ * - Thermal: TSENS sensor 13 (cpuss0) is the Silver cluster's sensor; stock
++ *   trip 105 C. Parked on GPLL0 above 85 C, back below 70 C.
++ * boot-arg oceansilver=0 (nothing written), park (default: mux on GPLL0
++ * 800 MHz if it is not there already), or a stock rate in MHz (614 883 1036
++ * 1363 1536 1670): the c0 PLL at that rate.
++ */
++#define OCEAN_SILVER_RCG_PA     0x0b111000u
++#define OCEAN_SILVER_PLL_PA     0x0b116000u
++#define OCEAN_SILVER_TSENS      13u
++
++extern processor_t thread_bind(processor_t processor);  /* kern/sched_prim.h, MACH_KERNEL_PRIVATE */
++extern processor_t cpu_to_processor(int cpu);           /* kern/processor.h */
++
++static const struct {
++	uint32_t mhz, l, mv;
++} ocean_silver_rates[] = {
++	{ 614, 32, 720 }, { 883, 46, 790 }, { 1036, 54, 865 }, { 1363, 71, 865 },
++	{ 1536, 80, 920 }, { 1670, 87, 990 }, { 1804, 94, 1065 },
++};
++
++/* first logical CPU of the Silver (MPIDR < 0x100) or Gold cluster, -1 if none */
++static int
++ocean_cluster_cpu(bool silver)
++{
++	const ml_topology_info_t *ti = ml_get_topology_info();
++	for (unsigned i = 0; ti && i < ti->num_cpus; i++) {
++		if ((ti->cpus[i].phys_id < 0x100) == silver) {
++			return (int)ti->cpus[i].cpu_id;
++		}
++	}
++	return -1;
++}
++
++static bool
++ocean_cpu_is_silver(int cpu)
++{
++	const ml_topology_info_t *ti = ml_get_topology_info();
++	for (unsigned i = 0; ti && i < ti->num_cpus; i++) {
++		if ((int)ti->cpus[i].cpu_id == cpu) {
++			return ti->cpus[i].phys_id < 0x100;
++		}
++	}
++	return false;
++}
++
++/* one measurement at a time, on a helper thread bound to the target CPU */
++static struct {
++	volatile uint32_t busy, done, mhz;
++	volatile int target, ran_on;
++} ocean_meas;
++
++static void
++ocean_meas_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	processor_t p = cpu_to_processor(ocean_meas.target);
++	if (p != PROCESSOR_NULL) {
++		thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++		ocean_meas.ran_on = cpu_number();
++		ocean_meas.mhz = ocean_cpu_mhz();
++		thread_bind(PROCESSOR_NULL);
++	}
++	__asm__ volatile ("dmb ish" ::: "memory");
++	ocean_meas.done = 1;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	ocean_meas.busy = 0;    /* a late (timed out) helper also releases it here */
++}
++
++/*
++ * The core clock of the Silver or Gold cluster, measured on a CPU of that
++ * cluster (the PMU cycle counter counts the core it runs on). *cpu_out =
++ * the CPU it ran on, -1 if it did not run within 500 ms (0 MHz).
++ */
++static uint32_t
++ocean_cluster_mhz(bool silver, int *cpu_out)
++{
++	*cpu_out = -1;
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	int here = cpu_number();
++	if (ocean_cpu_is_silver(here) == silver) {
++		uint32_t mhz = ocean_cpu_mhz();
++		ml_set_interrupts_enabled(istate);
++		*cpu_out = here;
++		return mhz;
++	}
++	ml_set_interrupts_enabled(istate);
++	int target = ocean_cluster_cpu(silver);
++	if (target < 0 || !OSCompareAndSwap(0, 1, &ocean_meas.busy)) {
++		return 0;
++	}
++	ocean_meas.done = 0;
++	ocean_meas.mhz = 0;
++	ocean_meas.ran_on = -1;
++	ocean_meas.target = target;
++	thread_t th;
++	if (kernel_thread_start(ocean_meas_thread, NULL, &th) != KERN_SUCCESS) {
++		ocean_meas.busy = 0;
++		return 0;
++	}
++	thread_deallocate(th);
++	for (int i = 0; i < 500 && !ocean_meas.done; i++) {
++		delay(1000);
++	}
++	__asm__ volatile ("dmb ish" ::: "memory");
++	if (!ocean_meas.done) {
++		return 0;               /* busy stays set until the helper finishes */
++	}
++	*cpu_out = ocean_meas.ran_on;
++	return ocean_meas.mhz;
++}
++
++static vm_offset_t ocean_silver_rcg_va;
++
++static int
++ocean_silver_mux(uint32_t cfg)
++{
++	volatile uint32_t *r = (volatile uint32_t *)(ocean_silver_rcg_va + 0x50);
++	r[1] = cfg;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	r[0] |= 1u;             /* UPDATE */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	int i;
++	for (i = 0; i < 1000 && (r[0] & 1u); i++) {
++		delay(1);
++	}
++	return i < 1000 ? i : -1;
++}
++
++static void
++ocean_silver_pll_dump(const char *when)
++{
++	vm_offset_t pll = ml_io_map(OCEAN_SILVER_PLL_PA, 0x1000);
++	if (pll) {
++		volatile uint32_t *r = (volatile uint32_t *)pll;
++		printf("OCEAN SILVER: c0 PLL %s 00..34: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    when, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13]);
++	}
++}
++
++static void
++ocean_silver_report(const char *what)
++{
++	int cpu = -1;
++	uint32_t mhz = ocean_cluster_mhz(true, &cpu);
++	volatile uint32_t *r = (volatile uint32_t *)(ocean_silver_rcg_va + 0x50);
++	printf("OCEAN SILVER: %s: c0 mux cmd %#x cfg %#x (src %u div %u); core clock %u MHz on cpu %d%s\n",
++	    what, r[0], r[1], (r[1] >> 8) & 7, r[1] & 0x1f, mhz, cpu,
++	    cpu < 0 ? " (NOT MEASURED: no Silver CPU ran the counter)" : ocean_cpu_is_silver(cpu) ? " (Silver)" : " (NOT Silver)");
++}
++
++static void
++ocean_silver_therm(void *arg __unused, wait_result_t wr __unused)
++{
++	vm_offset_t ts = ml_io_map(0x004a9000u, 0x1000);
++	bool parked = false;
++	int peak = -1000, bad = 0;
++	for (unsigned n = 0;; n++) {
++		int hot = -1000;
++		uint32_t v = ts ? *(volatile uint32_t *)(ts + 0xa0u + 4u * OCEAN_SILVER_TSENS) : 0;
++		if (v & (1u << 21)) {
++			hot = (int32_t)(v << 20) >> 20;
++		}
++		bad = hot == -1000 ? bad + 1 : 0;
++		peak = MAX(peak, hot);
++		bool want_park = parked ? (hot >= 700 || bad >= 5) : (hot >= 850 || bad >= 5);
++		if (want_park != parked) {
++			int us = ocean_silver_mux(want_park ? 0x401u : 0x501u);
++			parked = want_park;
++			printf("OCEAN SILVER THERM: %s at %d.%d C (mux %d us)\n", parked ? "PARKED on GPLL0" : "back on the PLL",
++			    hot / 10, hot % 10, us);
++			ocean_silver_report(parked ? "parked" : "unparked");
++		}
++		if (n % 15 == 0) {
++			printf("OCEAN SILVER THERM: cpuss0 %d.%d C (peak %d.%d), %s\n", hot / 10, hot % 10, peak / 10, peak % 10,
++			    parked ? "parked 800 MHz" : "on PLL");
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&ocean_silver_rcg_va, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* the c0 PLL at L, the Silver mux on it; on any failure the mux stays on GPLL0 */
++static bool
++ocean_silver_pll(uint32_t l, uint32_t need_mv)
++{
++	uint8_t s5[4] = { 0, 0, 0xff, 0 };
++	uint32_t errors0 = ocean_spmi_errors;
++	int tries = ocean_s5_readback(s5);
++	uint32_t mv = 80 + 5u * s5[3];
++	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
++	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
++	vm_offset_t pll = ml_io_map(OCEAN_SILVER_PLL_PA, 0x1000);
++	uint32_t apm_want = mv > OCEAN_APM_THRESH_MV ? 3u : 0u;
++	bool state_ok = apm && cci && (*(volatile uint32_t *)(apm + 0x2b0) & 0x1f) == apm_want;
++	for (uint32_t o = 0x360; state_ok && o <= 0x370; o += 4) {
++		state_ok = *(volatile uint32_t *)(cci + o) == 0;
++	}
++	if (tries == 0 || s5[0] != 0x1c || s5[1] != 0x09 || s5[2] != 0 || mv < need_mv || mv > OCEAN_APC_MAX_MV ||
++	    need_mv > OCEAN_APC_MAX_MV || !state_ok || !pll) {
++		printf("OCEAN SILVER: PLL L %u not started: needs %u mV; S5 %s type %#x sub %#x range %#x %u mV, APM/mem-acc %d, "
++		    "%u read errors\n", l, need_mv, tries ? "valid" : "INVALID", s5[0], s5[1], s5[2], mv, state_ok,
++		    ocean_spmi_errors - errors0);
++		return false;
++	}
++	volatile uint32_t *p = (volatile uint32_t *)pll;
++	if (ocean_silver_mux(0x401) < 0) {      /* off the PLL first */
++		printf("OCEAN SILVER: mux did not take GPLL0 (cmd %#x); PLL not touched\n",
++		    *(volatile uint32_t *)(ocean_silver_rcg_va + 0x50));
++		return false;
++	}
++	p[0x00 / 4] = 0;                        /* MODE: off */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	p[0x18 / 4] |= 0x9u;                    /* USER_CTL: main + early outputs */
++	p[0x10 / 4] = 0;                        /* ALPHA */
++	p[0x20 / 4] = 0x200d4828u;              /* CONFIG_CTL (same as c1) */
++	p[0x24 / 4] = 0x6u;                     /* CONFIG_CTL_HI */
++	p[0x30 / 4] = 0x1c000000u;              /* TEST_CTL_LO */
++	p[0x34 / 4] = 0x4000u;                  /* TEST_CTL_HI */
++	p[0x08 / 4] = l;                        /* L_VAL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (p[0x08 / 4] != l || p[0x20 / 4] != 0x200d4828u) {
++		printf("OCEAN SILVER: PLL readback L %#x config %#x (wrote %#x 0x200d4828); PLL off, staying on GPLL0\n",
++		    p[0x08 / 4], p[0x20 / 4], l);
++		p[0x00 / 4] = 0;
++		return false;
++	}
++	p[0x00 / 4] |= 1u << 1;                 /* BYPASSNL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(10);
++	p[0x00 / 4] |= 1u << 2;                 /* RESET_N */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(200);
++	int locked = 0;
++	for (int i = 0; i < 200; i++) {
++		if (p[0] & (1u << 31)) {
++			delay(1);
++			if (p[0] & (1u << 31)) {
++				locked = 1;
++				break;
++			}
++		}
++		delay(1);
++	}
++	if (!locked) {
++		p[0x00 / 4] = 0;
++		printf("OCEAN SILVER: PLL L %u did not lock (mode %#x); staying on GPLL0\n", l, p[0]);
++		return false;
++	}
++	p[0x00 / 4] |= 1u;                      /* OUTCTRL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	int us = ocean_silver_mux(0x501);       /* source 5 = c0 PLL, /1 */
++	if (us < 0 || (*(volatile uint32_t *)(ocean_silver_rcg_va + 0x54) & 0x7ffu) != 0x501u) {
++		(void)ocean_silver_mux(0x401);
++		printf("OCEAN SILVER: mux did not take the PLL (cmd %#x cfg %#x); back on GPLL0\n",
++		    *(volatile uint32_t *)(ocean_silver_rcg_va + 0x50), *(volatile uint32_t *)(ocean_silver_rcg_va + 0x54));
++		return false;
++	}
++	printf("OCEAN SILVER: PLL L %u locked (mode %#x), mux on it after %d us; VDD_APC %u mV >= %u mV needed; "
++	    "S5 readback try %d of %d, %u read errors\n", l, p[0], us, mv, need_mv, tries, OCEAN_S5_TRIES,
++	    ocean_spmi_errors - errors0);
++	return true;
++}
++
++static void
++ocean_silver_start(void)
++{
++	char arg[16] = "park";
++	(void)PE_parse_boot_arg_str("oceansilver", arg, sizeof(arg));
++	int scpu = ocean_cluster_cpu(true);
++	if (scpu < 0) {
++		return;                 /* 4-CPU ADT: Silver is off, never touched */
++	}
++	ocean_silver_rcg_va = ml_io_map(OCEAN_SILVER_RCG_PA, 0x1000);
++	if (!ocean_silver_rcg_va) {
++		return;
++	}
++	ocean_silver_pll_dump("before");
++	ocean_silver_report("as found");
++	if (strcmp(arg, "0") == 0 || strcmp(arg, "off") == 0) {
++		printf("OCEAN SILVER: oceansilver=%s: nothing written\n", arg);
++		return;
++	}
++	uint32_t cfg = *(volatile uint32_t *)(ocean_silver_rcg_va + 0x54) & 0x7ffu;
++	if (cfg != 0x401u) {
++		int us = ocean_silver_mux(0x401);
++		printf("OCEAN SILVER: park: mux cfg %#x -> GPLL0/1 (%d us)\n", cfg, us);
++		ocean_silver_report("parked");
++	} else {
++		printf("OCEAN SILVER: park: mux already on GPLL0/1 (800 MHz)\n");
++	}
++	if (strcmp(arg, "park") == 0) {
++		return;
++	}
++	uint32_t want = 0;
++	for (const char *c = arg; *c; c++) {
++		want = (*c >= '0' && *c <= '9' && want < 100000) ? want * 10 + (uint32_t)(*c - '0') : 0xffffffffu;
++	}
++	unsigned i;
++	for (i = 0; i < sizeof(ocean_silver_rates) / sizeof(ocean_silver_rates[0]); i++) {
++		if (ocean_silver_rates[i].mhz == want) {
++			break;
++		}
++	}
++	if (i == sizeof(ocean_silver_rates) / sizeof(ocean_silver_rates[0])) {
++		printf("OCEAN SILVER: oceansilver=%s is not a stock Silver rate (614 883 1036 1363 1536 1670); parked\n", arg);
++		return;
++	}
++	if (!ocean_silver_pll(ocean_silver_rates[i].l, ocean_silver_rates[i].mv)) {
++		ocean_silver_report("PLL refused, parked");
++		return;
++	}
++	ocean_silver_pll_dump("after");
++	ocean_silver_report("on the PLL");
++	thread_t th;
++	if (kernel_thread_start(ocean_silver_therm, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		(void)ocean_silver_mux(0x401);
++		printf("OCEAN SILVER: no thermal thread; back on GPLL0\n");
++	}
++}
++
+ static void
+ ocean_cpu_probe(void)
+ {
+-	uint32_t mhz = ocean_cpu_mhz();
++	int mcpu = -1;
++	uint32_t mhz = ocean_cluster_mhz(false, &mcpu);     /* Gold (c1), before any write */
+ 	vm_offset_t rcg = ml_io_map(0x0b011000, 0x1000);
+ 	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
+ 	uint32_t c1cmd = rcg ? *(volatile uint32_t *)(rcg + 0x50) : 0;
+@@ -549,7 +904,7 @@
+ 	uint32_t ccmd = cci ? *(volatile uint32_t *)(cci + 0x50) : 0;
+ 	uint32_t ccfg = cci ? *(volatile uint32_t *)(cci + 0x54) : 0;
+ 	printf("OCEAN CPU: core clock %u MHz (cpu %d); c1 RCG cmd %#x cfg %#x (src %u div %u); cci RCG cmd %#x cfg %#x\n",
+-	    mhz, cpu_number(), c1cmd, c1cfg, (c1cfg >> 8) & 7, c1cfg & 0x1f, ccmd, ccfg);
++	    mhz, mcpu, c1cmd, c1cfg, (c1cfg >> 8) & 7, c1cfg & 0x1f, ccmd, ccfg);
+ 	vm_offset_t cpr = ml_io_map(0x0b018000, 0x1000);
+ 	if (cpr) {
+ 		printf("OCEAN CPU: CPR4 version %#x\n", *(volatile uint32_t *)cpr);
+@@ -612,8 +967,9 @@
+ 		}
+ 		printf("OCEAN CPU: Gold RCG -> GPLL0/%u: cmd %#x cfg %#x after %d us; core clock now %u MHz\n",
+ 		    gold == 400 ? 2u : 1u, *(volatile uint32_t *)(rcg + 0x50), *(volatile uint32_t *)(rcg + 0x54),
+-		    i, ocean_cpu_mhz());
++		    i, ocean_gold_mhz());
+ 	}
++	ocean_silver_start();   /* eight-core ADT only: oceansilver= */
+ 	ocean_dvfs_probe();     /* read only */
+ 	ocean_gpu_probe();      /* read only */
+ 	ocean_gpu_start();      /* bsd/dev/ocean_gpu.c: only with boot-arg oceangpu=1 */

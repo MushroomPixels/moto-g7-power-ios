@@ -1,0 +1,1291 @@
+ocean: wcnss: boot the Wi-Fi/Bluetooth firmware through TrustZone, SMD channels up
+
+Step 1 of docs/wifi-bluetooth.md (bsd/dev/ocean_wcnss.c). The phone's
+Wi-Fi, Bluetooth and FM are the SDM632's WCNSS: a Pronto v3 core
+(0xa21b000, TrustZone PAS peripheral 6, firmware "wcnss" from the phone's
+modem partition) and an external IRIS RF chip on a 5-wire bus (GPIO 76-80).
+The phone's DT and Linux's qcom_wcnss/smd/smp2p/wcnss_ctrl documentation
+give the sequence; no code copied.
+
+Boot-arg oceanwcnss (default 0, nothing runs):
+  1  read only: PAS 6 support, SMEM layout, edge 6 SMD channels, SMP2P
+  2  + RPM votes at the stock DT values (MX S7 level 0x180, CX NOM, L5
+     1.8 V, L7 1.8 V, L19 1.3 V, L9 3.3 V, RF_CLK2), the 5-wire pin mux,
+     crypto clocks, PMU NV-download bit, then init_image(6) / mem_setup(6,
+     0x8e700000) / segment copy and read-back / unmap / auth_and_reset(6),
+     then 15 s watching SMP2P (ready, fatal + SMEM crash reason) and the
+     channels the firmware creates
+  3  + open WCNSS_CTRL, VERSION_REQ, log the answer
+  4  + open APPS_RIVA_BT_CMD: HCI Reset, Read Local Version, Read BD_ADDR
+     (only the vendor half logged)
+oceanwcnssf: 1 IRIS XO setup in the PMU, 2 in 48 MHz mode, 4 no pin mux,
+8 no RPM votes.
+
+The firmware comes from /ocean-firmware (tools/mkadt_ocean.py with
+OCEAN_FW_WCNSS=1, from build/firmware; never in git). The thread starts
+75 s after boot and waits for the GPU bring-up's TrustZone calls
+(ocean_gpu_tz_pending, new in ocean_gpu.c) so two PAS sequences never
+overlap. ocean_rpm.c opens its channel for oceanwcnss >= 2 too.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0fc9c06..86bb8ed 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/ocean_keys.c			standard
+ bsd/dev/ocean_rpm.c			standard
+ bsd/dev/ocean_scm.c			standard
++bsd/dev/ocean_wcnss.c			standard
+ bsd/dev/ocean_touch.c			standard
+ bsd/dev/ocean_backlight.c		standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/ocean_gpu.c b/bsd/dev/ocean_gpu.c
+index c18bdf7..61f7057 100644
+--- a/bsd/dev/ocean_gpu.c
++++ b/bsd/dev/ocean_gpu.c
+@@ -76,6 +76,12 @@ extern void ocean_rpm_crypto_bus_vote(void);
+ extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
+     uint64_t res[3]);
+ static uint32_t og_stage;
++/*
++ * True while the GPU thread may still make TrustZone (SCM) calls of its
++ * bring-up (probe, secure page tables, zap PAS): the WCNSS bring-up
++ * (ocean_wcnss.c, PAS 6) waits for it, so two PAS sequences never overlap.
++ */
++volatile bool ocean_gpu_tz_pending;
+ /*
+  * Boot-arg oceanzap: which M2 pieces to leave out or add, to find out which
+  * ones auth_and_reset needs (boot 71 passed with all of them): 1 = no CP
+@@ -3537,8 +3543,17 @@ og_pause(const char *next)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static void og_thread_body(void);
++
+ static void
+ og_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	og_thread_body();
++	ocean_gpu_tz_pending = false;
++}
++
++static void
++og_thread_body(void)
+ {
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+@@ -3737,8 +3752,11 @@ ocean_gpu_start(void)
+ 		printf("OCEAN GPU: MMIO mapping failed\n");
+ 		return;
+ 	}
++	ocean_gpu_tz_pending = stage >= 2;
+ 	if (kernel_thread_start(og_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
++	} else {
++		ocean_gpu_tz_pending = false;
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+index f71e711..26d29f8 100644
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -22,7 +22,8 @@
+  *               key/length/value triplets; ACK {"req", 12} {"msg#", 4, id},
+  *               or with an extra {"err", len, text} record.
+  * Boot-arg oceanrpm=1 enables it (and the crypto vote); oceangpufreq >= 2
+- * (GPU DVFS, ocean_gpu.c) opens it too, without the crypto vote. Only votes
++ * (GPU DVFS, ocean_gpu.c) and oceanwcnss >= 2 (the WCNSS power votes,
++ * ocean_wcnss.c) open it too, without the crypto vote. Only votes
+  * the caller asks for are sent, one transaction at a time under or_lock.
+  *   CX rail     "smpa" 2 (pm8953 S2 level, VDD_CX), key "vlvl" = RPM level
+  *               (64 LOW_SVS ... 256 NOM ... 384 TURBO; the DT's
+@@ -166,14 +167,15 @@ static int
+ or_open_locked(void)
+ {
+ 	int on = 0;
+-	uint32_t gpufreq = 0;
++	uint32_t gpufreq = 0, wcnss = 0;
+ 	if (or_state != 0) {
+ 		return or_state > 0 ? 0 : -1;
+ 	}
+ 	or_state = -1;
+ 	(void)PE_parse_boot_argn("oceanrpm", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("oceangpufreq", &gpufreq, sizeof(gpufreq));
+-	if (!on && gpufreq < 2) {
++	(void)PE_parse_boot_argn("oceanwcnss", &wcnss, sizeof(wcnss));
++	if (!on && gpufreq < 2 && wcnss < 2) {
+ 		return -1;
+ 	}
+ 	or_smem = ml_io_map(OR_SMEM_PA, OR_SMEM_SIZE);
+diff --git a/bsd/dev/ocean_wcnss.c b/bsd/dev/ocean_wcnss.c
+new file mode 100644
+index 0000000..b6d3010
+--- /dev/null
++++ b/bsd/dev/ocean_wcnss.c
+@@ -0,0 +1,1145 @@
++/*
++ * ocean (Moto G7 Power, SDM632): WCNSS (Pronto v3 + external IRIS RF chip),
++ * the Wi-Fi / Bluetooth / FM subsystem. Step 1 of docs/wifi-bluetooth.md:
++ * boot the firmware through TrustZone and bring up its SMD channels, all
++ * logged. Nothing is handed to iOS yet.
++ *
++ * Written from documented facts (the phone's own DT, Linux qcom_wcnss.c,
++ * qcom_wcnss_iris.c, qcom_smd.c, smp2p.c, qcom_smem.c, wcnss_ctrl.c,
++ * btqcomsmd.c, pinctrl-msm8953.c, the msm8953.dtsi wcnss node); no code
++ * copied.
++ *
++ *   firmware   wcnss.mdt + wcnss.bNN from the phone's own modem partition
++ *              (/vendor/firmware_mnt/image), copied into build/firmware and
++ *              packed into the ADT node /ocean-firmware by
++ *              tools/mkadt_ocean.py (OCEAN_FW_WCNSS=1). Never in git.
++ *              32-bit ELF, 13 program headers, relocatable segments linked
++ *              at 0x8e600000; loaded at the DT's wcnss_fw_region 0x8e700000
++ *              (0x700000, no-map, below xnu's DRAM).
++ *   PAS        peripheral 6: init_image(6, metadata) -> mem_setup(6, base,
++ *              size) -> copy each PT_LOAD (not the hash segment) to base +
++ *              paddr - lowest paddr, zero to memsz -> unmap -> auth_and_reset.
++ *              Shutdown (2/6) after a failed step.
++ *   power      (RPM over SMD, ocean_rpm.c; only the stock DT values)
++ *              VDD_MX  pm8953 S7 level "smpa" 7 vlvl 0x180 (DT vddmx nominal)
++ *              VDD_CX  pm8953 S2 level, NOM (ocean_rpm_cx_level floor)
++ *              VDD_PX / IRIS dig  pm8953 L5  1.8 V
++ *              IRIS xo / pronto pll  L7  1.8 V
++ *              IRIS rfa  L19 1.3 V,  IRIS pa  L9  3.3 V
++ *              IRIS xo clock: RPM "clka" 5 (RF_CLK2, mainline msm8953 iris)
++ *   pins       GPIO 76-80 = function 1 (wcss_wlan2/1/0, wcss_wlan x2): the
++ *              5-wire Pronto <-> IRIS bus; 6 mA, pull-up (DT wcnss_default).
++ *              TLMM CFG at 0x1000000 + 0x1000 * gpio: pull bits 1:0, func
++ *              5:2, drive 8:6 (mA / 2 - 1).
++ *   PMU        Pronto PMU 0xa21b000: CFG +0x1004, SPARE +0x1088. SPARE bit 25
++ *              = "NV bin will be downloaded". IRIS XO setup (oceanwcnssf & 1):
++ *              CFG = 0; | GC_BUS_MUX_SEL_TOP (5) | IRIS_XO_EN (4); XO_MODE
++ *              bits 2:1 (0 = 19.2 MHz, 3 = 48 MHz); IRIS_RESET (7) until
++ *              RESET_STS (8) clears, then off; IRIS_XO_CFG (3) until
++ *              XO_CFG_STS (6) clears; clear MUX_SEL_TOP and XO_CFG; 20 ms.
++ *   SMEM       0x86300000 (1 MB). Items of the APPS-WCNSS pair (hosts 0, 4)
++ *              live in their private partition if the "$TOC" lists one,
++ *              else in the global partition (hosts 0xfffe), else in the
++ *              legacy heap (TOC at +0xd0). Crash reason: item 422.
++ *   SMD        edge 6. Channel tables: item 13 (info 14 + cid, FIFO 338 +
++ *              cid) and item 266 (info 138 + cid, FIFO 202 + cid); 32-byte
++ *              entries {name[20], cid, flags (edge 7:0, stream 8, packet 9),
++ *              ref_count}. Info = our half then the remote's: 2 x 44 bytes of
++ *              32-bit words, or 2 x 20 bytes {state, fDSR, fCTS, fCD, fRI,
++ *              fHEAD, fTAIL, fSTATE, fBLOCKREADINTR (bytes), tail, head}.
++ *              FIFO item: our TX half, then RX. Packet mode: 20-byte header,
++ *              first word = payload length. Doorbell APCS IPC 0x0b011008 bit
++ *              17. States 0 closed, 1 opening, 2 opened.
++ *   SMP2P      WCNSS -> APPS item 451 {"$SMP", version|features, local pid,
++ *              remote pid, total, valid (u16), flags; entries {name[16],
++ *              value}}; entry "slave-kernel" bits: 0 fatal, 1 ready,
++ *              2 handover, 3 stop-ack.
++ *   WCNSS_CTRL {u32 type, u32 len}: VERSION_REQ 0x01000000, VERSION_RESP
++ *              0x01000001 + major, minor, version, revision (bytes).
++ *   Bluetooth  APPS_RIVA_BT_CMD carries HCI commands out and events in, raw
++ *              (no H4 type byte); APPS_RIVA_BT_ACL the ACL data.
++ *
++ * Boot-arg oceanwcnss (default 0 = nothing):
++ *   1  read only: TrustZone PAS 6 support, SMEM layout, edge 6 channels
++ *   2  + power votes, pins, crypto clocks, firmware boot, watch the
++ *        channels and the SMP2P bits for 15 s
++ *   3  + open WCNSS_CTRL and ask the firmware version
++ *   4  + open APPS_RIVA_BT_CMD: HCI Reset, Read Local Version, Read BD_ADDR
++ * oceanwcnssf (flags, default 0): 1 IRIS XO setup in the PMU, 2 ... in
++ * 48 MHz mode (WCN3660B/WCN3680; WCN3620 is 19.2 MHz), 4 no pin setup,
++ * 8 no RPM votes.
++ * It runs in its own thread, 75 s after start, after the GPU bring-up has
++ * finished its TrustZone calls (ocean_gpu_tz_pending), with a 3 s pause
++ * before each step so the USB live log shows the last one before a stall.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <mach/vm_param.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern int ocean_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs,
++    uint64_t res[3]);
++extern unsigned ocean_scm_interrupted;
++extern int ocean_rpm_open(void);
++extern int ocean_rpm_send(uint32_t set, uint32_t type, uint32_t id, uint32_t key, const void *val, uint32_t len);
++extern int ocean_rpm_cx_level(uint32_t lvl);
++extern volatile bool ocean_gpu_tz_pending;     /* bsd/dev/ocean_gpu.c */
++void ocean_wcnss_start(void);
++
++#define OW_WIMG_IO      0x7u            /* VM_WIMG_IO */
++#define OW_PAS          6u
++#define OW_FW_BASE      0x8e700000u     /* DT wcnss_fw_region */
++#define OW_FW_SIZE      0x700000u
++#define OW_SMEM_PA      0x86300000u
++#define OW_SMEM_SIZE    0x100000u
++#define OW_IPC_PA       0x0b011008u
++#define OW_IPC_SMD      (1u << 17)      /* DT smd-wcnss irq-bitmask 0x20000 */
++#define OW_HOST_WCNSS   4u
++#define OW_EDGE         6u
++#define OW_PMU_PA       0x0a21b000u
++#define OW_PMU_CFG      0x1004u
++#define OW_PMU_SPARE    0x1088u
++#define OW_TLMM_PA      0x01000000u
++
++#define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
++
++static uint32_t ow_stage, ow_flags;
++static vm_offset_t ow_smem, ow_ipc;
++
++static uint32_t
++ow_r(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile ("dmb sy" ::: "memory");
++	return v;
++}
++
++static void
++ow_w(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("dmb sy" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint8_t
++ow_r8(vm_offset_t a)
++{
++	uint8_t v = *(volatile uint8_t *)a;
++	__asm__ volatile ("dmb sy" ::: "memory");
++	return v;
++}
++
++static void
++ow_w8(vm_offset_t a, uint8_t v)
++{
++	__asm__ volatile ("dmb sy" ::: "memory");
++	*(volatile uint8_t *)a = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ow_kick(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)ow_ipc = OW_IPC_SMD;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ow_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ow_stage, THREAD_UNINT, deadline);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++ow_pause(const char *next)
++{
++	printf("OCEAN WCNSS: (%s)\n", next);
++	ow_sleep_ms(3000);
++}
++
++/* ---- SMEM ---- */
++
++static vm_offset_t
++ow_map(uint32_t pa, uint32_t size)
++{
++	if (pa >= OW_SMEM_PA && pa + size <= OW_SMEM_PA + OW_SMEM_SIZE) {
++		return ow_smem + (pa - OW_SMEM_PA);
++	}
++	uint32_t page = pa & ~0x3fffu;
++	vm_offset_t m = ml_io_map(page, round_page((pa - page) + size));
++	return m ? m + (pa - page) : 0;
++}
++
++/* an item in a private partition (header at part, psize bytes): uncached list, then cached */
++static vm_offset_t
++ow_item_part(vm_offset_t part, uint32_t psize, uint32_t cacheline, uint32_t item, uint32_t *size)
++{
++	uint32_t free_unc = ow_r(part + 12), free_cac = ow_r(part + 16);
++	uint32_t pos = 32;
++	while (pos + 16 <= free_unc && pos + 16 <= psize) {
++		vm_offset_t h = part + pos;
++		uint32_t w0 = ow_r(h), sz = ow_r(h + 4), w2 = ow_r(h + 8);
++		if ((w0 & 0xffffu) != 0xa5a5u) {
++			break;
++		}
++		if ((w0 >> 16) == item) {
++			*size = sz - (w2 & 0xffffu);
++			return h + 16u + (w2 >> 16);
++		}
++		pos += 16u + (w2 >> 16) + sz;
++	}
++	if (cacheline == 0 || cacheline > 0x1000u || free_cac >= psize) {
++		return 0;
++	}
++	uint32_t hdr = (16u + cacheline - 1) / cacheline * cacheline;
++	if (hdr > psize) {
++		return 0;
++	}
++	uint32_t e = psize - hdr;
++	for (int n = 0; n < 512 && e > free_cac; n++) {
++		vm_offset_t h = part + e;
++		uint32_t w0 = ow_r(h), sz = ow_r(h + 4), w2 = ow_r(h + 8);
++		if ((w0 & 0xffffu) != 0xa5a5u || sz > e) {
++			break;
++		}
++		if ((w0 >> 16) == item) {
++			*size = sz - (w2 & 0xffffu);
++			return h - sz;
++		}
++		if (sz + hdr > e) {
++			break;
++		}
++		e -= sz + hdr;
++	}
++	return 0;
++}
++
++/* the TOC entry of a partition with hosts {a, b}: offset, size, cacheline */
++static bool
++ow_partition(uint16_t a, uint16_t b, uint32_t *off, uint32_t *psize, uint32_t *cacheline)
++{
++	vm_offset_t toc = ow_smem + OW_SMEM_SIZE - 0x1000u;
++	if (ow_r(toc) != 0x434f5424u) {                 /* "$TOC" */
++		return false;
++	}
++	uint32_t n = ow_r(toc + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		vm_offset_t ent = toc + 0x20u + 48u * i;
++		uint32_t hosts = ow_r(ent + 12);
++		uint16_t h0 = hosts & 0xffffu, h1 = hosts >> 16;
++		if (!((h0 == a && h1 == b) || (h0 == b && h1 == a))) {
++			continue;
++		}
++		*off = ow_r(ent);
++		*psize = ow_r(ent + 4);
++		*cacheline = ow_r(ent + 16);
++		if (*off + *psize > OW_SMEM_SIZE || ow_r(ow_smem + *off) != 0x54525024u) {      /* "$PRT" */
++			return false;
++		}
++		return true;
++	}
++	return false;
++}
++
++/* an SMEM item as seen with the WCNSS (as Linux qcom_smem_get(4, item)) */
++static vm_offset_t
++ow_item(uint32_t item, uint32_t *size)
++{
++	uint32_t off, psize, cl;
++	if (ow_partition(0, OW_HOST_WCNSS, &off, &psize, &cl)) {
++		return ow_item_part(ow_smem + off, psize, cl, item, size);
++	}
++	if (ow_partition(0xfffe, 0xfffe, &off, &psize, &cl)) {
++		return ow_item_part(ow_smem + off, psize, cl, item, size);
++	}
++	if (item >= 512) {
++		return 0;
++	}
++	vm_offset_t e = ow_smem + 0xd0u + 16u * item;
++	if (ow_r(e) == 0) {
++		return 0;
++	}
++	uint32_t o = ow_r(e + 4), sz = ow_r(e + 8), base = ow_r(e + 12) & ~3u;
++	*size = sz;
++	return ow_map((base ? base : OW_SMEM_PA) + o, sz);
++}
++
++static void
++ow_smem_info(void)
++{
++	uint32_t off, psize, cl;
++	bool priv = ow_partition(0, OW_HOST_WCNSS, &off, &psize, &cl);
++	uint32_t goff = 0, gsize = 0, gcl = 0;
++	bool glob = ow_partition(0xfffe, 0xfffe, &goff, &gsize, &gcl);
++	printf("OCEAN WCNSS: SMEM version[7] %#x, TOC %#x; APPS-WCNSS partition %s (off %#x size %#x cacheline %u); "
++	    "global partition %s\n", ow_r(ow_smem + 0x40u + 7u * 4u), ow_r(ow_smem + OW_SMEM_SIZE - 0x1000u),
++	    priv ? "yes" : "no", priv ? off : 0, priv ? psize : 0, priv ? cl : 0, glob ? "yes" : "no");
++}
++
++/* ---- SMD ---- */
++
++enum { F_STATE, F_DSR, F_CTS, F_CD, F_RI, F_FHEAD, F_FTAIL, F_FSTATE, F_BLOCK, F_TAIL, F_HEAD };
++
++struct ow_ch {
++	char name[21];
++	uint32_t cid, flags, isize, fsize;
++	vm_offset_t info, fifo;
++	bool word, packet;
++};
++
++#define OW_MAX_CH       16
++static struct ow_ch ow_chs[OW_MAX_CH];
++static unsigned ow_nch;
++
++static vm_offset_t
++ow_fa(const struct ow_ch *c, bool remote, int f)
++{
++	vm_offset_t b = c->info + (remote ? (c->word ? 44u : 20u) : 0u);
++	if (c->word) {
++		return b + 4u * (uint32_t)f;
++	}
++	return f == F_STATE ? b : f == F_TAIL ? b + 12u : f == F_HEAD ? b + 16u : b + 3u + (uint32_t)f;
++}
++
++static uint32_t
++ow_get(const struct ow_ch *c, bool remote, int f)
++{
++	vm_offset_t a = ow_fa(c, remote, f);
++	return (c->word || f == F_STATE || f == F_TAIL || f == F_HEAD) ? ow_r(a) : ow_r8(a);
++}
++
++static void
++ow_set(const struct ow_ch *c, bool remote, int f, uint32_t v)
++{
++	vm_offset_t a = ow_fa(c, remote, f);
++	if (c->word || f == F_STATE || f == F_TAIL || f == F_HEAD) {
++		ow_w(a, v);
++	} else {
++		ow_w8(a, (uint8_t)v);
++	}
++}
++
++/* scan both channel tables for edge 6 channels; logs the new ones; returns how many there are */
++static unsigned
++ow_scan(bool quiet)
++{
++	static const uint32_t tbl_ids[2][3] = { { 13, 14, 338 }, { 266, 138, 202 } };
++	for (unsigned t = 0; t < 2; t++) {
++		uint32_t tsize = 0;
++		vm_offset_t tbl = ow_item(tbl_ids[t][0], &tsize);
++		for (uint32_t i = 0; tbl && i + 32 <= tsize && i < 64u * 32u; i += 32) {
++			uint32_t flags = ow_r(tbl + i + 24), ref = ow_r(tbl + i + 28), cid = ow_r(tbl + i + 20);
++			if ((flags & 0xffu) != OW_EDGE || ref == 0) {
++				continue;
++			}
++			char name[21];
++			for (int k = 0; k < 20; k += 4) {
++				uint32_t w = ow_r(tbl + i + (uint32_t)k);
++				memcpy(name + k, &w, 4);
++			}
++			name[20] = 0;
++			if (name[0] == 0) {
++				continue;
++			}
++			bool known = false;
++			for (unsigned k = 0; k < ow_nch; k++) {
++				known |= strcmp(ow_chs[k].name, name) == 0;
++			}
++			if (known || ow_nch >= OW_MAX_CH) {
++				continue;
++			}
++			struct ow_ch *c = &ow_chs[ow_nch];
++			memset(c, 0, sizeof(*c));
++			strlcpy(c->name, name, sizeof(c->name));
++			c->cid = cid;
++			c->flags = flags;
++			c->info = ow_item(tbl_ids[t][1] + cid, &c->isize);
++			c->fifo = ow_item(tbl_ids[t][2] + cid, &c->fsize);
++			c->word = c->isize == 88;
++			c->packet = (flags & (1u << 9)) != 0 || (flags & (1u << 8)) == 0;
++			bool usable = c->info && c->fifo && (c->isize == 88 || c->isize == 40) && c->fsize >= 64 &&
++			    (c->fsize & 7u) == 0;
++			c->fsize /= 2;
++			if (!usable) {
++				c->info = 0;
++			}
++			ow_nch++;
++			printf("OCEAN WCNSS: channel %s (table %u, cid %u, flags %#x: %s) info %u bytes, FIFO 2 x %u%s; "
++			    "states ours %u remote %u\n", name, tbl_ids[t][0], cid, flags, c->packet ? "packet" : "stream",
++			    c->isize, c->fsize, usable ? "" : " UNUSABLE", usable ? ow_get(c, false, F_STATE) : 0,
++			    usable ? ow_get(c, true, F_STATE) : 0);
++		}
++		if (!tbl && !quiet) {
++			printf("OCEAN WCNSS: channel table %u not in SMEM\n", tbl_ids[t][0]);
++		}
++	}
++	return ow_nch;
++}
++
++static struct ow_ch *
++ow_find(const char *name)
++{
++	for (unsigned k = 0; k < ow_nch; k++) {
++		if (strcmp(ow_chs[k].name, name) == 0) {
++			return ow_chs[k].info ? &ow_chs[k] : NULL;
++		}
++	}
++	return NULL;
++}
++
++static void
++ow_set_state(struct ow_ch *c, uint32_t st)
++{
++	bool open = st == 2;
++	ow_set(c, false, F_DSR, open);
++	ow_set(c, false, F_CTS, open);
++	ow_set(c, false, F_CD, open);
++	ow_set(c, false, F_STATE, st);
++	ow_set(c, false, F_FSTATE, 1);
++	ow_kick();
++}
++
++/* reset, OPENING, wait for the remote, OPENED; as Linux qcom_smd's open */
++static bool
++ow_open(struct ow_ch *c)
++{
++	printf("OCEAN WCNSS: %s before open: ours state %u head %u tail %u, remote state %u head %u tail %u\n", c->name,
++	    ow_get(c, false, F_STATE), ow_get(c, false, F_HEAD), ow_get(c, false, F_TAIL), ow_get(c, true, F_STATE),
++	    ow_get(c, true, F_HEAD), ow_get(c, true, F_TAIL));
++	ow_set_state(c, 0);
++	ow_set(c, false, F_RI, 0);
++	ow_set(c, false, F_FHEAD, 0);
++	ow_set(c, false, F_FTAIL, 0);
++	ow_set(c, false, F_BLOCK, 1);                   /* we poll */
++	ow_set(c, false, F_HEAD, 0);
++	ow_set(c, true, F_TAIL, 0);
++	ow_kick();
++	ow_set_state(c, 1);
++	int ms;
++	for (ms = 0; ms < 3000; ms++) {
++		uint32_t rs = ow_get(c, true, F_STATE);
++		if (rs == 1 || rs == 2) {
++			break;
++		}
++		delay(1000);
++	}
++	if (ms >= 3000) {
++		printf("OCEAN WCNSS: %s: the remote did not open (state %u)\n", c->name, ow_get(c, true, F_STATE));
++		return false;
++	}
++	ow_set_state(c, 2);
++	for (; ms < 4000 && ow_get(c, true, F_STATE) != 2; ms++) {
++		delay(1000);
++	}
++	ow_set(c, true, F_FSTATE, 0);
++	printf("OCEAN WCNSS: %s open after %d ms: remote state %u\n", c->name, ms, ow_get(c, true, F_STATE));
++	return ow_get(c, true, F_STATE) == 2;
++}
++
++static void
++ow_fifo_put(const struct ow_ch *c, uint32_t *pos, const uint8_t *p, uint32_t n)
++{
++	for (uint32_t i = 0; i < n;) {
++		if (c->word) {
++			uint32_t w;
++			memcpy(&w, p + i, 4);
++			ow_w(c->fifo + *pos, w);
++			i += 4;
++			*pos = (*pos + 4u) % c->fsize;
++		} else {
++			ow_w8(c->fifo + *pos, p[i]);
++			i++;
++			*pos = (*pos + 1u) % c->fsize;
++		}
++	}
++}
++
++static void
++ow_fifo_get(const struct ow_ch *c, uint32_t *pos, uint8_t *p, uint32_t n)
++{
++	vm_offset_t rx = c->fifo + c->fsize;
++	for (uint32_t i = 0; i < n;) {
++		if (c->word) {
++			uint32_t w = ow_r(rx + *pos);
++			if (p) {
++				memcpy(p + i, &w, MIN(4u, n - i));
++			}
++			i += 4;
++			*pos = (*pos + 4u) % c->fsize;
++		} else {
++			uint8_t b = ow_r8(rx + *pos);
++			if (p) {
++				p[i] = b;
++			}
++			i++;
++			*pos = (*pos + 1u) % c->fsize;
++		}
++	}
++}
++
++static bool
++ow_send(struct ow_ch *c, const void *buf, uint32_t len)
++{
++	uint32_t hdr[5] = { len, 0, 0, 0, 0 };
++	uint32_t total = (c->packet ? 20u : 0u) + len;
++	if (c->word && (len & 3u)) {
++		printf("OCEAN WCNSS: %s: %u bytes on a word channel\n", c->name, len);
++		return false;
++	}
++	uint32_t head = ow_get(c, false, F_HEAD), tail = 0, room = 0;
++	for (int ms = 0; ms < 200; ms++) {
++		tail = ow_get(c, false, F_TAIL);
++		room = (tail + c->fsize - head - 1u) % c->fsize;
++		if (room >= total) {
++			break;
++		}
++		delay(1000);
++	}
++	if (head >= c->fsize || room < total) {
++		printf("OCEAN WCNSS: %s: no room (head %u tail %u)\n", c->name, head, tail);
++		return false;
++	}
++	if (c->packet) {
++		ow_fifo_put(c, &head, (const uint8_t *)hdr, 20);
++	}
++	ow_fifo_put(c, &head, (const uint8_t *)buf, len);
++	ow_set(c, false, F_HEAD, head);
++	ow_set(c, false, F_FHEAD, 1);
++	ow_kick();
++	return true;
++}
++
++/* one packet (or, on a stream channel, what is there); its length, or -1 after timeout_ms */
++static int
++ow_recv(struct ow_ch *c, uint8_t *buf, uint32_t most, uint32_t timeout_ms)
++{
++	for (uint32_t ms = 0;; ms++) {
++		uint32_t head = ow_get(c, true, F_HEAD), tail = ow_get(c, true, F_TAIL);
++		uint32_t avail = (head + c->fsize - tail) % c->fsize;
++		uint32_t len = 0, skip = 0;
++		bool have = false;
++		if (head < c->fsize && tail < c->fsize) {
++			if (c->packet && avail >= 20) {
++				uint32_t pos = tail, plen;
++				ow_fifo_get(c, &pos, (uint8_t *)&plen, 4);
++				if (plen > c->fsize - 20) {
++					printf("OCEAN WCNSS: %s: bad packet length %u\n", c->name, plen);
++					return -1;
++				}
++				if (avail >= 20 + plen) {
++					have = true;
++					skip = 20;
++					len = plen;
++				}
++			} else if (!c->packet && avail > 0) {
++				have = true;
++				len = avail;
++			}
++		}
++		if (have) {
++			uint32_t pos = tail;
++			ow_fifo_get(c, &pos, NULL, skip);
++			uint32_t take = MIN(len, most);
++			ow_fifo_get(c, &pos, buf, take);
++			ow_fifo_get(c, &pos, NULL, len - take);
++			if (c->word) {
++				pos = (tail + ((skip + len + 3u) & ~3u)) % c->fsize;
++			}
++			ow_set(c, true, F_TAIL, pos);
++			ow_set(c, true, F_FHEAD, 0);
++			ow_set(c, true, F_FTAIL, 1);
++			ow_kick();
++			return (int)take;
++		}
++		if (ms >= timeout_ms) {
++			return -1;
++		}
++		delay(1000);
++	}
++}
++
++/* ---- SMP2P and the crash reason ---- */
++
++static uint32_t
++ow_smp2p(bool *found)
++{
++	uint32_t size = 0;
++	vm_offset_t it = ow_item(451, &size);
++	*found = false;
++	if (!it || size < 20 || ow_r(it) != 0x504d5324u) {     /* "$SMP" */
++		return 0;
++	}
++	uint32_t n = ow_r(it + 12) >> 16;                       /* valid entries */
++	for (uint32_t e = 0; e < n && e < 16 && 20u + 20u * (e + 1) <= size; e++) {
++		vm_offset_t ent = it + 20u + 20u * e;
++		char name[17];
++		for (int k = 0; k < 16; k += 4) {
++			uint32_t w = ow_r(ent + (uint32_t)k);
++			memcpy(name + k, &w, 4);
++		}
++		name[16] = 0;
++		if (strcmp(name, "slave-kernel") == 0) {
++			*found = true;
++			return ow_r(ent + 16);
++		}
++	}
++	return 0;
++}
++
++static void
++ow_crash_reason(void)
++{
++	uint32_t size = 0;
++	vm_offset_t it = ow_item(422, &size);
++	if (!it || size == 0) {
++		printf("OCEAN WCNSS: no crash reason in SMEM (item 422)\n");
++		return;
++	}
++	char msg[128];
++	uint32_t n = MIN(size, (uint32_t)sizeof(msg) - 1);
++	for (uint32_t i = 0; i < n; i++) {
++		char ch = (char)ow_r8(it + i);
++		msg[i] = (ch >= 32 && ch < 127) ? ch : (ch == 0 ? 0 : '.');
++		if (ch == 0) {
++			break;
++		}
++	}
++	msg[n] = 0;
++	printf("OCEAN WCNSS: crash reason (%u bytes): %s\n", size, msg);
++}
++
++/* ---- power, pins, clocks ---- */
++
++static void
++ow_vote(const char *what, uint32_t type, uint32_t id, const char *key_name, uint32_t key, uint32_t val)
++{
++	int r = ocean_rpm_send(0, type, id, key, &val, 4);
++	printf("OCEAN WCNSS: RPM %s %c%c%c%c %u %s = %u: %s\n", what, type & 0xff, (type >> 8) & 0xff,
++	    (type >> 16) & 0xff, type >> 24, id, key_name, val, r == 0 ? "ack" : "NACK");
++}
++
++static bool
++ow_power(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t id, uv, ma;
++	} ldo[] = {
++		{ "L5 vddpx/iris dig", 5, 1800000, 10 }, { "L7 iris xo/pronto pll", 7, 1800000, 28 },
++		{ "L19 iris rfa", 19, 1300000, 100 }, { "L9 iris pa", 9, 3300000, 515 },
++	};
++	if (ow_flags & 8u) {
++		printf("OCEAN WCNSS: RPM votes left out (oceanwcnssf & 8)\n");
++		return true;
++	}
++	if (ocean_rpm_open() != 0) {
++		printf("OCEAN WCNSS: RPM channel not open: no power votes\n");
++		return false;
++	}
++	ow_vote("vddmx", FOURCC('s', 'm', 'p', 'a'), 7, "vlvl", FOURCC('v', 'l', 'v', 'l'), 0x180);
++	uint32_t gpufreq = 0;
++	(void)PE_parse_boot_argn("oceangpufreq", &gpufreq, sizeof(gpufreq));
++	if (gpufreq < 2) {
++		int r = ocean_rpm_cx_level(0x100);     /* NOM: DT vddcx nominal; the GPU governor keeps >= NOM */
++		printf("OCEAN WCNSS: RPM vddcx NOM: %s\n", r == 0 ? "ack" : "NACK");
++	}
++	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
++		ow_vote(ldo[i].name, FOURCC('l', 'd', 'o', 'a'), ldo[i].id, "uv", FOURCC('u', 'v', 0, 0), ldo[i].uv);
++		ow_vote(ldo[i].name, FOURCC('l', 'd', 'o', 'a'), ldo[i].id, "ma", FOURCC('m', 'a', 0, 0), ldo[i].ma);
++		ow_vote(ldo[i].name, FOURCC('l', 'd', 'o', 'a'), ldo[i].id, "swen", FOURCC('s', 'w', 'e', 'n'), 1);
++	}
++	ow_vote("iris xo (RF_CLK2)", FOURCC('c', 'l', 'k', 'a'), 5, "Enab", FOURCC('E', 'n', 'a', 'b'), 1);
++	return true;
++}
++
++static void
++ow_pins(void)
++{
++	if (ow_flags & 4u) {
++		printf("OCEAN WCNSS: pin setup left out (oceanwcnssf & 4)\n");
++		return;
++	}
++	for (uint32_t g = 76; g <= 80; g++) {
++		vm_offset_t p = ml_io_map(OW_TLMM_PA + g * 0x1000u, 0x1000);
++		if (!p) {
++			continue;
++		}
++		uint32_t old = ow_r(p);
++		ow_w(p, 3u | (1u << 2) | (2u << 6));    /* pull-up, function 1, 6 mA */
++		printf("OCEAN WCNSS: GPIO %u cfg %#x -> %#x\n", g, old, ow_r(p));
++	}
++}
++
++static bool
++ow_crypto_clocks(void)
++{
++	vm_offset_t c = ml_io_map(0x01816000u, 0x1000);
++	vm_offset_t v = ml_io_map(0x01845000u, 0x1000);
++	if (!c || !v) {
++		return false;
++	}
++	ow_w(c + 0x08, (1u << 8) | 19u);                /* crypto RCG: GPLL0 / 10 = 80 MHz */
++	ow_w(c + 0x04, ow_r(c + 0x04) | 1u);
++	for (int i = 0; i < 1000 && (ow_r(c + 0x04) & 1u); i++) {
++		delay(1);
++	}
++	ow_w(v + 0x04, ow_r(v + 0x04) | 7u);            /* APCS vote: crypto, axi, ahb */
++	bool on = true;
++	static const uint32_t cbcr[3] = { 0x1c, 0x20, 0x24 };
++	for (int k = 0; k < 3; k++) {
++		for (int i = 0; i < 1000 && (ow_r(c + cbcr[k]) & (1u << 31)); i++) {
++			delay(1);
++		}
++		on &= (ow_r(c + cbcr[k]) & (1u << 31)) == 0;
++	}
++	printf("OCEAN WCNSS: crypto clocks %s (cbcr %#x %#x %#x)\n", on ? "on" : "NOT on", ow_r(c + 0x1c),
++	    ow_r(c + 0x20), ow_r(c + 0x24));
++	return on;
++}
++
++static bool
++ow_poll_clear(vm_offset_t a, uint32_t bit, const char *what)
++{
++	int us;
++	for (us = 0; us < 100000 && (ow_r(a) & bit); us++) {
++		delay(1);
++	}
++	if (ow_r(a) & bit) {
++		printf("OCEAN WCNSS: PMU %s still busy after 100 ms (cfg %#x)\n", what, ow_r(a));
++		return false;
++	}
++	return true;
++}
++
++static void
++ow_pmu(void)
++{
++	vm_offset_t pmu = ml_io_map(OW_PMU_PA, 0x3000);
++	if (!pmu) {
++		return;
++	}
++	vm_offset_t cfg = pmu + OW_PMU_CFG, spare = pmu + OW_PMU_SPARE;
++	printf("OCEAN WCNSS: PMU cfg %#x spare %#x\n", ow_r(cfg), ow_r(spare));
++	ow_w(spare, ow_r(spare) | (1u << 25));          /* NV bin will be downloaded */
++	if (!(ow_flags & 1u)) {
++		printf("OCEAN WCNSS: IRIS XO setup left out (oceanwcnssf & 1 to do it)\n");
++		return;
++	}
++	bool mhz48 = (ow_flags & 2u) != 0;
++	ow_w(cfg, 0);
++	uint32_t v = (1u << 5) | (1u << 4);             /* GC_BUS_MUX_SEL_TOP, IRIS_XO_EN */
++	ow_w(cfg, v);
++	v = (v & ~(3u << 1)) | (mhz48 ? 3u << 1 : 0u);  /* XO_MODE */
++	ow_w(cfg, v);
++	v |= 1u << 7;                                   /* IRIS_RESET */
++	ow_w(cfg, v);
++	(void)ow_poll_clear(cfg, 1u << 8, "IRIS reset");
++	v &= ~(1u << 7);
++	ow_w(cfg, v);
++	v |= 1u << 3;                                   /* IRIS_XO_CFG */
++	ow_w(cfg, v);
++	(void)ow_poll_clear(cfg, 1u << 6, "IRIS XO config");
++	v &= ~((1u << 5) | (1u << 3));
++	ow_w(cfg, v);
++	delay(20000);
++	printf("OCEAN WCNSS: IRIS XO set up (%s MHz): cfg %#x spare %#x\n", mhz48 ? "48" : "19.2", ow_r(cfg),
++	    ow_r(spare));
++}
++
++/* ---- firmware ---- */
++
++static bool
++ow_fw(const char *name, const uint8_t **data, unsigned int *size)
++{
++	DTEntry fw;
++	if (SecureDTLookupEntry(NULL, "/ocean-firmware", &fw) != kSuccess) {
++		return false;
++	}
++	return SecureDTGetProperty(fw, name, (void const **)data, size) == kSuccess;
++}
++
++/* 32-bit stores only: the target is mapped as device memory */
++static void
++ow_copy(vm_offset_t dst, const uint8_t *src, uint32_t len, uint32_t clear_to)
++{
++	uint32_t i;
++	for (i = 0; i + 4 <= len; i += 4) {
++		uint32_t w;
++		memcpy(&w, src + i, 4);
++		*(volatile uint32_t *)(dst + i) = w;
++	}
++	if (i < len) {
++		uint32_t w = 0;
++		memcpy(&w, src + i, len - i);
++		*(volatile uint32_t *)(dst + i) = w;
++		i += 4;
++	}
++	for (; i < clear_to; i += 4) {
++		*(volatile uint32_t *)(dst + i) = 0;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static int
++ow_pas(uint32_t cmd, uint32_t arginfo, const uint64_t *args, unsigned nargs, uint64_t res[3])
++{
++	int st = 0;
++	for (int t = 0; t < 22; t++) {                  /* only V2_EBUSY (-12) is retried, as Linux */
++		res[0] = 0;
++		st = ocean_scm_call(2, cmd, arginfo, args, nargs, res);
++		if (st != -12) {
++			break;
++		}
++		delay(30000);
++	}
++	return st;
++}
++
++static void
++ow_pas_down(void)
++{
++	uint64_t a = OW_PAS, res[3] = { 0, 0, 0 };
++	int st = ocean_scm_call(2, 6, 1, &a, 1, res);
++	printf("OCEAN WCNSS: PAS shutdown(6): status %d result %#llx\n", st, res[0]);
++}
++
++static bool
++ow_load(void)
++{
++	const uint8_t *mdt;
++	unsigned int mdt_len;
++	if (!ow_fw("wcnss.mdt", &mdt, &mdt_len) || mdt_len < 0x34 || mdt[0] != 0x7f || mdt[4] != 1) {
++		printf("OCEAN WCNSS: no wcnss.mdt in /ocean-firmware (build/firmware, OCEAN_FW_WCNSS=1)\n");
++		return false;
++	}
++	uint32_t phoff;
++	uint16_t phent, phnum;
++	memcpy(&phoff, mdt + 0x1c, 4);
++	memcpy(&phent, mdt + 0x2a, 2);
++	memcpy(&phnum, mdt + 0x2c, 2);
++	if (phent != 32 || phnum == 0 || phnum > 32 || phoff + (uint32_t)phent * phnum > mdt_len) {
++		printf("OCEAN WCNSS: odd ELF header (phoff %#x phent %u phnum %u)\n", phoff, phent, phnum);
++		return false;
++	}
++	uint32_t min_pa = ~0u, max_pa = 0;
++	for (unsigned i = 0; i < phnum; i++) {
++		uint32_t ph[8];
++		memcpy(ph, mdt + phoff + i * 32u, 32);
++		if (ph[0] != 1 || ((ph[6] >> 24) & 7u) == 2 || ph[5] == 0) {
++			continue;
++		}
++		min_pa = MIN(min_pa, ph[3]);
++		max_pa = MAX(max_pa, (ph[3] + ph[5] + 0xfffu) & ~0xfffu);
++	}
++	if (min_pa >= max_pa || max_pa - min_pa > OW_FW_SIZE || mdt_len > 0x10000u) {
++		printf("OCEAN WCNSS: segments %#x-%#x do not fit the %#x region\n", min_pa, max_pa, OW_FW_SIZE);
++		return false;
++	}
++	uint32_t size = max_pa - min_pa;
++	printf("OCEAN WCNSS: wcnss.mdt %u bytes, %u program headers, segments %#x-%#x -> %#x (+%#x)\n", mdt_len,
++	    phnum, min_pa, max_pa, OW_FW_BASE, size);
++
++	ow_pause("crypto clocks next");
++	if (!ow_crypto_clocks()) {
++		return false;
++	}
++	uint64_t res[3] = { 0, 0, 0 }, a6 = OW_PAS;
++	int st = ocean_scm_call(2, 7, 1, &a6, 1, res);
++	printf("OCEAN WCNSS: PAS is_supported(6): status %d result %#llx\n", st, res[0]);
++
++	ow_pause("init_image(6) next");
++	vm_size_t meta_size = round_page(mdt_len);
++	vm_offset_t meta = 0;
++	if (kmem_alloc_contig(kernel_map, &meta, meta_size, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("OCEAN WCNSS: no contiguous memory for the metadata\n");
++		return false;
++	}
++	uint64_t meta_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)meta));
++	memcpy((void *)meta, mdt, mdt_len);             /* ELF + program headers + hash segment */
++	clean_dcache64((addr64_t)meta_pa, (unsigned int)meta_size, TRUE);
++	uint64_t a_init[2] = { OW_PAS, meta_pa };
++	res[0] = 0;
++	st = ocean_scm_call(2, 1, 2u | (2u << 6), a_init, 2, res);
++	printf("OCEAN WCNSS: init_image(6, %u bytes at %#llx): status %d result %#llx\n", mdt_len, meta_pa, st, res[0]);
++	kmem_free(kernel_map, meta, meta_size);
++	if (st != 0 || res[0] != 0) {
++		return false;
++	}
++
++	ow_pause("mem_setup(6) next");
++	uint64_t a_mem[3] = { OW_PAS, OW_FW_BASE, size };
++	st = ow_pas(2, 3, a_mem, 3, res);
++	printf("OCEAN WCNSS: mem_setup(6, %#x + %#x): status %d result %#llx\n", OW_FW_BASE, size, st, res[0]);
++	if (st != 0 || res[0] != 0) {
++		ow_pas_down();
++		return false;
++	}
++
++	ow_pause("segment copy next");
++	vm_offset_t base = ml_io_map_unmappable(OW_FW_BASE, round_page(size), OW_WIMG_IO);
++	if (!base) {
++		printf("OCEAN WCNSS: mapping %#x failed\n", OW_FW_BASE);
++		ow_pas_down();
++		return false;
++	}
++	uint32_t total = 0, bad = 0;
++	for (unsigned i = 0; i < phnum; i++) {
++		uint32_t ph[8];
++		memcpy(ph, mdt + phoff + i * 32u, 32);
++		if (ph[0] != 1 || ((ph[6] >> 24) & 7u) == 2 || ph[5] == 0) {
++			continue;
++		}
++		const uint8_t *seg = NULL;
++		unsigned int seg_len = 0;
++		char name[16];
++		snprintf(name, sizeof(name), "wcnss.b%02u", i);
++		if (ph[4] != 0 && (!ow_fw(name, &seg, &seg_len) || seg_len < ph[4])) {
++			printf("OCEAN WCNSS: %s missing or short (%u of %u bytes)\n", name, seg_len, ph[4]);
++			ml_io_unmap(base, round_page(size));
++			ow_pas_down();
++			return false;
++		}
++		vm_offset_t dst = base + (ph[3] - min_pa);
++		ow_copy(dst, seg, ph[4], (ph[5] + 3u) & ~3u);
++		for (uint32_t k = 0; k + 4 <= ph[4]; k += 4) {
++			uint32_t w;
++			memcpy(&w, seg + k, 4);
++			bad += *(volatile uint32_t *)(dst + k) != w;
++		}
++		total += ph[4];
++		printf("OCEAN WCNSS: %s -> %#x (%#x bytes, %#x in memory)\n", name, OW_FW_BASE + (ph[3] - min_pa), ph[4],
++		    ph[5]);
++	}
++	printf("OCEAN WCNSS: %u bytes copied, %u words differ on read-back\n", total, bad);
++	ml_io_unmap(base, round_page(size));            /* as Linux: nothing may write it during auth */
++	if (bad != 0) {
++		ow_pas_down();
++		return false;
++	}
++
++	ow_pause("auth_and_reset(6) next");
++	st = ow_pas(5, 1, &a6, 1, res);
++	printf("OCEAN WCNSS: auth_and_reset(6): status %d result %#llx (SCM resumes so far %u)%s\n", st, res[0],
++	    ocean_scm_interrupted, st == 0 && res[0] == 0 ? ": TrustZone started the WCNSS" : "");
++	if (st != 0 || res[0] != 0) {
++		ow_pas_down();
++		return false;
++	}
++	return true;
++}
++
++/* ---- after the boot ---- */
++
++static void
++ow_watch(void)
++{
++	uint32_t last = ~0u;
++	bool seen = false, reason = false;
++	for (int t = 0; t <= 150; t++) {                /* 15 s */
++		bool found;
++		uint32_t v = ow_smp2p(&found);
++		if (found && (!seen || v != last)) {
++			printf("OCEAN WCNSS: t+%d.%d s SMP2P slave-kernel %#x:%s%s%s%s\n", t / 10, t % 10, v,
++			    (v & 1u) ? " fatal" : "", (v & 2u) ? " ready" : "", (v & 4u) ? " handover" : "",
++			    (v & 8u) ? " stop-ack" : "");
++			seen = true;
++			last = v;
++		}
++		if (found && (v & 1u) && !reason) {
++			ow_crash_reason();
++			reason = true;
++		}
++		unsigned before = ow_nch;
++		(void)ow_scan(true);
++		if (ow_nch != before) {
++			printf("OCEAN WCNSS: t+%d.%d s: %u channels on edge 6\n", t / 10, t % 10, ow_nch);
++		}
++		ow_sleep_ms(100);
++	}
++	printf("OCEAN WCNSS: after 15 s: SMP2P %s %#x, %u channels on edge 6%s\n", seen ? "slave-kernel" : "item 451",
++	    seen ? last : 0, ow_nch, ow_find("WCNSS_CTRL") ? ", WCNSS_CTRL there" : "");
++}
++
++static void
++ow_ctrl(void)
++{
++	struct ow_ch *c = ow_find("WCNSS_CTRL");
++	if (c == NULL) {
++		printf("OCEAN WCNSS: no WCNSS_CTRL channel\n");
++		return;
++	}
++	if (!ow_open(c)) {
++		return;
++	}
++	uint32_t req[2] = { 0x01000000u, 8 };           /* VERSION_REQ */
++	if (!ow_send(c, req, sizeof(req))) {
++		return;
++	}
++	printf("OCEAN WCNSS: WCNSS_CTRL: version request sent\n");
++	for (int n = 0; n < 8; n++) {
++		uint8_t m[64];
++		int len = ow_recv(c, m, sizeof(m), n == 0 ? 3000 : 1000);
++		if (len < 0) {
++			if (n == 0) {
++				printf("OCEAN WCNSS: WCNSS_CTRL: no answer in 3 s\n");
++			}
++			return;
++		}
++		uint32_t type = 0, mlen = 0;
++		if (len >= 8) {
++			memcpy(&type, m, 4);
++			memcpy(&mlen, m + 4, 4);
++		}
++		if (type == 0x01000001u && len >= 12) {
++			printf("OCEAN WCNSS: WCNSS_CTRL: firmware version %u.%u.%u.%u: the WCNSS runs\n", m[8], m[9], m[10],
++			    m[11]);
++		} else {
++			printf("OCEAN WCNSS: WCNSS_CTRL: message type %#x len %u (%d bytes)\n", type, mlen, len);
++		}
++	}
++}
++
++static int
++ow_hci(struct ow_ch *c, uint16_t op, uint8_t *ev, uint32_t most)
++{
++	uint8_t cmd[3] = { (uint8_t)op, (uint8_t)(op >> 8), 0 };
++	if (!ow_send(c, cmd, sizeof(cmd))) {
++		return -1;
++	}
++	for (int n = 0; n < 4; n++) {
++		int len = ow_recv(c, ev, most, 2000);
++		if (len < 0) {
++			printf("OCEAN WCNSS: BT: no event for opcode %#x\n", op);
++			return -1;
++		}
++		if (len >= 6 && ev[0] == 0x0e && (ev[3] | ev[4] << 8) == op) {
++			return len;
++		}
++		printf("OCEAN WCNSS: BT: event %#x (%d bytes) while waiting for %#x\n", len > 0 ? ev[0] : 0, len, op);
++	}
++	return -1;
++}
++
++static void
++ow_bt(void)
++{
++	struct ow_ch *c = ow_find("APPS_RIVA_BT_CMD");
++	if (c == NULL) {
++		printf("OCEAN WCNSS: no APPS_RIVA_BT_CMD channel\n");
++		return;
++	}
++	if (!ow_open(c)) {
++		return;
++	}
++	uint8_t ev[64];
++	int len = ow_hci(c, 0x0c03, ev, sizeof(ev));    /* HCI_Reset */
++	if (len < 0) {
++		return;
++	}
++	printf("OCEAN WCNSS: BT: HCI_Reset status %#x\n", ev[5]);
++	len = ow_hci(c, 0x1001, ev, sizeof(ev));        /* Read_Local_Version_Information */
++	if (len >= 14) {
++		printf("OCEAN WCNSS: BT: status %#x HCI %u rev %#x LMP %u manufacturer %#x subversion %#x\n", ev[5], ev[6],
++		    ev[7] | ev[8] << 8, ev[9], ev[10] | ev[11] << 8, ev[12] | ev[13] << 8);
++	}
++	len = ow_hci(c, 0x1009, ev, sizeof(ev));        /* Read_BD_ADDR: only the vendor half is logged */
++	if (len >= 12) {
++		printf("OCEAN WCNSS: BT: status %#x BD_ADDR %02x:%02x:%02x:xx:xx:xx\n", ev[5], ev[11], ev[10], ev[9]);
++	}
++}
++
++static void
++ow_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	ow_sleep_ms(75000);
++	int waited;
++	for (waited = 0; waited < 300 && ocean_gpu_tz_pending; waited++) {
++		ow_sleep_ms(1000);
++	}
++	printf("OCEAN WCNSS: start (stage %u, flags %#x)%s\n", ow_stage, ow_flags,
++	    waited >= 300 ? ": the GPU bring-up still has TrustZone calls under way after 300 s; going on" : "");
++	ow_smem_info();
++	unsigned n = ow_scan(false);
++	printf("OCEAN WCNSS: %u channels on edge 6 before the boot%s\n", n,
++	    ow_find("WCNSS_CTRL") ? " (the WCNSS already runs?)" : "");
++	bool found;
++	uint32_t v = ow_smp2p(&found);
++	printf("OCEAN WCNSS: SMP2P from the WCNSS: %s %#x\n", found ? "slave-kernel" : "absent", v);
++	uint64_t res[3] = { 0, 0, 0 }, a6 = OW_PAS;
++	int st = ocean_scm_call(2, 7, 1, &a6, 1, res);
++	printf("OCEAN WCNSS: PAS is_supported(6): status %d result %#llx\n", st, res[0]);
++	if (ow_stage < 2) {
++		printf("OCEAN WCNSS: read-only probe done (oceanwcnss=2 boots the firmware)\n");
++		return;
++	}
++	if (n == 0) {
++		ow_pause("power votes next");
++		if (!ow_power()) {
++			return;
++		}
++		ow_pause("pins next");
++		ow_pins();
++		ow_pause("PMU next (0xa21b000)");
++		ow_pmu();
++		if (!ow_load()) {
++			printf("OCEAN WCNSS: firmware not started\n");
++			return;
++		}
++		ow_watch();
++	}
++	if (ow_stage >= 3) {
++		ow_pause("WCNSS_CTRL next");
++		ow_ctrl();
++	}
++	if (ow_stage >= 4) {
++		ow_pause("Bluetooth HCI next");
++		ow_bt();
++	}
++	printf("OCEAN WCNSS: step 1 done\n");
++}
++
++void
++ocean_wcnss_start(void)
++{
++	static bool started;
++	thread_t thread;
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("oceanwcnss", &ow_stage, sizeof(ow_stage));
++	(void)PE_parse_boot_argn("oceanwcnssf", &ow_flags, sizeof(ow_flags));
++	if (ow_stage == 0) {
++		return;
++	}
++	ow_smem = ml_io_map(OW_SMEM_PA, OW_SMEM_SIZE);
++	ow_ipc = ml_io_map(OW_IPC_PA & ~0xfffu, 0x1000);
++	if (!ow_smem || !ow_ipc) {
++		printf("OCEAN WCNSS: mapping failed\n");
++		return;
++	}
++	ow_ipc += OW_IPC_PA & 0xfffu;
++	if (kernel_thread_start(ow_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index af384a0..61ad54e 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -219,6 +219,7 @@ ocean_dvfs_probe(void)
+  * there could hang the bus.
+  */
+ extern void ocean_gpu_start(void);
++extern void ocean_wcnss_start(void);
+ 
+ static void
+ ocean_gpu_probe(void)
+@@ -374,6 +375,7 @@ ocean_cpu_probe(void)
+ 	ocean_dvfs_probe();     /* read only */
+ 	ocean_gpu_probe();      /* read only */
+ 	ocean_gpu_start();      /* bsd/dev/ocean_gpu.c: only with boot-arg oceangpu=1 */
++	ocean_wcnss_start();    /* bsd/dev/ocean_wcnss.c: only with boot-arg oceanwcnss=1 */
+ 	/* the cluster PLLs (0xb016000 c1, 0xb116000 c0) are not in the DT: read last */
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+ 	if (pll) {

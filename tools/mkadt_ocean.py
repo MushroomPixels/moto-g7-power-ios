@@ -102,6 +102,11 @@ if DISPLAY_SCALE not in (1, 2, 3):
 # Qualcomm firmware from the phone (see build()); not in git.
 FIRMWARE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'firmware')
 FIRMWARE_FILES = ('a506_zap.mdt', 'a506_zap.b00', 'a506_zap.b01', 'a506_zap.b02', 'a530_pm4.fw', 'a530_pfp.fw')
+# The WCNSS (Wi-Fi/Bluetooth) firmware, ~4.2 MB, from the phone's modem partition
+# (/vendor/firmware_mnt/image/wcnss.*): only with OCEAN_FW_WCNSS=1, for
+# bsd/dev/ocean_wcnss.c (boot-arg oceanwcnss >= 2, docs/wifi-bluetooth.md).
+if os.environ.get('OCEAN_FW_WCNSS') == '1':
+    FIRMWARE_FILES += ('wcnss.mdt',) + tuple('wcnss.b%02d' % i for i in range(32))
 
 # iOS root: extent map of the pinned file /data/iosroot.img in userdata, as
 # printed by tools/pinfile ("EXT logical physical length flags", bytes).
@@ -268,7 +273,8 @@ def build(seed=None):
     # Qualcomm firmware copied from the phone's own /vendor partitions into
     # build/firmware (git-ignored, never committed): the GPU zap shader
     # (TrustZone PAS 13) and the A5xx CP microcode. xnu reads them from
-    # /ocean-firmware (bsd/dev/ocean_gpu.c). Optional.
+    # /ocean-firmware (bsd/dev/ocean_gpu.c), and with OCEAN_FW_WCNSS=1 the
+    # WCNSS firmware (bsd/dev/ocean_wcnss.c). Optional.
     fw = []
     fw_files = [f for f in FIRMWARE_FILES if os.path.exists(os.path.join(FIRMWARE_DIR, f))]
     if fw_files:

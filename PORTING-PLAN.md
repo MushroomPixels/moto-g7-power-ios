@@ -33,7 +33,7 @@ All three share the same shim (`shim/`: start.S, MMU, framebuffer console, FDT p
 | Buttons | PON power key, `gpio_keys` volume, ABOV cap keys | Adapt | sweet 0060, sailfish 0089 |
 | USB networking | DWC3 (`qcom,dwc-usb3-msm` + `snps,dwc3`) | Mostly reuse | sweet 0072–0077 also drive DWC3; PHY and clocks differ |
 | GPU | Adreno 506 | Later | Sailfish Adreno 530 work is the closest (both a5xx) |
-| Wi-Fi | Integrated WCNSS (pronto), talks over SMD | Later | Different from all ports |
+| Wi-Fi / Bluetooth | Integrated WCNSS (Pronto v3, PAS 6) + external WCN36xx IRIS RF chip; control over SMD, Wi-Fi data over DXE | **Step 1 written (2110), not booted** | [docs/wifi-bluetooth.md](docs/wifi-bluetooth.md): BT as an H4 tty `/dev/cu.bluetooth` over the SMD BT channels, Wi-Fi as a station backend for the existing Apple80211 side (`redwood_sta.h`) |
 | Battery / charger | PMI632 | Later | sailfish 0114/0118, topaz 0091/0148 as patterns |
 
 ## Milestones

@@ -193,6 +193,13 @@ def build(seed=None):
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
+        # Fixed, made-up, locally administered (02:...) Wi-Fi and Bluetooth addresses.
+        # MobileGestalt builds UniqueDeviceID from WifiAddress/BluetoothAddress; without
+        # these it waits ~5 s per lookup for an IONetworkController that never appears
+        # (no Wi-Fi driver) and does not cache the miss, so LaunchServices rebuilds
+        # crawl (docs/eight-cores.md, boots 158-160).
+        ('mac-address-wifi0', bytes([0x02, 0x00, 0x4f, 0x43, 0x45, 0x01])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x00, 0x4f, 0x43, 0x45, 0x02])),
     ], [node('memory-map', [ph()]),
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
 

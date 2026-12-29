@@ -260,6 +260,9 @@ cb_use(struct om_cb *c, id obj, struct om_res *r, int gpu_writes)
 		cb_fail(c, "a buffer or texture made before /dev/oceangpu was re-opened: its GPU memory is gone, recreate it");
 		return 1;       /* the command buffer fails (InvalidResource); not a list overflow */
 	}
+	if (gpu_writes && om_root(r)->surf_mode == OM_SURF_SCANOUT) {
+		c->sd_full = 1;         /* a GPU write other than a render pass's draws (cb_add_target) */
+	}
 	for (uint32_t i = 0; i < c->ntargets; i++) {
 		if (c->targets[i] == r) {
 			c->target_written[i] |= (uint8_t)(gpu_writes != 0);
@@ -297,7 +300,34 @@ cb_use_read(struct om_cb *c, id obj, struct om_res *r)
 	return cb_use(c, obj, r, 0);
 }
 
-int cb_add_target(struct om_cb *c, id tex, struct om_res *r) { return cb_use(c, tex, r, 1); }
+/* a render pass's target: what it writes of the scanout private copy is its clear (objects.c) and
+ * its draws' rectangles (om_cb_scan_rect), not the whole surface */
+int
+cb_add_target(struct om_cb *c, id tex, struct om_res *r)
+{
+	uint8_t full = c->sd_full;
+	int ok = cb_use(c, tex, r, 1);
+	c->sd_full = full;
+	return ok;
+}
+
+void
+om_cb_scan_rect(struct om_cb *c, struct om_res *rt, const uint32_t rect[4])
+{
+	if (c == NULL || rt == NULL || om_root(rt)->surf_mode != OM_SURF_SCANOUT || rect[2] <= rect[0] ||
+	    rect[3] <= rect[1]) {
+		return;
+	}
+	if (!c->sd_any) {
+		c->sd_x0 = rect[0], c->sd_y0 = rect[1], c->sd_x1 = rect[2], c->sd_y1 = rect[3];
+		c->sd_any = 1;
+		return;
+	}
+	c->sd_x0 = rect[0] < c->sd_x0 ? rect[0] : c->sd_x0;
+	c->sd_y0 = rect[1] < c->sd_y0 ? rect[1] : c->sd_y0;
+	c->sd_x1 = rect[2] > c->sd_x1 ? rect[2] : c->sd_x1;
+	c->sd_y1 = rect[3] > c->sd_y1 ? rect[3] : c->sd_y1;
+}
 
 /* OBJ stays alive (retained) until C retired: cb_finish / cb_dealloc release it. Each object once
  * per command buffer. Before, render.c kept these with objc_setAssociatedObject (the runtime's
@@ -880,6 +910,20 @@ make_error(struct om_cb *c, int fail, const char *why)
 
 static int *errno_ptr(void) { return __error(); }
 
+/* OCEANMETAL_SCAN_CLEAN=1: clean the scanout private copy before every command buffer (boot 147's way) */
+static int
+om_scan_clean_always(void)
+{
+	static int v = -1;
+	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o < 0) {
+		const char *e = getenv("OCEANMETAL_SCAN_CLEAN");
+		o = e && e[0] == '1' && e[1] == 0;
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o;
+}
+
 /* Before a GPU range: what the CPU changed, to the GPU (IOSurfaces re-read on
  * the first range of the commit: anyone may have drawn into them). KERNEL:
  * the range goes out with OGPU_SUBMIT2 listing every imported IOSurface, so
@@ -893,7 +937,10 @@ flush_targets(struct om_cb *c, int kernel)
 		c->prepared = 1;
 		for (uint32_t i = 0; i < c->ntargets; i++) {
 			struct om_res *r = om_root(c->targets[i]);
-			if (r->surf) {
+			/* the scanout private copy is our own memory: only our CPU writes it, and those set
+			 * dirty (blit.c, replaceRegion:); boot 147 cleaned its 4.4 MB before every frame
+			 * (pre-GPU sync ~1 ms per frame). OCEANMETAL_SCAN_CLEAN=1: as before */
+			if (r->surf && (r->surf_mode != OM_SURF_SCANOUT || om_scan_clean_always())) {
 				r->dirty = 1;
 			}
 		}

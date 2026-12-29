@@ -1467,6 +1467,9 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 		} else if (e->load == MTL_LOAD_CLEAR && !enc_emit_clear(e, c)) {
 			return 0;
 		}
+		if ((e->gm || e->load == MTL_LOAD_CLEAR) && om_root(e->rt)->surf_mode == OM_SURF_SCANOUT) {
+			c->sd_full = 1; /* the clear writes all of it; a GMEM pass resolves whole bins */
+		}
 		e->started = 1;
 	}
 	return 1;
@@ -1865,6 +1868,9 @@ enc_draw(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count, uint6
 	if (!cb_emit(c, &d)) {
 		cb_fail(c, "command stream full");
 	}
+	if (om_root(e->rt)->surf_mode == OM_SURF_SCANOUT) {
+		c->sd_full = 1; /* the publish's dirty rectangle tracks M8 draws only */
+	}
 }
 
 static void enc_draw3(id self, SEL _cmd, uint64_t prim, uint64_t start, uint64_t count) { enc_draw(self, _cmd, prim, start, count, 1); }
@@ -1960,6 +1966,17 @@ om_enc_pass(id enc, id *cb, struct om_res_view *rt)
 	rt->h = e->rt_h;
 	rt->pitch = e->rt_pitch;
 	return 1;
+}
+
+/* render.c, after a draw: it wrote RECT ([x0, x1) x [y0, y1)) of the pass's target */
+void
+om_enc_scan_rect(id enc, const uint32_t rect[4])
+{
+	struct om_enc *e = ST(enc, K_RENC);
+	struct om_cb *c = e ? ST(e->cb, K_CB) : NULL;
+	if (c && e->rt) {
+		om_cb_scan_rect(c, e->rt, rect);
+	}
 }
 
 struct om_cb *

@@ -50,6 +50,8 @@ void om_cb_fail(id cb, const char *why);
  * the pixels it can touch ([x0, x1) x [y0, y1)); om_enc_gm_next when it did not fit (0, like
  * NULL from om_enc_gm_space: the recording ended, draw the usual way, no pass to continue) */
 int om_enc_gm(id enc);
+/* a draw wrote RECT ([x0, x1) x [y0, y1)) of the pass's target (the scanout publish's dirty rectangle) */
+void om_enc_scan_rect(id enc, const uint32_t rect[4]);
 uint32_t *om_enc_gm_space(id enc, int fetch, uint32_t *room);
 void om_enc_gm_put(id enc, uint32_t n, const uint32_t rect[4], int fetch);
 int om_enc_gm_next(id enc);

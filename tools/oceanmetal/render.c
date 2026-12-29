@@ -1711,6 +1711,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 		if (placed) {
+			om_enc_scan_rect(enc, rect);
 			uint32_t ttl, an = g_draw_aniso;
 			uint32_t tkb = gt_tex_kb(&ds, &ttl);
 			os_unfair_lock_unlock(&lock);
@@ -1782,6 +1783,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		return;
 	}
 	om_cb_stream_done(cb, start + r.n);
+	{
+		uint32_t wr[4];
+		gm_draw_rect(&ds, rt.w, rt.h, wr);     /* viewport and scissor: all the draw can write */
+		om_enc_scan_rect(enc, wr);
+	}
 	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
 		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
 		om_gt_draw_mem(cb, tkb, p.blend[0].enable, ttl, an);

@@ -506,6 +506,9 @@ static int g_scan_gpu = -1;             /* OCEANMETAL_SCANOUT_PUBLISH: 1 gpu, 0 
  * emit at commit and of the invalidate at retirement, blits without timestamps); blits not emitted
  * (CPU copy instead); failed command buffers */
 static uint32_t g_scan_ncpu, g_scan_ngpu, g_scan_nfall, g_scan_nfailed, g_scan_logged, g_scan_nbad_ts;
+/* OCEANMETAL_SCANOUT_DIRTY: GPU publishes of a rectangle only, and the pixels all GPU publishes copied */
+static uint32_t g_scan_npart;
+static uint64_t g_scan_px;
 static uint64_t g_scan_ticks, g_scan_max_ticks;
 static uint64_t g_scan_gpu_ticks, g_scan_gpu_max, g_scan_emit_ticks, g_scan_inval_ticks, g_scan_inval_max;
 
@@ -518,6 +521,31 @@ om_scan_gpu(void)
 		const char *e = getenv("OCEANMETAL_SCANOUT_PUBLISH");
 		v = !(e && e[0] == 'c' && e[1] == 'p' && e[2] == 'u' && e[3] == 0);
 		__atomic_store_n(&g_scan_gpu, v, __ATOMIC_RELAXED);
+	}
+	return v;
+}
+
+/*
+ * OCEANMETAL_SCANOUT_DIRTY (default 1; 0: always the whole frame): the GPU publish copies only the
+ * rectangle the command buffer wrote of the private copy (cmdbuf.c: the union of its draws'
+ * viewport-and-scissor rectangles; all of it for a clear, a GMEM pass, any blit or compute write,
+ * CPU writes since the last clean, a fresh private copy). Why the panel is right outside it: the
+ * panel's memory holds the last frame CA showed, ours (published) or another swap surface's (the
+ * kernel's present copy); CA redraws in a surface everything that changed since that surface was
+ * last drawn (its damage), so outside the rectangle the private copy, the last frame shown and the
+ * new frame are the same. Without CA's dirty regions (M9_DIRTY_REGIONS) its draws cover the whole
+ * surface and nothing changes; with them typing, the clock and small animations publish a few
+ * kilopixels instead of 1094.
+ */
+static int g_scan_dirty = -1;
+static int
+om_scan_dirty_on(void)
+{
+	int v = __atomic_load_n(&g_scan_dirty, __ATOMIC_RELAXED);
+	if (v < 0) {
+		const char *e = getenv("OCEANMETAL_SCANOUT_DIRTY");
+		v = !(e && e[0] == '0' && e[1] == 0);
+		__atomic_store_n(&g_scan_dirty, v, __ATOMIC_RELAXED);
 	}
 	return v;
 }
@@ -638,6 +666,16 @@ scan_log(uint32_t n, uint32_t sid)
 		put_s(&l, " us, max ");
 		put_u(&l, scan_us(__atomic_load_n(&g_scan_max_ticks, __ATOMIC_RELAXED)));
 		put_s(&l, " us)");
+	}
+	if (ng) {
+		put_s(&l, "; dirty rectangles ");
+		put_u(&l, __atomic_load_n(&g_scan_npart, __ATOMIC_RELAXED));
+		put_s(&l, " of ");
+		put_u(&l, ng);
+		put_s(&l, ", avg ");
+		put_u(&l, __atomic_load_n(&g_scan_px, __ATOMIC_RELAXED) / ng / 1000u);
+		put_s(&l, om_scan_dirty_on() ? " kpx a publish (OCEANMETAL_SCANOUT_DIRTY=0: whole frames)"
+					     : " kpx a publish (OCEANMETAL_SCANOUT_DIRTY=0)");
 	}
 	put_s(&l, "; blits not emitted (CPU copy instead) ");
 	put_u(&l, __atomic_load_n(&g_scan_nfall, __ATOMIC_RELAXED));
@@ -895,7 +933,22 @@ om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
 		return 0;               /* logged once by scan_import */
 	} else if (!scan_ts_slot(slot, &ts)) {
 		why = "no GPU buffer for its timestamps; IOSurface id ";
-	} else if (!om_blit_publish(c, om_bpp(r), r->ga, r->scan_ga, r->pitch, r->w, r->ht, ts)) {
+	}
+	/* the rectangle: whole when anything but tracked draws wrote it (or nothing was tracked) */
+	uint32_t rect[4] = { 0, 0, r->w, r->ht };
+	int part = !why && om_scan_dirty_on() && c->sd_any && !c->sd_full && !r->dirty;
+	if (part) {
+		rect[0] = c->sd_x0 < r->w ? c->sd_x0 : r->w;
+		rect[1] = c->sd_y0 < r->ht ? c->sd_y0 : r->ht;
+		rect[2] = c->sd_x1 < r->w ? c->sd_x1 : r->w;
+		rect[3] = c->sd_y1 < r->ht ? c->sd_y1 : r->ht;
+		if (rect[2] <= rect[0] || rect[3] <= rect[1]) {
+			rect[0] = rect[1] = 0, rect[2] = r->w, rect[3] = r->ht;
+		}
+		part = rect[0] || rect[1] || rect[2] != r->w || rect[3] != r->ht;
+	}
+	if (why) {
+	} else if (!om_blit_publish(c, om_bpp(r), r->ga, r->scan_ga, r->pitch, r->w, r->ht, part ? rect : NULL, ts)) {
 		why = "the 2D engine cannot address it, or no room in the command stream; IOSurface id ";
 	}
 	if (why) {
@@ -907,6 +960,10 @@ om_surf_publish_emit(struct om_cb *c, struct om_res *r, uint32_t *slot)
 		return 0;
 	}
 	__atomic_add_fetch(&g_scan_emit_ticks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&g_scan_px, (uint64_t)(rect[2] - rect[0]) * (rect[3] - rect[1]), __ATOMIC_RELAXED);
+	if (part) {
+		__atomic_add_fetch(&g_scan_npart, 1, __ATOMIC_RELAXED);
+	}
 	return 1;
 }
 

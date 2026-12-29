@@ -160,6 +160,19 @@ main(void)
 	check(om_b2d_image(&s, 4, ps, pd, 2900, 720, 1520) != 0 && om_b2d_image(&s, 4, ps + 4, pd, 2880, 720, 1520) != 0 &&
 	    om_b2d_image(&s, 3, ps, pd, 2880, 720, 1520) != 0 && om_b2d_image(&s, 4, ps, pd, 2880, 721, 1520) != 0,
 	    "publish: an odd pitch, base, texel size or a row wider than the pitch is refused (CPU copy)");
+	/* the dirty-rectangle publish (surface.c OCEANMETAL_SCANOUT_DIRTY): the same surfaces, one CP_BLIT
+	 * of the rectangle at the same place on both sides */
+	s.n = 0;
+	g_nblit = 0;
+	check(om_b2d_image_rect(&s, 4, ps, pd, 2880, 720, 1520, 8, 16, 100, 50) == 0 && s.n == OM_B2D_RECT_DW &&
+	    walk(dw, s.n, &bad) == 0 && g_nblit == 1, "dirty publish: one rectangle");
+	check(g_blit[0][1] == (8u | 16u << 16) && g_blit[0][2] == (107u | 65u << 16) && g_blit[0][3] == (8u | 16u << 16) &&
+	    g_blit[0][4] == (107u | 65u << 16) && g_reg[OM_B2D_REG_TPL1_A2D_SRC_TEXTURE_INFO + 1] == (720u | 1520u << 15),
+	    "dirty publish: CP_BLIT (8, 16)-(107, 65) on both sides of the whole 720 x 1520 surfaces");
+	check(om_b2d_image_rect(&s, 4, ps, pd, 2880, 720, 1520, 700, 0, 21, 10) != 0 &&
+	    om_b2d_image_rect(&s, 4, ps, pd, 2880, 720, 1520, 0, 1500, 10, 21) != 0 &&
+	    om_b2d_image_rect(&s, 4, ps, pd, 2880, 720, 1520, 0, 0, 0, 10) != 0,
+	    "dirty publish: a rectangle past the image or empty is refused");
 	/* tiled.c's copies: a linear 1271x1823 BGRA8 texture into a TILE5_3 image (fd5_blitter.c emit_blit
 	 * with dtile = TILE5_3: TILE_MODE [9:8] of RB_2D_DST_INFO and GRAS_2D_DST_INFO, the source linear) */
 	uint64_t ts0 = 0x40000000ull, td0 = 0x50000000ull;

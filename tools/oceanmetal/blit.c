@@ -254,16 +254,19 @@ gpu_end(struct om_cb *c, uint64_t scratch, const char *what)
  */
 int
 om_blit_publish(struct om_cb *c, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h,
-    uint64_t ts)
+    const uint32_t *rect, uint64_t ts)
 {
 	uint32_t tmp[64];
 	struct om_pm4 probe = { tmp, 0, 64, 0 };
 	uint64_t scratch;
+	uint32_t x = rect ? rect[0] : 0, y = rect ? rect[1] : 0;
+	uint32_t rw = rect ? rect[2] - rect[0] : w, rh = rect ? rect[3] - rect[1] : h;
 	/* a dry run (addressable at all?) before anything goes into the real stream */
-	if (ts == 0 || om_b2d_image(&probe, bpp, src, dst, pitch, w, h) != 0 || !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, ts)) {
+	if (ts == 0 || om_b2d_image_rect(&probe, bpp, src, dst, pitch, w, h, x, y, rw, rh) != 0 ||
+	    !gpu_begin_ts(c, OM_B2D_RECT_DW, &scratch, ts)) {
 		return 0;
 	}
-	(void)om_b2d_image(&c->s, bpp, src, dst, pitch, w, h);
+	(void)om_b2d_image_rect(&c->s, bpp, src, dst, pitch, w, h, x, y, rw, rh);
 	om_b2d_end(&c->s, scratch);
 	om_b2d_timestamp(&c->s, ts + 8u);
 	om_gt_pass_end(c);      /* timed as a pass too (GPU exec); not counted as a blit (frames2's "blits GPU") */

@@ -792,15 +792,29 @@ image_filter(id dev, id q)
 
 /* one frame: CT_DRAWS image layers (a full-screen wallpaper, then 128x128 icons on a
  * 5-column grid), source-over blending, into TEX; the encode time in *ENC_MS */
+struct sc4 {
+	uint64_t x, y, w, h;
+};
+
+/* the frame of ct_frame with loadAction LOAD and, if SCISSOR, that scissor rectangle on every draw */
+static id
+ct_frame_ex(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms, uint64_t load, const struct sc4 *scissor);
+
 static id
 ct_frame(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms)
+{
+	return ct_frame_ex(q, tex, ps, sc, enc_ms, LOAD_CLEAR, NULL);
+}
+
+static id
+ct_frame_ex(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms, uint64_t load, const struct sc4 *scissor)
 {
 	uint64_t t0 = mach_absolute_time();
 	id cb = msg_id(q, "commandBuffer");
 	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
 	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
 	msg_v_id(ca, "setTexture:", tex);
-	msg_v_u64(ca, "setLoadAction:", LOAD_CLEAR);
+	msg_v_u64(ca, "setLoadAction:", load);
 	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
 	struct cc4 black = { 0, 0, 0, 1 };
 	((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), black);
@@ -808,6 +822,9 @@ ct_frame(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms)
 	struct vp6 vp = { 0, 0, CT_W, CT_H, 0, 1 };
 	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
 	msg_v_id(enc, "setRenderPipelineState:", ps);
+	if (scissor) {
+		((void (*)(id, SEL, struct sc4))objc_msgSend)(enc, S("setScissorRect:"), *scissor);
+	}
 	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
 	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
 	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
@@ -827,6 +844,105 @@ ct_frame(id q, id tex, id ps, const struct ct_scene *sc, double *enc_ms)
 	msg_v(enc, "endEncoding");
 	*enc_ms = ct_ms(mach_absolute_time() - t0);
 	return cb;
+}
+
+/*
+ * "scanout dirty publish" (surface.c OCEANMETAL_SCANOUT_DIRTY): a 720x1520 'BGRA' IOSurface made the
+ * display's scanout surface (-oceanSetScanoutSurfaceID:, as in mtl-probe-surf.c), frame A drawn into
+ * it (clear + the 50 layers: published whole), then the surface itself scribbled over by the CPU (as
+ * the kernel's present copy of another swap surface overwrites the panel), then frame B: the same
+ * draws, loadAction Load, scissor 64x64 at (64, 64). Only that square may be published: inside it the
+ * surface must hold frame A's pixels again, outside it the scribble must stay. With
+ * OCEANMETAL_SCANOUT_DIRTY=0 in the environment the whole frame is published (outside = frame A).
+ */
+static int
+ca_scan_dirty(id dev, id q, id ps, const struct ct_scene *sc)
+{
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(dev, S("respondsToSelector:"), S("oceanSetScanoutSurfaceID:"))) {
+		return result("scanout dirty publish (no -oceanSetScanoutSurfaceID:)", 0);
+	}
+	id props = msg_id(cls("NSMutableDictionary"), "dictionary");
+	dict_set_u32(props, "IOSurfaceWidth", CT_W);
+	dict_set_u32(props, "IOSurfaceHeight", CT_H);
+	dict_set_u32(props, "IOSurfaceBytesPerElement", 4);
+	dict_set_u32(props, "IOSurfaceBytesPerRow", CT_W * 4);
+	dict_set_u32(props, "IOSurfacePixelFormat", 0x42475241u);     /* 'BGRA' */
+	IOSurfaceRef s = IOSurfaceCreate((CFTypeRef)props);
+	if (s == NULL) {
+		return result("scanout dirty publish (IOSurfaceCreate)", 0);
+	}
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), IOSurfaceGetID(s));
+	id td = ((id (*)(id, SEL, uint64_t, uint64_t, uint64_t, BOOL))objc_msgSend)(cls("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PF_BGRA8, CT_W, CT_H, NO);
+	msg_v_u64(td, "setUsage:", USAGE_RT_READ);
+	id tex = ((id (*)(id, SEL, id, IOSurfaceRef, uint64_t))objc_msgSend)(dev, S("newTextureWithDescriptor:iosurface:plane:"),
+	    td, s, 0);
+	((void (*)(id, SEL, uint32_t))objc_msgSend)(dev, S("oceanSetScanoutSurfaceID:"), 0);
+	uint32_t *a = malloc((size_t)CT_W * CT_H * 4u);
+	int ok = tex != NULL && a != NULL;
+	double e1;
+	uint64_t st = 0, in_bad = 0, out_kept = 0, out_a = 0, nin = 0, nout = 0;
+	if (ok) {
+		void *pool = objc_autoreleasePoolPush();
+		id cb = ct_frame(q, tex, ps, sc, &e1);
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		st = msg_u64(cb, "status");
+		objc_autoreleasePoolPop(pool);
+		(void)IOSurfaceLock(s, 0, NULL);
+		uint8_t *base = IOSurfaceGetBaseAddress(s);
+		size_t bpr = IOSurfaceGetBytesPerRow(s);
+		for (uint32_t y = 0; y < CT_H; y++) {
+			uint32_t *row = (uint32_t *)(void *)(base + (size_t)y * bpr);
+			for (uint32_t x = 0; x < CT_W; x++) {
+				a[(size_t)y * CT_W + x] = row[x];
+				row[x] = 0x5a5a5a5au;   /* the scribble */
+			}
+		}
+		(void)IOSurfaceUnlock(s, 0, NULL);
+		pool = objc_autoreleasePoolPush();
+		struct sc4 sq = { 64, 64, 64, 64 };
+		cb = ct_frame_ex(q, tex, ps, sc, &e1, 1 /* Load */, &sq);
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		if (msg_u64(cb, "status") != 4) {
+			st = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+		(void)IOSurfaceLock(s, 1, NULL);
+		for (uint32_t y = 0; y < CT_H; y++) {
+			const uint32_t *row = (const uint32_t *)(const void *)(base + (size_t)y * bpr);
+			for (uint32_t x = 0; x < CT_W; x++) {
+				int in = x >= 64 && x < 128 && y >= 64 && y < 128;
+				uint32_t v = row[x], want = a[(size_t)y * CT_W + x];
+				if (in) {
+					nin++;
+					in_bad += v != want;
+				} else {
+					nout++;
+					out_kept += v == 0x5a5a5a5au;
+					out_a += v == want;
+				}
+			}
+		}
+		(void)IOSurfaceUnlock(s, 1, NULL);
+	}
+	const char *env = getenv("OCEANMETAL_SCANOUT_DIRTY");
+	int whole = env && env[0] == '0' && env[1] == 0;
+	sayu("mtl-probe: CA frame: scanout dirty publish: frame A status ", st);
+	sayu(", frame B (Load, scissor 64x64): inside wrong ", in_bad);
+	sayu(" of ", nin);
+	sayu(", outside scribble kept ", out_kept);
+	sayu(" / frame A ", out_a);
+	sayu(" of ", nout);
+	say(whole ? " (OCEANMETAL_SCANOUT_DIRTY=0: the whole frame expected)\n" : " (only the square published)\n");
+	ok &= st == 4 && in_bad == 0 && (whole ? out_a == nout : out_kept == nout);
+	free(a);
+	if (tex) {
+		msg_v(tex, "release");
+	}
+	CFRelease(s);
+	return result("scanout dirty publish", ok);
 }
 
 /* the driver's CPU counters (om_perf.h, -oceanPerfCounters), NULL if the device has none */
@@ -1530,6 +1646,7 @@ ca_timing(id dev, id q)
 		ok = result("timing (no image-layer pipeline: TimgA2Xhf_Isrc/A1 + VfxU100Xh)", 0);
 	} else {
 		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
+		ok &= ca_scan_dirty(dev, q, ps, &sc);
 		/* the same draws with the old draw path (restore, prep and program per draw): isolates
 		 * the continued-pass / prebaked-program stream (render.c, OCEANMETAL_DRAW_FULL) */
 		BOOL full = msg_b_sel(dev, "respondsToSelector:", S("oceanSetDrawFull:"));

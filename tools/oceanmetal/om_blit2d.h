@@ -233,6 +233,22 @@ om_b2d_image(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint64_t dst, uint32_
 	return om_b2d_rect(s, fmt, &ss, 0, 0, &ds, 0, 0, w * k, h);
 }
 
+/* the RW x RH rectangle at (X, Y) of such an image, the same place on both sides (the display
+ * publish of only what a frame drew, surface.c OCEANMETAL_SCANOUT_DIRTY); -1 as om_b2d_image, and
+ * for a rectangle outside the image */
+static inline int
+om_b2d_image_rect(struct om_pm4 *s, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h,
+                  uint32_t x, uint32_t y, uint32_t rw, uint32_t rh)
+{
+	uint32_t fmt, k;
+	if (!om_b2d_fmt(bpp, &fmt, &k) || (uint64_t)w * bpp > pitch || w * k >= 0x8000u || !rw || !rh ||
+	    (uint64_t)x + rw > w || (uint64_t)y + rh > h) {
+		return -1;
+	}
+	struct om_b2d_surf ss = { src, pitch, w * k, h, pitch * h }, ds = { dst, pitch, w * k, h, pitch * h };
+	return om_b2d_rect(s, fmt, &ss, x * k, y, &ds, x * k, y, rw * k, rh);
+}
+
 /* CP_EVENT_WRITE RB_DONE_TS | TIMESTAMP (Mesa fd5_query.c timestamp_resume): once the RB is done
  * with everything before it, the 19.2 MHz always-on counter (64 bits) to GA */
 #define OM_B2D_RB_DONE_TS       0x16u

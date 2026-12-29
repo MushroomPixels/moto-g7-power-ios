@@ -449,6 +449,11 @@ struct om_cb {
 	 * whose finished frame the last GPU work of this command buffer blits into the panel's memory,
 	 * and that blit's timestamp slot */
 	uint32_t scan_pub, scan_slot;
+	/* surface.c OCEANMETAL_SCANOUT_DIRTY: what this command buffer's GPU work writes of the scanout
+	 * private copy: the union [sd_x0, sd_x1) x [sd_y0, sd_y1) of its draws' viewport-and-scissor
+	 * rectangles (sd_any), or all of it (sd_full: a clear, a GMEM pass, a blit or compute write) */
+	uint32_t sd_x0, sd_y0, sd_x1, sd_y1;
+	uint8_t sd_any, sd_full;
 	uint32_t gm_passes;     /* render passes run in GMEM (objects.c gm_finish) */
 	/* tiled.c: targets whose pending GPU write is counted (om_tl_cb_write), this command buffer's
 	 * id for om_tl.h, the tiled copies its stream builds (roots, kept alive by the list) */
@@ -542,7 +547,10 @@ int om_blit_init(Class dev);
 /* blit.c, for surface.c's GPU publish: the whole W x H image (BPP bytes a texel, PITCH bytes a row)
  * at GPU address SRC copied to DST on the 2D engine at the end of C's stream, between two GPU
  * timestamps (RB_DONE_TS) at TS and TS + 8; 1 emitted, 0 nothing (no room, no GPU, unaddressable) */
+void om_cb_scan_rect(struct om_cb *c, struct om_res *rt, const uint32_t rect[4]);   /* a draw into RT wrote RECT */
+/* RECT ([x0, x1) x [y0, y1)), when not NULL: only that rectangle, the same place on both sides */
 int om_blit_publish(struct om_cb *c, uint32_t bpp, uint64_t src, uint64_t dst, uint32_t pitch, uint32_t w, uint32_t h,
+    const uint32_t *rect,
     uint64_t ts);
 int om_compute_init(Class dev);       /* compute.c (M11) */
 int om_tile_init(Class dev);          /* tile.c: tile shaders unsupported (docs/metal-tile-shaders.md) */

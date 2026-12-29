@@ -913,7 +913,7 @@ post_targets(struct om_cb *c)
 {
 	int ok = 1;
 	for (uint32_t i = 0; i < c->ntargets; i++) {
-		if (c->target_written[i] && !res_invalidate(c->targets[i])) {
+		if (c->target_written[i] && !res_after_gpu(c->targets[i])) {
 			ok = 0;
 		}
 	}
@@ -1014,6 +1014,7 @@ dump_targets(struct om_cb *c, int ok)
 		if (!c->target_written[i] || r == NULL || o->cpu == NULL || !r->is_tex) {
 			continue;
 		}
+		(void)res_cpu_view(r);  /* nothing is deferred while the dump is on; for safety */
 		uint32_t bpp = om_bpp(r), w = r->w, h = r->ht, pitch = r->level_pitch[0] ? r->level_pitch[0] : r->pitch;
 		const uint8_t *base = o->cpu + r->view_off + r->level_off[0];
 		if (w == 0 || h == 0 || (uint64_t)pitch * (h - 1) + (uint64_t)w * bpp > o->len - r->view_off) {
@@ -1283,7 +1284,12 @@ fl_emit(uint64_t now)
 		put_per(&l, p[FLP_SURF], n);
 		put_s(&l, " (");
 		put_ms(&l, p[FLP_SURF_T] / n);
-		put_s(&l, " ms)");
+		put_s(&l, " ms), invalidates left out ");
+		static uint64_t lazy0;
+		uint64_t lz = om_lazy_inval_skipped();
+		put_u(&l, (lz - lazy0) / n >> 10);
+		lazy0 = lz;
+		put_s(&l, " KB");
 		line_emit(&l);
 	}
 	om_gt_window_emit();    /* gputime.c: the window's "GPU passes" line (OCEANMETAL_GPU_TIME), a new window */
@@ -1623,6 +1629,12 @@ run_step(struct om_cb *c, struct om_step *st)
 		return;
 	}
 	uint64_t t0 = mach_absolute_time();
+	for (int i = 0; i < 2; i++) {   /* the invalidates res_after_gpu left out (both: a partial-line write too) */
+		struct om_res *r = ST(st->obj[i], K_TEX);
+		if (r) {
+			(void)res_cpu_view(r);
+		}
+	}
 	st->run(st);
 	uint64_t dt = mach_absolute_time() - t0;
 	c->t_steps += dt;

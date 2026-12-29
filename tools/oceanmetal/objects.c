@@ -42,6 +42,7 @@
 #include "omlife.h"
 #include "om_slab.h"
 #include "gmem.h"
+#include "om_surfplan.h"
 
 void
 logf2(const char *a, const char *b, uint64_t v1, const char *c, uint64_t v2)
@@ -1029,6 +1030,78 @@ res_invalidate(struct om_res *r)
 		return !r->cached || gpu_sync(r->h, r->soff, r->len, OGPU_SYNC_INVAL);
 	}
 	return gpu_xfer(OGPU_READ, r->h, 0, r->cpu, r->len);
+}
+
+/*
+ * Deferred invalidates (docs/60fps-plan.md section 8). post_targets used to invalidate every
+ * render target a command buffer wrote at retirement: 4-12 ms per backboardd frame on the
+ * completion thread in boot 144 (frames2 "post-GPU sync"), almost all of it CA's offscreen
+ * targets (IOSurfaces of our own, 2-4.7 MB each) and the scanout surface's private copy, which no
+ * CPU reads. A cached line over memory the GPU wrote can only be stale (clean: flush_targets /
+ * res_flush clean every line the CPU dirtied before the GPU runs), so leaving it costs nothing
+ * until a CPU access reads it, or writes part of it (the line is then merged with stale bytes and
+ * cleaned over the GPU's). Every CPU access to a texture's memory in this driver goes through
+ * res_cpu_view first: tex_copy (getBytes: / replaceRegion:), the CPU blit steps (cmdbuf.c
+ * run_step, both objects), dump_targets and the CPU publish (surface.c om_surf_publish). Not
+ * deferred: buffers and textures over a buffer (-contents is read unannounced), IOSurface
+ * textures other than the scanout private copy (other processes and IOSurface base-address
+ * readers), shadow copies, and everything while OCEANMETAL_DUMP is on.
+ */
+static int
+lazy_inval_on(void)
+{
+	static int v = -1;
+	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o < 0) {
+		const char *e = getenv("OCEANMETAL_LAZY_INVAL");
+		o = !(e && e[0] == '0' && e[1] == 0);
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o;
+}
+
+static uint64_t g_lazy_skipped;
+
+uint64_t
+om_lazy_inval_skipped(void)
+{
+	return __atomic_load_n(&g_lazy_skipped, __ATOMIC_RELAXED);
+}
+
+static int
+lazy_ok(const struct om_res *o)
+{
+	return o->is_tex && o->h && o->mapped && o->cached && o->gen == g_gpu_gen &&
+	       (o->surf == NULL || o->surf_mode == OM_SURF_SCANOUT) && lazy_inval_on() && om_dump_limit() == 0;
+}
+
+int
+res_after_gpu(struct om_res *r)
+{
+	struct om_res *o = om_root(r);
+	if (o && lazy_ok(o)) {
+		__atomic_store_n(&o->gpu_stale, 1, __ATOMIC_RELEASE);
+		if (o->surf_mode == OM_SURF_SCANOUT) {
+			o->scan_written = 1;    /* what om_surf_sync(r, 0) notes for the CPU publish */
+		}
+		__atomic_add_fetch(&g_lazy_skipped, o->len, __ATOMIC_RELAXED);
+		return 1;
+	}
+	return res_invalidate(r);
+}
+
+int
+res_cpu_view(struct om_res *r)
+{
+	struct om_res *o = om_root(r);
+	if (o == NULL || !__atomic_load_n(&o->gpu_stale, __ATOMIC_ACQUIRE) ||
+	    !__atomic_exchange_n(&o->gpu_stale, 0, __ATOMIC_ACQ_REL)) {
+		return 1;
+	}
+	if (!o->h || o->gen != g_gpu_gen) {
+		return 1;               /* an old open's memory: nothing to invalidate any more */
+	}
+	return gpu_sync(o->h, o->surf ? 0 : o->soff, o->len, OGPU_SYNC_INVAL);
 }
 
 /* ---- MTLBuffer */

@@ -966,6 +966,7 @@ om_surf_publish(struct om_res *r)
 	}
 	r->scan_written = 0;
 	uint64_t t0 = mach_absolute_time();
+	(void)res_cpu_view(r);  /* the private copy's invalidate, if res_after_gpu left it out */
 	(void)IOSurfaceLock(r->surf, 0, NULL);
 	om_memcpy(r->scan_plane, r->cpu, r->len);
 	sys_dcache_flush(r->scan_plane, r->len);       /* to memory: the panel and the kernel's copies read it there */
@@ -1375,6 +1376,7 @@ tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice,
 	if (r == NULL || user == NULL || level >= r->levels || rg.s.w == 0 || rg.s.h == 0) {
 		return 0;
 	}
+	(void)res_cpu_view(r);  /* the GPU's last write, if its invalidate was left out (res_after_gpu) */
 	uint32_t lv = (uint32_t)level, bpp = om_bpp(r);
 	uint64_t lw = om_lvl(r->w, lv), lh = om_lvl(r->ht, lv);
 	uint64_t nz = rg.s.d ? rg.s.d : 1, row = rg.s.w * bpp;

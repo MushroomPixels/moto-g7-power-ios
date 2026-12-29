@@ -193,6 +193,8 @@ struct om_res {
 	uint32_t w, ht, pitch, swap;    /* level 0 */
 	uint64_t fmt, usage;
 	int dirty;              /* the CPU changed it: shadow newer than the GPU copy, or (cached) lines to clean */
+	int gpu_stale;          /* textures (root): the GPU wrote it and the CPU caches over it were not invalidated
+				 * yet (res_after_gpu); every CPU access goes through res_cpu_view first */
 	int mapped;             /* r->cpu is the GPU memory itself (OGPU_MAP): no copies */
 	int cached;             /* mapped write-back: OGPU_SYNC clean before GPU reads, invalidate after GPU writes */
 	int busy;               /* unfinished command buffers whose GPU work writes this copied resource */
@@ -260,6 +262,14 @@ int res_gpu(struct om_res *r);          /* make sure the resource has GPU memory
 static inline int res_copied(const struct om_res *r) { return r->h && !r->mapped && !r->import; }
 int res_flush(struct om_res *r);        /* CPU -> GPU: copy, or clean the cache */
 int res_invalidate(struct om_res *r);   /* GPU -> CPU: copy back, or invalidate the cache */
+/* after GPU work wrote R: res_invalidate, or for a texture only the driver's own code reads by CPU
+ * (not an IOSurface someone else can map, not a buffer's memory) only marked gpu_stale: the
+ * invalidate runs at the next CPU access (res_cpu_view), usually never (OCEANMETAL_LAZY_INVAL=0: off) */
+int res_after_gpu(struct om_res *r);
+/* before the CPU reads or writes R's memory (getBytes:, replaceRegion:, CPU blit steps, the dump,
+ * the CPU publish): the invalidate res_after_gpu left out, if any; 0 if it failed */
+int res_cpu_view(struct om_res *r);
+uint64_t om_lazy_inval_skipped(void);   /* invalidates left out (frames2 line), bytes */
 void res_destroy(struct om_res *r);
 void res_dealloc(id self, SEL _cmd);   /* -dealloc of buffers and textures */
 /* omperf.c: timing wrappers on the allocating / compiling methods (after every class is set up);

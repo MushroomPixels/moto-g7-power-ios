@@ -1,0 +1,297 @@
+ocean: Gold 1555.2 / 1804.8 MHz (oceangold=1555|1804): VDD_APC first
+
+The stock DT (cpr4 thread 1) gives the Gold corner ceilings: 1401.6 MHz
+865 mV, 1555.2 MHz 920 mV, 1804.8 MHz 990 mV; mem-acc stays at corner 2
+for all of them. oceangold=1555|1804 raises PM8953 S5 (FTS2.5, ganged
+with S6) over the apps-owned SPMI channel (2120's write) in 5 mV steps to
+exactly that ceiling, never above 990 mV, each step read back and waited
+for (STEP_CTRL slew + 70 us). Crossing the APM threshold it stops at
+875 mV and moves the APM to APCC (0xb1112a8 = 2, status 3). Any failure
+walks back down (APM to MX below 875 mV) and keeps 1401.6 MHz. The PLL
+then starts at L 81 / 94 as for 1401 (ocean_gold_pll now checks the
+voltage against the corner of its L and the APM against the voltage).
+A thermal thread watches TSENS 5-8 (cpu4-7) every 2 s: Gold parks on
+GPLL0 (800 MHz) above 85 C, or with no valid reading for 10 s, and goes
+back on the PLL below 70 C. Logs "OCEAN APC:" and "OCEAN GOLD THERM:".
+
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index 61ad54e4..df75b221 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -11,6 +11,8 @@
+ #include <pexpert/device_tree.h>
+ #include <kern/clock.h>
+ #include <kern/cpu_number.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_cpufreq_max(void);
+@@ -235,6 +237,216 @@ ocean_gpu_probe(void)
+ 	printf("OCEAN GPU: GX GDSC %#x CX GDSC %#x GX clamp %#x\n", r[0x1c / 4], r[0x4c / 4], r[0x200c / 4]);
+ }
+ 
++/*
++ * oceangold=1555|1804: VDD_APC up to the stock DT ceiling of the Gold CPR
++ * corner first (thread 1: corner 5 1555.2 MHz 920 mV, corner 6 1804.8 MHz
++ * 990 mV; never above), then the PLL. Facts from the downstream drivers
++ * (spm-regulator.c, apm.c, cpr3-regulator.c), not code: PM8953 S5 is an
++ * FTS2.5, range 0 = 80 mV + 5 mV * VSET (reg 0x41), STEP_CTRL 0x61 (step
++ * bits 4:3, delay bits 2:0; rate = 19.2 MHz * 5 mV * 2^step / (8 << delay)
++ * uV/us, 4/5 margin), 70 us settling per write. Going up across the APM
++ * threshold (875 mV): VDD exactly 875 mV, APM to APCC (APCC_APM_MODE
++ * 0xb1112a8 = 2, CTL_STS 0xb1112b0 & 0x1f == 3 within 500 us), then the
++ * rest. mem-acc stays at corner 2: thread 1 maps corners 3-6 to it.
++ * Written in 5 mV steps, each read back. S6 follows S5 (ganged). Any
++ * failure goes back down to the voltage found and the APM to MX, and the
++ * caller keeps 1401.6 MHz.
++ */
++#define OCEAN_SPMI_CNFG_PA      0x0200a000u
++#define OCEAN_SPMI_CHNLS_PA     0x02400000u
++#define OCEAN_APM_THRESH_MV     875u
++#define OCEAN_APC_MAX_MV        990u     /* Gold corner 6 ceiling: the hard limit here */
++
++extern bool ocean_spmi_chnl_write(vm_offset_t chnl, uint8_t addr, uint8_t val, uint32_t *status);
++
++static vm_offset_t ocean_s5_chnl;
++static uint32_t ocean_s5_rate;          /* uV per us, after the margin */
++
++static bool
++ocean_s5_map(void)
++{
++	if (ocean_s5_chnl) {
++		return true;
++	}
++	vm_offset_t core = ml_io_map(0x0200f000, 0x1000);
++	vm_offset_t cnfg = ml_io_map(OCEAN_SPMI_CNFG_PA, 0x1000);
++	if (!core || !cnfg) {
++		return false;
++	}
++	uint32_t apid = 0xffff, owner = 7;
++	for (uint32_t n = 0; n < 512; n++) {
++		if (((*(volatile uint32_t *)(core + 0x800 + 4 * n) >> 8) & 0xfffu) == 0x120) {
++			uint32_t own = *(volatile uint32_t *)(cnfg + 0x700 + 4 * n) & 7u;
++			if (apid == 0xffff || own == 0) {
++				apid = n;
++				owner = own;
++			}
++		}
++	}
++	if (apid == 0xffff || owner != 0) {
++		printf("OCEAN APC: S5 apid %#x owned by EE %u, not apps: no voltage change\n", apid, owner);
++		return false;
++	}
++	ocean_s5_chnl = ml_io_map(OCEAN_SPMI_CHNLS_PA + 0x8000 * apid, 0x1000);
++	return ocean_s5_chnl != 0;
++}
++
++/* one setpoint write, read back three times; waits for the slew + 70 us */
++static bool
++ocean_s5_set(uint32_t from_mv, uint32_t mv)
++{
++	if (mv > OCEAN_APC_MAX_MV || mv < 500) {
++		return false;
++	}
++	uint8_t vset = (uint8_t)((mv - 80) / 5), rb = 0;
++	uint32_t st = 0;
++	if (!ocean_spmi_chnl_write(ocean_s5_chnl, 0x41, vset, &st)) {
++		printf("OCEAN APC: S5 write %u mV refused, status %#x\n", mv, st);
++		return false;
++	}
++	uint32_t d = from_mv > mv ? from_mv - mv : mv - from_mv;
++	delay((d * 1000 + ocean_s5_rate - 1) / ocean_s5_rate + 70);
++	for (int i = 0; i < 3; i++) {
++		if (!ocean_spmi_read(0x120, 0x41, &rb) || rb != vset) {
++			printf("OCEAN APC: S5 readback %#x, wrote %#x (%u mV)\n", rb, vset, mv);
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++ocean_apm_set(vm_offset_t apm, bool apcc)
++{
++	*(volatile uint32_t *)(apm + 0x2a8) = apcc ? 2u : 0u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (int i = 0; i < 500; i++) {
++		if ((*(volatile uint32_t *)(apm + 0x2b0) & 0x1f) == (apcc ? 3u : 0u)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* returns the voltage VDD_APC is at afterwards */
++static uint32_t
++ocean_apc_raise(uint32_t now_mv, uint32_t target_mv)
++{
++	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
++	uint8_t sc = 0;
++	if (!apm || target_mv > OCEAN_APC_MAX_MV || now_mv >= target_mv || now_mv >= OCEAN_APM_THRESH_MV ||
++	    !ocean_s5_map() || !ocean_spmi_read(0x120, 0x61, &sc)) {
++		printf("OCEAN APC: not raised (%u -> %u mV)\n", now_mv, target_mv);
++		return now_mv;
++	}
++	uint32_t step = (sc >> 3) & 3u, dly = sc & 7u;
++	ocean_s5_rate = 19200u * 5000u * (1u << step) / 1000u / (8u << dly) * 4 / 5;
++	if (ocean_s5_rate == 0) {
++		ocean_s5_rate = 1;
++	}
++	uint32_t mv = now_mv, orig = now_mv;
++	bool ok = true, on_apcc = false;
++	while (ok && mv < target_mv) {
++		uint32_t next = MIN(mv + 5, target_mv);
++		if (mv < OCEAN_APM_THRESH_MV && next > OCEAN_APM_THRESH_MV) {
++			next = OCEAN_APM_THRESH_MV;
++		}
++		ok = ocean_s5_set(mv, next);
++		if (ok) {
++			mv = next;
++		}
++		if (ok && mv == OCEAN_APM_THRESH_MV && !on_apcc) {
++			ok = on_apcc = ocean_apm_set(apm, true);
++			if (!ok) {
++				printf("OCEAN APC: APM did not switch to APCC (sts %#x)\n", *(volatile uint32_t *)(apm + 0x2b0));
++			}
++		}
++	}
++	if (!ok) {
++		/* back down: VDD to 875 mV, APM to MX, then to the voltage found */
++		while (mv > OCEAN_APM_THRESH_MV && ocean_s5_set(mv, MAX(mv - 5, OCEAN_APM_THRESH_MV))) {
++			mv = MAX(mv - 5, OCEAN_APM_THRESH_MV);
++		}
++		if (mv <= OCEAN_APM_THRESH_MV) {
++			(void)ocean_apm_set(apm, false);
++			if (ocean_s5_set(mv, orig)) {
++				mv = orig;
++			}
++		}
++		printf("OCEAN APC: raise to %u mV FAILED; back at %u mV, APM sts %#x\n", target_mv, mv,
++		    *(volatile uint32_t *)(apm + 0x2b0));
++		return mv;
++	}
++	printf("OCEAN APC: VDD_APC %u -> %u mV (5 mV steps, STEP_CTRL %#x = %u uV/us), APM sts %#x (APCC)\n",
++	    orig, mv, sc, ocean_s5_rate, *(volatile uint32_t *)(apm + 0x2b0));
++	return mv;
++}
++
++/* the stock DT ceiling of the Gold corner a PLL L value needs (thread 1) */
++static uint32_t
++ocean_gold_need_mv(uint32_t l)
++{
++	return l <= 73 ? 865 : l <= 81 ? 920 : l <= 94 ? 990 : 0;
++}
++
++/*
++ * Thermal guard while Gold runs above 1401.6 MHz: TSENS sensors 5-8
++ * (apc1-cpu0..3-usr in the stock DT) every 2 s. Above 85 C the Gold mux
++ * goes to GPLL0 (800 MHz; the voltage stays, which is safe for a lower
++ * clock); below 70 C it goes back to the PLL, which stays locked. The
++ * stock DT's first passive trip on these sensors is 105 C.
++ */
++static vm_offset_t ocean_gold_rcg;
++static uint32_t ocean_gold_l;
++
++static void
++ocean_gold_mux(uint32_t cfg)
++{
++	*(volatile uint32_t *)(ocean_gold_rcg + 0x54) = cfg;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ocean_gold_rcg + 0x50) |= 1u;
++	for (int i = 0; i < 1000 && (*(volatile uint32_t *)(ocean_gold_rcg + 0x50) & 1u); i++) {
++		delay(1);
++	}
++}
++
++static void
++ocean_gold_therm(void *arg __unused, wait_result_t wr __unused)
++{
++	vm_offset_t ts = ml_io_map(0x004a9000u, 0x1000);
++	bool parked = false;
++	int peak = -1000, bad = 0;
++	for (unsigned n = 0;; n++) {
++		int hot = -1000;
++		for (unsigned s = 5; ts && s <= 8; s++) {
++			uint32_t v = *(volatile uint32_t *)(ts + 0xa0u + 4u * s);
++			if (v & (1u << 21)) {
++				int dc = (int32_t)(v << 20) >> 20;
++				hot = MAX(hot, dc);
++			}
++		}
++		bad = hot == -1000 ? bad + 1 : 0;
++		peak = MAX(peak, hot);
++		/* no valid temperature for 10 s: park too */
++		bool want_park = parked ? (hot >= 700 || bad >= 5) : (hot >= 850 || bad >= 5);
++		if (want_park != parked) {
++			ocean_gold_mux(want_park ? 0x401u : 0x501u);
++			parked = want_park;
++			printf("OCEAN GOLD THERM: %s at %d.%d C (L %u): now %u MHz\n", parked ? "PARKED on GPLL0" : "back on the PLL",
++			    hot / 10, hot % 10, ocean_gold_l, ocean_cpu_mhz());
++		}
++		if (n % 15 == 0) {
++			printf("OCEAN GOLD THERM: cpu4-7 max %d.%d C (peak %d.%d), %s\n", hot / 10, hot % 10, peak / 10, peak % 10,
++			    parked ? "parked 800 MHz" : "on PLL");
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&ocean_gold_l, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ /*
+  * oceangold=1401: the Gold cluster PLL (0xb016000) at 19.2 MHz x 73 =
+  * 1401.6 MHz, then the Gold mux on it (0x501). No voltage is written:
+@@ -257,11 +469,15 @@ ocean_gold_pll(vm_offset_t rcg, uint32_t l)
+ 	vm_offset_t apm = ml_io_map(0x0b111000, 0x1000);
+ 	vm_offset_t cci = ml_io_map(0x0b1d1000, 0x1000);
+ 	vm_offset_t pll = ml_io_map(0x0b016000, 0x1000);
+-	bool state_ok = apm && cci && (*(volatile uint32_t *)(apm + 0x2b0) & 0x1f) == 0;
++	/* APM on MX below the 875 mV threshold, on APCC above it (ocean_apc_raise) */
++	uint32_t need = ocean_gold_need_mv(l);
++	uint32_t apm_want = mv > OCEAN_APM_THRESH_MV ? 3u : 0u;
++	bool state_ok = apm && cci && (*(volatile uint32_t *)(apm + 0x2b0) & 0x1f) == apm_want;
+ 	for (uint32_t o = 0x360; state_ok && o <= 0x370; o += 4) {
+ 		state_ok = *(volatile uint32_t *)(cci + o) == 0;
+ 	}
+-	if (!ok || type != 0x1c || sub != 0x09 || range != 0 || mv < 865 || mv > 990 || !state_ok || !rcg || !pll) {
++	if (!ok || type != 0x1c || sub != 0x09 || range != 0 || need == 0 || mv < need || mv > OCEAN_APC_MAX_MV ||
++	    !state_ok || !rcg || !pll) {
+ 		printf("OCEAN CPU: Gold PLL not started: S5 %d type %#x sub %#x range %#x %u mV, APM/mem-acc %d; "
+ 		    "S5 readback %s after %d of %d tries, %u read errors\n",
+ 		    ok, type, sub, range, mv, state_ok, ok ? "valid" : "INVALID", ok ? tries : OCEAN_S5_TRIES,
+@@ -358,6 +574,32 @@ ocean_cpu_probe(void)
+ 		ocean_gold_pll(rcg, 73);
+ 		gold = 0;
+ 	}
++	if (gold == 1555 || gold == 1804) {
++		/* voltage first (corner ceiling), then the PLL; 1401.6 MHz if the voltage did not come up */
++		uint32_t l = gold == 1555 ? 81 : 94;
++		uint8_t s5[4] = { 0, 0, 0xff, 0 };
++		uint32_t mv = 0;
++		if (ocean_s5_readback(s5) && s5[0] == 0x1c && s5[1] == 0x09 && s5[2] == 0) {
++			mv = 80 + 5u * s5[3];
++			if (mv < ocean_gold_need_mv(l)) {
++				mv = ocean_apc_raise(mv, ocean_gold_need_mv(l));
++			}
++		}
++		if (mv < ocean_gold_need_mv(l)) {
++			printf("OCEAN CPU: oceangold=%u needs %u mV, VDD_APC %u mV: 1401.6 MHz instead\n", gold, ocean_gold_need_mv(l), mv);
++			l = 73;
++		}
++		ocean_gold_pll(rcg, l);
++		if (l > 73 && rcg && (*(volatile uint32_t *)(rcg + 0x54) & 0x7ffu) == 0x501u) {
++			thread_t th;
++			ocean_gold_rcg = rcg;
++			ocean_gold_l = l;
++			if (kernel_thread_start(ocean_gold_therm, NULL, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++			}
++		}
++		gold = 0;
++	}
+ 	if (rcg && (gold == 400 || gold == 800)) {
+ 		uint32_t cfg = (4u << 8) | (gold == 400 ? 3u : 1u)   /* half-divider field: 1 = /1, 3 = /2 (Linux writes 0x401) */;
+ 		*(volatile uint32_t *)(rcg + 0x54) = cfg;

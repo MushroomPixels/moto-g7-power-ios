@@ -1411,8 +1411,19 @@ tex_copy(struct om_res *r, struct mtl_region rg, uint64_t level, uint64_t slice,
 	}
 	if (to_tex) {
 		om_root(r)->dirty = 1;
+		om_surf_cpu_wrote(r);
 	}
 	return 1;
+}
+
+void
+om_surf_cpu_wrote(struct om_res *r)
+{
+	r = om_root(r);
+	if (r && r->surf && r->surf_mode != OM_SURF_SCANOUT && om_seed_skip_on()) {
+		(void)IOSurfaceLock(r->surf, 0, NULL);
+		(void)IOSurfaceUnlock(r->surf, 0, NULL);
+	}
 }
 
 static void

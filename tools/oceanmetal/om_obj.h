@@ -220,6 +220,9 @@ struct om_res {
 	uint32_t gpitch;        /* GPU copy's pitch when it differs from pitch (repacked rows, om_surfplan.h); 0: pitch */
 	uint8_t *stage;         /* repack: the GPU copy's rows in CPU memory (gpitch * ht bytes) */
 	int surf_mode;          /* enum om_surf_mode of the last om_surf_gpu */
+	/* imports (cmdbuf.c seed_skip): the IOSurface seed read before the last kernel clean, and
+	 * g_gpu_gen + 1 of that clean (0: never cleaned) */
+	uint32_t cl_seed, cl_gen;
 	/* the display's own memory (OM_SURF_SCANOUT, surface.c om_scanout_id): the GPU draws into a
 	 * private copy (r->cpu is its cached mapping), published into the plane when the command
 	 * buffer is done (om_surf_publish) instead of half-drawn frames reaching the panel */
@@ -282,6 +285,10 @@ int om_surf_gpu(struct om_res *r);      /* import, or allocate the copy */
 /* an IOSurface of our own (W x HT, BPE bytes per pixel, PITCH, pixel format FMT, at least MINLEN bytes) */
 IOSurfaceRef om_priv_surface(uint32_t w, uint32_t ht, uint32_t pitch, uint32_t bpe, uint32_t fmt, uint64_t minlen);
 int om_surf_sync(struct om_res *r, int to_gpu); /* gpu lock held */
+/* the driver's CPU wrote IOSurface texture R's memory (replaceRegion:, a CPU blit step): a write
+ * lock and unlock bump the surface's seed, as any IOSurface writer does (cmdbuf.c seed_skip) */
+void om_surf_cpu_wrote(struct om_res *r);
+int om_seed_skip_on(void);           /* cmdbuf.c: OCEANMETAL_SEED_SKIP=1 */
 /* a command buffer that wrote R is done (retired, or the synchronous commit ran): the display's
  * scanout surface gets the private copy's pixels (OM_SURF_SCANOUT; nothing for any other R) */
 void om_surf_publish(struct om_res *r);

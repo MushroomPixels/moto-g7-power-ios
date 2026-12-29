@@ -66,6 +66,10 @@ struct om_perf {
 	uint64_t blit_gpu, blit_cpu, cpu_steps, cpu_step_ticks;
 	/* render.c: draws that got the framebuffer-fetch barrier (oa5_fs_reads_fb) */
 	uint64_t fb_barriers;
+	/* cmdbuf.c s_submit: imports only read by the GPU range (each listing), and those left out of
+	 * the kernel's clean because their IOSurface seed had not changed since the last clean
+	 * (OCEANMETAL_SEED_SKIP=1), with their bytes */
+	uint64_t res_read_imports, res_seed_skips, res_seed_skip_bytes;
 };
 
 #endif

@@ -1106,7 +1106,7 @@ dump_targets(struct om_cb *c, int ok)
 static os_unfair_lock g_fl_lock;
 /* om_perf fields the frames2 line takes per window (deltas) */
 enum { FLP_PASSES, FLP_FB, FLP_BGPU, FLP_BCPU, FLP_STEPS, FLP_STEP_T, FLP_WAITS, FLP_WAIT_T, FLP_DRAW_T, FLP_CB_T,
-       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_N };
+       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_RIMP, FLP_SKIP, FLP_SKIP_B, FLP_N };
 static struct {
 	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
 	uint32_t frames, errors;
@@ -1122,7 +1122,7 @@ fl_perf(uint64_t *v)
 	const uint64_t *src[FLP_N] = { &g_perf.renc_new, &g_perf.fb_barriers, &g_perf.blit_gpu, &g_perf.blit_cpu,
 		&g_perf.cpu_steps, &g_perf.cpu_step_ticks, &g_perf.wait_calls, &g_perf.wait_ticks, &g_perf.draw_ticks,
 		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks, &g_perf.flush_ticks,
-		&g_perf.flush_ioctls };
+		&g_perf.flush_ioctls, &g_perf.res_read_imports, &g_perf.res_seed_skips, &g_perf.res_seed_skip_bytes };
 	for (int i = 0; i < FLP_N; i++) {
 		v[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
 	}
@@ -1289,7 +1289,13 @@ fl_emit(uint64_t now)
 		put_ms(&l, p[FLP_FLUSH_T] / n);
 		put_s(&l, " ms (");
 		put_per(&l, p[FLP_FLUSH_IO], n);
-		put_s(&l, " OGPU_SYNC), invalidates left out ");
+		put_s(&l, " OGPU_SYNC), read imports ");
+		put_per(&l, p[FLP_RIMP], n);
+		put_s(&l, " (seed-skipped ");
+		put_per(&l, p[FLP_SKIP], n);
+		put_s(&l, ", ");
+		put_u(&l, p[FLP_SKIP_B] / n >> 10);
+		put_s(&l, " KB), invalidates left out ");
 		static uint64_t lazy0;
 		uint64_t lz = om_lazy_inval_skipped();
 		put_u(&l, (lz - lazy0) / n >> 10);
@@ -1641,6 +1647,10 @@ run_step(struct om_cb *c, struct om_step *st)
 		}
 	}
 	st->run(st);
+	struct om_res *d = ST(st->obj[1], K_TEX);
+	if (d) {
+		om_surf_cpu_wrote(d);   /* an IOSurface destination: its seed (seed_skip) */
+	}
 	uint64_t dt = mach_absolute_time() - t0;
 	c->t_steps += dt;
 	OM_PERF_ADD(cpu_steps, 1);
@@ -1785,6 +1795,71 @@ cb_resin(struct om_cb *c, struct om_resin *in)
 	return n;
 }
 
+/*
+ * OCEANMETAL_SEED_SKIP=1 (off by default; docs/60fps-plan.md section 8): the kernel cleans every
+ * listed import before each GPU range (ocean_gpudev.c od_submit2, K5), about 0.7 ms per MB by
+ * cache line (mtl-probe CA frame: 3.2 ms per 720x1520 surface). An import the GPU only reads
+ * needs that clean only when a CPU wrote it since the last one. CPU writers of an IOSurface lock
+ * it, and SweetSurface bumps the seed at every unlock that was not read-only (trapUnlock); the
+ * driver's own CPU writes set r->dirty. So a read import whose seed is the one read before its
+ * last clean (same open), and that the driver has not written, is left out of the list (and not
+ * cleaned by the driver either): IN[i].import is cleared for it. Written imports are always
+ * listed. The risk is a writer that never unlocks: its writes would reach the GPU late.
+ */
+int
+om_seed_skip_on(void)
+{
+	static int v = -1;
+	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o < 0) {
+		const char *e = getenv("OCEANMETAL_SEED_SKIP");
+		o = e && e[0] == '1' && e[1] == 0;
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o;
+}
+
+/* sched lock held: before the list is split; SEEDS[i] gets the seed of each read import */
+static void
+seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds)
+{
+	int on = om_seed_skip_on();
+	for (uint32_t i = 0; i < n; i++) {
+		seeds[i] = 0;
+		if (i >= c->ntargets || !in[i].import || in[i].written) {
+			continue;
+		}
+		struct om_res *r = om_root(c->targets[i]);
+		if (r->surf == NULL) {
+			continue;
+		}
+		OM_PERF_ADD(res_read_imports, 1);
+		uint32_t sd = IOSurfaceGetSeed(r->surf);
+		seeds[i] = sd;
+		if (on && !r->dirty && r->cl_gen == g_gpu_gen + 1 && r->cl_seed == sd) {
+			in[i].import = 0;       /* neither listed nor cleaned by us: nothing changed it */
+			OM_PERF_ADD(res_seed_skips, 1);
+			OM_PERF_ADD(res_seed_skip_bytes, r->len);
+		}
+	}
+}
+
+/* after a successful submit: the read imports the kernel (listed) or the driver cleaned now hold
+ * what their seed SEEDS[i] says */
+static void
+seed_cleaned(struct om_cb *c, const struct om_resin *in, uint32_t n, const uint32_t *seeds)
+{
+	for (uint32_t i = 0; i < n && i < c->ntargets; i++) {
+		struct om_res *r = om_root(c->targets[i]);
+		if (in[i].import && !in[i].written && r->surf) {
+			r->cl_seed = seeds[i];
+			r->cl_gen = g_gpu_gen + 1;
+		} else if (in[i].import && in[i].written) {
+			r->cl_gen = 0;  /* the GPU writes it: clean it again before the next read */
+		}
+	}
+}
+
 /* SUBMIT2 of 4N bytes at OFF in g_ib listing RES[0..NRES): 0 and *seq, or the errno */
 static int
 submit2(uint32_t h, uint64_t off, uint32_t n, const struct om_resent *res, int nres, uint32_t *seq)
@@ -1815,7 +1890,9 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	static uint8_t drv[CB_RESIN];
 	struct om_resent res[OM_MAXRES];
 	int unfenced = 0;
+	static uint32_t seeds[CB_RESIN];
 	uint32_t nin = k2 ? cb_resin(c, in) : 0;
+	seed_skip(c, in, nin, seeds);
 	int nres = k2 ? om_reslist_split(in, nin, res, OM_MAXRES, drv, &unfenced) : 0;
 	uint32_t *src, ch_h, ch_gen, ch_off;
 	if (!cb_chunk_of(c, sg->from, sg->to, &src, &ch_h, &ch_gen, &ch_off)) {
@@ -1901,6 +1978,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		s = sb.seq;
 	} else {
 		c->nsubmit2++;
+		seed_cleaned(c, in, nin, seeds);
 	}
 	if (!ref) {
 		om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);

@@ -309,6 +309,17 @@ def fb_reads(asm, slots):
     return False
 
 
+def fb_fetch_slots(j):
+    """the hw texture slots a work file's [[color(n)]] arguments are read through (air2ir3 JSON
+    J); empty when the FS has none (no FB_FETCH). shstats.py --fb uses it too."""
+    hw = j['hw']
+    if hw.get('fb_fetch_tex', -1) < 0:
+        return set()
+    return {hw['fb_fetch_tex']} | {x['fb_fetch_texture'] for x in j['bindings']
+                                   if x.get('kind') == 'air.render_target' and 'arg' in x
+                                   and 'fb_fetch_texture' in x}
+
+
 def fb_reads_self_test():
     """tools/oceanmetal/check.sh: the air2ir3 forms of boot 115's shaders"""
     image_layer = 'bary.f r0.x, 0, r0.x\nsam (f16)(xyzw)hr0.x, r0.x, s#0, t#3\nend\n'
@@ -428,10 +439,7 @@ def build_entry(r, strings, data):
         flags |= EF['USES_SHARED']
     if hw['fb_fetch_tex'] >= 0:
         flags |= EF['FB_FETCH']
-        slots = {hw['fb_fetch_tex']} | {x['fb_fetch_texture'] for x in b
-                                        if x.get('kind') == 'air.render_target' and 'arg' in x
-                                        and 'fb_fetch_texture' in x}
-        if not fb_reads(r['asm'], slots):
+        if not fb_reads(r['asm'], fb_fetch_slots(j)):
             flags |= EF['FB_UNREAD']
     if any(x.get('imageblock_fallback') for x in b):
         flags |= EF['TILE_FALLBACK']

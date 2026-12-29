@@ -1148,16 +1148,18 @@ dump_targets(struct om_cb *c, int ok)
  * And right after it, the frames2 line (the same frames):
  *   frames2: GPU exec avg A max M ms (K of N frames timed, render pass timestamps); GPU window avg W =
  *   exec A + submit ioctl S + CPU steps C + post-GPU sync P + other Q ms;
- *   per frame: render passes R, fb-fetch barriers B, blits GPU G / CPU X
- *   (CPU steps K, T ms), waitUntilCompleted W (T ms), driver encode D of
+ *   per frame: render passes R, fb-fetch barriers B (left out L: no overlap), blits GPU G / CPU X
+ *   (mipmaps M, fills F; CPU steps K, T ms), waitUntilCompleted W (T ms), driver encode D of
  *   encode E ms, IOSurface textures I (T ms)
  * GPU exec: the render passes' GPU timestamps (gputime.c: the always-on
  * counter before and after every pass and GPU blit), the real GPU time; "other" is the rest of the window: waiting
  * behind earlier submits, the fence interrupt and the completion thread's
  * wake-up. Per frame: om_perf counters over the window / N: render encoders
- * made, draws that got the framebuffer-fetch barrier, blit copies on the 2D
- * engine / blit operations left to CPU steps (and the CPU steps run, their
- * time), waitUntilCompleted calls and the time blocked in them, the driver's
+ * made, draws that got the framebuffer-fetch barrier (and continued draws that
+ * read the render target without it: nothing drawn since the last colour flush
+ * overlaps them, render.c OCEANMETAL_FB_OVERLAP), blit copies on the 2D
+ * engine / blit operations left to CPU steps (of those, generateMipmaps and
+ * fillBuffer steps; and the CPU steps run, their time), waitUntilCompleted calls and the time blocked in them, the driver's
  * own encode work (M8 draws, command buffers and render encoders made) next
  * to the encode window it is part of (the rest is CoreAnimation's), IOSurface
  * textures made (CA's swap surfaces: the import included).
@@ -1166,7 +1168,8 @@ static os_unfair_lock g_fl_lock;
 /* om_perf fields the frames2 line takes per window (deltas) */
 enum { FLP_PASSES, FLP_FB, FLP_BGPU, FLP_BCPU, FLP_STEPS, FLP_STEP_T, FLP_WAITS, FLP_WAIT_T, FLP_DRAW_T, FLP_CB_T,
        FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_RIMP, FLP_SKIP, FLP_SKIP_B,
-       FLP_WAIT_DONE, FLP_WAIT_LONG, FLP_TEX_WAIT, FLP_GO_N, FLP_GO_B, FLP_SWAP_N, FLP_SWAP_B, FLP_COMMITS, FLP_N };
+       FLP_WAIT_DONE, FLP_WAIT_LONG, FLP_TEX_WAIT, FLP_GO_N, FLP_GO_B, FLP_SWAP_N, FLP_SWAP_B, FLP_COMMITS,
+       FLP_FBSKIP, FLP_BMIPS, FLP_BFILLS, FLP_N };
 /* the longest waitUntilCompleted of the window (ticks; cb_wait, reset by fl_emit) */
 static uint64_t g_wait_max;
 static struct {
@@ -1186,7 +1189,8 @@ fl_perf(uint64_t *v)
 		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks, &g_perf.flush_ticks,
 		&g_perf.flush_ioctls, &g_perf.res_read_imports, &g_perf.res_seed_skips, &g_perf.res_seed_skip_bytes,
 		&g_perf.wait_done_calls, &g_perf.wait_long_calls, &g_perf.tex_wait_calls, &g_perf.go_hinted,
-		&g_perf.go_hint_bytes, &g_perf.go_swap_invals, &g_perf.go_swap_bytes, &g_perf.commits };
+		&g_perf.go_hint_bytes, &g_perf.go_swap_invals, &g_perf.go_swap_bytes, &g_perf.commits,
+		&g_perf.fb_skipped, &g_perf.blit_cpu_mips, &g_perf.blit_cpu_fills };
 	for (int i = 0; i < FLP_N; i++) {
 		v[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
 	}
@@ -1329,11 +1333,17 @@ fl_emit(uint64_t now)
 		put_per(&l, p[FLP_PASSES], n);
 		put_s(&l, ", fb-fetch barriers ");
 		put_per(&l, p[FLP_FB], n);
-		put_s(&l, ", blits GPU ");
+		put_s(&l, " (left out ");
+		put_per(&l, p[FLP_FBSKIP], n);
+		put_s(&l, ": no overlap), blits GPU ");
 		put_per(&l, p[FLP_BGPU], n);
 		put_s(&l, " / CPU ");
 		put_per(&l, p[FLP_BCPU], n);
-		put_s(&l, " (CPU steps ");
+		put_s(&l, " (mipmaps ");
+		put_per(&l, p[FLP_BMIPS], n);
+		put_s(&l, ", fills ");
+		put_per(&l, p[FLP_BFILLS], n);
+		put_s(&l, "; CPU steps ");
 		put_per(&l, p[FLP_STEPS], n);
 		put_s(&l, ", ");
 		put_ms(&l, p[FLP_STEP_T] / n);

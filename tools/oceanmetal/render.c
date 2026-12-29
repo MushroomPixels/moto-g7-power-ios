@@ -544,6 +544,9 @@ struct m8_enc {
 	uint32_t cont_end, cont_steps;
 	uint64_t cont_pipe;             /* its m8_pipe serial, 0: none */
 	float gm_vp[6];                 /* a GMEM recording: the previous recorded draw's viewport */
+	/* the rectangles this encoder's continued pass drew since the last colour flush (the pass's
+	 * first draw in the stream or the last framebuffer-fetch barrier): om_fbw_need decides */
+	struct om_fbw fbw;
 	/* objects this encoder's command buffer already keeps (m_keep) and lists (om_cb_use_*) */
 	id kept[KEEP_MAX];
 	uint32_t nkept;
@@ -699,6 +702,11 @@ om_m8_enc_free(void *p)
 }
 
 static int g_draw_full;         /* OCEANMETAL_DRAW_FULL=1: the complete sequence for every draw */
+/* OCEANMETAL_FB_OVERLAP (default 1; 0: off): a continued draw whose FS reads the render target
+ * gets the framebuffer-fetch barrier only when its rectangle (viewport x scissor) overlaps one
+ * drawn since the last colour flush (m8core.h om_fbw_need); off, every such draw drains the GPU
+ * as before. OCEANMETAL_FB_BARRIER=all: also every FS that only declares [[color(n)]] (boot 115) */
+static int g_fb_overlap = 1;
 
 /*
  * OCEANMETAL_EMIT_SCRATCH (default 1; 0: the old way). The command stream and the arena (set*Bytes
@@ -743,6 +751,14 @@ dev_oceanSetDrawFull(id self, SEL _cmd, BOOL on)
 {
 	NOTE(self, _cmd);
 	g_draw_full = on ? 1 : 0;
+}
+
+/* private, for mtl-probe's fb-fetch overlap test: OCEANMETAL_FB_OVERLAP at run time (an A/B of the pixels) */
+static void
+dev_oceanSetFbOverlap(id self, SEL _cmd, BOOL on)
+{
+	NOTE(self, _cmd);
+	g_fb_overlap = on ? 1 : 0;
 }
 
 /* private, for mtl-probe's CA frame timing: OCEANMETAL_EMIT_SCRATCH at run time (an A/B of the emitter) */
@@ -1844,6 +1860,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	struct om_place pl = { 0, 0, 0 };
 	uint32_t start = 0;
 	struct oa5_ring r;
+	uint32_t wr[4];
+	gm_draw_rect(&ds, rt.w, rt.h, wr);     /* viewport and scissor: all the draw can write (or read) */
+	int fetch = om_m8_fb_barrier(&p), barrier = 0;
 	for (int again = !fail; again;) {
 		again = 0;
 		om_place_draw(n, cap, nsteps, !g_draw_full && P->baked && st->cont_pipe != 0, st->cont_end, st->cont_steps,
@@ -1853,8 +1872,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		oa5_ring_init(&r, scr ? g_scr_dw : dw + start, pl.room, NULL, 0);
 		r.markers = true;
 		uint64_t e0 = mach_absolute_time();
-		int bad = om_m8_emit_ex(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, pl.cont,
-		    st->cont_pipe == P->serial, &ds, &dd, ga_addr(scratch));
+		barrier = om_fbw_need(&st->fbw, fetch, pl.cont, g_fb_overlap, wr);
+		int bad = om_m8_emit_fb(&r, &fb, &p, P->baked && !g_draw_full ? &P->pb : NULL, pl.cont,
+		    st->cont_pipe == P->serial, barrier, &ds, &dd, ga_addr(scratch));
 		if (!bad && scr) {
 			emit_scratch_out(dw + start, &r, wc_tt, n_tt, wc_border, n_border);
 		}
@@ -1879,17 +1899,16 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		return;
 	}
 	om_cb_stream_done(cb, start + r.n);
-	{
-		uint32_t wr[4];
-		gm_draw_rect(&ds, rt.w, rt.h, wr);     /* viewport and scissor: all the draw can write */
-		om_enc_scan_rect(enc, wr);
-	}
+	om_enc_scan_rect(enc, wr);
+	om_fbw_note(&st->fbw, pl.cont, barrier, wr);
 	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
 		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
 		om_gt_draw_mem(cb, tkb, p.blend[0].enable, ttl, an);
 	}
-	if (om_m8_fb_barrier(&p)) {
+	if (barrier) {
 		OM_PERF_ADD(fb_barriers, 1);    /* this draw drains the GPU first (the frames2 line) */
+	} else if (fetch) {
+		OM_PERF_ADD(fb_skipped, 1);     /* reads the render target, overlaps nothing unflushed */
 	}
 	st->cont_end = start + r.n;
 	st->cont_steps = nsteps;
@@ -2020,6 +2039,17 @@ om_m8_init(Class dev, Class renc)
 		g_draw_full = 1;
 		om_log("OCEANMETAL_DRAW_FULL=1: ", "every draw emits the complete sequence (restore, prep, program)");
 	}
+	e = getenv("OCEANMETAL_FB_OVERLAP");
+	if (e && e[0] == '0' && e[1] == 0) {
+		g_fb_overlap = 0;
+		om_log("OCEANMETAL_FB_OVERLAP=0: ", "every draw whose FS reads the render target gets the framebuffer-fetch barrier");
+	}
+	e = getenv("OCEANMETAL_FB_BARRIER");
+	if (e && !strcmp(e, "all")) {
+		g_om_fb_all = 1;
+		g_fb_overlap = 0;
+		om_log("OCEANMETAL_FB_BARRIER=all: ", "every draw whose FS declares [[color(n)]] gets the framebuffer-fetch barrier (boot 115)");
+	}
 	e = getenv("OCEANMETAL_EMIT_SCRATCH");
 	if (e && e[0] == '0' && e[1] == 0) {
 		g_emit_scratch = 0;
@@ -2057,6 +2087,7 @@ om_m8_init(Class dev, Class renc)
 
 	ok &= add(dev, "newSamplerStateWithDescriptor:", (void *)dev_newSamplerStateWithDescriptor, "@24@0:8@16");
 	ok &= add(dev, "oceanSetDrawFull:", (void *)dev_oceanSetDrawFull, "v20@0:8B16");
+	ok &= add(dev, "oceanSetFbOverlap:", (void *)dev_oceanSetFbOverlap, "v20@0:8B16");
 	ok &= add(dev, "oceanSetEmitScratch:", (void *)dev_oceanSetEmitScratch, "v20@0:8B16");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)dev_newRPSOptions,
 	    "@48@0:8@16Q24^@32^@40");

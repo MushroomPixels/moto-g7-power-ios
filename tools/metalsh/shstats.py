@@ -3,7 +3,7 @@
 """Per-shader statistics of an air2ir3 / mkcache build (docs/metal-shader-perf.md).
 
     python3 -I tools/metalsh/shstats.py [--work DIR] [--variants FILE] [--base DIR]
-                                        [--top N] [--all] [--csv OUT]
+                                        [--top N] [--all] [--csv OUT] [--fb [LABEL ...]]
 
 Reads the per-function outputs mkcache.py leaves in its work directory
 (default build/metalsh/cache-work: <lib>/<fn>[.fc<digest>].{asm,json}) and reports for
@@ -15,6 +15,14 @@ Ranking: the shaders backboardd runs for normal UI (docs/metal-ca-variants.md §
 table, the matching vertex sets, the generic fallback and a few non-uber helpers) come
 first, labelled by their CoreAnimation spec. --base DIR adds before/after columns
 against another work directory. Nothing here reads Apple data beyond the work files.
+
+--fb (docs/60fps-plan.md section 13): which fragment shaders really read the render target
+(framebuffer fetch). Every work file whose FS declares a [[color(n)]] argument
+(hw.fb_fetch_tex) is classified with mkcache.py's fb_reads on its .asm: "reads" ones get the
+driver's framebuffer-fetch barrier (CCU flush + WFI + UCHE invalidate + WFI, render.c), "never
+reads" ones are cached with OSC_F_FB_UNREAD and draw without it. Prints the UI table's shaders,
+any CoreAnimation labels given after --fb (as in the .ca-variants file, e.g. BpldA2Xhf/A1), and
+the corpus counts.
 """
 import json
 import os
@@ -193,10 +201,45 @@ HEAD = ('| shader | role | stage | issue slots | nops | (sy)/(ss) | full vec4 | 
         'fibres | br | ldc | tex | bary |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
 
 
+def fb_class(work, stem):
+    """'reads' / 'never reads' / None (no [[color(n)]] argument) for work file STEM"""
+    import mkcache
+    j = json.load(open(os.path.join(work, stem + '.json')))
+    slots = mkcache.fb_fetch_slots(j)
+    if not slots:
+        return None
+    return 'reads' if mkcache.fb_reads(open(os.path.join(work, stem + '.asm')).read(), slots) else 'never reads'
+
+
+def fb_report(work, lm, rows, labels):
+    print('| shader | role | framebuffer fetch |\n|---|---|---|')
+    for name, role, stem in rows + [(lab, 'asked for', lm.get(lab)) for lab in labels]:
+        if not stem or not os.path.exists(os.path.join(work, stem + '.json')):
+            print(f'| {name} | {role} | (no work file) |')
+            continue
+        print(f'| {name} | {role} | {fb_class(work, stem) or "no [[color(n)]]"} |')
+    n = {}
+    for lib in sorted(os.listdir(work)):
+        d = os.path.join(work, lib)
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith('.json') and os.path.exists(os.path.join(d, f[:-5] + '.asm')):
+                try:
+                    c = fb_class(work, f'{lib}/{f[:-5]}')
+                except (OSError, KeyError, ValueError):
+                    continue
+                if c:
+                    n[c] = n.get(c, 0) + 1
+    tot = sum(n.values())
+    print(f'\n{tot} work files declare [[color(n)]]: {n.get("reads", 0)} read the render target (barrier), '
+          f'{n.get("never reads", 0)} never do (OSC_F_FB_UNREAD, no barrier)')
+
+
 def main(argv):
     work = os.path.join(REPO, 'build/metalsh/cache-work')
     variants = os.path.join(REPO, 'build/metalsh/ocean-shaders.cache.ca-variants')
-    base, top, allrows, csv = None, 20, False, None
+    base, top, allrows, csv, fb = None, 20, False, None, None
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -215,6 +258,11 @@ def main(argv):
                 csv = v
         elif a == '--all':
             allrows, i = True, i + 1
+        elif a == '--fb':
+            fb, i = [], i + 1
+            while i < len(argv) and not argv[i].startswith('--'):
+                fb.append(argv[i])
+                i += 1
         else:
             print(__doc__)
             return 2
@@ -228,6 +276,9 @@ def main(argv):
         name = key if isinstance(key, str) else '{}({})'.format(key[0].replace('fixed_vert_lph_', 'vert_'),
                                                               ','.join(map(str, key[1:])))
         rows.append((name, role, stem))
+    if fb is not None:
+        fb_report(work, lm, rows, fb)
+        return 0
     print(HEAD)
     for name, role, stem in rows[:top]:
         s = entry_stats(work, stem)

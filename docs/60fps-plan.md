@@ -1,7 +1,7 @@
 # 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
 
 Status 2026-12-28. This is a plan made from boot 115's measurements; section 8 adds boot 144 and the
-changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers), section 13 items 5 and 6 (GPU blits, framebuffer-fetch barriers). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
 
 Sources:
 - the boot 115 log `device-info/logs/live-20261228-072639.txt`;
@@ -237,8 +237,8 @@ M (a few days), L (a week or more).
 | 2 | **Frame pacing: xnu 2102** (present on GPU completion, fixed 60 Hz grid) | SwapEnd held CA's render thread 1.7-8.6 ms (GPU wait + invalidate); the tick ran at about 50 Hz and unevenly; 76-100 % of frames late, gaps of 250-498 ms | render thread −5 to −8.6 ms: unlock / home / app switcher / back home go from 30 to the GPU bound (§2) | XS: written, needs a boot. Risk: CA's display link on the new grid; SwapWait now waits for the present thread | - |
 | 3 | **CPU work out of the submit and the GPU window**: a "GPU-only render target" hint in SUBMIT2 (skip the kernel clean + invalidate of a surface the CPU never wrote), no post-GPU `OGPU_SYNC_INVAL` for swap surfaces (the present thread invalidates anyway, and the GPU copy needs none) | submit 1.9-2.6 ms (5.1 in scroll) on the render thread; about 1 ms more in every GPU window | render thread −1 to −2 ms; GPU window −2 to −3 ms | S-M (uapi flag; kernel and driver). Risk: a CPU writer the hint misses. CA's swap surfaces are written only by the GPU (OceanMetal's `replaceRegion:` and CPU blits must clear the hint). **Written: xnu 2170 + driver (API 5), §12.1, not booted** | - |
 | 4 | **Drop `CA_FORCE_RESOURCE_SYNC`** (measure first) | `finish_image` waits for completion inside the encode window. Each wait is ≥ 0.3 ms of round trip, plus waiting behind the previous frame's GPU work (up to 16 ms). This is the likeliest reason encode is 10-13 ms in backboardd vs 1.16 ms for mtl-probe's 50 draws | encode −2 to −8 ms if the waits are what they seem [inf: needs the wait counters of §5] | XS (payload option; add `M9_RESYNC=0` to `ocean-devpayload.sh`). Risk: image uploads racing the asynchronous submit (the reason it is on); the driver's rule 3 / 4 ordering should cover CPU blits. **Payload option and `frames3:` counters written, §12.2, not booted** | - |
-| 5 | **GPU blits instead of CPU blit steps** (texture→texture copies as a textured-quad draw or CP_BLIT, the 2092 sequence) | blit.c runs `copyFromTexture:` on the CPU *between* GPU ranges. The GPU drains, the CPU copies (at about 1-2 GB/s), then the GPU restarts. CA uses `copy_surface` for offscreen and backdrop work (docs/metal-ca-compositing.md §1.5) [inf: backdrops for blur]. Blur screens are the slow ones: Control Center 22 ms, keyboard 42, scroll 24.5 | GPU window −2 to −6 ms on material screens (Control Center, Notification Center, dock, keyboard, app switcher) [inf] | M. Risk: low (same results; the M9 tests cover copies) | counters (§5) to confirm the blit count |
-| 6 | **Fewer per-draw drains**: emit the framebuffer-fetch barrier (CCU flush + WFI + UCHE invalidate + WFI) only if the compiled FS really samples `fb_fetch_tex`, and only if the draw overlaps an earlier draw of the pass | CA's specialised FS take `[[color(0)]]`, so `FB_FETCH` is set even where the code does not read it (`TimgA2Xhf_Isrc` is `bary`, `samb t#3`, `end`). Each barrier drains the GPU: 45-79 draws per frame | GPU −1 to −4 ms (est.: 50 drains × 20-80 µs) | S (offline check with shstats / the cache flags, then an emitter flag). Risk: a missed fb read, which shows up as wrong pixels in the M8/M9 checks | - |
+| 5 | **GPU blits instead of CPU blit steps** (texture→texture copies as a textured-quad draw or CP_BLIT, the 2092 sequence) | blit.c runs `copyFromTexture:` on the CPU *between* GPU ranges. The GPU drains, the CPU copies (at about 1-2 GB/s), then the GPU restarts. CA uses `copy_surface` for offscreen and backdrop work (docs/metal-ca-compositing.md §1.5) [inf: backdrops for blur]. Blur screens are the slow ones: Control Center 22 ms, keyboard 42, scroll 24.5 | GPU window −2 to −6 ms on material screens (Control Center, Notification Center, dock, keyboard, app switcher) [inf] | M. Risk: low (same results; the M9 tests cover copies). **Done** for every copy (93b8351, §7); only `generateMipmapsForTexture:` is left on the CPU, 0.03-0.14 per frame (§13) | counters (§5) to confirm the blit count |
+| 6 | **Fewer per-draw drains**: emit the framebuffer-fetch barrier (CCU flush + WFI + UCHE invalidate + WFI) only if the compiled FS really samples `fb_fetch_tex`, and only if the draw overlaps an earlier draw of the pass | CA's specialised FS take `[[color(0)]]`, so `FB_FETCH` is set even where the code does not read it (`TimgA2Xhf_Isrc` is `bary`, `samb t#3`, `end`). Each barrier drains the GPU: 45-79 draws per frame | GPU −1 to −4 ms (est.: 50 drains × 20-80 µs) | S (offline check with shstats / the cache flags, then an emitter flag). Risk: a missed fb read, which shows up as wrong pixels in the M8/M9 checks. **Done**: the FS check in 93b8351 (§7), the overlap test and `shstats.py --fb` in §13 | - |
 | 7 | **Surface reuse** (CA's swap pool: 2 surfaces instead of one per frame) | `SWEET SURF: census` +32 made per census window: still a new 720x1520 surface for nearly every frame after 2093. Each frame pays `IOSurfaceCreate` + `OGPU_IMPORT` (1140 SMMU pages) + zero-fill + the K5 clean of fresh pages, outside the measured encode. Handle churn (ENOSPC 14) | render thread −2 to −4 ms [est., unmeasured]; enables item 9 | M (find the key that still mismatches: protection round-trip after 2093, pixel format, the passthrough bit; docs/m9-bringup.md §13). Agent on it | - |
 | 8 | **GPU clock 510-725 MHz** (S2-S6; governor S7-S8 later) | GPU window 13-24 ms at 400 | GPU −8 to −22 % (−1 to −5 ms) | XS-S per boot (code exists, 2094 review fixes). Risk: CX/bus votes (staged, stop conditions in §3) | - |
 | 9 | **Dirty regions** (`M9_DIRTY_REGIONS=1`) | CA redraws the whole 720x1520 every frame | GPU in proportion to the damage. Large for the clock tick, typing, the cursor and small animations; **none** for swipes, scrolls and unlock (full damage). Mostly power, plus margin while typing | XS (payload option) | item 7 (damage is tracked per buffer) |
@@ -1095,3 +1095,98 @@ are those of the last good boot, unchanged. The payload base is §8's:
 | J | I1 with `M9_RESYNC=0` in front of the command (`M9_RESYNC=0 M9_SHADERS=specialised tools/ocean-devpayload.sh ...`) | `frames3:` texture waitUntilComplete 0.00, waitUntilCompleted blocked / ms against I1's per step; `frames:` encode avg per step and fps against I1; the step screenshots against I1's (images that flicker, show old content or are half uploaded mean the flag is needed) |
 
 Keep the setting of the faster boot (I1 against I0, J against I1) only if its screenshots match.
+
+## 13. Items 5 and 6: GPU blits and framebuffer-fetch barriers (tools/oceanmetal)
+
+Status of both items from the code and the logs of boots 147-162, and what this round adds.
+
+### 13.1 Item 5: blits
+
+- **Already on the GPU** (93b8351, §7): every `copyFromTexture:` form, buffer → buffer and buffer ↔
+  texture copies run on the 2D engine (CP_BLIT, Mesa's fd5_blitter sequence, the same packets as the
+  2092 publish blit) inside the GPU stream: no drain. CPU steps remain only for odd texel sizes (3, 6,
+  12 bytes), bases / pitches not 64-byte aligned, repacked IOSurface planes, coordinates past 16383,
+  overlapping buffer copies, `fillBuffer:` and `generateMipmapsForTexture:`. `OCEANMETAL_BLIT_CPU=1`
+  sends every copy to the CPU path again (A/B).
+- **What backboardd still does on the CPU**: only `generateMipmapsForTexture:`. Boot 147
+  (`live-20261228-191913.txt`) and boot 162 (`live-20261229-042511.txt`): `blit: on the CPU ...` lines
+  name only that call, frames2 has `blits ... CPU 0.03-0.14` per frame with `CPU steps 0.01-0.09 ms`
+  (one mipmap chain about 0.7 ms of CPU, plus the drain around it, every 7-30 frames), and every copy
+  CA makes is a GPU blit. No fills, no copy fallbacks.
+- **Not done: mipmaps on the GPU.** The 2D engine copies bits without scaling (Mesa's a5xx blitter
+  refuses scaled blits; the BLIT_OP_SCALE path is unverified on this GPU), so a GPU path needs a
+  textured-quad draw per level with a downsample shader of our own, i.e. a new internal draw path
+  (sampler, texture state, varyings) for ~0.1 drains per frame. Left until the new counters show more.
+- **Added**: frames2 splits the CPU blit count by kind (`CPU X (mipmaps M, fills F; CPU steps K, T
+  ms)`, the rest are copies the engine could not address), and the first 8 mipmap generations are
+  logged with their texture (`blit: generateMipmapsForTexture: on the CPU (the first 8 logged): WxH
+  format F, N levels`), to size a GPU path.
+
+### 13.2 Item 6: framebuffer-fetch barriers
+
+- **FS check** (93b8351, §7): the barrier (CCU flush + WFI, then UCHE invalidate + WFI for a continued
+  draw) is emitted only when the compiled FS samples a `[[color(n)]]` slot (mkcache.py `fb_reads` on
+  the ir3 assembly; `OSC_F_FB_UNREAD` otherwise). Offline check, new: `python3 -I
+  tools/metalsh/shstats.py --fb [LABEL ...]` classifies every work file. Current cache: 2293 work
+  files declare `[[color(n)]]`, **1009 read it** (barrier), 1284 never do. Every hot UI shader
+  (image layer, colour fill, opacity, corners, masks, cross-fade, colour-matched images) never reads
+  it; the readers are the generic fallback, `luma_boost_lph`, `p3_clamp_lph` and the blend-mode sets
+  (`fc_blend_function` ≠ 54 / `fc_dest_count` 1, e.g. `BpldA2Xhf/A1`). Boot 162's lock screen: 6
+  barriers per frame, busy frames 7-23.
+- **Overlap test (new, render.c + m8core.c `om_fbw_need` / `om_fbw_note`)**: a continued draw that
+  reads the render target reads only its own pixels, so it needs the barrier only if a draw since the
+  last colour flush (the pass's first draw in the stream, or the last barrier) wrote a pixel it can
+  touch. Each draw's rectangle is viewport ∩ scissor (`gm_draw_rect`; the emitter programs both as
+  scissors, so nothing outside is written or read); the encoder keeps the rectangles drawn since the
+  last flush (64, then a bounding box: only ever larger). The first draw of a pass in the stream keeps
+  its barrier (it comes after the previous draw's fini and the restore: the pipeline is already
+  drained there). The GMEM recording path is unchanged. Argument for pixel (not cache-line)
+  granularity: a pixel no draw wrote since the flush has its flushed value in memory, whatever the
+  colour cache holds for its neighbours; a texture-cache line fetched since the last invalidate can
+  only be stale for pixels written after the fetch, and those are in the list.
+- How much it can leave out: CoreAnimation does scissor its reading draws (`OCEANMETAL_DUMP` boots
+  02:32 / 02:40, `live-20261229-023210.txt`, `-024040.txt`: `sc 369,185,256,256`, `sc 61,1,34,13`
+  on 192x64 targets), but many are full-screen (`luma_boost`, `p3_clamp`). Replaying the 105 dumped
+  reading draws of those boots through the rule: 15 of 105 would leave the barrier out (14 %; the
+  dump covers only the first draws). So expect **1-3 fewer drains per busy frame**, not most of them.
+- **Env vars**: `OCEANMETAL_FB_OVERLAP=0` restores the old rule (every reading draw drains);
+  `OCEANMETAL_FB_BARRIER=all` goes back to boot 115 (every FS that declares `[[color(n)]]`, overlap
+  test off). mtl-probe switches the overlap test with `-oceanSetFbOverlap:`.
+
+### 13.3 Checks
+
+- **m8-host `pass`** (check.sh via m8-check.py): a continued reading draw without the barrier is
+  exactly the continued stream minus the barrier and the texture cache invalidate; `pass fbw`:
+  200000 random draws against a per-pixel model of what was written since the last flush (a reading
+  draw over a written pixel always gets the barrier: `all got the barrier: yes`), and CA's shape (a
+  full-screen layer, a 5x8 grid of scissored reading cells, the grid shifted by half a cell): 2
+  barriers, 78 left out of 80.
+- **mtl-probe CA frame `fb fetch overlap`** (mtl-probe-ca.c, after `tiled target`): that frame on the
+  GPU with CA's plus-darker fill (`BpldA2Xhf/A1`), 10 frames with the overlap test off (the old path)
+  and 10 with it on; both pictures must be equal pixel for pixel, and the wallpaper, a cell over the
+  wallpaper and a cell over a cell must be three different colours (the reads happened and saw the
+  earlier draws). It also gives the price of a drain: GPU ms per frame with 80 against 2 barriers.
+  With GMEM on for the pass (`OCEANMETAL_GMEM`, not the default) the recording keeps every barrier
+  and the test fails on `left out 0`.
+
+### 13.4 Next boot: what to read
+
+Any of §12.3's boots (I1 onwards: the same bundle carries this); nothing to add to the payload (the overlap
+test is on by default). Read:
+- mtl-probe: `CA frame: fb fetch overlap: barriers 2 / left out 78 (old path 80 / 0), GPU per frame X
+  ms (old path Y ms); 1094400/1094400 pixels equal; wallpaper 0xffc0a080, one cell ..., two cells
+  ... : PASS`. (Y − X) / 78 is the cost of one drain on this GPU (the plan's estimate: 20-80 µs).
+  The `plus-darker estimate` is informative (CA's exact formula is not known), not a criterion.
+- backboardd `frames2:`: `fb-fetch barriers B (left out L: no overlap)`: L / (B + L) per screen (the
+  replay says ~15 %); `blits GPU G / CPU X (mipmaps M, fills F; ...)`: X = M expected;
+  `blit: generateMipmapsForTexture: on the CPU` lines (which textures).
+- screenshots of every step unchanged; anything wrong in blend-mode content (Control Center modules,
+  the dock, vibrancy) → `--caenv "backboardd OCEANMETAL_FB_OVERLAP=0"` and compare.
+
+**Expected gain**: GPU exec −(L × drain cost) per frame: with 1-3 drains left out and 20-80 µs each,
+0.02-0.25 ms per frame. Small; the mtl-probe line turns the drain cost into a measurement, which
+also says whether the remaining 6-23 barriers per frame are worth more work (e.g. GMEM for the
+reading passes, item 12). Item 5 adds nothing measurable now: its gain (every copy off the CPU) came
+with 93b8351. **Risk**: a reading draw whose pixels lie outside its viewport ∩ scissor would read stale
+memory; the emitter's screen and viewport scissors make that impossible for writes and fragment
+invocations, and the probe's pixel A/B covers the overlapping and the disjoint case.

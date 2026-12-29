@@ -314,7 +314,7 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 {
 	oa5_emit_restore(r);
 	oa5_emit_sysmem_prep(r, fb);
-	if (oa5_fs_reads_fb(p->fs.e)) {
+	if (om_m8_fb_barrier(p)) {
 		oa5_emit_fb_read_barrier(r, scratch16);
 	}
 	oa5_emit_draw_state(r, fb, p, ds);
@@ -323,10 +323,59 @@ om_m8_emit(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa
 	return r->error ? -1 : 0;
 }
 
+int g_om_fb_all;
+
 int
 om_m8_fb_barrier(const struct oa5_pipeline *p)
 {
+	if (g_om_fb_all) {
+		return p->fs.e != NULL && (p->fs.e->flags & OSC_F_FB_FETCH) != 0;
+	}
 	return oa5_fs_reads_fb(p->fs.e);
+}
+
+static int
+rect_empty(const uint32_t r[4])
+{
+	return r[2] <= r[0] || r[3] <= r[1];
+}
+
+int
+om_fbw_need(const struct om_fbw *w, int fetch, int cont, int overlap, const uint32_t rect[4])
+{
+	if (!fetch) {
+		return 0;
+	}
+	if (!cont || !overlap) {
+		return 1;
+	}
+	for (uint32_t i = 0; i < w->n && i < OM_FBW_MAX; i++) {
+		const uint32_t *a = w->r[i];
+		if (a[0] < rect[2] && rect[0] < a[2] && a[1] < rect[3] && rect[1] < a[3]) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void
+om_fbw_note(struct om_fbw *w, int cont, int barrier, const uint32_t rect[4])
+{
+	if (!cont || barrier) {
+		w->n = 0;
+	}
+	if (rect_empty(rect)) {
+		return;         /* writes nothing */
+	}
+	if (w->n < OM_FBW_MAX) {
+		memcpy(w->r[w->n++], rect, 4 * sizeof(uint32_t));
+		return;
+	}
+	uint32_t *b = w->r[OM_FBW_MAX - 1];     /* full: the last entry grows into the bounding box */
+	b[0] = rect[0] < b[0] ? rect[0] : b[0];
+	b[1] = rect[1] < b[1] ? rect[1] : b[1];
+	b[2] = rect[2] > b[2] ? rect[2] : b[2];
+	b[3] = rect[3] > b[3] ? rect[3] : b[3];
 }
 
 int
@@ -334,7 +383,14 @@ om_m8_emit_ex(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct
               const struct oa5_prebaked *pb, int cont, int same_prog, const struct oa5_draw_state *ds,
               const struct oa5_draw *d, struct oa5_addr scratch16)
 {
-	int fetch = om_m8_fb_barrier(p);
+	return om_m8_emit_fb(r, fb, p, pb, cont, same_prog, om_m8_fb_barrier(p), ds, d, scratch16);
+}
+
+int
+om_m8_emit_fb(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+              const struct oa5_prebaked *pb, int cont, int same_prog, int fetch,
+              const struct oa5_draw_state *ds, const struct oa5_draw *d, struct oa5_addr scratch16)
+{
 	if (!cont) {
 		oa5_emit_restore(r);
 		oa5_emit_sysmem_prep(r, fb);

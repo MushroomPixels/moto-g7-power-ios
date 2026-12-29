@@ -235,8 +235,8 @@ build(struct scene *S, const struct osc_file *f, const uint8_t *pl, size_t pln, 
 }
 
 #define MAXDW (24u << 10)
-static uint32_t g_dw[4][MAXDW];
-static struct oa5_reloc g_rel[4][4096];
+static uint32_t g_dw[6][MAXDW];
+static struct oa5_reloc g_rel[6][4096];
 
 struct stream {
 	uint32_t *dw;
@@ -329,6 +329,85 @@ emit_one(struct stream *s, struct scene *S, int slot)
 	}
 	*s = (struct stream){ g_dw[slot], g_rel[slot], r.n, r.nrelocs };
 	return 0;
+}
+
+/*
+ * om_fbw_need / om_fbw_note (render.c, OCEANMETAL_FB_OVERLAP) against a brute-force model: a
+ * per-pixel "written since the last colour flush" map of a small target. Random passes of draws
+ * (random rectangles, some reading the render target, some passes cut by a non-continued draw):
+ * a reading draw must get the barrier whenever a pixel of its rectangle was written since the
+ * last flush (never a missed overlap); it may get one otherwise only after the list overflowed
+ * into a bounding box. Then CoreAnimation's shape (a full-screen layer, a grid of scissored
+ * reading cells, the grid again shifted by half a cell): 2 barriers, the rest left out.
+ */
+#define FBW_W 64
+#define FBW_H 48
+static int
+fbw_check(void)
+{
+	static uint8_t dirty[FBW_H][FBW_W];
+	struct om_fbw w = { 0 };
+	uint64_t seed = 0x9e3779b97f4a7c15ull, reads = 0, need = 0, extra = 0, missed = 0;
+	for (int it = 0; it < 200000; it++) {
+		seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+		uint32_t x = (uint32_t)(seed >> 33) % FBW_W, y = (uint32_t)(seed >> 40) % FBW_H;
+		uint32_t rw = 1 + (uint32_t)(seed >> 20) % (it % 7 == 0 ? FBW_W : 12);
+		uint32_t rh = 1 + (uint32_t)(seed >> 26) % (it % 5 == 0 ? FBW_H : 10);
+		uint32_t rect[4] = { x, y, x + rw > FBW_W ? FBW_W : x + rw, y + rh > FBW_H ? FBW_H : y + rh };
+		if ((seed >> 60) == 0) {
+			rect[2] = rect[0];      /* an empty rectangle (scissor 0 wide): writes nothing */
+		}
+		int cont = it != 0 && (seed >> 12) % 23 != 0, fetch = (seed >> 8) % 3 == 0;
+		int bar = om_fbw_need(&w, fetch, cont, 1, rect);
+		int hit = 0;
+		for (uint32_t j = rect[1]; j < rect[3]; j++) {
+			for (uint32_t i = rect[0]; i < rect[2]; i++) {
+				hit |= dirty[j][i];
+			}
+		}
+		if (fetch && cont) {
+			reads++;
+			need += hit;
+			missed += hit && !bar;
+			extra += bar && !hit;
+		}
+		if (fetch && !cont && !bar) {
+			missed++;       /* a pass's first draw keeps its barrier (after the prep: cheap) */
+		}
+		if (om_fbw_need(&w, fetch, cont, 0, rect) != fetch) {
+			missed++;       /* OCEANMETAL_FB_OVERLAP=0: every reading draw */
+		}
+		om_fbw_note(&w, cont, bar, rect);
+		if (!cont || bar) {
+			memset(dirty, 0, sizeof(dirty));
+		}
+		for (uint32_t j = rect[1]; j < rect[3]; j++) {
+			for (uint32_t i = rect[0]; i < rect[2]; i++) {
+				dirty[j][i] = 1;
+			}
+		}
+	}
+	/* CoreAnimation's shape: wallpaper, then 40 reading cells 128x128 in a 5x8 grid, then the grid
+	 * shifted by (64, 64), every cell scissored to itself */
+	struct om_fbw g = { 0 };
+	uint32_t full[4] = { 0, 0, 720, 1520 }, bars = 0, left = 0;
+	om_fbw_note(&g, 0, 0, full);
+	for (int layer = 0; layer < 2; layer++) {
+		for (uint32_t k = 0; k < 40; k++) {
+			uint32_t x0 = 16 + (k % 5) * 136 + (uint32_t)layer * 64, y0 = 16 + (k / 5) * 148 + (uint32_t)layer * 64;
+			uint32_t r[4] = { x0, y0, x0 + 128, y0 + 128 };
+			int b = om_fbw_need(&g, 1, 1, 1, r);
+			om_fbw_note(&g, 1, b, r);
+			bars += (uint32_t)b;
+			left += (uint32_t)!b;
+		}
+	}
+	int ok = missed == 0 && bars == 2 && left == 78;
+	printf("pass fbw: %llu continued reading draws, %llu overlapped an unflushed rectangle (all got the barrier: "
+	       "%s), %llu more after list overflow; CoreAnimation grid: %u barriers, %u left out of 80: %s\n",
+	    (unsigned long long)reads, (unsigned long long)need, missed ? "NO" : "yes", (unsigned long long)extra, bars,
+	    left, ok ? "ok" : "WRONG");
+	return !ok;
 }
 
 static int
@@ -436,6 +515,36 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 			splice(&e, &fb_, b3, fb_.n);
 		}
 		int ok = first_ok && same_stream(&c, &e) && fa.n - a7 == fini;
+		/* OCEANMETAL_FB_OVERLAP: a continued reading draw that overlaps nothing unflushed
+		 * (om_fbw_need 0) is the same continued draw without the barrier and the invalidate, i.e.
+		 * what an FS that never reads the render target gets */
+		if (fetch) {
+			struct oa5_ring rn;
+			oa5_ring_init(&rn, g_dw[4], MAXDW, g_rel[4], 4096);
+			rn.markers = true;
+			int nb_ok = om_m8_emit_fb(&rn, &sc[a].fb, &sc[a].p, &pb[a], 0, 0, oa5_fs_reads_fb(sc[a].fs), &sc[a].ds,
+			                &sc[a].d, A(B_SCRATCH, 0)) == 0;
+			rn.n -= fini;
+			while (rn.nrelocs && rn.relocs[rn.nrelocs - 1].idx >= rn.n) {
+				rn.nrelocs--;
+			}
+			nb_ok &= om_m8_emit_fb(&rn, &sc[b].fb, &sc[b].p, &pb[b], 1, same, 0, &sc[b].ds, &sc[b].d,
+			             A(B_SCRATCH, 0)) == 0;
+			struct stream cn = { g_dw[4], g_rel[4], rn.n, rn.nrelocs }, en = { g_dw[5], g_rel[5], 0, 0 };
+			splice(&en, &fa, 0, a7);
+			if (same) {
+				splice(&en, &fb_, b3, prog);   /* b3: past the one-draw stream's barrier */
+				splice(&en, &fb_, b4 - 2, fb_.n);
+			} else {
+				splice(&en, &fb_, b3, fb_.n);
+			}
+			nb_ok &= same_stream(&cn, &en) && cn.n + nbar + inval.n == c.n;
+			if (!nb_ok) {
+				printf("pass %s+%s: continued draw without the barrier (no overlap) is not the barrier-free stream: WRONG\n",
+				    nm[a], nm[b]);
+			}
+			ok &= nb_ok;
+		}
 		/* a GMEM recording's draw (om_m8_emit_body): B as it continues the pass, without the fini */
 		{
 			struct oa5_ring rx, rb;
@@ -467,8 +576,9 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 		printf("pass %s+%s: prebaked first draw %s (%u dwords / %u relocs); pass %u dwords / %u relocs against "
 		       "two draws %u + %u (%s): %s\n", nm[a], nm[b], first_ok ? "identical" : "DIFFERENT", fa.n, fa.nrel, c.n,
 		       c.nrel, fa.n, fb_.n, same ? "no restore, prep or program in the second" : "no restore or prep in the second",
-		       ok ? (fetch ? "ok (fb read barrier + texture cache invalidate)" : "ok") : "WRONG");
+		       ok ? (fetch ? "ok (fb read barrier + texture cache invalidate; neither when nothing overlaps)" : "ok") : "WRONG");
 	}
+	bad |= fbw_check();
 	printf(bad ? "pass: FAILED\n" : "pass: ok\n");
 	return bad;
 }

@@ -144,8 +144,43 @@ int om_m8_emit_body(struct oa5_ring *r, const struct oa5_framebuffer *fb, const 
                     const struct oa5_prebaked *pb, int same_prog, const struct oa5_draw_state *ds,
                     const struct oa5_draw *d, struct oa5_addr scratch16);
 /* 1 when a draw of P gets the framebuffer-fetch barrier (its FS's code reads the render target,
- * oa5_fs_reads_fb; a [[color(n)]] argument alone is not enough) */
+ * oa5_fs_reads_fb; a [[color(n)]] argument alone is not enough). With g_om_fb_all set
+ * (render.c, OCEANMETAL_FB_BARRIER=all): every FS that declares a [[color(n)]] argument
+ * (OSC_F_FB_FETCH), the boot-115 behaviour */
 int om_m8_fb_barrier(const struct oa5_pipeline *p);
+extern int g_om_fb_all;
+/* om_m8_emit_ex with the barrier decided by the caller: BARRIER 1 emits the framebuffer-fetch
+ * barrier (after the sysmem prep, or, with CONT, plus the texture cache invalidate), 0 leaves it
+ * out. om_m8_emit_ex(...) is om_m8_emit_fb(..., om_m8_fb_barrier(p), ...). */
+int om_m8_emit_fb(struct oa5_ring *r, const struct oa5_framebuffer *fb, const struct oa5_pipeline *p,
+                  const struct oa5_prebaked *pb, int cont, int same_prog, int barrier,
+                  const struct oa5_draw_state *ds, const struct oa5_draw *d, struct oa5_addr scratch16);
+
+/* ---- which continued draws need the framebuffer-fetch barrier (docs/60fps-plan.md section 13)
+ *
+ * In sysmem a draw that reads the render target (framebuffer fetch) reads memory through the
+ * texture cache, behind the colour cache (CCU): the barrier (CCU flush + WFI, UCHE invalidate +
+ * WFI) makes the earlier draws' writes visible, and drains the GPU. A draw that starts a pass in
+ * the stream (not continued) comes after the previous draw's fini (CCU flushed) and its own
+ * restore (UCHE invalidated) and sysmem prep: nothing it reads is in a cache. A continued draw
+ * reads only its own pixels, so the barrier is needed only if a draw since the last colour flush
+ * (the pass's first draw in the stream, or the last barrier) wrote a pixel this draw can touch.
+ * Each draw's rectangle is its viewport intersected with its scissor (render.c gm_draw_rect: the
+ * emitter sets both as the screen and viewport scissors, so no pixel outside is written or
+ * read). The list holds the rectangles drawn since the last flush; more than OM_FBW_MAX merge into
+ * their bounding box (only ever larger: never a missed overlap). */
+#define OM_FBW_MAX 64
+struct om_fbw {
+	uint32_t n;
+	uint32_t r[OM_FBW_MAX][4];      /* x0, y0, x1, y1 (exclusive) */
+};
+/* does a draw whose FS reads the render target (FETCH) get the barrier? CONT: it continues the
+ * pass; OVERLAP: the overlap test is on (0: every reading draw gets it, as before); RECT: the
+ * draw's rectangle. Pure: om_fbw_note records the draw once it is placed */
+int om_fbw_need(const struct om_fbw *w, int fetch, int cont, int overlap, const uint32_t rect[4]);
+/* after a draw went into the stream: not CONT or BARRIER (a flush point): the list is RECT
+ * alone; otherwise RECT is added */
+void om_fbw_note(struct om_fbw *w, int cont, int barrier, const uint32_t rect[4]);
 /* dwords of the fini every om_m8_emit / om_m8_emit_ex draw ends with */
 uint32_t om_m8_fini_dwords(int markers);
 /* that fini again at DW (render.c: a continued draw that did not fit overwrote the previous

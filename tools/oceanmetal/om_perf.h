@@ -81,6 +81,11 @@ struct om_perf {
 	/* API 5 GPU-only hints: SUBMIT2 entries sent with OGPU_RES_GPU_ONLY and their bytes; post-GPU
 	 * invalidates sent with OGPU_SYNC_SWAP (the kernel leaves those of swap surfaces out) */
 	uint64_t go_hinted, go_hint_bytes, go_swap_invals, go_swap_bytes;
+	/* render.c: continued draws whose FS reads the render target but whose rectangle overlaps
+	 * nothing drawn since the last colour flush: no framebuffer-fetch barrier (om_fbw_need,
+	 * OCEANMETAL_FB_OVERLAP); blit.c: of blit_cpu, the generateMipmapsForTexture: and
+	 * fillBuffer: steps (the rest are copies the 2D engine cannot address) */
+	uint64_t fb_skipped, blit_cpu_mips, blit_cpu_fills;
 };
 
 #endif

@@ -2047,6 +2047,301 @@ ca_pattern_run(id dev, id q, id ps_blend, id ps_opaque, const struct ct_scene *s
 	return result("CoreAnimation pattern", pic && st_all == CB_COMPLETED);
 }
 
+/*
+ * "fb fetch overlap" (docs/60fps-plan.md section 13, render.c OCEANMETAL_FB_OVERLAP): a continued
+ * draw whose FS reads the render target gets the framebuffer-fetch barrier (a GPU drain) only when
+ * its rectangle (viewport x scissor) overlaps one drawn since the last colour flush. The frame: a
+ * full-screen wallpaper (the image-layer pipeline), then 40 cells of CoreAnimation's plus-darker
+ * colour fill (BpldA2Xhf/A1: fc_blend_function 26, fc_dest_count 1, blending off: the shader reads
+ * the destination itself; shstats.py --fb: "reads") in a 5x8 grid, each scissored to itself, then
+ * the same grid shifted by (64, 64): each shifted cell reads what four first-layer cells wrote.
+ * With the overlap test 2 barriers (the first cell of each layer), 78 left out; without (the old
+ * path, -oceanSetFbOverlap: NO) 80. Both frames must be identical pixel for pixel; the cells must
+ * depend on what is under them (a cell over the wallpaper, a cell over a cell and the wallpaper
+ * alone are three different colours: the reads happened and saw the earlier draws). GPU ms per
+ * frame for both: what the 78 drains cost.
+ *   mtl-probe: CA frame: fb fetch overlap: barriers 2 / left out 78 (old path 80 / 0), GPU per frame
+ *   X ms (old path Y ms); 1094400/1094400 pixels equal; wallpaper P, one cell Q, two cells R
+ *   (plus-darker estimate ...): PASS
+ */
+#define FO_CELLS 40
+static int
+fo_streq(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++, b++;
+	}
+	return *a == *b;
+}
+
+static id
+pld_pipeline(id dev)
+{
+	id url = ((id (*)(id, SEL, id))objc_msgSend)(cls("NSURL"), S("fileURLWithPath:"),
+	    str("/System/Library/Frameworks/QuartzCore.framework/default.metallib"));
+	id err = NULL;
+	id lib = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, S("newLibraryWithURL:error:"), url, &err);
+	if (lib == NULL) {
+		return NULL;
+	}
+	/* BpldA2Xhf/A1: the image-layer set without the image, plus-darker in the shader */
+	static const struct { const char *name; uint8_t v; } u8m[] = {
+		{ "fc_blend_function", 26 }, { "fc_dest_count", 1 }, { "fc_image_count", 0 }, { "fc_plane_count0", 0 },
+		{ "fc_texcoord_count0", 0 }, { "fc_texture_function", 0 },
+	};
+	static const char *const b0[] = { "fc_has_image_0A", "fc_has_lod_bias" };
+	id fcv = msg_id(msg_id(cls("MTLFunctionConstantValues"), "alloc"), "init");
+	for (unsigned i = 0; i < sizeof(pis_u8v); i++) {
+		uint8_t v = pis_u8v[i];
+		for (unsigned k = 0; k < sizeof(u8m) / sizeof(u8m[0]); k++) {
+			if (fo_streq(pis_u8[i], u8m[k].name)) {
+				v = u8m[k].v;
+			}
+		}
+		set_const(fcv, pis_u8[i], DT_UCHAR, v);
+	}
+	for (unsigned i = 0; i < sizeof(pis_b1v); i++) {
+		uint8_t v = pis_b1v[i];
+		for (unsigned k = 0; k < 2; k++) {
+			if (fo_streq(pis_b1[i], b0[k])) {
+				v = 0;
+			}
+		}
+		set_const(fcv, pis_b1[i], DT_BOOL, v);
+	}
+	uint8_t op[4] = { 0, 0, 0, 0 };
+	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(fcv, S("setConstantValue:type:withName:"), op,
+	    PF_UCHAR3, str("fc_color_opcodes0"));
+	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(fcv, S("setConstantValue:type:withName:"), op,
+	    PF_UCHAR3, str("fc_color_opcodes1"));
+	id vcv = msg_id(msg_id(cls("MTLFunctionConstantValues"), "alloc"), "init");
+	set_const(vcv, "fc_generic", DT_BOOL, 0);
+	set_const(vcv, "fc_texcoord_count0", DT_UCHAR, 0);
+	set_const(vcv, "fc_texcoord_count1", DT_UCHAR, 0);
+	set_const(vcv, "fc_vertex_layout", DT_UCHAR, 0);
+	id (*fn_cv)(id, SEL, id, id, id *) = (id (*)(id, SEL, id, id, id *))objc_msgSend;
+	id ff = fn_cv(lib, S("newFunctionWithName:constantValues:error:"), str("fixed_frag_lph_cph"), fcv, &err);
+	id vf = fn_cv(lib, S("newFunctionWithName:constantValues:error:"), str("fixed_vert_lph_spc"), vcv, &err);
+	id ps = NULL;
+	if (ff && vf) {
+		id pd = msg_id(msg_id(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+		msg_v_id(pd, "setVertexFunction:", vf);
+		msg_v_id(pd, "setFragmentFunction:", ff);
+		id ca = msg_id_u64(msg_id(pd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+		msg_v_u64(ca, "setPixelFormat:", PF_BGRA8);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(ca, S("setBlendingEnabled:"), NO);
+		id vd = msg_id(cls("MTLVertexDescriptor"), "vertexDescriptor");
+		id as = msg_id(vd, "attributes");
+		static const uint64_t fmt[4] = { VF_FLOAT4, 0, 0, VF_HALF4 }, off[4] = { 0, 0, 0, 24 };
+		for (uint64_t a = 0; a < 4; a++) {
+			if (fmt[a]) {
+				id at = msg_id_u64(as, "objectAtIndexedSubscript:", a);
+				msg_v_u64(at, "setFormat:", fmt[a]);
+				msg_v_u64(at, "setOffset:", off[a]);
+				msg_v_u64(at, "setBufferIndex:", 0);
+			}
+		}
+		msg_v_u64(msg_id_u64(msg_id(vd, "layouts"), "objectAtIndexedSubscript:", 0), "setStride:", sizeof(struct ct_vtx));
+		msg_v_id(pd, "setVertexDescriptor:", vd);
+		ps = ((id (*)(id, SEL, id, id *))objc_msgSend)(dev, S("newRenderPipelineStateWithDescriptor:error:"), pd, &err);
+		msg_v(pd, "release");
+	}
+	id objs[] = { ff, vf, fcv, vcv, lib };
+	for (unsigned i = 0; i < 5; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return ps;
+}
+
+/* cell K of LAYER (0: the grid, 1: shifted by (64, 64)) */
+static struct sc4
+fo_cell(uint32_t layer, uint32_t k)
+{
+	struct sc4 r = { 16 + (k % 5) * 136 + layer * 64, 16 + (k / 5) * 148 + layer * 64, CT_ICON, CT_ICON };
+	return r;
+}
+
+static id
+fo_frame(id q, id tex, id ps_wall, id ps_pld, const struct ct_scene *sc, id vb, id ib)
+{
+	id cb = msg_id(q, "commandBuffer");
+	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", tex);
+	msg_v_u64(ca, "setLoadAction:", LOAD_CLEAR);
+	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+	struct cc4 black = { 0, 0, 0, 1 };
+	((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), black);
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	struct vp6 vp = { 0, 0, CT_W, CT_H, 0, 1 };
+	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_tex)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	void (*draw)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t) =
+	    (void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend;
+	void (*set_sc)(id, SEL, struct sc4) = (void (*)(id, SEL, struct sc4))objc_msgSend;
+	/* the wallpaper: quad 0 of the CA frame's geometry, the image-layer pipeline */
+	msg_v_id(enc, "setRenderPipelineState:", ps_wall);
+	set_buf(enc, S("setVertexBuffer:offset:atIndex:"), sc->vb, 0, 0);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->mvp, sizeof(sc->mvp), 2);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), sc->texmat, sizeof(sc->texmat), 3);
+	set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &sc->lod, sizeof(sc->lod), 2);
+	set_tex(enc, S("setFragmentSamplerState:atIndex:"), sc->samp, 0);
+	set_tex(enc, S("setFragmentTexture:atIndex:"), sc->wall, 3);
+	draw(enc, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6,
+	    IDX_UINT16, sc->ib, 0);
+	/* the plus-darker cells, each scissored to itself */
+	msg_v_id(enc, "setRenderPipelineState:", ps_pld);
+	set_buf(enc, S("setVertexBuffer:offset:atIndex:"), vb, 0, 0);
+	for (uint32_t layer = 0; layer < 2; layer++) {
+		for (uint32_t k = 0; k < FO_CELLS; k++) {
+			set_sc(enc, S("setScissorRect:"), fo_cell(layer, k));
+			draw(enc, S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE,
+			    6, IDX_UINT16, ib, (layer * FO_CELLS + k) * 12u);
+		}
+	}
+	msg_v(enc, "endEncoding");
+	return cb;
+}
+
+/* NFRAMES frames into TEX, GPU ms per frame; *BARS / *LEFT the driver's fb barrier counters over them */
+static double
+fo_run(id dev, id q, id tex, id ps_wall, id ps_pld, const struct ct_scene *sc, id vb, id ib, int nframes,
+    uint64_t *status, uint64_t *bars, uint64_t *left)
+{
+	double (*md)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+	const struct om_perf *live = perf_live(dev);
+	struct om_perf a, b;
+	__builtin_memset(&a, 0, sizeof(a));
+	__builtin_memset(&b, 0, sizeof(b));
+	perf_snap(live, &a);
+	double gpu = 0;
+	for (int f = 0; f < nframes; f++) {
+		void *pool = objc_autoreleasePoolPush();
+		id cb = fo_frame(q, tex, ps_wall, ps_pld, sc, vb, ib);
+		msg_v(cb, "commit");
+		msg_v(cb, "waitUntilCompleted");
+		gpu += (md(cb, S("GPUEndTime")) - md(cb, S("GPUStartTime"))) * 1000.0;
+		if (msg_u64(cb, "status") != CB_COMPLETED) {
+			*status = msg_u64(cb, "status");
+		}
+		objc_autoreleasePoolPop(pool);
+	}
+	perf_snap(live, &b);
+	*bars = (b.fb_barriers - a.fb_barriers) / (uint64_t)nframes;
+	*left = (b.fb_skipped - a.fb_skipped) / (uint64_t)nframes;
+	return gpu / nframes;
+}
+
+static uint32_t *
+fo_read(id tex)
+{
+	uint32_t *px = malloc((size_t)CT_W * CT_H * 4u);
+	if (px) {
+		struct region rg = { 0, 0, 0, CT_W, CT_H, 1 };
+		((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(tex,
+		    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px, (uint64_t)CT_W * 4u, rg, 0);
+	}
+	return px;
+}
+
+static int
+ca_fb_overlap(id dev, id q, id ps_wall, const struct ct_scene *sc0)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetFbOverlap:")) || perf_live(dev) == NULL) {
+		return result("fb fetch overlap (no -oceanSetFbOverlap: or -oceanPerfCounters)", 0);
+	}
+	/* the cells' quads in NDC, colour (0.8, 0.8, 0.8, 1) premultiplied */
+	static struct ct_vtx v[2 * FO_CELLS * 4];
+	static uint16_t ix[2 * FO_CELLS * 6];
+	for (uint32_t c = 0; c < 2 * FO_CELLS; c++) {
+		struct sc4 r = fo_cell(c / FO_CELLS, c % FO_CELLS);
+		for (uint32_t k = 0; k < 4; k++) {
+			struct ct_vtx *p = &v[c * 4 + k];
+			float x = (float)(r.x + ((k & 1) ? r.w : 0)), y = (float)(r.y + ((k & 2) ? r.h : 0));
+			p->pos[0] = x / CT_W * 2 - 1;
+			p->pos[1] = 1 - y / CT_H * 2;
+			p->pos[2] = 0;
+			p->pos[3] = 1;
+			p->uv[0] = p->uv[1] = 0;
+			p->color[0] = p->color[1] = p->color[2] = 0x3a66;      /* half 0.8 */
+			p->color[3] = 0x3c00;
+		}
+		static const uint16_t q6[6] = { 0, 1, 2, 2, 1, 3 };
+		for (uint32_t k = 0; k < 6; k++) {
+			ix[c * 6 + k] = (uint16_t)(c * 4 + q6[k]);
+		}
+	}
+	id (*newbuf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	id vb = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
+	id ib = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+	struct ct_scene sc = *sc0;
+	sc.wall = ct_texture(dev, 256, 512, 0xffc0a080u);     /* R 0xc0, G 0xa0, B 0x80 */
+	id pld = pld_pipeline(dev);
+	id tex = new_tex(dev, PF_BGRA8, CT_W, CT_H, 0);
+	int ok = vb && ib && sc.wall && pld && tex;
+	uint64_t st = CB_COMPLETED, bars = 0, left = 0, obars = 0, oleft = 0, same = 0, n = 0;
+	double t_new = 0, t_old = 0;
+	uint32_t pw = 0, p1 = 0, p2 = 0;
+	if (ok) {
+		void (*set_ov)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))objc_msgSend;
+		uint64_t b_, l_;
+		(void)fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 1, &st, &b_, &l_);      /* warm up */
+		set_ov(dev, S("oceanSetFbOverlap:"), NO);
+		t_old = fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 10, &st, &obars, &oleft);
+		uint32_t *old = fo_read(tex);
+		set_ov(dev, S("oceanSetFbOverlap:"), YES);
+		t_new = fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 10, &st, &bars, &left);
+		uint32_t *cur = fo_read(tex);
+		for (size_t i = 0; old && cur && i < (size_t)CT_W * CT_H; i++) {
+			same += old[i] == cur[i];
+			n++;
+		}
+		if (cur) {
+			pw = cur[5 * CT_W + 5];                 /* outside every cell */
+			p1 = cur[30 * CT_W + 30];               /* first-layer cell 0 only */
+			p2 = cur[100 * CT_W + 100];             /* cell 0 of both layers */
+		}
+		free(old);
+		free(cur);
+	}
+	/* informative: plus-darker of opaque colours is max(0, d + s - 1) per channel (s = 0.8) */
+	uint32_t est1 = 0xff000000u, est2 = 0xff000000u;
+	for (int ch = 0; ch < 3; ch++) {
+		int d = (int)((0xffc0a080u >> (8 * ch)) & 0xffu), e1 = d - 51, e2 = d - 102;
+		est1 |= (uint32_t)(e1 < 0 ? 0 : e1) << (8 * ch);
+		est2 |= (uint32_t)(e2 < 0 ? 0 : e2) << (8 * ch);
+	}
+	sayu("mtl-probe: CA frame: fb fetch overlap: barriers ", bars);
+	sayu(" / left out ", left);
+	sayu(" (old path ", obars);
+	sayu(" / ", oleft);
+	say_ms3("), GPU per frame", t_new);
+	say_ms3(" ms (old path", t_old);
+	sayu(" ms); ", same);
+	sayu("/", n);
+	sayx(" pixels equal; wallpaper ", pw);
+	sayx(", one cell ", p1);
+	sayx(", two cells ", p2);
+	sayx(" (plus-darker estimate ", est1);
+	sayx(" / ", est2);
+	sayu("), status ", st);
+	say("\n");
+	ok &= st == CB_COMPLETED && n == (uint64_t)CT_W * CT_H && same == n && obars >= 2 * FO_CELLS && oleft == 0 &&
+	      bars + left == obars && left > 0 && pw == 0xffc0a080u && p1 != pw && p2 != pw && p2 != p1;
+	id objs[] = { vb, ib, sc.wall, pld, tex };
+	for (unsigned i = 0; i < 5; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return result("fb fetch overlap", ok);
+}
+
 int g_ca_timing = 1;    /* mtl-probe.c --no-ca-timing */
 
 static int
@@ -2101,6 +2396,7 @@ ca_timing(id dev, id q)
 		ok &= ca_timing_run(dev, q, "specialised TimgA2Xhf_Isrc/A1", ps, &sc, 30);
 		ok &= ca_scan_dirty(dev, q, ps, &sc);
 		ok &= ca_tiled_target(dev, q, ps, &sc);
+		ok &= ca_fb_overlap(dev, q, ps, &sc);
 		ok &= ca_tiled_scanout(dev, q, ps, &sc);
 		ok &= ca_gmem_small(dev, q, ps, &sc);
 		/* the same draws with the old draw path (restore, prep and program per draw): isolates

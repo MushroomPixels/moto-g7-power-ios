@@ -97,8 +97,10 @@ new_step(void (*run)(struct om_step *), id src, id dst)
 	return st;
 }
 
+enum { REC_COPY, REC_MIPS, REC_FILL };
+
 static void
-record(id self, struct om_step *st, const char *what)
+record_kind(id self, struct om_step *st, const char *what, int kind)
 {
 	struct om_cb *c = blit_cb(self);
 	if (c == NULL) {
@@ -120,10 +122,21 @@ record(id self, struct om_step *st, const char *what)
 	}
 	if (cb_add_step(c, st)) {
 		OM_PERF_ADD(blit_cpu, 1);
+		if (kind == REC_MIPS) {
+			OM_PERF_ADD(blit_cpu_mips, 1);
+		} else if (kind == REC_FILL) {
+			OM_PERF_ADD(blit_cpu_fills, 1);
+		}
 		if (!blit_cpu_only() && __atomic_fetch_add(&g_nlog_cpu, 1, __ATOMIC_RELAXED) < 4) {
 			om_log("blit: on the CPU (a step between GPU ranges: the GPU drains first; the first 4 logged): ", what);
 		}
 	}
+}
+
+static void
+record(id self, struct om_step *st, const char *what)
+{
+	record_kind(self, st, what, REC_COPY);
 }
 
 static void
@@ -717,7 +730,7 @@ blit_fill(id self, SEL _cmd, id buf, struct ns_range rg, uint8_t v)
 		st->a[1] = rg.len;
 		st->a[2] = v;
 	}
-	record(self, st, "fillBuffer:range:value:");
+	record_kind(self, st, "fillBuffer:range:value:", REC_FILL);
 }
 
 /* buffer <-> texture. a[0] boff a[1] bpr a[2] bpi a[3..5] size a[6] slice a[7] level a[8..10] origin; a[11] to_tex */
@@ -960,7 +973,24 @@ blit_generateMipmaps(id self, SEL _cmd, id tex)
 	if (t == NULL || t->levels < 2) {
 		return;         /* nothing to generate */
 	}
-	record(self, new_step(run_mipmaps, NULL, tex), "generateMipmapsForTexture:");
+	/* the only CPU step left in backboardd's frames (boots 147-162): which textures, to size a GPU
+	 * path (docs/60fps-plan.md section 13) */
+	static uint32_t g_nmip;
+	if (__atomic_fetch_add(&g_nmip, 1, __ATOMIC_RELAXED) < 8) {
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "blit: generateMipmapsForTexture: on the CPU (the first 8 logged): ");
+		put_u(&l, t->w);
+		put_s(&l, "x");
+		put_u(&l, t->ht);
+		put_s(&l, " format ");
+		put_u(&l, t->fmt);
+		put_s(&l, ", ");
+		put_u(&l, t->levels);
+		put_s(&l, t->surf ? " levels, IOSurface" : " levels");
+		line_emit(&l);
+	}
+	record_kind(self, new_step(run_mipmaps, NULL, tex), "generateMipmapsForTexture:", REC_MIPS);
 }
 
 /* ------------------------------------------------------------ registration */

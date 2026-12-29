@@ -223,6 +223,10 @@ struct om_res {
 	/* imports (cmdbuf.c seed_skip): the IOSurface seed read before the last kernel clean, and
 	 * g_gpu_gen + 1 of that clean (0: never cleaned) */
 	uint32_t cl_seed, cl_gen;
+	/* OCEANMETAL_SEED_SKIP: a sampled hash of the CPU view at that seed read, and 1 once the
+	 * contents changed without a seed bump (a writer that does not lock: never skipped again) */
+	uint64_t cl_hash;
+	int seed_bad;
 	/* the display's own memory (OM_SURF_SCANOUT, surface.c om_scanout_id): the GPU draws into a
 	 * private copy (r->cpu is its cached mapping), published into the plane when the command
 	 * buffer is done (om_surf_publish) instead of half-drawn frames reaching the panel */

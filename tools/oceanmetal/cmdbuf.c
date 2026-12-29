@@ -1819,13 +1819,45 @@ om_seed_skip_on(void)
 	return o;
 }
 
-/* sched lock held: before the list is split; SEEDS[i] gets the seed of each read import */
+/*
+ * Boots 149/150 (seed skip on): Control Center's buttons cut by a horizontal band and its
+ * "Not Playing" text missing: some writer changes its surfaces without a seed bump (no locked
+ * unlock reaches SweetSurface's trapUnlock). Which one is not known; the seed alone is not
+ * enough. So a sampled hash of the surface's CPU view (one 8-byte word every SEED_STRIDE bytes,
+ * at most SEED_SAMPLES: the CPU caches are coherent, so a write still in another core's cache is
+ * seen) must match too, and a surface whose hash changed under an unchanged seed is never skipped
+ * again (logged: "changed without a seed bump"). A small change between two samples can still
+ * be missed: SEED_SKIP stays opt-in.
+ */
+#define SEED_SAMPLES 256u
+static uint64_t
+seed_hash(const struct om_res *r)
+{
+	const uint8_t *p = r->cpu;
+	uint64_t len = r->len & ~7ull;
+	if (p == NULL || len == 0) {
+		return 0;
+	}
+	uint64_t stride = len / SEED_SAMPLES;
+	stride = stride < 64u ? 64u : stride & ~7ull;
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (uint64_t o = 0; o < len; o += stride) {
+		h = (h ^ *(const volatile uint64_t *)(const void *)(p + o)) * 0x100000001b3ull;
+	}
+	return (h ^ *(const volatile uint64_t *)(const void *)(p + len - 8)) * 0x100000001b3ull;
+}
+
+static uint32_t g_seed_bad_logged;
+
+/* sched lock held: before the list is split; SEEDS[i] / HASHES[i] get the seed and the sampled
+ * hash of each read import */
 static void
-seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds)
+seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds, uint64_t *hashes)
 {
 	int on = om_seed_skip_on();
 	for (uint32_t i = 0; i < n; i++) {
 		seeds[i] = 0;
+		hashes[i] = 0;
 		if (i >= c->ntargets || !in[i].import || in[i].written) {
 			continue;
 		}
@@ -1836,23 +1868,48 @@ seed_skip(struct om_cb *c, struct om_resin *in, uint32_t n, uint32_t *seeds)
 		OM_PERF_ADD(res_read_imports, 1);
 		uint32_t sd = IOSurfaceGetSeed(r->surf);
 		seeds[i] = sd;
-		if (on && !r->dirty && r->cl_gen == g_gpu_gen + 1 && r->cl_seed == sd) {
-			in[i].import = 0;       /* neither listed nor cleaned by us: nothing changed it */
-			OM_PERF_ADD(res_seed_skips, 1);
-			OM_PERF_ADD(res_seed_skip_bytes, r->len);
+		if (!on || r->seed_bad) {
+			continue;
 		}
+		uint64_t hs = seed_hash(r);
+		hashes[i] = hs;
+		if (r->dirty || r->cl_gen != g_gpu_gen + 1 || r->cl_seed != sd) {
+			continue;
+		}
+		if (hs != r->cl_hash) {
+			r->seed_bad = 1;        /* changed under the same seed: this writer does not bump it */
+			if (__atomic_fetch_add(&g_seed_bad_logged, 1, __ATOMIC_RELAXED) < 16) {
+				struct line l;
+				line_begin(&l);
+				put_s(&l, "seed skip: IOSurface ");
+				put_u(&l, IOSurfaceGetID(r->surf));
+				put_s(&l, " (");
+				put_u(&l, r->w);
+				put_s(&l, "x");
+				put_u(&l, r->ht);
+				put_s(&l, ", ");
+				put_u(&l, r->len >> 10);
+				put_s(&l, " KB) changed without a seed bump: cleaned every time from now on");
+				line_emit(&l);
+			}
+			continue;
+		}
+		in[i].import = 0;       /* neither listed nor cleaned by us: nothing changed it */
+		OM_PERF_ADD(res_seed_skips, 1);
+		OM_PERF_ADD(res_seed_skip_bytes, r->len);
 	}
 }
 
 /* after a successful submit: the read imports the kernel (listed) or the driver cleaned now hold
- * what their seed SEEDS[i] says */
+ * what their seed SEEDS[i] (and hash HASHES[i]) says */
 static void
-seed_cleaned(struct om_cb *c, const struct om_resin *in, uint32_t n, const uint32_t *seeds)
+seed_cleaned(struct om_cb *c, const struct om_resin *in, uint32_t n, const uint32_t *seeds, const uint64_t *hashes)
 {
 	for (uint32_t i = 0; i < n && i < c->ntargets; i++) {
 		struct om_res *r = om_root(c->targets[i]);
 		if (in[i].import && !in[i].written && r->surf) {
 			r->cl_seed = seeds[i];
+			r->cl_hash = hashes[i];
 			r->cl_gen = g_gpu_gen + 1;
 		} else if (in[i].import && in[i].written) {
 			r->cl_gen = 0;  /* the GPU writes it: clean it again before the next read */
@@ -1891,8 +1948,9 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 	struct om_resent res[OM_MAXRES];
 	int unfenced = 0;
 	static uint32_t seeds[CB_RESIN];
+	static uint64_t hashes[CB_RESIN];
 	uint32_t nin = k2 ? cb_resin(c, in) : 0;
-	seed_skip(c, in, nin, seeds);
+	seed_skip(c, in, nin, seeds, hashes);
 	int nres = k2 ? om_reslist_split(in, nin, res, OM_MAXRES, drv, &unfenced) : 0;
 	uint32_t *src, ch_h, ch_gen, ch_off;
 	if (!cb_chunk_of(c, sg->from, sg->to, &src, &ch_h, &ch_gen, &ch_off)) {
@@ -1978,7 +2036,7 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		s = sb.seq;
 	} else {
 		c->nsubmit2++;
-		seed_cleaned(c, in, nin, seeds);
+		seed_cleaned(c, in, nin, seeds, hashes);
 	}
 	if (!ref) {
 		om_ibring_push(&g_ibr, (uint64_t)off, (uint64_t)n * 4u, s);

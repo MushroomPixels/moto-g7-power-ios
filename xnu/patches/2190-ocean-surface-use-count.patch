@@ -1,0 +1,299 @@
+ocean: IOSurface use counts (traps 0/1), so pooled surfaces in use are not handed out again
+
+The HEIC wallpaper (7400, 512x512 HEVC tiles) is drawn with tile-shaped
+blocks: some black, some showing another tile's pixels. CollectionsPoster
+makes exactly one 512x512 '420f' tile surface (and one 512x512 BGRA) per
+layer for all of its 9-12 tiles.
+
+IOSurface.framework (iOS 16.7, 20H392) keeps a use count per
+IOSurfaceClient and category (client + 8, two u32) and calls trap 0
+(id, category) when it goes 0 -> 1 and trap 1 when it goes 1 -> 0
+(IOSurfaceClientIncrementUseCountForCategory /
+DecrementUseCountForCategory). IOSurfaceIsInUse / IOSurfaceClientIsInUse
+read the u64 at +0x18 of the shared state page (IsInUseForCategory one u32
+of it): the count over all tasks, which the kernel has to keep. Both traps
+returned success and did nothing, so every surface read as not in use
+(only SweetFramebuffer's display holds, which add to the same word).
+
+CMPhoto's surface pool hands a free-list surface out again only when
+IOSurfaceIsInUse says no (CMPhotoSurfacePoolCreateImageSurfaceWithAlignment;
+Pool_MarkBufferAsUsed increments the use count, as does
+CMPhotoCreateCGImageWithPixelBuffer for the CGImage it wraps around a
+surface), and CoreVideo's CVPixelBufferBacking::okToReuse does the same
+for CVPixelBufferPool. A tile or image surface still held by a decode,
+a conversion or a CGImage was therefore reused at once.
+
+Now each view (SweetSurfaceRef: one task's mapping of a surface) counts
+the uses it holds per category, and the state page word is the sum over
+all views (atomic adds on the kernel mapping). Trap 1 for a category this
+task does not hold is ignored (logged). A view gives its uses back when it
+is released (trap 5) or freed (the task's user client closes), so a task
+that dies holding a surface does not leave it in use forever.
+
+boot-arg sweetsurf_use=0 makes both traps do nothing again.
+
+Log: "SWEET SURF: use counts kept (state page +0x18, patch 2190; ...)" at
+start; the first 4 use count changes of each of the first 12 process
+names (64 lines at most, within the first 200000 changes)
+"SWEET SURF: use: PROC +1|-1 id N category C -> TOTAL (this task H)",
+or "... no such surface in this task" / "... none held by this task,
+ignored"; up to 16 "SWEET SURF: use: id N released with A/B uses held,
+given back -> X/Y".
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -101,6 +101,7 @@
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u32 per use category (0, 1): use count of all tasks (patch 2190) */
+ #define SWEET_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+ #define SWEET_SURFACE_STATE_YCBCR       0x24    /* u32 */
+ #define SWEET_SURFACE_STATE_VSIZE       0x28    /* u32 room the values need when fetched, 0: none */
+@@ -687,18 +688,129 @@
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      use[2];       /* patch 2190: use counts (traps 0 / 1) this view holds, per category */
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view */
+ 	bool          released;     /* released: only its state page stays mapped (fZombies) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { use[0] = use[1] = 0; detached = false; released = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
++/*
++ * Patch 2190: IOSurface use counts.
++ *
++ * IOSurface.framework (iOS 16.7) keeps a use count per IOSurfaceClient and
++ * category (client + 8: u32 category 0, u32 category 1) and calls trap 0
++ * (id, category) when its count goes 0 -> 1 and trap 1 when it goes 1 -> 0.
++ * IOSurfaceIsInUse / IOSurfaceClientIsInUse read the u64 at +0x18 of the
++ * shared state page (IsInUseForCategory: one u32 of it), i.e. the count of
++ * every task, which only the kernel can keep. The traps did nothing, so every
++ * surface read as not in use (only SweetFramebuffer's display holds counted).
++ * CMPhoto's surface pool (CMPhotoSurfacePoolCreateImageSurfaceWithAlignment,
++ * Pool_MarkBufferAsUsed) and CoreVideo's CVPixelBufferBacking::okToReuse hand
++ * a pooled surface out again only when it is not in use: a tile or image
++ * surface still held (by a CGImage, a decode or a conversion in flight) was
++ * reused at once. That is the HEIC wallpaper's 512x512 blocks: one 420f tile
++ * surface per layer for all its tiles, tiles black or with another tile's
++ * pixels.
++ *
++ * Now each view (task) counts what it holds; the state page word is the sum
++ * over all views (plus the display's holds, same word). A view's counts are
++ * given back when it is released (trap 5, or the task's user client closes:
++ * a task that dies holding a surface does not leave it in use forever).
++ * boot-arg sweetsurf_use=0: the traps do nothing again (the old behaviour).
++ */
++static int sweet_surface_use_on = -1;
++
++static bool
++sweet_surface_use_enabled(void)
++{
++	if (sweet_surface_use_on < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("sweetsurf_use", &v, sizeof(v));
++		sweet_surface_use_on = v != 0;
++	}
++	return sweet_surface_use_on != 0;
++}
++
++static volatile SInt32 *
++sweet_surface_use_word(SweetSurface *s, uint32_t category)
++{
++	return (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE + 4 * category);
++}
++
++static uint32_t sweet_surface_drop_logged;      /* "released with uses held" lines so far (16 at most) */
++static uint32_t sweet_surface_use_logged;       /* use count change lines so far (64 at most) */
++static char     sweet_surface_use_names[12][32];
++static uint8_t  sweet_surface_use_counts[12];
++static uint32_t sweet_surface_use_seen;         /* use count changes looked at for the log */
++
++/*
++ * Log this use count change? The first 4 of each of the first 12 task names
++ * (sweet_surface_lock), in the first 200000 changes (minutes of backboardd's
++ * command buffers) and 64 lines at most.
++ */
++static bool
++sweet_surface_use_log_ok(const char *name)
++{
++	if (sweet_surface_use_logged >= 64) {
++		return false;
++	}
++	if (++sweet_surface_use_seen > 200000) {
++		sweet_surface_use_logged = 64;
++		return false;
++	}
++	bool ok = false, room = false, more = false;
++	IOLockLock(sweet_surface_lock);
++	for (uint32_t i = 0; i < 12; i++) {
++		if (sweet_surface_use_names[i][0] == 0) {
++			strlcpy(sweet_surface_use_names[i], name, sizeof(sweet_surface_use_names[i]));
++		}
++		if (strcmp(sweet_surface_use_names[i], name) == 0) {
++			ok = sweet_surface_use_counts[i] < 4;
++			if (ok) {
++				sweet_surface_use_counts[i]++;
++			}
++			room = true;
++			break;
++		}
++		more |= sweet_surface_use_counts[i] < 4;
++	}
++	if (ok) {
++		sweet_surface_use_logged++;
++	} else if (!room && !more) {
++		sweet_surface_use_logged = 64;  /* every slot used up: stop looking */
++	}
++	IOLockUnlock(sweet_surface_lock);
++	return ok;
++}
++
++/* Give back the use counts this view still holds (its client's fLock held, or the view is private). */
++static void
++sweet_ref_drop_use(SweetSurfaceRef *ref)
++{
++	if (ref->surface != NULL && (ref->use[0] != 0 || ref->use[1] != 0)) {
++		for (uint32_t c = 0; c < 2; c++) {
++			if (ref->use[c] != 0) {
++				OSAddAtomic(-(SInt32)ref->use[c], sweet_surface_use_word(ref->surface, c));
++			}
++		}
++		if (sweet_surface_drop_logged < 16) {
++			sweet_surface_drop_logged++;
++			IOLog("SWEET SURF: use: id %u released with %u/%u uses held, given back -> %d/%d\n", ref->surface->id,
++			    ref->use[0], ref->use[1], (int)*sweet_surface_use_word(ref->surface, 0),
++			    (int)*sweet_surface_use_word(ref->surface, 1));
++		}
++	}
++	ref->use[0] = ref->use[1] = 0;
++}
++
+ void
+ SweetSurfaceRef::free()
+ {
++	sweet_ref_drop_use(this);
+ 	/* topaz debug: which views go away, where their state pages were (match a crash address) */
+ 	static uint32_t dropped;
+ 	if (state != NULL && surface != NULL && dropped < 4000) {
+@@ -741,6 +853,8 @@
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	IOLog("SWEET SURF: use counts %s (state page +0x18, patch 2190; boot-arg sweetsurf_use=0 turns them off)\n",
++	    sweet_surface_use_enabled() ? "kept" : "OFF");
+ 	return true;
+ }
+ 
+@@ -769,7 +883,9 @@
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uint32_t id, uint32_t category, bool increment);
++	IOReturn trapUseIncrement(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUseDecrement(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1651,11 +1767,72 @@
+ 	}
+ }
+ 
++/*
++ * Patch 2190: trap 0 / 1, one use of surface id more / less by this task (the
++ * framework calls them when its client's count leaves / reaches 0). The view
++ * that holds uses is the one not being released, else the detached one.
++ */
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
++IOSurfaceRootUserClient::useCount(uint32_t id, uint32_t category, bool increment)
+ {
+-	return kIOReturnSuccess;
++	if (!sweet_surface_use_enabled()) {
++		return kIOReturnSuccess;
++	}
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = kIOReturnSuccess;
++	int32_t total = 0;
++	uint32_t held = 0;
++	bool underrun = false;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	SweetSurfaceRef *other = findRef(id, NULL, true);
++	if (ref == NULL || (!increment && ref->use[category] == 0 && other != NULL)) {
++		ref = other;
++	}
++	if (ref == NULL || ref->surface == NULL) {
++		ret = kIOReturnNotFound;
++	} else if (increment) {
++		ref->use[category]++;
++		total = OSAddAtomic(1, sweet_surface_use_word(ref->surface, category)) + 1;
++		held = ref->use[category];
++	} else if (ref->use[category] == 0) {
++		underrun = true;        /* this task holds none: nothing to give back */
++	} else {
++		ref->use[category]--;
++		total = OSAddAtomic(-1, sweet_surface_use_word(ref->surface, category)) - 1;
++		held = ref->use[category];
++	}
++	IOLockUnlock(fLock);
++	char name[32] = "";
++	if (sweet_surface_use_logged < 64) {
++		proc_selfname(name, sizeof(name));
++	}
++	if (sweet_surface_use_logged < 64 && sweet_surface_use_log_ok(name)) {
++		if (ret != kIOReturnSuccess) {
++			IOLog("SWEET SURF: use: %s %s id %u category %u: no such surface in this task\n", name,
++			    increment ? "+1" : "-1", id, category);
++		} else if (underrun) {
++			IOLog("SWEET SURF: use: %s -1 id %u category %u: none held by this task, ignored\n", name, id, category);
++		} else {
++			IOLog("SWEET SURF: use: %s %s id %u category %u -> %d (this task %u)\n", name, increment ? "+1" : "-1",
++			    id, category, (int)total, held);
++		}
++	}
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseIncrement(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, true);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseDecrement(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, false);
+ }
+ 
+ static IOReturn
+@@ -1753,6 +1930,7 @@
+ 		 * their page (16 KB each), the oldest goes first.
+ 		 */
+ 		OSSafeReleaseNULL(ref->data);
++		sweet_ref_drop_use(ref);        /* patch 2190: what this view still held */
+ 		sweet_surface_put(ref->surface);
+ 		ref->released = true;
+ 		ref->detached = false;
+@@ -1779,8 +1957,8 @@
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseIncrement },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseDecrement },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	/*

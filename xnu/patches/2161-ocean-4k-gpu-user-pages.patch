@@ -1,0 +1,118 @@
+ocean: 4 KiB build (TOPAZ_4K): GPU buffers in whole user pages, no 16 KiB constants
+
+On the 4 KiB kernel a 64-bit task's vm_map still has 16 KiB pages
+(mach_loader.c sets SIXTEENK_PAGE_SHIFT over the 4 KiB pmap), so kernel
+PAGE_SIZE is no longer the page size userland maps with.
+- ocean_gpudev od_alloc (OGPU_ALLOC): round the size to, and align the
+  buffer on, the larger of PAGE_SIZE and the caller's map page size.
+  OGPU_MAP maps a buffer into the task with IOKit page by page; a 4 KiB
+  buffer in a 16 KiB task page would show the task the physical memory
+  next to it. Same size and alignment as before on the 16 KiB kernel;
+  kernel self-tests (kernel_map) get PAGE_SIZE.
+- TopazAdreno table_alloc (boot-arg gpu=1 only): the chunk counter started
+  at 4, "full" only for 16 KiB pages; on 4 KiB no chunk was ever allocated
+  and the first SMMU table pointed at 0x4000. Start at PAGE_SIZE / 4096.
+- ocean_rpm / ocean_wcnss MMIO helpers: trunc_page instead of a 16 KiB
+  mask (it was correct on both, it only mapped more than needed).
+- Comment: imports are 4 KiB aligned on both builds.
+SweetSurface keeps its 16 KiB user page (SWEET_UPAGE): right for the
+16 KiB task maps on both kernels.
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 38e8539..a1f9f67 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -88,6 +88,7 @@
+ #include <mach/vm_param.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <vm/vm_map.h>
+ #include <arm/caches_internal.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -385,7 +386,18 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 	if (size == 0 || size > OD_MAXSIZE) {
+ 		return EINVAL;
+ 	}
+-	vm_size_t sz = round_page(size);
++	/*
++	 * Whole pages of the caller's map: a 64-bit task's VM page is 16 KiB
++	 * even on the 4 KiB kernel (TOPAZ_4K; mach_loader), and OGPU_MAP maps
++	 * the buffer into it page by page, so a smaller or unaligned buffer
++	 * would show the task the physical memory next to it. On the 16 KiB
++	 * kernel this is PAGE_SIZE, as before.
++	 */
++	vm_size_t up = PAGE_SIZE;
++	if ((vm_size_t)vm_map_page_size(current_map()) > up) {
++		up = (vm_size_t)vm_map_page_size(current_map());
++	}
++	vm_size_t sz = (vm_size_t)((size + up - 1) & ~((uint64_t)up - 1));
+ 	if (od_total + sz > OD_MAXTOTAL) {
+ 		return ENOMEM;
+ 	}
+@@ -394,7 +406,7 @@ od_alloc(uint64_t size, uint32_t *handle, uint64_t *pa, unsigned owner)
+ 		return ENOSPC;
+ 	}
+ 	vm_offset_t va = 0;
+-	if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
++	if (kmem_alloc_contig(kernel_map, &va, sz, up - 1, 0, 0, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+@@ -778,10 +790,11 @@ od_import(struct ogpu_import *im, unsigned owner)
+ 		return EINVAL;
+ 	}
+ 	/*
+-	 * The SMMU maps 4 KB pages, xnu's pages are 16 KB: the boot framebuffer
+-	 * starts at 0x90001000 on this phone (boot 84: PAGE_MASK made it ENOTSUP),
+-	 * so imports need only 4 KB alignment. A user mapping of such an import
+-	 * covers the whole 16 KB pages around it (IOKit adds the offset).
++	 * The SMMU maps 4 KB pages, xnu's pages (and a 64-bit task's, on both
++	 * builds) may be larger: the boot framebuffer starts at 0x90001000 on
++	 * this phone (boot 84: PAGE_MASK made it ENOTSUP), so imports need only
++	 * 4 KB alignment. A user mapping of such an import covers the whole
++	 * task pages around it (IOKit adds the offset).
+ 	 */
+ 	if ((pa & 0xfffull) != 0) {
+ 		ocean_gpu_surface_release(ref);
+diff --git a/bsd/dev/ocean_rpm.c b/bsd/dev/ocean_rpm.c
+index 26d29f8..5012508 100644
+--- a/bsd/dev/ocean_rpm.c
++++ b/bsd/dev/ocean_rpm.c
+@@ -96,7 +96,7 @@ or_map(uint32_t pa, uint32_t size)
+ 	if (pa >= OR_SMEM_PA && pa + size <= OR_SMEM_PA + OR_SMEM_SIZE) {
+ 		return or_smem + (pa - OR_SMEM_PA);
+ 	}
+-	uint32_t page = pa & ~0x3fffu;
++	uint32_t page = (uint32_t)trunc_page(pa);
+ 	vm_offset_t m = ml_io_map(page, round_page((pa - page) + size));
+ 	return m ? m + (pa - page) : 0;
+ }
+diff --git a/bsd/dev/ocean_wcnss.c b/bsd/dev/ocean_wcnss.c
+index b6d3010..2610634 100644
+--- a/bsd/dev/ocean_wcnss.c
++++ b/bsd/dev/ocean_wcnss.c
+@@ -183,7 +183,7 @@ ow_map(uint32_t pa, uint32_t size)
+ 	if (pa >= OW_SMEM_PA && pa + size <= OW_SMEM_PA + OW_SMEM_SIZE) {
+ 		return ow_smem + (pa - OW_SMEM_PA);
+ 	}
+-	uint32_t page = pa & ~0x3fffu;
++	uint32_t page = (uint32_t)trunc_page(pa);
+ 	vm_offset_t m = ml_io_map(page, round_page((pa - page) + size));
+ 	return m ? m + (pa - page) : 0;
+ }
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 16da336..85d7c67 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -653,8 +653,8 @@ out:
+ struct table { uint64_t *va; uint64_t pa; };
+ static struct table l1, l2[4];
+ static struct table *l3[2048];          /* one per 2 MB of GPU VA */
+-static struct kbuf table_chunk;         /* tables are carved from 16 KB pages */
+-static uint32_t table_chunk_used = 4;
++static struct kbuf table_chunk;         /* tables are carved from PAGE_SIZE pages */
++static uint32_t table_chunk_used = PAGE_SIZE / 4096;   /* ocean: "chunk full" on 4 KiB pages too */
+ static bool tables_dirty;
+ 
+ static bool

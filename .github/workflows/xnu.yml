@@ -12,6 +12,12 @@
 #
 # Output artifact "xnu-kernel": kernel.<config>.sweet + SHA256SUMS. No Apple files
 # are committed anywhere; the KDK is fetched by the build script on the runner.
+#
+# pages=4k (workflow_dispatch only) builds the 4 KiB-page kernel instead: TOPAZ_4K=1
+# (topaz 0140-0142: 4 KiB pages, compact kernel VA at 0xfffffff007004000; 0141: Gold
+# = P cluster, Silver = E cluster), the one that can run all eight cores
+# (docs/eight-cores.md). Artifact "xnu-kernel-4k", its own ccache. Pushes and the
+# default (16k) build run exactly as before.
 name: xnu
 on:
   workflow_dispatch:
@@ -22,13 +28,18 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      pages:
+        description: 16k (default, Gold cores only) / 4k (TOPAZ_4K=1, all eight cores)
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
   push:
     branches: [main]
     paths:
       - "xnu/**"
       - ".github/workflows/xnu.yml"
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}${{ inputs.pages == '4k' && '-4k' || '' }}
   cancel-in-progress: false   # a newer push waits; it never cancels a running build (the phone tests use them)
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -37,6 +48,8 @@ env:
   BASE_SHA: e4772911e116ab4ab6c4ac1f38e6106fefe8b483
   MACOS_VERSION: "13.5"
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  PAGES: ${{ inputs.pages || '16k' }}
+  CCACHE_FLAVOUR: ${{ inputs.pages == '4k' && '-4k' || '' }}
   MACHINE_CONFIG: SWEET
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -88,7 +101,14 @@ jobs:
           xcodebuild -version
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            if [ "$PAGES" = 4k ]; then
+              # 4k: assembly (.s) is compiled without ccache. It includes the generated
+              # assym.s (structure offsets), which TOPAZ_4K + AMP change and which ccache
+              # does not track for assembler input (a stale object hangs the boot).
+              printf '#!/bin/sh\nfor a; do case "$a" in *.s) exec %s "$@";; esac; done\nexec ccache %s "$@"\n' "$(xcrun -find $t)" "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            else
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            fi
             chmod +x "$CCACHE_WRAP/$t"
           done
 
@@ -96,16 +116,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.KERNEL_CONFIG }}-${{ env.BASE_SHA }}-${{ hashFiles('xnu/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ env.KERNEL_CONFIG }}${{ env.CCACHE_FLAVOUR }}-${{ env.BASE_SHA }}-${{ hashFiles('xnu/**', '.github/workflows/xnu.yml') }}
           restore-keys: |
-            ccache-${{ env.KERNEL_CONFIG }}-${{ env.BASE_SHA }}-
-            ccache-${{ env.KERNEL_CONFIG }}-
+            ccache-${{ env.KERNEL_CONFIG }}${{ env.CCACHE_FLAVOUR }}-${{ env.BASE_SHA }}-
+            ccache-${{ env.KERNEL_CONFIG }}${{ env.CCACHE_FLAVOUR }}-
 
       - name: Build
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
+          # pages=4k: TOPAZ_4K=1 reaches xnu's make (MakeInc.def) through the environment
+          if [ "$PAGES" = 4k ]; then export TOPAZ_4K=1; fi
+          echo "pages=$PAGES TOPAZ_4K=${TOPAZ_4K:-}"
           ccache -z
           bash build.sh 2>&1 | tee ../build.log
           ccache -s
@@ -113,6 +136,12 @@ jobs:
           # (blacktop's own patches for other macOS versions are expected to skip)
           if grep -E 'Skipping patch .*/[0-9]{4}-' ../build.log; then echo "::error::port patches not applied"; exit 1; fi
           ls fakeroot/System/Library/Kernels/kernel.* >/dev/null
+          # the kernel's __TEXT address tells the two builds apart (16k: 0xfffffe0007004000)
+          if [ "$PAGES" = 4k ]; then
+            k=$(ls fakeroot/System/Library/Kernels/kernel.*.sweet | head -1)
+            otool -l "$k" | grep -m1 -A3 'segname __TEXT' | tee ../text-seg.txt
+            grep -q 'vmaddr 0xfffffff007004000' ../text-seg.txt || { echo "::error::not a 4 KiB (TOPAZ_4K) kernel"; exit 1; }
+          fi
 
       - name: Collect
         if: always()
@@ -127,6 +156,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-kernel
+          name: ${{ env.PAGES == '4k' && 'xnu-kernel-4k' || 'xnu-kernel' }}
           path: out/
           if-no-files-found: warn

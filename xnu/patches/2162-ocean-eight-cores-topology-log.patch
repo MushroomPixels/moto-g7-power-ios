@@ -1,0 +1,79 @@
+ocean: eight cores (4 KiB build): log the CPU topology, clusters and each core's MIDR
+
+With the 4 KiB kernel (TOPAZ_4K: __ARM_AMP__, two clusters, Edge scheduler)
+and an ADT listing all eight cores (tools/mkadt_ocean.py --eight-cores: Gold
+0x100-0x103 type 'P' first, then Silver 0x0-0x3 type 'E'), the first boot
+needs to show what xnu made of it:
+- SweetCPU startAll prints one "SWEET CPU: topology cpu=N mpidr=... cluster=
+  type=P|E|SMP core= l2=" line per selected CPU and one "SWEET CPU: cluster"
+  line per cluster (type, CPU count, mask) before starting the secondaries.
+- initCPU's kprintf adds MIDR_EL1 (Gold 0x51af8002, Silver Kryo 250 Silver
+  / A53 class), so every core that comes up says which kind it is.
+- pe_fiq: the GICv2 CPU interface table is MAX_CPUS long (was 8, the same).
+Nothing changes in what the kernel does; the 16 KiB build prints its four
+Gold cores as one SMP cluster.
+
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 60327e0..3821e2c 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -130,6 +130,26 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	PE_parse_boot_argn("cpus", &requested, sizeof(requested));
+ 	IOLog("SWEET CPU: requested=%u selected=%u (limit=%u)\n",
+ 	    requested, topology->num_cpus, SWEET_SMP_MAX_CPUS);
++	/*
++	 * ocean: the selected topology, one line per CPU and per cluster. With
++	 * the 4 KiB kernel the ADT can list all eight cores: Gold (MPIDR
++	 * 0x100-0x103, cluster-type 'P', the boot cluster) first, then Silver
++	 * (0x0-0x3, 'E') (tools/mkadt_ocean.py --eight-cores).
++	 */
++	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		const ml_topology_cpu_t *c = &topology->cpus[i];
++		IOLog("SWEET CPU: topology cpu=%u mpidr=0x%x cluster=%u type=%s core=%u l2=%u%s\n",
++		    c->cpu_id, c->phys_id, c->cluster_id,
++		    c->cluster_type == CLUSTER_TYPE_P ? "P" : c->cluster_type == CLUSTER_TYPE_E ? "E" : "SMP",
++		    c->cluster_core_id, c->l2_cache_id, c == topology->boot_cpu ? " (boot)" : "");
++	}
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		const ml_topology_cluster_t *k = &topology->clusters[i];
++		IOLog("SWEET CPU: cluster %u type=%s cpus=%u mask=0x%llx first=%u\n",
++		    k->cluster_id,
++		    k->cluster_type == CLUSTER_TYPE_P ? "P" : k->cluster_type == CLUSTER_TYPE_E ? "E" : "SMP",
++		    k->num_cpus, (unsigned long long)k->cpu_mask, k->first_cpu_id);
++	}
+ 
+ 	uint64_t deadline;
+ 	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
+@@ -147,6 +167,8 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	/*
+ 	 * topaz: the ADT lists only the A73 (gold) cores and the shim boots xnu
+ 	 * on gold CPU 0x100 (the silver cluster has no 16K granule).
++	 * ocean, 4 KiB kernel: the Silver cores follow the Gold ones in the ADT;
++	 * the boot CPU is still Gold 0x100, logical 0.
+ 	 */
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0x100) {
+ 		panic("SWEET CPU: expected boot MPIDR 0x100 and logical CPU 0, got 0x%x/%u",
+@@ -204,8 +226,9 @@ SweetCPU::initCPU(bool boot)
+ 	 * Waiting here with DAIF.I set would deadlock every secondary. */
+ 	signalCPU(this);
+ 	setCPUState(kIOCPUStateRunning);
+-	kprintf("SWEET CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
++	kprintf("SWEET CPU: cpu=%u entered initCPU mpidr=0x%llx midr=0x%llx EL%llu IRQs=%u\n",
+ 	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
++	    __builtin_arm_rsr64("MIDR_EL1") & 0xffffffffULL,
+ 	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
+ 	__atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+ }
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index e3db8c7..396c653 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -43,7 +43,7 @@ void sweet_gicv2_sgi(unsigned int logical_cpu, unsigned int sgi);
+ SECURITY_READ_ONLY_LATE(int) sweet_gic_v2 = 0;
+ static vm_offset_t gicc_base;
+ /* CPU interface bit of each logical CPU (banked GICD_ITARGETSR0), for SGIs. */
+-static volatile uint8_t sweet_gicv2_cpu_if[8];
++static volatile uint8_t sweet_gicv2_cpu_if[MAX_CPUS];
+ 
+ #define GICV2_D_CTLR            0x000
+ #define GICV2_D_ISENABLER0      0x100

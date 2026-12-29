@@ -31,6 +31,22 @@ out=${2:-$root/build/ocean-xnu-boot.img}
 # daemons: the dev payload's --leanallow (kern.ocean_lean_allow), not oceanleanallow=.
 args=${3:-"debug=0xc serial=3 cpus=4 keepsyms=1 -noprogress wdt=-1 sweetbattery=0 sweetcpufreq=0 sweetfb_direct=0 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 sweetnull=SpringBoard sweetusb=2 oceanpanicfb=60 sweetfb_native=1 oceangold=1401 sweetfb_stayon=1 sweetfb_noconsole=1 oceanleanallow=biomed sweetnoexec=fairplayd.H2,bluetoothd,ReportCrash -v"}
 mkdir -p "$root/build"
+# Eight cores (docs/eight-cores.md): boot-arg cpus=8 (or OCEAN_EIGHT_CORES=1) makes the ADT list
+# the four Silver cores after the Gold ones (mkadt_ocean.py --eight-cores). Only the 4 KiB-page
+# kernel (CI pages=4k, artifact xnu-kernel-4k) can run them: the Silver cores have no 16 KiB
+# granule. The 4 KiB kernel links at 0xfffffff007004000, the 16 KiB one at 0xfffffe0007004000.
+case " $args " in *" cpus=8 "*) export OCEAN_EIGHT_CORES=1 ;; esac
+# OCEAN_EIGHT_CORES=1 with the default boot-args: cpus=8 instead of cpus=4
+[ "${OCEAN_EIGHT_CORES:-0}" != 1 ] || args=$(sed 's/\(^\| \)cpus=4\( \|$\)/\1cpus=8\2/' <<<"$args")
+if [ "${OCEAN_EIGHT_CORES:-0}" = 1 ]; then
+	text=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkpayload
+print(hex(mkpayload.parse_macho(bytearray(open(sys.argv[2], "rb").read()))["segs"][0]["vmaddr"]))' \
+		"$root/tools/third_party/ios-sweet" "$kernel")
+	case $text in
+	0xfffffff0*) echo "eight cores: 4 KiB kernel (__TEXT $text), ADT with Gold + Silver" ;;
+	*) echo "mkboot-xnu: eight cores need the 4 KiB kernel; $kernel has __TEXT at $text (16 KiB build?)" >&2; exit 1 ;;
+	esac
+fi
 # oceanmg=HASH: the ADT parts MobileGestalt reads (tools/mkadt_ocean.py --mg-hash) plus the
 # sweetfb_* boot-args (the framebuffer size and pitch MobileGestalt gets from the kernel).
 # The dev payload's "mgcache" line moves MobileGestalt's cache aside when it changes

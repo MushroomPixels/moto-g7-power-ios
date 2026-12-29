@@ -2,7 +2,14 @@
 """Build the Apple Device Tree (ADT) the xnu kernel boots with on ocean
 (Moto G7 Power, SDM632).
 
-    tools/mkadt_ocean.py OUT.adt [--dump | --mg-hash]
+    tools/mkadt_ocean.py OUT.adt [--eight-cores] [--dump | --mg-hash]
+
+--eight-cores (or OCEAN_EIGHT_CORES=1): /cpus lists all eight cores for the
+4 KiB-page kernel (CI pages=4k, TOPAZ_4K=1; docs/eight-cores.md): the four
+Gold cores first (boot CPU 0x100, cluster-type 'P'), then the four Silver
+cores (MPIDR 0x0-0x3, cluster-type 'E'). Never with the 16 KiB kernel: the
+Silver cores have no 16 KiB granule. Default: the four Gold cores only, as
+before (one SMP cluster).
 
 --mg-hash prints (stdout, one line) the hash of the ADT parts MobileGestalt
 reads (mg_hash()); tools/mkboot-xnu.sh passes it as boot-arg oceanmg=, and the
@@ -55,6 +62,12 @@ PSTORE_CONSOLE, PSTORE_SIZE = 0xef020000, 0x40000
 # ---- CPUs: xnu boots on Gold cpu4 (MPIDR 0x100), as topaz's kernel requires ----
 GOLD_MPIDRS = (0x100, 0x101, 0x102, 0x103)
 GOLD_HZ = 1800000000
+# Silver (Kryo 250 Silver, Cortex-A53 class): no 16 KiB granule, 4 KiB kernel only.
+# ABL leaves their RCG (0xb111050) on GPLL0/1 (cfg 0x401, read by patch 2026's
+# probe): 800 MHz. The clock is left as it is; the value here is descriptive.
+SILVER_MPIDRS = (0x000, 0x001, 0x002, 0x003)
+SILVER_HZ = 800000000
+EIGHT_CORES = os.environ.get('OCEAN_EIGHT_CORES', '0') == '1' or '--eight-cores' in sys.argv
 
 # Real D22AP device tree, unwrapped from the user's IPSW (tools/im4p.py); not in git.
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'ipsw-x', 'd22ap.adt')
@@ -183,8 +196,15 @@ def build(seed=None):
     ], [node('memory-map', [ph()]),
         node('asmb', [ph(), ('lp-sip0', u64(0x6f)), ('lp-sip1', u32(1))])])
 
+    # Default: the four Gold cores as one SMP cluster (cluster-type 0), 16 KiB kernel.
+    # EIGHT_CORES: Gold then Silver; cluster-type is read as an integer and
+    # compared with 'P' / 'E' (ml_parse_cpu_topology). Gold, the boot cluster,
+    # must come first: SweetCPU wants logical CPU 0 = MPIDR 0x100.
+    cores = [(m, 'P' if EIGHT_CORES else None, GOLD_HZ, 0) for m in GOLD_MPIDRS]
+    if EIGHT_CORES:
+        cores += [(m, 'E', SILVER_HZ, 1) for m in SILVER_MPIDRS]
     cpu_nodes = []
-    for i, mpidr in enumerate(GOLD_MPIDRS):
+    for i, (mpidr, ctype, hz, l2) in enumerate(cores):
         cpu_nodes.append(node(f'cpu{i}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -192,15 +212,15 @@ def build(seed=None):
             ('compatible', cstr('qcom,kryo250') + cstr('qcom,kryo470') + cstr('ARM,v8')),
             ('reg', u32(mpidr)),             # real MPIDR Aff1:Aff0
             ('cpu-id', u32(i)),
-            ('cluster-id', u32(0)),
-            ('cluster-type', u32(0)),
+            ('cluster-id', u32(l2)),         # descriptive (xnu derives it from cluster-type)
+            ('cluster-type', u32(ord(ctype) if ctype else 0)),
             ('die-cluster-id', u32(0)),
-            ('cluster-core-id', u32(i)),
-            ('l2-cache-id', u32(0)),         # one Gold L2
+            ('cluster-core-id', u32(mpidr & 0xff)),
+            ('l2-cache-id', u32(l2)),        # one L2 per cluster
             ('l3-cache-id', u32(0)),
             ('state', cstr('running' if i == 0 else 'stopped')),
             ('timebase-frequency', u32(TIMEBASE)),
-            ('clock-frequency', u32(GOLD_HZ)),
+            ('clock-frequency', u32(hz)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(933000000)),
             ('peripheral-frequency', u32(TIMEBASE)),
@@ -349,5 +369,5 @@ if __name__ == '__main__':
         adt.dump(adt.parse(blob)[0])
     if '--mg-hash' in sys.argv:
         print(mg_hash(tree, os.environ.get('OCEAN_MG_HASH_EXTRA', '')))
-    print(f'{sys.argv[1]}: {len(blob)} bytes, dram {PHYS_BASE:#x}+{PHYS_END - PHYS_BASE - PANIC_LOG_SIZE:#x}',
+    print(f'{sys.argv[1]}: {len(blob)} bytes, {len(tree.children[2].children)} cpus, dram {PHYS_BASE:#x}+{PHYS_END - PHYS_BASE - PANIC_LOG_SIZE:#x}',
           file=sys.stderr)

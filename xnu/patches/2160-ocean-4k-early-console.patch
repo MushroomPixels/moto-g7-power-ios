@@ -1,0 +1,202 @@
+ocean: 4 KiB build (TOPAZ_4K): early screen console and pstore mirror on ocean's buffers
+
+The 4 KiB base patches (topaz 0140/0142) map the Redmi splash buffer at
+0x5c000000 (VA=PA, six 2 MB Normal-NC blocks, an extra L2 table) in start.s
+and again above low globals in arm_vm_init. On ocean 0x5c000000 is not RAM
+(a Normal mapping there may be speculated into), and since patch 2004 the
+early console draws through OCEAN_EARLY_FB_BOOT_VA, which the 4 KiB build
+never mapped: the first breadcrumb after the MMU comes on would fault.
+
+TOPAZ_4K now makes the same aliases as the 16 KiB build, from 2 MB blocks:
+- start.s: the splash buffer 0x90000000-0x905fffff (OCEAN_FB_BLOCKS = 3,
+  Normal-NC) at OCEAN_EARLY_FB_BOOT_VA and the 2 MB block with the ramoops
+  zone (0xef000000, Device-nGnRnE) at the same offset from
+  OCEAN_EARLY_PSTORE_BOOT_VA as on 16 KiB, in the V=P L2 table that holds
+  the kernel (L1 index 2); only into empty slots, nothing without the table.
+- arm_vm_init: the KVA alias above low globals gets the three fb blocks and
+  the pstore block in the slot after them (all four slots must be empty
+  and below gVirtBase, otherwise the early console turns off as before);
+  relocation adds the buffer's offset in its block like the 16 KiB path.
+- sweet_early.c: the relocated pstore pointer uses OCEAN_FB_BLOCKS and
+  OCEAN_PSTORE_L2_PA (16 KiB: 1 and OCEAN_PSTORE_BLOCK_PA, so the same
+  value as before).
+The 16 KiB build compiles to the same code as before.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index fd1929b..d5beee3 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1827,9 +1827,11 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ /*
+- * 4 KiB pages: alias the topaz splash framebuffer (six 2 MB blocks) right
+- * above low globals, where the KVA has nothing, so the early console
+- * survives the TTBR0 teardown. Slots in use or no L2 table: no alias.
++ * ocean, 4 KiB pages: alias the splash buffer (OCEAN_FB_BLOCKS 2 MB blocks,
++ * Normal-NC) and, in the slot after them, the 2 MB block with the ramoops
++ * zone (Device) right above low globals, where the KVA has nothing, so the
++ * early console and its pstore mirror survive the TTBR0 teardown. Slots in
++ * use or no L2 table: no alias (the early console goes quiet).
+  */
+ #define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
+ static bool sweet_early_fb_mapped;
+@@ -1838,26 +1840,31 @@ static void
+ sweet_early_map_final(void)
+ {
+ 	const vm_map_address_t va = SWEET_EARLY_FB_VA;
++	const unsigned int n = OCEAN_FB_BLOCKS + 1;
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	if ((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) != (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE)) {
+ 		return;
+ 	}
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	unsigned int first = (unsigned int)((va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+-	if (first + 6 > TTE_PGENTRIES) {
++	if (first + n > TTE_PGENTRIES || va + n * ARM_TT_L2_SIZE > gVirtBase) {
+ 		return;
+ 	}
+-	for (unsigned int i = 0; i < 6; i++) {
++	for (unsigned int i = 0; i < n; i++) {
+ 		if (l2[first + i] != ARM_TTE_EMPTY) {
+ 			return;
+ 		}
+ 	}
+-	for (unsigned int i = 0; i < 6; i++) {
+-		l2[first + i] = (0x5c000000ULL + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	for (unsigned int i = 0; i < OCEAN_FB_BLOCKS; i++) {
++		l2[first + i] = (OCEAN_FB_BLOCK_PA + (uint64_t)i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+ 		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	}
++	l2[first + OCEAN_FB_BLOCKS] = OCEAN_PSTORE_L2_PA | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ 	sweet_early_fb_mapped = true;
+ }
+@@ -2236,7 +2243,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
+ 	if (sweet_early_fb_mapped) {
+-		sweet_early_relocate(SWEET_EARLY_FB_VA);
++		sweet_early_relocate(SWEET_EARLY_FB_VA + (OCEAN_FB_PA - OCEAN_FB_BLOCK_PA));
+ 	} else {
+ 		sweet_early_disable();
+ 	}
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 06d522a..75368b7 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -681,24 +681,56 @@ Lkernelcache_base_found:
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ 	/*
+-	 * topaz splash framebuffer (0x5c000000, 1080x2400x4 = 10 MB) VA=PA as
+-	 * Normal-NC: six 2 MB blocks in an L2 table of its own (L1 index 1;
+-	 * RAM is at 0x140000000), for the early screen console.
++	 * ocean, 4 KiB pages: the same TTBR0 aliases as the 16 KiB build below,
++	 * made of 2 MB blocks. The splash buffer (OCEAN_FB_BLOCKS blocks from
++	 * OCEAN_FB_BLOCK_PA, Normal-NC) at OCEAN_EARLY_FB_BOOT_VA, and the 2 MB
++	 * block holding the ramoops zone (OCEAN_PSTORE_L2_PA, Device) at the
++	 * same offset from OCEAN_EARLY_PSTORE_BOOT_VA as on 16 KiB, so
++	 * sweet_early.c's pointers are the same on both builds. All of it lies
++	 * in the 1 GB that holds the kernel (0x80000000-0xbfffffff), so the
++	 * entries go into the V=P L2 table create_bootstrap_mapping made for
++	 * it; nothing is mapped if that table is missing or a slot is in use.
++	 * (The 4 KiB base patch maps the Redmi splash buffer at 0x5c000000
++	 * here: not RAM on ocean, and a Normal mapping there can be speculated
++	 * into.)
+ 	 */
+-	add		x2, x2, PGBYTES
+-	MOV64	x10, 0x5c000000
+-	create_l1_table_entry x10, x1, x2, x11, x12, x13
+-	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+-	orr		x11, x11, x10
++	MOV64	x10, OCEAN_EARLY_FB_BOOT_VA
++	and		x12, x10, #(ARM_TT_L1_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L1_SHIFT)
++	ldr		x13, [x25, x12, lsl #(TTE_SHIFT)]	// V=P L1 entry
++	and		x14, x13, #(ARM_TTE_TYPE_MASK | ARM_TTE_VALID)
++	cmp		x14, #(ARM_TTE_TYPE_TABLE | ARM_TTE_VALID)
++	b.ne	Locean_4k_alias_done
++	and		x13, x13, #(ARM_TTE_TABLE_MASK)	// its L2 table (MMU off: PA)
++	/* framebuffer blocks, Normal-NC */
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+-	add		x13, x2, x12, lsl #(TTE_SHIFT)
+-	mov		x12, #6
+-Ltopaz_fb_block:
+-	str		x11, [x13], #(1 << TTE_SHIFT)
++	add		x12, x13, x12, lsl #(TTE_SHIFT)	// first slot
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	MOV64	x14, OCEAN_FB_BLOCK_PA
++	orr		x11, x11, x14
++	mov		x10, #(OCEAN_FB_BLOCKS)
++Locean_4k_fb_block:
++	ldr		x14, [x12]
++	cbnz	x14, Locean_4k_fb_next
++	str		x11, [x12]
++Locean_4k_fb_next:
++	add		x12, x12, #(1 << TTE_SHIFT)
+ 	add		x11, x11, #(ARM_TT_L2_SIZE)
+-	subs	x12, x12, #1
+-	b.ne	Ltopaz_fb_block
++	subs	x10, x10, #1
++	b.ne	Locean_4k_fb_block
++	/* pstore block, Device-nGnRnE: never speculated into (TZ log / wdog carve-outs share it) */
++	MOV64	x10, (OCEAN_EARLY_PSTORE_BOOT_VA + (OCEAN_PSTORE_L2_PA - OCEAN_PSTORE_BLOCK_PA))
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	add		x12, x13, x12, lsl #(TTE_SHIFT)
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	MOV64	x14, OCEAN_PSTORE_L2_PA
++	orr		x11, x11, x14
++	ldr		x14, [x12]
++	cbnz	x14, Locean_4k_alias_done
++	str		x11, [x12]
++Locean_4k_alias_done:
+ #endif
+ 
+ #if defined(SWEET) && !defined(TOPAZ_4K)
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 783ddee..9db0d6b 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -164,9 +164,9 @@ sweet_early_relocate(uint64_t base)
+ {
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
+-	/* arm_vm_init maps the pstore block in the 32 MB slot after the fb */
++	/* arm_vm_init maps the pstore block in the L2 slot after the fb block(s) */
+ 	early_pstore = (volatile uint8_t *)(uintptr_t)(base - (OCEAN_FB_PA - OCEAN_FB_BLOCK_PA) +
+-	    ARM_TT_L2_SIZE + (OCEAN_PSTORE_PA - OCEAN_PSTORE_BLOCK_PA));
++	    OCEAN_FB_BLOCKS * ARM_TT_L2_SIZE + (OCEAN_PSTORE_PA - OCEAN_PSTORE_L2_PA));
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index d28e05f..4a053eb 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -85,6 +85,18 @@
+ #define OCEAN_PSTORE_SIZE         0x40000
+ #define OCEAN_PSTORE_BLOCK_PA     0xee000000
+ #define OCEAN_EARLY_PSTORE_BOOT_VA 0x82000000  /* next TTBR0 slot */
++/*
++ * Blocks of the early aliases: one 32 MB block each on 16 KiB pages; on
++ * 4 KiB pages (TOPAZ_4K) 2 MB blocks: three for the 4.3 MB splash buffer
++ * (0x90000000-0x905fffff) and the one holding the ramoops zone.
++ */
++#if defined(TOPAZ_4K)
++#define OCEAN_FB_BLOCKS           3
++#define OCEAN_PSTORE_L2_PA        0xef000000
++#else
++#define OCEAN_FB_BLOCKS           1
++#define OCEAN_PSTORE_L2_PA        OCEAN_PSTORE_BLOCK_PA
++#endif
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 

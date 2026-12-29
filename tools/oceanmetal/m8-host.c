@@ -235,8 +235,8 @@ build(struct scene *S, const struct osc_file *f, const uint8_t *pl, size_t pln, 
 }
 
 #define MAXDW (24u << 10)
-static uint32_t g_dw[6][MAXDW];
-static struct oa5_reloc g_rel[6][4096];
+static uint32_t g_dw[7][MAXDW];
+static struct oa5_reloc g_rel[7][4096];
 
 struct stream {
 	uint32_t *dw;
@@ -571,6 +571,41 @@ pass_check(const struct osc_file *f, const uint8_t *pl, size_t pln)
 				    nm[a], nm[b]);
 			}
 			ok &= body_ok;
+		}
+		/* render.c OCEANMETAL_VP_CACHE: the continued draw in memory with the previous draw's viewport
+		 * (vp_cached) is the continued stream C with exactly one 11-dword block left out: the WFI, the
+		 * viewport (pkt4 GRAS_CL_VPORT_XOFFSET_0, 6) and the viewport scissor (3); relocations the
+		 * same, shifted past it */
+		{
+			static struct oa5_draw_state dsv;
+			dsv = sc[b].ds;
+			dsv.vp_cached = true;
+			struct oa5_ring rv;
+			oa5_ring_init(&rv, g_dw[6], MAXDW, g_rel[6], 4096);
+			rv.markers = true;
+			int vp_ok = om_m8_emit_ex(&rv, &sc[a].fb, &sc[a].p, &pb[a], 0, 0, &sc[a].ds, &sc[a].d, A(B_SCRATCH, 0)) == 0;
+			rv.n -= fini;
+			while (rv.nrelocs && rv.relocs[rv.nrelocs - 1].idx >= rv.n) {
+				rv.nrelocs--;
+			}
+			vp_ok &= om_m8_emit_ex(&rv, &sc[b].fb, &sc[b].p, &pb[b], 1, same, &dsv, &sc[b].d, A(B_SCRATCH, 0)) == 0;
+			uint32_t at = 0;
+			while (vp_ok && at < rv.n && rv.dw[at] == c.dw[at]) {
+				at++;
+			}
+			vp_ok &= rv.n + 11 == c.n && rv.nrelocs == c.nrel && at < rv.n &&
+			         find_pkt4(&c, REG5_GRAS_CL_VPORT_XOFFSET_0 & 0x3ffff, at, at + 2) == at + 1 &&
+			         (c.dw[at + 1] & 0x7f) == 6 && !memcmp(rv.dw + at, c.dw + at + 11, (rv.n - at) * 4u);
+			for (uint32_t i = 0; vp_ok && i < rv.nrelocs; i++) {
+				const struct oa5_reloc *x = &rv.relocs[i], *y = &c.rel[i];
+				vp_ok &= x->idx + (x->idx >= at ? 11u : 0u) == y->idx && x->bo == y->bo && x->hi == y->hi &&
+				         x->orv == y->orv && x->offset == y->offset;
+			}
+			if (!vp_ok) {
+				printf("pass %s+%s: continued draw with the same viewport (OCEANMETAL_VP_CACHE) is not the continued "
+				       "draw without the WFI and the viewport registers: WRONG\n", nm[a], nm[b]);
+			}
+			ok &= vp_ok;
 		}
 		bad |= !ok;
 		printf("pass %s+%s: prebaked first draw %s (%u dwords / %u relocs); pass %u dwords / %u relocs against "

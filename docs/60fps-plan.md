@@ -1,7 +1,7 @@
 # 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
 
 Status 2026-12-28. This is a plan made from boot 115's measurements; section 8 adds boot 144 and the
-changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers), section 13 items 5 and 6 (GPU blits, framebuffer-fetch barriers), section 14 where the frame time goes between the encode, the GPU and the panel (frames in flight, xnu 2180-2181). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers), section 13 items 5 and 6 (GPU blits, framebuffer-fetch barriers), section 14 where the frame time goes between the encode, the GPU and the panel (frames in flight, xnu 2180-2181), section 15 the driver CPU per draw and per commit (boot 167 onwards). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
 
 Sources:
 - the boot 115 log `device-info/logs/live-20261228-072639.txt`;
@@ -1448,3 +1448,219 @@ then helps only those, and the CPU-copied ones wait as before.
   - The CPU-copy ordering hazard of today stays when `oceanfbgpu=0`: a CPU copy of frame N can land after
     the GPU publish of frame N+1.
   - Off: drop `oceanfb_depth` (default 1).
+
+## 15. Driver CPU per draw and per commit (boot 167 onwards; tools/oceanmetal)
+
+### 15.1 What the logs say
+
+Boot 167 (`device-info/logs/live-20261229-095519.txt`, the window at line 8373, 112 frames, 40 draws a
+frame), per frame:
+
+| item | ms | per call | measured parts |
+|---|---|---|---|
+| draws | 2.38 (x39.2) | 61 µs | emitter 23, bindings 3, tables 12: **23 µs not attributed** |
+| om_note | 0.17 (x262.5) | 0.65 µs | the table lock and hash lookup of every method call |
+| commit | 1.32 | | `frames2:` submit ioctl 0.79 + pre-GPU sync 0.34 (1.39 OGPU_SYNC) = 1.13 of it |
+| log | 0.25 (x10.3) | 24 µs a line | the frame grab's `dump draw` lines (OCEANMETAL_GRABDUMP, 1147 in this log) |
+
+Later logs have the same shape and are heavier. `live-20261229-105135.txt` has 58-75 µs per draw
+(emitter ~28, tables ~18). Its **commit is 2.75-2.83 ms, and 2.3-2.7 ms of that is the submit
+ioctl**: `read imports 2.0` per frame, i.e. the kernel cleans the read-only imports (the wallpaper's
+surfaces, for example) in every SUBMIT2. The pre-GPU sync is 0.2-0.36 ms.
+
+What this means:
+- **Logging is already cheap when nothing is dumped.** Windows without a grab show `log 0.00-0.05
+  ms x0.1-1.0`, which is the frame lines themselves. Nothing is formatted before it is due:
+  - the periodic lines are formatted only when their window ends (`fl_on`, `om_perf_window`);
+  - om_note formats only first calls and new callers;
+  - the "first N" lines test their counter before formatting.
+
+  The 0.25 ms is the dump that a PC screenshot asks for: 400 draws, about 10 lines a frame, one
+  console write each. `OCEANMETAL_GRABDUMP=0` turns it off.
+- **Commit is the kernel's cache maintenance**, not driver bookkeeping. 85-95 % of it is two cleans:
+  - SUBMIT2's clean of the listed read imports;
+  - the driver's pre-GPU clean of CoreAnimation's cached buffers. Whole buffers are cleaned,
+    because their `-contents` writes are not tracked.
+
+  The driver's own part is about 0.1-0.2 ms. The lever for the first clean is
+  `OCEANMETAL_SEED_SKIP=1` (§8, §10.5): an import whose seed and sampled hash are unchanged is
+  neither listed nor cleaned. It is still opt-in.
+- **The per-draw time cannot be profiled on the PC.**
+  - m8-host's bench runs the same emitter at 0.45 µs per draw (a continued draw of one pipeline,
+    266 dwords). Built with the device's `-fno-builtin` it is 7 % slower, because every `memcpy` /
+    `memset` becomes a call.
+  - A CoreAnimation draw is 440-900 dwords plus a 2 KB texture table. The table covers 31 slots
+    because the draw's `[[color(0)]]` input is slot 30.
+  - The phone takes 23-28 µs for that draw. That is about 50x the PC's time for about 3x the work.
+  - The difference is memory (write-combined stores, cache misses between CoreAnimation's own work)
+    and call overhead, and only the phone can measure those. Hence the counters below, printed in
+    every window.
+
+### 15.2 The new counters (om_perf version 4) and the line to read
+
+A third `frame CPU` line follows the two of §10.3 in every frame-line window:
+
+    frame CPU (us per draw): draw D = pre P + lock L + state S + bindings B + tables T + prep R +
+    emitter E (WC copy C, KB K) + post O + untimed U; timer N ns; around the body A; keeps xK (new xN);
+    per frame: prebakes xP (Z us each), arena switches xS (Y us each; copies xC), viewport kept xV,
+    om_note fast xF of xM; commit C = submit S (pre-GPU sync Y, ioctl Z; ranges xR) + rest Q
+
+- **draw** is the first line's `draws` divided by its count, split into `m8_draw_body`'s phases:
+
+  | phase | what it covers |
+  |---|---|
+  | `pre` | from the call to the draw lock: the pass, the framebuffer, the shader code views and their keeps |
+  | `lock` | waiting for the draw lock |
+  | `state` | the 4 KB draw-state template copy, viewport, scissor |
+  | `bindings`, `tables` | as before |
+  | `prep` | index buffer, program prebake check and prebakes, stream room and placement |
+  | `emitter` | as before; of it, `WC copy` is the scratch → stream / arena copy, `KB` per draw |
+  | `post` | stream end, rectangles, pass log, the dump poll, the first-draw lines |
+  | `untimed` | what the phases miss: the timers themselves and the gaps between them |
+
+- **timer** is what one `mach_absolute_time` costs in this process, measured when the line is made
+  (64 calls). It tells how much the counters cost: a draw now reads the timer about 8 more times than
+  before. `OCEANMETAL_DRAW_PHASES=0` turns the phase timers off; the phases then read 0 and the draw
+  time is the uninstrumented one.
+- **around the body** is `m8_draw`'s own time outside `m8_draw_body` (the luma test), per draw.
+- **keeps** per draw counts the `keep()` calls (shader code, buffers, textures, arena tables).
+  `new` counts those that reached the command buffer through `om_cb_hold`, i.e. were not yet kept by
+  this encoder.
+- **prebakes** counts program packets built. That happens once per pipeline, so it is frequent only
+  on screens with new pipelines.
+- **arena switches** counts the times the current 64 KB arena was full and the next one was taken.
+  `copies` counts the `set*Bytes` cached copies made (15.3).
+- **viewport kept** counts the draws that used `OCEANMETAL_VP_CACHE` (15.3).
+- **om_note fast** counts the calls answered without the table lock (15.3), next to all om_note
+  calls.
+- **commit** is the first lines' `commit`, split:
+  - `submit` is `s_submit` run on the committing thread (CA's render thread, where `om_sched_add`
+    pumps the scheduler), with its pre-GPU sync and SUBMIT2 ioctl;
+  - `ranges` is how many GPU ranges went out that way; the completion thread submitted the rest;
+  - `rest` is the driver's own commit work: dispatch groups, locks, the segment list, the scheduler.
+
+mtl-probe prints the same phases for its CA frame:
+
+    CA frame timing (...): draw phases per frame: pre ..., lock ..., state ..., ...; commit's submit ...
+
+It also has a new test, `viewport cache` (15.3).
+
+### 15.3 Changes (tools/oceanmetal; `build.sh` and `check.sh` pass, the M8 streams IDENTICAL)
+
+1. **om_note without the lock** (oceanmetal.c). An entry whose four caller slots are taken can log
+   nothing more, so a call to it only counts. Boot 167 makes 262 om_note calls a frame, almost all of
+   this kind.
+   - Such entries are published in a lock-free table by `onc_hash`, once, under the lock, with
+     release.
+   - A call that finds its own entry there adds to its count atomically and returns.
+   - Every other call takes the locked path as before, so the logging decisions do not change.
+     note-host.c's check of notecore.h still holds, because the table logic is untouched.
+2. **memcpy / memset inline** (`sysinc/string.h`). `-fno-builtin` made every `memcpy` / `memset` a
+   call into libSystem. That included the 2- and 4-byte ones in the emitter's inner loops:
+   `emit_consts` reads each pushed constant with a 4-byte memcpy, and `fui` and the border colour
+   fields use them too.
+   - The header now maps both to `__builtin_memcpy` / `__builtin_memset`. Small constant sizes are
+     inlined; the rest still call libSystem.
+   - `memset(p, 0, n)` becomes `bzero`. `bzero` is now in `tbd/libSystem.tbd`, and check-cache finds
+     it in the 20H392 cache.
+   - The emitter's call sites went from 43 to 3. The semantics and the bytes are the same.
+3. **Arena copies only when used** (render.c). The cached copy of an arena (64 KB) is needed only for
+   `set*Bytes` data (§10.3's pushed-constant reads). Every arena switch malloc'ed a new copy and freed
+   the old one, yet boot 167's backboardd makes no `set*Bytes` call at all (`bytes x0.0`).
+   - The copy is now made at the arena's first `set*Bytes`.
+   - Bytes handed out before that have no copy and are read from the arena. That is the old path for
+     a failed malloc.
+4. **OCEANMETAL_VP_CACHE=1** (render.c). This one changes the stream, so it is opt-in. A draw that
+   continues the pass in memory, with the same viewport as the previous draw, leaves out the WFI, the
+   viewport registers and the viewport-scissor registers (`ds.vp_cached`, 11 dwords).
+   - Mesa's fd5_emit_state writes these registers, after a WFI, only when the viewport is dirty. Our
+     GMEM recordings already skip them the same way.
+   - It is correct because a continued draw follows the previous one in the stream with nothing in
+     between (the previous draw's fini is overwritten). The registers therefore still hold that draw's
+     values.
+   - Before, every continued draw drained the GPU once for the WFI.
+
+   Checks:
+   - m8-host `pass` (check.sh): for every pipeline pair, the continued draw with `vp_cached` must be
+     the continued stream with exactly one 11-dword block left out: the WFI,
+     `GRAS_CL_VPORT_XOFFSET_0` x6 and the viewport scissor. The relocations must be the same, shifted
+     past the block. A deliberately wrong expectation fails all 8 pairs.
+   - mtl-probe `viewport cache`, the pixel test, runs after `fb fetch overlap`. It draws that test's
+     frame (a wallpaper and 80 scissored plus-darker cells, one viewport) 10 times with the cache off
+     and 10 times with it on (`-oceanSetVpCache:`):
+     - the two pictures must be equal pixel for pixel;
+     - with the cache on, 80 of the 81 draws must keep the viewport; with it off, none.
+
+     It also prices the WFIs:
+
+         mtl-probe: CA frame: viewport cache: kept 80 of 81 draws (off 0), GPU per frame X ms (off Y ms);
+         1094400/1094400 pixels equal, status 4: PASS
+
+5. **The counters** (15.2): om_perf.h version 4, the render.c phases, cmdbuf.c `s_submit` on the
+   committing thread, and omperf.c's line. The phase counters inside the draw lock are plain stores,
+   not atomics. ARMv8.0 has no LSE, so each atomic add would be an exclusive-monitor loop.
+
+### 15.4 Not done (and why)
+
+- **Commit ≤ 0.4 ms** requires taking the kernel's clean of unchanged read imports out of SUBMIT2.
+  That is `OCEANMETAL_SEED_SKIP=1` (boot B below), not a driver-side shortcut.
+  - A range-limited clean of CoreAnimation's cached buffers (only what the frame's draws bound) would
+    cut the pre-GPU sync. It needs per-binding byte ranges: vertex counts, index ranges, shader buffer
+    sizes.
+  - Left until the `pre-GPU sync` share of `commit` shows it is worth doing.
+- **Skipping unchanged state groups in the emitter** and **trimming the 31-slot texture tables** both
+  change the streams beyond the viewport case.
+  - The state groups are blend, rasterizer, vertex fetch, and the 16 direct texture descriptors that
+    an indirect FS also gets.
+  - They are worth doing if `emitter` / `WC copy` dominate the new line. The emitter (tools/metalsh)
+    is unchanged.
+- **The 4 KB draw-state copy** per draw stays until `state` shows that it matters.
+
+### 15.5 Next boot, what to read, expected gain, risks
+
+**Boot A**: any boot with the new bundle (§12.3's payload, or §14.3's L1: nothing to add, the counters are always on). Read:
+- `frame CPU (us per draw)`:
+  - which phase holds the ~23 µs that boot 167 could not place (`pre`, `state`, `prep`, `post`,
+    `untimed`);
+  - how much of `emitter` is the `WC copy`;
+  - `timer N ns`. If it is hundreds of ns, the kernel gives user space no timebase and every counter
+    costs that much; then use `OCEANMETAL_DRAW_PHASES=0` for the timing boots;
+  - `arena switches` and their µs;
+  - `om_note fast`, which should be close to all calls;
+  - `commit = submit (pre-GPU sync, ioctl) + rest`.
+- The first two `frame CPU` lines: `om_note` ms should be down. Compare `draws` µs per draw against
+  boot 167 and the 105135 log at the same draw counts.
+- mtl-probe:
+  - `viewport cache: ... PASS`, and its GPU ms off and on (the price of the WFIs);
+  - the `draw phases per frame` line;
+  - every other CA frame line PASS.
+
+**Boot B**: A plus `--caenv "backboardd OCEANMETAL_VP_CACHE=1"` and `--caenv "backboardd
+OCEANMETAL_SEED_SKIP=1"`. Read:
+- `viewport kept` per frame: it should cover most continued draws;
+- `frames2:` `GPU exec` against A;
+- `read imports R (seed-skipped S, ...)`;
+- `frame CPU (us per draw): commit = submit (..., ioctl Z)`, with Z near 0;
+- the screenshots of every step against A. A wrong viewport shows as misplaced or clipped layers; a
+  stale import as old wallpaper or snapshot content.
+
+**Expected gain** (estimates):
+
+| change | expected |
+|---|---|
+| om_note | 0.65 → ~0.2 µs a call, −0.1 ms per frame |
+| inlined copies | −1 to −3 µs per draw (−0.05 to −0.2 ms per frame) [inf: the phone's libcall cost is not measured] |
+| lazy arena copy | one 64 KB malloc / free fewer per arena switch (a few per frame) |
+| the counters themselves | ~8 more timer reads per draw (the `timer` field prices them) |
+| VP cache (B) | 11 dwords and one GPU drain fewer per continued draw; with 40-80 continued draws a frame, tens of µs to ~1 ms of GPU exec (mtl-probe measures it) |
+| SEED_SKIP (B) | commit −0.7 ms (boot 167) to −2.3 ms (the 105135 log) on CA's render thread, i.e. commit at ~0.3-0.5 ms |
+
+Without the opt-ins, driver CPU falls by about 0.2-0.4 ms per frame. Getting draws to ≤ 25 µs needs
+the step that the new line points at.
+
+**Risks**:
+- The VP cache changes the stream. It is opt-in; the probe compares pixels and m8-check compares the
+  words.
+- The seed skip can miss a writer that changes a surface without unlocking it. It has been opt-in
+  since boot 150.
+- The other changes keep the streams and the logging decisions as they were.

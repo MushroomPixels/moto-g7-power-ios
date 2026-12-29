@@ -2352,6 +2352,7 @@ static int
 s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 {
 	(void)ctx;
+	uint64_t ts0 = mach_absolute_time();
 	struct om_cb *c = j->owner;
 	uint32_t n = sg->to - sg->from;
 	if (c->t_kernel_end == 0) {
@@ -2469,6 +2470,12 @@ s_submit(void *ctx, struct om_job *j, const struct om_seg *sg, uint32_t *seq)
 		c->t_ioc0 = t2;
 		c->t_ioc1 = t3;
 		c->inflight = g_sched.njobs;
+	}
+	if (!om_on_completion_thread()) {       /* inside -commit (om_sched_add pumped): the render thread's */
+		OM_PERF_ADD(commit_submits, 1);
+		OM_PERF_ADD(commit_submit_ticks, t3 - ts0);
+		OM_PERF_ADD(commit_flush_ticks, t1 - t0);
+		OM_PERF_ADD(commit_ioctl_ticks, t3 - t2);
 	}
 	c->t_ioctl += t3 - t2;
 	c->nsubmit++;

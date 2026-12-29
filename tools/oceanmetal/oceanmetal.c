@@ -520,6 +520,26 @@ static const char *const orig_name[] = {
 static struct onc_tab g_tab;
 static os_unfair_lock g_tab_lock;
 
+/*
+ * Entries that can log nothing more (onc_full: every caller slot taken), by onc_hash, read without
+ * the table lock: such a call only counts (docs/60fps-plan.md section 15; boot 167: 262 om_note
+ * calls per backboardd frame, 0.17 ms, almost all of them this case). A slot is written once
+ * (under the lock, release) with a pointer into g_tab.ent, which never moves; a lookup that finds
+ * another selector's entry there takes the locked path as before, so the logging decisions are
+ * unchanged (notecore.h, note-host.c).
+ */
+static struct onc_ent *g_full[ONC_HASH];
+
+/* under g_tab_lock */
+static void
+full_publish(struct onc_ent *e)
+{
+	uint32_t h = onc_hash(e->sel, e->orig);
+	if (__atomic_load_n(&g_full[h], __ATOMIC_RELAXED) == NULL) {
+		__atomic_store_n(&g_full[h], e, __ATOMIC_RELEASE);
+	}
+}
+
 static void
 ent_set_kind(SEL sel, int orig, int kind, uint32_t size)
 {
@@ -564,12 +584,24 @@ om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 	int first = 0, newcaller = 0, kind = RET_REGS;
 	uint32_t calls = 0, sz = 0;
 
+	struct onc_ent *fe = __atomic_load_n(&g_full[onc_hash(sel, orig)], __ATOMIC_ACQUIRE);
+	if (fe && fe->sel == sel && fe->orig == (uint8_t)orig) {        /* full: count only, no lock */
+		(void)__atomic_add_fetch(&fe->calls, 1, __ATOMIC_RELAXED);
+		if (size) {
+			*size = fe->size;
+		}
+		OM_PERF_ADD(note_calls, 1);
+		OM_PERF_ADD(note_fast, 1);
+		OM_PERF_ADD(note_ticks, mach_absolute_time() - t0);
+		return fe->kind;
+	}
 	os_unfair_lock_lock(&g_tab_lock);
 	struct onc_ent *e = onc_find(&g_tab, sel, orig, 1);
 	if (e && onc_full(e)) {         /* nothing left to log for it: count only */
-		e->calls++;
+		(void)__atomic_add_fetch(&e->calls, 1, __ATOMIC_RELAXED);
 		kind = e->kind;
 		sz = e->size;
+		full_publish(e);
 		os_unfair_lock_unlock(&g_tab_lock);
 		if (size) {
 			*size = sz;

@@ -37,6 +37,10 @@ extern id g_sink;               /* null sink: answers every selector with 0 */
 extern struct om_perf g_perf;
 const struct om_perf *om_perf_counters(void);   /* fills the timebase */
 #define OM_PERF_ADD(f, v) ((void)__atomic_fetch_add(&g_perf.f, (uint64_t)(v), __ATOMIC_RELAXED))
+/* a counter only ever changed under one lock (render.c's draw lock): a plain load and store, no
+ * exclusive-monitor loop (ARMv8.0 has no LSE atomics); readers see whole 64-bit values */
+#define OM_PERF_ADD_LOCKED(f, v) \
+	__atomic_store_n(&g_perf.f, __atomic_load_n(&g_perf.f, __ATOMIC_RELAXED) + (uint64_t)(v), __ATOMIC_RELAXED)
 
 /* objects.c */
 int om_objects_init(Class device_class);

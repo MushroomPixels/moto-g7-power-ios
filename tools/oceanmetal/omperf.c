@@ -178,6 +178,24 @@ put_ms2(struct line *l, const char *label, uint64_t us)
 	put_s(l, b);
 }
 
+/* " LABEL a.b" (us from ns) */
+static void
+put_us1(struct line *l, const char *label, uint64_t ns)
+{
+	uint64_t x10 = (ns + 50) / 100;
+	char b[3] = { '.', (char)('0' + x10 % 10), 0 };
+	put_s(l, label);
+	put_u(l, x10 / 10);
+	put_s(l, b);
+}
+
+static uint64_t
+ticks_ns(uint64_t t)
+{
+	const struct om_perf *p = om_perf_counters();
+	return (uint64_t)((double)t * p->tb_numer / p->tb_denom + 0.5);
+}
+
 /* " xN.N" per frame */
 static void
 put_per(struct line *l, const char *label, uint64_t v, uint64_t n)
@@ -199,6 +217,10 @@ put_per(struct line *l, const char *label, uint64_t v, uint64_t n)
  *   xN, buffers .. xN (arenas xN), pipelines .. xN, functions .. xN, uploads
  *   .. xN, pre-commit ..; of them: imports .. xN, import frees .. xN,
  *   scheduler lock .. xN, log .. xN; commit ..
+ *   frame CPU (us per draw): draw .. = pre .. + lock .. + state .. + bindings .. + tables .. +
+ *   prep .. + emitter .. (WC copy .., KB ..) + post .. + untimed ..; timer N ns; ...; commit .. =
+ *   submit .. (pre-GPU sync .., ioctl ..; ranges xN) + rest .. (version 4, docs/60fps-plan.md
+ *   section 15; only when the window had draws)
  */
 void
 om_perf_window(uint64_t n, uint64_t enc_ticks)
@@ -257,6 +279,58 @@ om_perf_window(uint64_t n, uint64_t enc_ticks)
 		put_per(&l, " x", D(log_lines), n);
 		put_ms2(&l, "; commit ", US(commit_ticks));
 		line_emit(&l);
+		/* version 4 (docs/60fps-plan.md section 15): a draw's time phase by phase (us per draw),
+		 * the rest of the draw path, and -commit's split */
+		uint64_t nd = D(draws);
+		if (nd) {
+#define NSD(f) (ticks_ns(D(f)) / nd)
+			uint64_t ph = NSD(draw_pre_ticks) + NSD(draw_lock_ticks) + NSD(draw_state_ticks) + NSD(draw_bind_ticks) +
+			    NSD(draw_table_ticks) + NSD(draw_prep_ticks) + NSD(emit_ticks) + NSD(draw_post_ticks);
+			uint64_t all = NSD(draw_ticks);
+			/* what one mach_absolute_time costs here (a commpage read, or a trap when the kernel
+			 * gives user space no timebase): every timer in these lines pays it */
+			uint64_t ta = mach_absolute_time();
+			for (int i = 0; i < 64; i++) {
+				(void)mach_absolute_time();
+			}
+			uint64_t timer_ns = ticks_ns(mach_absolute_time() - ta) / 65u;
+			line_begin(&l);
+			put_us1(&l, "frame CPU (us per draw): draw ", all);
+			put_us1(&l, " = pre ", NSD(draw_pre_ticks));
+			put_us1(&l, " + lock ", NSD(draw_lock_ticks));
+			put_us1(&l, " + state ", NSD(draw_state_ticks));
+			put_us1(&l, " + bindings ", NSD(draw_bind_ticks));
+			put_us1(&l, " + tables ", NSD(draw_table_ticks));
+			put_us1(&l, " + prep ", NSD(draw_prep_ticks));
+			put_us1(&l, " + emitter ", NSD(emit_ticks));
+			put_us1(&l, " (WC copy ", NSD(emit_copy_ticks));
+			put_per(&l, ", KB ", D(emit_copy_bytes) / 1024, nd);
+			put_us1(&l, ") + post ", NSD(draw_post_ticks));
+			put_us1(&l, " + untimed ", all > ph ? all - ph : 0);
+			put_s(&l, "; timer ");
+			put_u(&l, timer_ns);
+			put_us1(&l, " ns; around the body ", D(draw_call_ticks) > D(draw_ticks) ?
+			    ticks_ns(D(draw_call_ticks) - D(draw_ticks)) / nd : 0);
+			put_per(&l, "; keeps x", D(keep_calls), nd);
+			put_per(&l, " (new x", D(keep_new), nd);
+			put_per(&l, "); per frame: prebakes x", D(prebakes), n);
+			put_us1(&l, " (", D(prebakes) ? ticks_ns(D(prebake_ticks)) / D(prebakes) : 0);
+			put_per(&l, " us each), arena switches x", D(arena_switches), n);
+			put_us1(&l, " (", D(arena_switches) ? ticks_ns(D(arena_switch_ticks)) / D(arena_switches) : 0);
+			put_per(&l, " us each; copies x", D(arena_sh_new), n);
+			put_per(&l, "), viewport kept x", D(vp_skips), n);
+			put_per(&l, ", om_note fast x", D(note_fast), n);
+			put_per(&l, " of x", D(note_calls), n);
+			put_ms2(&l, "; commit ", US(commit_ticks));
+			put_ms2(&l, " = submit ", US(commit_submit_ticks));
+			put_ms2(&l, " (pre-GPU sync ", US(commit_flush_ticks));
+			put_ms2(&l, ", ioctl ", US(commit_ioctl_ticks));
+			put_per(&l, "; ranges x", D(commit_submits), n);
+			put_ms2(&l, ") + rest ", US(commit_ticks) > US(commit_submit_ticks) ?
+			    US(commit_ticks) - US(commit_submit_ticks) : 0);
+			line_emit(&l);
+#undef NSD
+		}
 #undef US
 #undef D
 	}

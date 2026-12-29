@@ -1996,6 +1996,32 @@ perf_report(const char *what, const struct om_perf *a, const struct om_perf *b, 
 	say_stage(&d, ", log", d.log_ticks, frames);
 	say_per(" x", d.log_lines, frames);
 	say(" lines\n");
+	/* om_perf version 4 (docs/60fps-plan.md section 15): the draw body phase by phase */
+	say("mtl-probe: CA frame timing (");
+	say(what);
+	say("): draw phases per frame:");
+	say_stage(&d, " pre", d.draw_pre_ticks, frames);
+	say_stage(&d, ", lock", d.draw_lock_ticks, frames);
+	say_stage(&d, ", state", d.draw_state_ticks, frames);
+	say_stage(&d, ", bindings", d.draw_bind_ticks, frames);
+	say_stage(&d, ", tables", d.draw_table_ticks, frames);
+	say_stage(&d, ", prep", d.draw_prep_ticks, frames);
+	say_stage(&d, ", emitter", d.emit_ticks, frames);
+	say_stage(&d, " (WC copy", d.emit_copy_ticks, frames);
+	say_per(" KB ", d.emit_copy_bytes / 1024, frames);
+	say_stage(&d, "), post", d.draw_post_ticks, frames);
+	say_stage(&d, " of draws", d.draw_ticks, frames);
+	say_per("; keeps ", d.keep_calls, frames);
+	say_per(" (new ", d.keep_new, frames);
+	say_per("), prebakes ", d.prebakes, frames);
+	say_per(", arena switches ", d.arena_switches, frames);
+	say_stage(&d, "", d.arena_switch_ticks, frames);
+	say_per(", viewport kept ", d.vp_skips, frames);
+	say_per(", om_note fast ", d.note_fast, frames);
+	say_stage(&d, "; commit's submit", d.commit_submit_ticks, frames);
+	say_stage(&d, " (pre-GPU sync", d.commit_flush_ticks, frames);
+	say_stage(&d, ", ioctl", d.commit_ioctl_ticks, frames);
+	say(")\n");
 }
 
 static int
@@ -2722,12 +2748,10 @@ fo_read(id tex)
 	return px;
 }
 
-static int
-ca_fb_overlap(id dev, id q, id ps_wall, const struct ct_scene *sc0)
+/* the cells' vertex and index buffers (+1 each) */
+static void
+fo_geometry(id dev, id *vbo, id *ibo)
 {
-	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetFbOverlap:")) || perf_live(dev) == NULL) {
-		return result("fb fetch overlap (no -oceanSetFbOverlap: or -oceanPerfCounters)", 0);
-	}
 	/* the cells' quads in NDC, colour (0.8, 0.8, 0.8, 1) premultiplied */
 	static struct ct_vtx v[2 * FO_CELLS * 4];
 	static uint16_t ix[2 * FO_CELLS * 6];
@@ -2750,8 +2774,18 @@ ca_fb_overlap(id dev, id q, id ps_wall, const struct ct_scene *sc0)
 		}
 	}
 	id (*newbuf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
-	id vb = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
-	id ib = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+	*vbo = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
+	*ibo = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+}
+
+static int
+ca_fb_overlap(id dev, id q, id ps_wall, const struct ct_scene *sc0)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetFbOverlap:")) || perf_live(dev) == NULL) {
+		return result("fb fetch overlap (no -oceanSetFbOverlap: or -oceanPerfCounters)", 0);
+	}
+	id vb = NULL, ib = NULL;
+	fo_geometry(dev, &vb, &ib);
 	struct ct_scene sc = *sc0;
 	sc.wall = ct_texture(dev, 256, 512, 0xffc0a080u);     /* R 0xc0, G 0xa0, B 0x80 */
 	id pld = pld_pipeline(dev);
@@ -2815,6 +2849,78 @@ ca_fb_overlap(id dev, id q, id ps_wall, const struct ct_scene *sc0)
 	return result("fb fetch overlap", ok);
 }
 
+/*
+ * "viewport cache" (docs/60fps-plan.md section 15, render.c OCEANMETAL_VP_CACHE): a draw continuing
+ * the pass in memory with the previous draw's viewport leaves out the WFI and the viewport
+ * registers. fb fetch overlap's frame (a wallpaper, then 80 scissored plus-darker cells: one
+ * viewport for all 81 draws), 10 frames with the cache off and 10 with it on: both pictures equal
+ * pixel for pixel, 80 of 81 draws per frame keep the viewport with it on, none off; GPU ms per frame
+ * for both (what 80 WFIs cost).
+ *   mtl-probe: CA frame: viewport cache: kept 80 of 81 draws (off 0), GPU per frame X ms (off Y ms);
+ *   1094400/1094400 pixels equal, status 4: PASS
+ */
+static int
+ca_vp_cache(id dev, id q, id ps_wall, const struct ct_scene *sc0)
+{
+	if (!msg_b_sel(dev, "respondsToSelector:", S("oceanSetVpCache:")) || perf_live(dev) == NULL) {
+		return result("viewport cache (no -oceanSetVpCache: or -oceanPerfCounters)", 0);
+	}
+	id vb = NULL, ib = NULL;
+	fo_geometry(dev, &vb, &ib);
+	struct ct_scene sc = *sc0;
+	sc.wall = ct_texture(dev, 256, 512, 0xffc0a080u);
+	id pld = pld_pipeline(dev);
+	id tex = new_tex(dev, PF_BGRA8, CT_W, CT_H, 0);
+	int ok = vb && ib && sc.wall && pld && tex;
+	uint64_t st = CB_COMPLETED, same = 0, n = 0, kept_on = 0, kept_off = 0, draws = 0;
+	double t_on = 0, t_off = 0;
+	if (ok) {
+		void (*set_vc)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))objc_msgSend;
+		const struct om_perf *live = perf_live(dev);
+		struct om_perf a, b;
+		uint64_t b_, l_;
+		(void)fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 1, &st, &b_, &l_);      /* warm up */
+		set_vc(dev, S("oceanSetVpCache:"), NO);
+		perf_snap(live, &a);
+		t_off = fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 10, &st, &b_, &l_);
+		perf_snap(live, &b);
+		kept_off = (b.vp_skips - a.vp_skips) / 10u;
+		uint32_t *old = fo_read(tex);
+		set_vc(dev, S("oceanSetVpCache:"), YES);
+		perf_snap(live, &a);
+		t_on = fo_run(dev, q, tex, ps_wall, pld, &sc, vb, ib, 10, &st, &b_, &l_);
+		perf_snap(live, &b);
+		set_vc(dev, S("oceanSetVpCache:"), NO);         /* the probe's default (no OCEANMETAL_VP_CACHE) */
+		kept_on = (b.vp_skips - a.vp_skips) / 10u;
+		draws = (b.draws - a.draws) / 10u;
+		uint32_t *cur = fo_read(tex);
+		for (size_t i = 0; old && cur && i < (size_t)CT_W * CT_H; i++) {
+			same += old[i] == cur[i];
+			n++;
+		}
+		free(old);
+		free(cur);
+	}
+	sayu("mtl-probe: CA frame: viewport cache: kept ", kept_on);
+	sayu(" of ", draws);
+	sayu(" draws (off ", kept_off);
+	say_ms3("), GPU per frame", t_on);
+	say_ms3(" ms (off", t_off);
+	sayu(" ms); ", same);
+	sayu("/", n);
+	sayu(" pixels equal, status ", st);
+	say("\n");
+	ok &= st == CB_COMPLETED && n == (uint64_t)CT_W * CT_H && same == n && kept_off == 0 && draws == 2 * FO_CELLS + 1 &&
+	      kept_on == 2 * FO_CELLS;
+	id objs[] = { vb, ib, sc.wall, pld, tex };
+	for (unsigned i = 0; i < 5; i++) {
+		if (objs[i]) {
+			msg_v(objs[i], "release");
+		}
+	}
+	return result("viewport cache", ok);
+}
+
 int g_ca_timing = 1;    /* mtl-probe.c --no-ca-timing */
 
 static int
@@ -2871,6 +2977,7 @@ ca_timing(id dev, id q)
 		ok &= ca_scan_dirty(dev, q, ps, &sc);
 		ok &= ca_tiled_target(dev, q, ps, &sc);
 		ok &= ca_fb_overlap(dev, q, ps, &sc);
+		ok &= ca_vp_cache(dev, q, ps, &sc);
 		ok &= ca_tiled_layout(dev, q, &sc);
 		ok &= ca_tiled_scanout(dev, q, ps, &sc);
 		ok &= ca_gmem_small(dev, q, ps, &sc);

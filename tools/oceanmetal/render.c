@@ -544,6 +544,8 @@ struct m8_enc {
 	uint32_t cont_end, cont_steps;
 	uint64_t cont_pipe;             /* its m8_pipe serial, 0: none */
 	float gm_vp[6];                 /* a GMEM recording: the previous recorded draw's viewport */
+	float sys_vp[6];                /* in memory: the previous draw's viewport (sys_vp_ok), OCEANMETAL_VP_CACHE */
+	int sys_vp_ok;
 	/* the rectangles this encoder's continued pass drew since the last colour flush (the pass's
 	 * first draw in the stream or the last framebuffer-fetch barrier): om_fbw_need decides */
 	struct om_fbw fbw;
@@ -721,6 +723,34 @@ static int g_fb_overlap = 1;
  * the arena: the same bytes at the same places (r.n dwords at the ring's start).
  */
 static int g_emit_scratch = 1;
+
+/*
+ * OCEANMETAL_VP_CACHE (default 0 for now; 1 on; docs/60fps-plan.md section 15): a draw continuing
+ * the pass in memory whose viewport equals the previous draw's leaves out the WFI and the viewport
+ * registers (ds.vp_cached, 11 dwords), as Mesa's fd5_emit_state does (it writes them, after a WFI,
+ * only when FD_DIRTY_VIEWPORT) and as the GMEM recordings already do. The registers still hold the
+ * previous draw's values: a continued draw follows it in the stream with nothing in between (its
+ * fini is overwritten, om_place_draw). Every other continued draw drained the GPU once (the WFI).
+ */
+static int g_vp_cache;
+
+/* OCEANMETAL_DRAW_PHASES (default 1; 0 off): the om_perf v4 phase timers of a draw (about 8 more
+ * mach_absolute_time per draw); off, the "frame CPU (us per draw)" phases read 0 and the draw time
+ * is the one without them (the timer's own cost: that line's "timer N ns") */
+static int g_phases = 1;
+#define PH_NOW() (g_phases ? mach_absolute_time() : 0)
+#define PH_ADD_LOCKED(f, a, b) \
+	do { \
+		if (g_phases) { \
+			OM_PERF_ADD_LOCKED(f, (b) - (a)); \
+		} \
+	} while (0)
+#define PH_ADD(f, a, b) \
+	do { \
+		if (g_phases) { \
+			OM_PERF_ADD(f, (b) - (a)); \
+		} \
+	} while (0)
 #define SCRATCH_TT 8192u        /* one stage's indirect texture table (31 x 64 + 16 x 16 bytes fits) */
 #define SCRATCH_BORDER 8192u    /* border colours: 64 entries of OA5_BORDER_COLOR_SIZE */
 #define SCRATCH_DW (DRAW_MAXDW + 256u)
@@ -734,15 +764,21 @@ static void
 emit_scratch_out(uint32_t *dst, const struct oa5_ring *r, uint8_t *const wc_tt[2], const uint32_t n_tt[2],
     uint8_t *wc_border, uint32_t n_border)
 {
+	uint64_t t0 = PH_NOW();
+	uint64_t bytes = (uint64_t)r->n * 4u;
 	memcpy(dst, r->dw, (size_t)r->n * 4u);
 	for (int s = 0; s < 2; s++) {
 		if (wc_tt[s]) {
 			memcpy(wc_tt[s], g_scr_tt[s], n_tt[s]);
+			bytes += n_tt[s];
 		}
 	}
 	if (wc_border) {
 		memcpy(wc_border, g_scr_border, n_border);
+		bytes += n_border;
 	}
+	PH_ADD_LOCKED(emit_copy_ticks, t0, mach_absolute_time());
+	OM_PERF_ADD_LOCKED(emit_copy_bytes, bytes);
 }
 
 /* private, for mtl-probe's CA frame diagnostics: OCEANMETAL_DRAW_FULL at run time */
@@ -761,6 +797,14 @@ dev_oceanSetFbOverlap(id self, SEL _cmd, BOOL on)
 	g_fb_overlap = on ? 1 : 0;
 }
 
+/* private, for mtl-probe's viewport-cache test: OCEANMETAL_VP_CACHE at run time (an A/B of the pixels) */
+static void
+dev_oceanSetVpCache(id self, SEL _cmd, BOOL on)
+{
+	NOTE(self, _cmd);
+	g_vp_cache = on ? 1 : 0;
+}
+
 /* private, for mtl-probe's CA frame timing: OCEANMETAL_EMIT_SCRATCH at run time (an A/B of the emitter) */
 static void
 dev_oceanSetEmitScratch(id self, SEL _cmd, BOOL on)
@@ -775,12 +819,14 @@ dev_oceanSetEmitScratch(id self, SEL _cmd, BOOL on)
 static int
 keep(id cb, struct m8_enc *st, id obj, int tex)
 {
+	OM_PERF_ADD(keep_calls, 1);
 	for (uint32_t i = 0; i < st->nkept; i++) {
 		if (st->kept[i] == obj) {
 			return 1;
 		}
 	}
 	(void)tex;
+	OM_PERF_ADD(keep_new, 1);
 	if (!om_cb_hold(cb, obj)) {     /* retained until the command buffer retired, listed if it needs sync */
 		return 0;
 	}
@@ -797,6 +843,7 @@ static id g_cur_arena;
 static uint8_t *g_cur_cpu;
 static uint32_t g_cur_used;
 static struct arena_sh *g_cur_sh;
+static int g_cur_sh_tried;      /* the copy is made at the arena's first set*Bytes (not at the switch) */
 
 /* LEN bytes of the current arena (ALIGN: a power of two >= 16): buffer object, offset and CPU
  * address; with SH also the cached copy's block (+1 reference, or NULL: none). The caller has the
@@ -817,6 +864,18 @@ arena_alloc_sh(id enc, uint32_t len, uint32_t align, id *obj, uint64_t *off, uin
 			*off = at;
 			*cpu = g_cur_cpu + at;
 			g_cur_used = (at + len + 15u) & ~15u;
+			if (sh && g_cur_sh == NULL && !g_cur_sh_tried) {
+				/* the first set*Bytes of this arena: its cached copy from now on (the bytes
+				 * handed out before it have none and are read from the arena, as when malloc
+				 * fails). Before, every arena switch malloc'ed it, also for frames without any
+				 * set*Bytes (boot 167's backboardd: none) */
+				g_cur_sh_tried = 1;
+				g_cur_sh = malloc(sizeof(*g_cur_sh));
+				if (g_cur_sh) {
+					g_cur_sh->refs = 1;
+					OM_PERF_ADD(arena_sh_new, 1);
+				}
+			}
 			if (sh) {
 				*sh = g_cur_sh;
 				if (g_cur_sh) {
@@ -833,6 +892,7 @@ arena_alloc_sh(id enc, uint32_t len, uint32_t align, id *obj, uint64_t *off, uin
 		g_cur_used = 0;
 		g_cur_sh = NULL;
 		os_unfair_lock_unlock(&g_arena_lock);
+		uint64_t ts = mach_absolute_time();
 		arena_put(full);
 		sh_unref(old);
 		id b = arena_get(m_id(enc, "device"));  /* +1 */
@@ -841,22 +901,19 @@ arena_alloc_sh(id enc, uint32_t len, uint32_t align, id *obj, uint64_t *off, uin
 			arena_put(b);
 			return 0;
 		}
-		struct arena_sh *ns = malloc(sizeof(*ns));
-		if (ns) {
-			ns->refs = 1;
-		}
 		os_unfair_lock_lock(&g_arena_lock);
 		if (g_cur_arena == NULL) {
 			g_cur_arena = b;
 			g_cur_cpu = p;
 			g_cur_used = 0;
-			g_cur_sh = ns;
+			g_cur_sh = NULL;
+			g_cur_sh_tried = 0;
 			b = NULL;
-			ns = NULL;
 		}
 		os_unfair_lock_unlock(&g_arena_lock);
 		arena_put(b);   /* another thread installed one meanwhile: ours goes to the pool */
-		free(ns);
+		OM_PERF_ADD(arena_switches, 1);
+		OM_PERF_ADD(arena_switch_ticks, mach_absolute_time() - ts);
 	}
 	return 0;
 }
@@ -1587,13 +1644,18 @@ luma_skip(id enc, const struct oa5_draw *d)
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
+	uint64_t tc = PH_NOW();
+	OM_PERF_ADD(draw_calls, 1);
 	if (P->luma && luma_skip(enc, d)) {
+		PH_ADD(draw_call_ticks, tc, mach_absolute_time());
 		return;
 	}
 	uint64_t t0 = mach_absolute_time();
 	m8_draw_body(enc, P, d, ibuf);
+	uint64_t t1 = mach_absolute_time();
 	OM_PERF_ADD(draws, 1);
-	OM_PERF_ADD(draw_ticks, mach_absolute_time() - t0);
+	OM_PERF_ADD(draw_ticks, t1 - t0);
+	PH_ADD(draw_call_ticks, tc, t1);
 	if (P->has_fb) {
 		OM_PERF_ADD(fallback_draws, 1);
 	}
@@ -1610,6 +1672,7 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 static void
 m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
+	uint64_t tp0 = PH_NOW();       /* om_perf v4 phases (docs/60fps-plan.md section 15) */
 	id cb = NULL;
 	struct om_res_view rt;
 	int gm = om_enc_gm(enc);        /* the pass records its draws for GMEM (objects.c, gmem.c) */
@@ -1658,7 +1721,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	uint8_t *wc_tt[2] = { NULL, NULL }, *wc_border = NULL;
 	uint32_t n_tt[2] = { 0, 0 }, n_border = 0;
 	static os_unfair_lock lock;
+	uint64_t tl0 = PH_NOW();
 	os_unfair_lock_lock(&lock);
+	uint64_t tl1 = PH_NOW();
+	PH_ADD_LOCKED(draw_pre_ticks, tp0, tl0);
+	PH_ADD_LOCKED(draw_lock_ticks, tl0, tl1);
 	if (!g_ds0_ok) {
 		memset(&g_ds0, 0, sizeof(g_ds0));
 		for (int i = 0; i < 31; i++) {
@@ -1684,6 +1751,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		}
 	}
 	uint64_t tb0 = mach_absolute_time();
+	PH_ADD_LOCKED(draw_state_ticks, tl1, tb0);
 	ds.cull_mode = st->cull;
 	ds.front_cw = st->winding == 0;
 	for (int i = 0; i < 4; i++) {
@@ -1721,7 +1789,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		fail = fc_fallback_bind(enc, st, cb, &P->fb, &ds.fs);
 	}
 	uint64_t tb1 = mach_absolute_time();
-	OM_PERF_ADD(draw_bind_ticks, tb1 - tb0);
+	OM_PERF_ADD_LOCKED(draw_bind_ticks, tb1 - tb0);
 	/* border colours, indirect texture tables: arena memory */
 	id aobj = NULL;
 	uint64_t aoff = 0;
@@ -1763,7 +1831,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 	}
-	OM_PERF_ADD(draw_table_ticks, mach_absolute_time() - tb1);
+	uint64_t tt1 = mach_absolute_time();
+	int prep_done = 0;
+	OM_PERF_ADD_LOCKED(draw_table_ticks, tt1 - tb1);
 	struct oa5_draw dd = *d;
 	if (ibuf) {
 		struct m8_bind ib = { ibuf, d->index_buffer.offset, 0, NULL, NULL };
@@ -1783,7 +1853,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (!fail && !g_draw_full && (!P->baked || P->baked_vs != p.vs.code.offset || P->baked_fs != p.fs.code.offset)) {
 		char msg[192];
 		P->baked = 0;
-		if (oa5_prebake(&p, &P->pb, NULL, NULL, msg, sizeof(msg)) == 0) {
+		uint64_t k0 = mach_absolute_time();
+		int pbr = oa5_prebake(&p, &P->pb, NULL, NULL, msg, sizeof(msg));
+		OM_PERF_ADD_LOCKED(prebakes, 1);
+		OM_PERF_ADD_LOCKED(prebake_ticks, mach_absolute_time() - k0);   /* rare: always timed */
+		if (pbr == 0) {
 			P->baked = 1;
 			P->baked_vs = p.vs.code.offset;
 			P->baked_fs = p.fs.code.offset;
@@ -1794,6 +1868,8 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	/* a pass recording for GMEM: the draw state and draw without sysmem prep and fini, into the
 	 * recording's segment (objects.c om_enc_gm_space); its first draw has the program */
 	if (!fail && gm) {
+		PH_ADD_LOCKED(draw_prep_ticks, tt1, mach_absolute_time());
+		prep_done = 1;
 		int fetch = om_m8_fb_barrier(&p);
 		uint32_t rect[4];
 		gm_draw_rect(&ds, rt.w, rt.h, rect);
@@ -1818,7 +1894,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			if (!bad && scr) {
 				emit_scratch_out(w, &gr, wc_tt, n_tt, wc_border, n_border);
 			}
-			OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
+			OM_PERF_ADD_LOCKED(emit_ticks, mach_absolute_time() - e0);
 			if (!bad) {
 				om_enc_gm_put(enc, gr.n, rect, fetch);
 				placed = 1;
@@ -1827,6 +1903,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 		if (placed) {
+			uint64_t tq0 = PH_NOW();
 			om_enc_scan_rect(enc, rect);
 			uint32_t ttl, an = g_draw_aniso;
 			uint32_t tkb = gt_tex_kb(&ds, &ttl);
@@ -1843,6 +1920,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			memcpy(st->gm_vp, vp, sizeof(vp));
 			m8_dump(st, P, &p, &rt, &dd, gr.n);
 			st->ndraws++;
+			PH_ADD(draw_post_ticks, tq0, mach_absolute_time());
 			return;
 		}
 		st->cont_pipe = 0;      /* the recording ended: this draw starts a pass in memory */
@@ -1867,10 +1945,17 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	uint32_t wr[4];
 	gm_draw_rect(&ds, rt.w, rt.h, wr);     /* viewport and scissor: all the draw can write (or read) */
 	int fetch = om_m8_fb_barrier(&p), barrier = 0;
+	float svp[6] = { ds.vp_translate[0], ds.vp_translate[1], ds.vp_translate[2], ds.vp_scale[0], ds.vp_scale[1],
+		ds.vp_scale[2] };
+	int vp_same = g_vp_cache && st->sys_vp_ok && !memcmp(svp, st->sys_vp, sizeof(svp));
+	if (!prep_done) {
+		PH_ADD_LOCKED(draw_prep_ticks, tt1, mach_absolute_time());
+	}
 	for (int again = !fail; again;) {
 		again = 0;
 		om_place_draw(n, cap, nsteps, !g_draw_full && P->baked && st->cont_pipe != 0, st->cont_end, st->cont_steps,
 		    fini, DRAW_MAXDW, &pl);
+		ds.vp_cached = vp_same && pl.cont;      /* the previous draw is right before this one */
 		start = pl.start;
 		int scr = g_emit_scratch && pl.room <= SCRATCH_DW;
 		oa5_ring_init(&r, scr ? g_scr_dw : dw + start, pl.room, NULL, 0);
@@ -1891,8 +1976,9 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 				fail = r.msg;
 			}
 		}
-		OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
+		OM_PERF_ADD_LOCKED(emit_ticks, mach_absolute_time() - e0);
 	}
+	uint64_t tq0 = PH_NOW();
 	uint32_t ttl = 0, an = g_draw_aniso;
 	uint32_t tkb = fail ? 0 : gt_tex_kb(&ds, &ttl);
 	os_unfair_lock_unlock(&lock);
@@ -1900,8 +1986,14 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		logm("draw: ", fail, ": the command buffer will fail");
 		om_cb_fail(cb, fail);
 		st->cont_pipe = 0;
+		st->sys_vp_ok = 0;
 		return;
 	}
+	if (ds.vp_cached) {
+		OM_PERF_ADD(vp_skips, 1);
+	}
+	memcpy(st->sys_vp, svp, sizeof(svp));
+	st->sys_vp_ok = 1;
 	om_cb_stream_done(cb, start + r.n);
 	om_enc_scan_rect(enc, wr);
 	om_fbw_note(&st->fbw, pl.cont, barrier, wr);
@@ -1933,6 +2025,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		put_s(&l, " dwords");
 		line_emit(&l);
 	}
+	PH_ADD(draw_post_ticks, tq0, mach_absolute_time());
 }
 
 void
@@ -2059,6 +2152,17 @@ om_m8_init(Class dev, Class renc)
 		g_emit_scratch = 0;
 		om_log("OCEANMETAL_EMIT_SCRATCH=0: ", "draws are emitted straight into the write-combined stream and arena");
 	}
+	e = getenv("OCEANMETAL_DRAW_PHASES");
+	if (e && e[0] == '0' && e[1] == 0) {
+		g_phases = 0;
+		om_log("OCEANMETAL_DRAW_PHASES=0: ", "no phase timers in the draw path (the per-draw phases read 0)");
+	}
+	e = getenv("OCEANMETAL_VP_CACHE");
+	if (e && e[0] == '1' && e[1] == 0) {
+		g_vp_cache = 1;
+		om_log("OCEANMETAL_VP_CACHE=1: ", "a continued draw with the previous draw's viewport leaves out the WFI and the "
+		       "viewport registers");
+	}
 	e = getenv("OCEANMETAL_FS_TWO_QUADS");
 	if (e && e[0] == '1') {
 		g_compat |= OA5_COMPAT_FS_TWO_QUADS;
@@ -2093,6 +2197,7 @@ om_m8_init(Class dev, Class renc)
 	ok &= add(dev, "oceanSetDrawFull:", (void *)dev_oceanSetDrawFull, "v20@0:8B16");
 	ok &= add(dev, "oceanSetFbOverlap:", (void *)dev_oceanSetFbOverlap, "v20@0:8B16");
 	ok &= add(dev, "oceanSetEmitScratch:", (void *)dev_oceanSetEmitScratch, "v20@0:8B16");
+	ok &= add(dev, "oceanSetVpCache:", (void *)dev_oceanSetVpCache, "v20@0:8B16");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:options:reflection:error:", (void *)dev_newRPSOptions,
 	    "@48@0:8@16Q24^@32^@40");
 	ok &= add(dev, "newRenderPipelineStateWithDescriptor:completionHandler:", (void *)dev_newRPSHandler,

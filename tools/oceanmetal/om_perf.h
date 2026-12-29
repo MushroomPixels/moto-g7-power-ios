@@ -10,7 +10,7 @@
 #ifndef OM_PERF_H
 #define OM_PERF_H
 
-#define OM_PERF_VERSION 3u
+#define OM_PERF_VERSION 4u
 
 struct om_perf {
 	uint32_t version, size;
@@ -86,6 +86,29 @@ struct om_perf {
 	 * OCEANMETAL_FB_OVERLAP); blit.c: of blit_cpu, the generateMipmapsForTexture: and
 	 * fillBuffer: steps (the rest are copies the 2D engine cannot address) */
 	uint64_t fb_skipped, blit_cpu_mips, blit_cpu_fills;
+	/* version 4 (docs/60fps-plan.md section 15): the rest of render.c m8_draw_body, phase by phase.
+	 * pre: from the call to the draw lock (the pass, the framebuffer, the shader code views and
+	 * keeps); lock: waiting for the draw lock; state: the draw state template copy, viewport and
+	 * scissor; prep: from the tables to the emitter (index buffer, program prebake check, stream
+	 * room and placement); post: after the emitter (stream end, rectangles, pass log, dump). Of
+	 * emit_ticks: the scratch -> write-combined copies (emit_copy_ticks, bytes). Programs prebaked
+	 * (oa5_prebake: once per pipeline) and their time (inside prep). m8_draw's calls and
+	 * their whole time (the luma test and m8_draw_body; om_note not included) */
+	uint64_t draw_pre_ticks, draw_lock_ticks, draw_state_ticks, draw_prep_ticks, draw_post_ticks;
+	uint64_t emit_copy_ticks, emit_copy_bytes, prebakes, prebake_ticks, draw_call_ticks, draw_calls;
+	/* keep() calls (a draw's resources: shader code, buffers, textures, arena tables) and those that
+	 * reached the command buffer (not yet kept by the encoder); arena switches (the current 64 KB
+	 * arena full: the next one from the pool or new) and their time; arena copies (struct arena_sh,
+	 * set*Bytes only) allocated */
+	uint64_t keep_calls, keep_new, arena_switches, arena_switch_ticks, arena_sh_new;
+	/* om_note calls answered without the table lock (an entry that can log nothing more) */
+	uint64_t note_fast;
+	/* draws in memory that left out the WFI and the viewport registers (OCEANMETAL_VP_CACHE) */
+	uint64_t vp_skips;
+	/* s_submit (cmdbuf.c) on a thread that is not the completion thread, i.e. inside -commit (the
+	 * scheduler pumped by om_sched_add): its time, its pre-GPU sync and its SUBMIT2 ioctl, and how
+	 * many ranges went out that way (the rest the completion thread submitted) */
+	uint64_t commit_submit_ticks, commit_flush_ticks, commit_ioctl_ticks, commit_submits;
 };
 
 #endif

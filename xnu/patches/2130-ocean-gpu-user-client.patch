@@ -1,0 +1,571 @@
+ocean: GPU user client 'OGPU' on IOAcceleratorES and OGPU_SURF_WAIT (API 4)
+
+Apps reach the GPU the way a sandbox would let them: IOServiceOpen on
+IOAcceleratorES ("sgx") with type 'OGPU' (0x4f475055) gives an
+OceanGPUUserClient that is one /dev/oceangpu client: the same od_access
+decision (made in newUserClient, in the caller's context), the same 8
+client slots and buffers, freed at clientClose (also at the process's
+death). External method N is ioctl number N: the ioctl's structure as the
+structure input (IN) and / or output (OUT), exact sizes; errno E comes
+back as iokit_vendor_specific_err(E) (0xe3ff8000 | E), which OceanMetal's
+transport.c maps back. User pointers inside the structures and OGPU_MAP
+work unchanged: external methods run in the calling thread. Each open has
+a generation, so a call racing its user client's close never acts on a
+slot reopened by someone else. Metal's own IOGPU types stay unsupported.
+
+OGPU_SURF_WAIT (_IOWR('g', 14, 24 bytes), API version 4): wait for the
+SUBMIT2 that last wrote (flags bit 0) or used an IOSurface, by its global
+id, from any client: the K3 fence SwapEnd waits on, for every CPU reader
+of another process's GPU output (backboardd copying an app's drawable).
+Read-only: the recorded submits stay for the swap path. Flags bit 1 also
+cleans and invalidates the CPU caches over the surface once a recorded GPU
+write is done. Unknown surface: DONE, seq 0. OGPU_VERSION answers 4, which
+turns on OceanMetal's present at Scheduled (OCEANMETAL_PRESENT=auto).
+Log: "OCEAN GPU: user client client N opened by pid P (...)", the first 8
+"OCEAN GPU: surface fence: ..." lines.
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 1f2cec9..13cd075 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -28,12 +28,23 @@
+  *                     oceansmmu=1 a surface (scattered or not) is mapped page
+  *                     by page into the GPU VA window (patch 2082), without
+  *                     it only physically contiguous surfaces work
+- *   OGPU_VERSION      3 (2 before patch 2083)
++ *   OGPU_VERSION      4 (2 before patch 2083, 3 before 2130)
+  *   OGPU_SUBMIT2      SUBMIT_ASYNC with the list of buffers the IB reads /
+  *                     writes: imported IOSurfaces get their CPU caches
+  *                     cleaned (and invalidated if written) first (K5), and
+  *                     remember the submit, which the display's SwapEnd
+  *                     waits for before it shows them (K3, patch 2084)
++ * API 4 (patch 2130, docs/apps.md):
++ *   OGPU_SURF_WAIT    wait for the SUBMIT2 that last used (or wrote) an
++ *                     IOSurface, by its global id, from any client: the K3
++ *                     fence SwapEnd waits on, for every CPU reader of another
++ *                     process's GPU output (optionally invalidating the CPU
++ *                     caches over the surface once the GPU wrote it)
++ *   the same clients through an IOKit user client: IOServiceOpen on
++ *   IOAcceleratorES ("sgx") with type 'OGPU' (SweetFramebuffer.cpp); external
++ *   method N is ioctl number N with the ioctl's structure as input and / or
++ *   output; same access rules, the same 8 client slots, errno E comes back as
++ *   iokit_vendor_specific_err(E). That is the route a sandbox lets apps take.
+  * A freed buffer stays allocated and GPU-mapped until the GPU has retired
+  * every submit queued before the free.
+  * Buffers left at close are freed. With oceansmmu=1 the GPU SMMU translates
+@@ -192,6 +203,19 @@ struct ogpu_submit2 {
+ 	uint64_t res;           /* user pointer to struct ogpu_res[nres] */
+ };
+ #define OGPU_SUBMIT2    _IOWR('g', 13, struct ogpu_submit2)
++/* version 4 (patch 2130) */
++struct ogpu_surf_wait {
++	uint32_t surface_id;    /* IOSurfaceGetID */
++	uint32_t timeout_ms;    /* 0 = just look; at most 1000 */
++	uint32_t flags;         /* OGPU_SURF_WAIT_WRITE: the last writer, else the last user; _INVAL: see od_surf_wait */
++	uint32_t result;        /* out: OGPU_WAIT_DONE / _BUSY / _ABORTED */
++	uint32_t seq;           /* out: the submit waited for, 0 when there was none (DONE) */
++	uint32_t done;          /* out: as struct ogpu_wait */
++};
++#define OGPU_SURF_WAIT  _IOWR('g', 14, struct ogpu_surf_wait)
++#define OGPU_SURF_WAIT_WRITE    1u
++#define OGPU_SURF_WAIT_INVAL    2u
++#define OGPU_UC_TYPE    0x4f475055u     /* 'OGPU': IOServiceOpen type of the user client */
+ #define OGPU_RES_READ           1u
+ #define OGPU_RES_WRITE          2u
+ #define OGPU_MAXRES             64u
+@@ -203,7 +227,7 @@ struct ogpu_submit2 {
+ #define OGPU_WAIT_ABORTED       2u
+ #define OGPU_IMPORT_SURFACE     1u
+ #define OGPU_IMPORT_FRAMEBUFFER 2u
+-#define OGPU_API_VERSION        3u
++#define OGPU_API_VERSION        4u
+ #define OGPU_ENTITLEMENT        "com.ocean.gpu"
+ 
+ extern uint32_t ocean_gpu_last_seq(void);
+@@ -220,6 +244,8 @@ extern void *ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr);
+ extern void ocean_gpu_surface_release(void *ref);
+ extern void ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote);
+ extern int ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds);
++extern int ocean_gpu_surface_fence(uint32_t id, uint32_t milliseconds, int write, int inval, uint32_t *seq_out,
++    uint32_t *done_out);
+ extern void *ocean_gpu_test_surface(uint32_t width, uint32_t height, uint32_t *id, uintptr_t *kva);
+ extern void ocean_gpu_test_surface_destroy(void *ref);
+ extern uint32_t ocean_gpufreq_mode(void);       /* GPU DVFS, ocean_gpu.c (patch 2087) */
+@@ -272,7 +298,9 @@ static struct {
+ 	int pid;
+ 	uint32_t allocs, submits;
+ 	void *pt;               /* its GPU page table (patch 2096), NULL without per-client tables */
++	uint32_t gen;           /* which open (patch 2130): never 0 while open */
+ } od_client[OD_MAXCLIENT];
++static uint32_t od_gen;         /* the last open's generation */
+ /* tables of closed clients, freed once their last submit retired and no buffer is mapped in them */
+ static struct {
+ 	void *pt;
+@@ -799,6 +827,31 @@ od_wait(struct ogpu_wait *w)
+ 	return 0;
+ }
+ 
++/*
++ * OGPU_SURF_WAIT (patch 2130). No od_lock: it sleeps. Any client, whether or
++ * not it imported the surface: a CPU reader of an IOSurface another process
++ * draws with the GPU (backboardd copying an app's drawable) waits for the
++ * GPU's writes here, as SwapEnd does before showing a surface. It only reads
++ * the surface's recorded submits (the swap path still waits and invalidates
++ * as before). With OGPU_SURF_WAIT_INVAL and a finished GPU write the surface's
++ * CPU caches are cleaned and invalidated, so a cached mapping reads the GPU's
++ * data, not lines fetched while the GPU was writing. An unknown surface id
++ * answers DONE with seq 0: there is nothing of ours to wait for. What it
++ * tells another client (when a surface was last drawn) the display path's
++ * waits already expose.
++ */
++static int
++od_surf_wait(struct ogpu_surf_wait *w)
++{
++	if (w->timeout_ms > 1000 || (w->flags & ~(OGPU_SURF_WAIT_WRITE | OGPU_SURF_WAIT_INVAL)) != 0) {
++		return EINVAL;
++	}
++	int err = ocean_gpu_surface_fence(w->surface_id, w->timeout_ms, (w->flags & OGPU_SURF_WAIT_WRITE) != 0,
++	    (w->flags & OGPU_SURF_WAIT_INVAL) != 0, &w->seq, &w->done);
++	w->result = err == 0 || err == ENOENT ? OGPU_WAIT_DONE : err == ETIMEDOUT ? OGPU_WAIT_BUSY : OGPU_WAIT_ABORTED;
++	return 0;
++}
++
+ /*
+  * owner: the client's minor, or OD_KERNEL (the self-tests: kernel pointers,
+  * SUBMIT waits here). For a client, SUBMIT only queues; od_ioctl_fn waits
+@@ -1044,13 +1097,19 @@ od_access(proc_t p, char *why, size_t len)
+ 	return 0;
+ }
+ 
++/*
++ * A client open, for the node (via "/dev/oceangpu", the minor devfs cloned:
++ * *slot in) and the user client (via "user client", *slot -1 in: the first
++ * free slot, out). The two share od_client[], so the node's clone may hand out
++ * a minor the user client took in between: that open is EBUSY (retry).
++ */
+ static int
+-od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
++od_client_open(proc_t p, int *slot, uint32_t *gen, const char *via)
+ {
+ 	char why[256];
+ 	int err = od_access(p, why, sizeof(why));
+-	unsigned c = minor(dev);
+-	if (err == 0 && c >= OD_MAXCLIENT) {
++	unsigned c = *slot >= 0 ? (unsigned)*slot : 0;
++	if (err == 0 && *slot >= OD_MAXCLIENT) {
+ 		err = ENXIO;
+ 	}
+ 	void *pt = NULL;
+@@ -1059,10 +1118,23 @@ od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+ 	}
+ 	int nopen = 0;
+ 	lck_mtx_lock(&od_lock);
++	if (err == 0 && *slot < 0) {
++		while (c < OD_MAXCLIENT && od_client[c].open) {
++			c++;
++		}
++		if (c == OD_MAXCLIENT) {
++			c = 0;          /* all taken: EBUSY below */
++		}
++	}
+ 	if (err == 0) {
+ 		err = od_client[c].open ? EBUSY : 0;
+ 	}
+ 	if (err == 0) {
++		*slot = (int)c;
++		if (++od_gen == 0) {
++			od_gen = 1;
++		}
++		od_client[c].gen = *gen = od_gen;
+ 		od_client[c].open = true;
+ 		od_client[c].pid = proc_pid(p);
+ 		od_client[c].allocs = od_client[c].submits = 0;
+@@ -1076,33 +1148,41 @@ od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+ 	lck_mtx_unlock(&od_lock);
+ 	ocean_gpu_pt_destroy(pt);       /* a refused open's table (never used); NULL: nothing */
+ 	if (err == 0) {
+-		printf("OCEAN GPU: /dev/oceangpu client %u opened by pid %d (%s, uid %u): allowed: %s; %d of %u clients open; "
+-		    "GPU page table: %s\n", c, proc_pid(p), proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), why, nopen,
+-		    OD_MAXCLIENT, od_client[c].pt != NULL ? "its own" : "the shared one (no per-client tables)");
++		printf("OCEAN GPU: %s client %u opened by pid %d (%s, uid %u): allowed: %s; %d of %u clients open; "
++		    "GPU page table: %s\n", via, c, proc_pid(p), proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), why,
++		    nopen, OD_MAXCLIENT, od_client[c].pt != NULL ? "its own" : "the shared one (no per-client tables)");
+ 	} else if (denied <= OD_DENY_LOG && err == EBUSY) {
+-		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (EBUSY): minor %u taken (all %u clients "
+-		    "open, or a racing open: retry); access itself was allowed: %s\n", proc_pid(p), proc_best_name(p),
++		printf("OCEAN GPU: %s open by pid %d (%s, uid %u) refused (EBUSY): slot %u taken (all %u clients "
++		    "open, or a racing open: retry); access itself was allowed: %s\n", via, proc_pid(p), proc_best_name(p),
+ 		    kauth_cred_getuid(kauth_cred_get()), c, OD_MAXCLIENT, why);
+ 	} else if (denied <= OD_DENY_LOG) {
+-		printf("OCEAN GPU: /dev/oceangpu open by pid %d (%s, uid %u) refused (%s): %s\n", proc_pid(p),
++		printf("OCEAN GPU: %s open by pid %d (%s, uid %u) refused (%s): %s\n", via, proc_pid(p),
+ 		    proc_best_name(p), kauth_cred_getuid(kauth_cred_get()), err == EPERM ? "EPERM" : err == ENOMEM ? "ENOMEM" :
+ 		    "ENXIO", err == EPERM || err == ENOMEM ? why : "no such minor");
+ 	}
+ 	if (denied == OD_DENY_LOG) {
+-		printf("OCEAN GPU: /dev/oceangpu: %u refused opens, not logging more\n", denied);
++		printf("OCEAN GPU: %s: %u refused opens, not logging more\n", via, denied);
+ 	}
+ 	return err;
+ }
+ 
+-/* the last close of a client's open (also when the process died): its buffers go */
+ static int
+-od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++od_open_fn(dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
++{
++	int c = (int)minor(dev);
++	uint32_t gen;
++	return od_client_open(p, &c, &gen, "/dev/oceangpu");
++}
++
++/* the last close of a client (also when the process died): its buffers go. gen 0: whichever open it is */
++static void
++od_client_close(unsigned c, uint32_t gen, const char *via)
+ {
+-	unsigned c = minor(dev);
+-	if (c >= OD_MAXCLIENT) {
+-		return 0;
+-	}
+ 	lck_mtx_lock(&od_lock);
++	if (gen != 0 && (!od_client[c].open || od_client[c].gen != gen)) {
++		lck_mtx_unlock(&od_lock);
++		return;
++	}
+ 	unsigned freed = 0, kept = 0;
+ 	for (uint32_t h = 1; h <= OD_MAXBUF; h++) {
+ 		freed += od_free(h, c) == 0;
+@@ -1131,24 +1211,35 @@ od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct
+ 	od_reap();
+ 	lck_mtx_unlock(&od_lock);
+ 	if (was) {
+-		printf("OCEAN GPU: /dev/oceangpu client %u (pid %d) closed: %u buffers freed, %u submits; %u freed buffers "
+-		    "wait for the GPU\n", c, pid, freed, submits, kept);
++		printf("OCEAN GPU: %s client %u (pid %d) closed: %u buffers freed, %u submits; %u freed buffers "
++		    "wait for the GPU\n", via, c, pid, freed, submits, kept);
+ 	}
+-	return 0;
+ }
+ 
+ static int
+-od_ioctl_fn(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++od_close_fn(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
+ 	unsigned c = minor(dev);
++	if (c < OD_MAXCLIENT) {
++		od_client_close(c, 0, "/dev/oceangpu");
++	}
++	return 0;
++}
++
++static int
++od_client_ioctl(unsigned c, uint32_t gen, u_long cmd, caddr_t data)
++{
+ 	if (c >= OD_MAXCLIENT) {
+ 		return ENXIO;
+ 	}
+ 	if (cmd == OGPU_WAIT) {
+ 		return od_wait((struct ogpu_wait *)data);
+ 	}
++	if (cmd == OGPU_SURF_WAIT) {
++		return od_surf_wait((struct ogpu_surf_wait *)data);
++	}
+ 	lck_mtx_lock(&od_lock);
+-	int err = od_client[c].open ? od_ioctl_locked(cmd, data, c) : EBADF;
++	int err = od_client[c].open && (gen == 0 || od_client[c].gen == gen) ? od_ioctl_locked(cmd, data, c) : EBADF;
+ 	lck_mtx_unlock(&od_lock);
+ 	if (err == 0 && cmd == OGPU_SUBMIT) {
+ 		struct ogpu_submit *s = (struct ogpu_submit *)data;
+@@ -1157,6 +1248,84 @@ od_ioctl_fn(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused str
+ 	return err;
+ }
+ 
++static int
++od_ioctl_fn(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	return od_client_ioctl(minor(dev), 0, cmd, data);
++}
++
++/*
++ * The IOKit user client (patch 2130, SweetFramebuffer.cpp OceanGPUUserClient):
++ * open in the caller's context (newUserClient), so od_access sees the caller
++ * as the node's open does; external methods run in the calling thread, so the
++ * user pointers inside the structures (WRITE / READ, SUBMIT2's list) and
++ * OGPU_MAP's mapping are the caller's, exactly as for an ioctl.
++ */
++static const u_long od_uc_cmd[] = {
++	0, OGPU_INFO, OGPU_ALLOC, OGPU_FREE, OGPU_WRITE, OGPU_READ, OGPU_SUBMIT, OGPU_MAP, OGPU_SYNC,
++	OGPU_SUBMIT_ASYNC, OGPU_WAIT, OGPU_IMPORT, OGPU_VERSION, OGPU_SUBMIT2, OGPU_SURF_WAIT,
++};
++#define OD_UC_MAXARG    64u     /* the largest structure (struct ogpu_submit2 is 40 bytes) */
++
++int ocean_gpudev_uc_open(int *slot, uint32_t *gen);
++int ocean_gpudev_uc_call(int slot, uint32_t gen, uint32_t sel, const void *in, uint32_t inlen, void *out,
++    uint32_t *outlen);
++void ocean_gpudev_uc_close(int slot, uint32_t gen);
++
++int
++ocean_gpudev_uc_open(int *slot, uint32_t *gen)
++{
++	*slot = -1;
++	*gen = 0;
++	if (od_major < 0) {
++		return ENXIO;
++	}
++	return od_client_open(current_proc(), slot, gen, "user client");
++}
++
++/* selector sel = ioctl number sel: in / out must be exactly the ioctl's structure (as its IN / OUT bits say) */
++int
++ocean_gpudev_uc_call(int slot, uint32_t gen, uint32_t sel, const void *in, uint32_t inlen, void *out,
++    uint32_t *outlen)
++{
++	if (slot < 0 || slot >= OD_MAXCLIENT || gen == 0) {
++		return EBADF;
++	}
++	if (sel == 0 || sel >= sizeof(od_uc_cmd) / sizeof(od_uc_cmd[0])) {
++		return ENOTTY;
++	}
++	u_long cmd = od_uc_cmd[sel];
++	uint32_t len = IOCPARM_LEN(cmd);
++	bool isin = (cmd & IOC_IN) != 0, isout = (cmd & IOC_OUT) != 0;
++	if (len > OD_UC_MAXARG || (isin ? (in == NULL || inlen != len) : inlen != 0) ||
++	    (isout ? (out == NULL || *outlen < len) : false)) {
++		return EINVAL;
++	}
++	uint64_t buf[OD_UC_MAXARG / 8];
++	bzero(buf, sizeof(buf));
++	if (isin) {
++		memcpy(buf, in, len);
++	}
++	int err = od_client_ioctl((unsigned)slot, gen, cmd, (caddr_t)buf);
++	if (isout) {
++		if (err == 0) {
++			memcpy(out, buf, len);
++		}
++		*outlen = err == 0 ? len : 0;
++	} else if (outlen != NULL) {
++		*outlen = 0;
++	}
++	return err;
++}
++
++void
++ocean_gpudev_uc_close(int slot, uint32_t gen)
++{
++	if (slot >= 0 && slot < OD_MAXCLIENT && gen != 0) {
++		od_client_close((unsigned)slot, gen, "user client");
++	}
++}
++
+ static const struct cdevsw od_cdevsw = {
+ 	.d_open       = od_open_fn,
+ 	.d_close      = od_close_fn,
+@@ -2390,8 +2559,9 @@ ocean_gpudev_init(void)
+ 	(void)PE_parse_boot_argn("oceangpuallow", &od_allow_mode, sizeof(od_allow_mode));
+ 	/* 0666: od_open_fn admits root, the OGPU_ENTITLEMENT entitlement and with oceangpuallow=1 od_allow[] only */
+ 	(void)devfs_make_node_clone(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, od_clone, "oceangpu");
+-	printf("OCEAN GPU: M4: /dev/oceangpu (major %d), API %u: up to %u clients (root or %s), mapping, async "
+-	    "submits and fence waits, imports; GPU addresses are %s\n", od_major, OGPU_API_VERSION, OD_MAXCLIENT,
++	printf("OCEAN GPU: M4: /dev/oceangpu (major %d) and the IOAcceleratorES user client 'OGPU', API %u: up to %u "
++	    "clients (root or %s), mapping, async submits and fence waits, imports, surface fences; GPU addresses are %s\n",
++	    od_major, OGPU_API_VERSION, OD_MAXCLIENT,
+ 	    OGPU_ENTITLEMENT, ocean_gpu_smmu_on() ? "translated by the SMMU (identity for buffers, IOSurface imports in the VA window "
+ 	    "0x10000000-0x3fffffff)" : "physical");
+ 	if (od_allow_mode & OD_ALLOW_ON) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e441530..32f4df3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -423,9 +423,118 @@ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+  */
+ class IOAcceleratorES : public IOService {
+ 	OSDeclareDefaultStructors(IOAcceleratorES);
++public:
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++/*
++ * ocean (patch 2130): the GPU's IOKit user client, type 'OGPU'. Each one is a
++ * /dev/oceangpu client (bsd/dev/ocean_gpudev.c: same access rules, decided at
++ * open in the caller's context, same slots and buffers); external method N is
++ * ioctl number N, the structure in and / or out. For processes a sandbox keeps
++ * off device nodes (apps): OceanMetal's transport.c falls back to it.
++ * Metal's own IOGPU types (1, 2) stay unsupported.
++ */
++extern "C" int ocean_gpudev_uc_open(int *slot, uint32_t *gen);
++extern "C" int ocean_gpudev_uc_call(int slot, uint32_t gen, uint32_t sel, const void *in, uint32_t inlen, void *out,
++    uint32_t *outlen);
++extern "C" void ocean_gpudev_uc_close(int slot, uint32_t gen);
++#define OCEAN_GPU_UC_TYPE       0x4f475055u     /* 'OGPU' */
++
++class OceanGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(OceanGPUUserClient);
++public:
++	int fSlot;
++	uint32_t fGen;          /* the open's generation: a call racing the close never reaches a reopened slot */
++	volatile UInt8 fClosed;
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;      /* also at the process's death (IOUserClient::clientDied) */
++};
++
++OSDefineMetaClassAndStructors(OceanGPUUserClient, IOUserClient);
++
++static IOReturn
++ocean_gpu_uc_err(int err)
++{
++	return err == 0 ? kIOReturnSuccess : (IOReturn)iokit_vendor_specific_err(err & 0xfff);
++}
++
++IOReturn
++IOAcceleratorES::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++    IOUserClient **handler)
++{
++	if (type != OCEAN_GPU_UC_TYPE) {
++		return IOService::newUserClient(owningTask, securityID, type, properties, handler);
++	}
++	if (owningTask != current_task()) {
++		return kIOReturnBadArgument;    /* the access check reads the caller: it must be the owner */
++	}
++	int slot = -1;
++	uint32_t gen = 0;
++	int err = ocean_gpudev_uc_open(&slot, &gen);
++	if (err != 0) {
++		return ocean_gpu_uc_err(err);
++	}
++	OceanGPUUserClient *uc = OSTypeAlloc(OceanGPUUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type) || !uc->attach(this)) {
++		OSSafeReleaseNULL(uc);
++		ocean_gpudev_uc_close(slot, gen);
++		return kIOReturnNoMemory;
++	}
++	if (!uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		ocean_gpudev_uc_close(slot, gen);
++		return kIOReturnNoMemory;
++	}
++	uc->fSlot = slot;
++	uc->fGen = gen;
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++bool
++OceanGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	fSlot = -1;
++	fGen = 0;
++	fClosed = 0;
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++IOReturn
++OceanGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	if (fClosed || fSlot < 0) {
++		return kIOReturnNotOpen;
++	}
++	if (args->scalarInputCount != 0 || args->scalarOutputCount != 0 || args->structureInputDescriptor != NULL ||
++	    args->structureOutputDescriptor != NULL || args->asyncWakePort != MACH_PORT_NULL) {
++		return kIOReturnBadArgument;    /* our structures are small: always inline */
++	}
++	uint32_t outlen = args->structureOutputSize;
++	int err = ocean_gpudev_uc_call(fSlot, fGen, selector, args->structureInput, args->structureInputSize,
++	    args->structureOutput, &outlen);
++	args->structureOutputSize = outlen;
++	return ocean_gpu_uc_err(err);
++}
++
++IOReturn
++OceanGPUUserClient::clientClose(void)
++{
++	if (OSCompareAndSwap8(0, 1, &fClosed)) {
++		ocean_gpudev_uc_close(fSlot, fGen);     /* its buffers go, as at the node's last close */
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 684bdeb..c865983 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -2017,6 +2017,68 @@ ocean_gpu_surface_kva(void *ref)
+ 	return va != 0 ? va + s->offset : 0;
+ }
+ 
++/*
++ * OGPU_SURF_WAIT (patch 2130): the K3 fence of a surface by its global id, for
++ * any GPU client. Read-only, unlike ocean_gpu_surface_wait: the recorded
++ * submits stay, so the swap path still waits and invalidates for itself.
++ * write: the last SUBMIT2 that wrote it, else the last that used it. inval:
++ * once a recorded GPU write is done, clean + invalidate the CPU caches over
++ * the surface (a cached mapping then reads the GPU's data).
++ * 0 done or nothing recorded (*seq_out 0), ETIMEDOUT busy, EIO aborted,
++ * ENOENT no such surface. *done_out: the ring's done number.
++ */
++extern "C" int ocean_gpu_surface_fence(uint32_t id, uint32_t milliseconds, int write, int inval, uint32_t *seq_out,
++    uint32_t *done_out);
++
++static uint32_t ocean_fence_logged;
++
++int
++ocean_gpu_surface_fence(uint32_t id, uint32_t milliseconds, int write, int inval, uint32_t *seq_out,
++    uint32_t *done_out)
++{
++	*seq_out = 0;
++	*done_out = 0;
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL) {
++		(void)ocean_gpu_wait(0, 0, done_out);
++		return ENOENT;
++	}
++	uint32_t w = __atomic_load_n(&s->oceanWriteSeq, __ATOMIC_ACQUIRE);
++	uint32_t seq = write ? w : __atomic_load_n(&s->oceanSeq, __ATOMIC_ACQUIRE);
++	int err = ocean_gpu_wait(seq, milliseconds, done_out);  /* seq 0: EINVAL, *done_out filled */
++	if (err == EINVAL) {
++		err = 0;        /* nothing recorded, or not a queued submit: nothing to wait for */
++	}
++	bool flushed = false;
++	if (err == 0 && inval && w != 0 && (int32_t)(w - *done_out) <= 0 && s->memory != NULL) {
++		IOByteCount len = s->memory->getLength(), off = 0;
++		while (off < len) {
++			IOByteCount seg = 0;
++			addr64_t p = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++			if (p == 0 || seg == 0) {
++				break;
++			}
++			if (seg > len - off) {
++				seg = len - off;
++			}
++			ocean_gpu_cache(p, seg, true);
++			off += seg;
++		}
++		flushed = true;
++	}
++	*seq_out = seq;
++	if (ocean_fence_logged < 8 && seq != 0) {
++		ocean_fence_logged++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("OCEAN GPU: surface fence: %s waited up to %u ms for surface %u's GPU submit %u (%s): %s (done %u)%s\n",
++		    name, milliseconds, id, seq, write ? "last write" : "last use", err == 0 ? "done" : err == ETIMEDOUT ?
++		    "busy" : "aborted", *done_out, flushed ? ", CPU caches cleaned and invalidated" : "");
++	}
++	s->release();
++	return err;
++}
++
+ /* for the kernel self-test (ocean_gpudev.c): the wait the swap path does, 0 done, ETIMEDOUT busy */
+ int
+ ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds)

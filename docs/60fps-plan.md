@@ -1449,6 +1449,46 @@ then helps only those, and the CPU-copied ones wait as before.
     the GPU publish of frame N+1.
   - Off: drop `oceanfb_depth` (default 1).
 
+### 14.5 Boot 177: hard hang with 2180-2181; xnu 2182 switches
+
+Boot 177 ran 2180-2181 with `oceanfb_depth=2` and `oceanfbgpu=1` (`device-info/logs/live-20261229-113756.txt`).
+
+- depth 2 worked: `SWEET FPS2: SwapWait newest swap 53, avg 2 max 7 us (53 at once ...)`. The older-swap
+  wait took over (avg 4.8 ms, max 23.5 ms), and the SwapEnd bins moved to <= 18 ms (50 of 60).
+- Then the phone hung hard during mtl-probe's GMEM tests. The log stops at line 5852; USB was gone and the
+  phone reset about 2 minutes later with no panic record.
+- Boot 178 ran the same payload on the kernel without 2180-2181 and was fine.
+
+Review of 2180-2181: no lock cycle was found.
+- No lock is held across a fence wait.
+- The early return takes only fLock.
+- gpuWatch takes fCopyLock only after the copy's fence passed, and only while a grab is armed. No grab was
+  armed in boot 177.
+- The one unusual construct was the statistics' IOSimpleLock: short sections with preemption off, on the
+  SwapEnd, SwapWait and present-thread paths.
+- The hang is not explained yet. It may also be the GMEM tests themselves (one good boot of each does not
+  rule that out).
+
+**xnu 2182** makes each part switchable and turns the least proven one off by default:
+- The SWEET FPS2 statistics use an IOLock (mutex). `oceanfbstat2=0` removes them, with no lock and no
+  counting.
+- 2181's grab on the GPU-copy path now needs `oceangrabgpu=1` (default off).
+- `oceanfb_depth` stays default 1.
+- `oceanfbstat2=0 oceangrabgpu=0` (with `oceanfb_depth` at 1) behaves as the kernel before 2180. Start line:
+  `SWEET FB: patch 2182: SWEET FPS2 statistics on|off (oceanfbstat2), frame grab on the GPU-copy path
+  on|off (oceangrabgpu)`.
+
+Bisect (new kernel, boot 178's payload; stop at the first hang):
+
+| boot | boot-args added | tests |
+|---|---|---|
+| M1 | `oceanfbstat2=0` | the 2180-2182 code with everything new off: should equal boot 178 |
+| M2 | (none: statistics on, IOLock) | the statistics |
+| M3 | `oceanfb_depth=2` | two frames in flight |
+| M4 | `oceanfb_depth=2 oceangrabgpu=1` | the GPU-copy grab |
+
+If M1 hangs, the hang is not in these patches; rerun boot 178's kernel to separate it from the GMEM tests.
+
 ## 15. Driver CPU per draw and per commit (boot 167 onwards; tools/oceanmetal)
 
 ### 15.1 What the logs say

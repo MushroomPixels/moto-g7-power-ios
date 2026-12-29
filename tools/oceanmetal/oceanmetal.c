@@ -192,6 +192,87 @@ line_emit(struct line *l)
 	OM_PERF_ADD(log_ticks, mach_absolute_time() - t0);
 }
 
+/*
+ * Lines written by a background queue (docs/60fps-plan.md section 15.6): the draw dump (a frame
+ * grab's 400 draws, OCEANMETAL_DUMP) wrote each line to /dev/console on the render thread, ~24 us
+ * a write (boot 167: 0.25 ms a frame, boot 176: post 11-39 us a draw in grab windows). The line is
+ * copied into a 64 KB buffer; one write a batch, on a serial queue. In order among themselves; other
+ * lines may come between them. Without /dev/console, or with the buffer full, line_emit as before.
+ */
+#define BG_LOG_SIZE (64u << 10)
+static os_unfair_lock g_bg_lock;
+static char g_bg_buf[2][BG_LOG_SIZE];
+static uint32_t g_bg_n, g_bg_cur;
+static int g_bg_queued;
+static dispatch_queue_t g_bg_q;
+
+static void
+bg_flush(void *ctx)
+{
+	(void)ctx;
+	os_unfair_lock_lock(&g_bg_lock);
+	uint32_t n = g_bg_n, k = g_bg_cur;
+	g_bg_cur ^= 1u;
+	g_bg_n = 0;
+	g_bg_queued = 0;
+	os_unfair_lock_unlock(&g_bg_lock);
+	if (n) {
+		os_unfair_lock_lock(&g_log_lock);
+		if (g_con >= 0) {
+			(void)write(g_con, g_bg_buf[k], n);
+		}
+		os_unfair_lock_unlock(&g_log_lock);
+	}
+}
+
+void
+line_emit_bg(struct line *l)
+{
+	os_unfair_lock_lock(&g_log_lock);
+	if (g_con == -2) {
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		g_con = fd >= 0 ? fd : -1;
+	}
+	int con = g_con >= 0;
+	os_unfair_lock_unlock(&g_log_lock);
+	if (!con) {
+		line_emit(l);
+		return;
+	}
+	if (g_bg_q == NULL) {
+		dispatch_queue_t q = dispatch_queue_create("com.ocean.metal.log", NULL);
+		dispatch_queue_t none = NULL;
+		if (q == NULL || !__atomic_compare_exchange_n(&g_bg_q, &none, q, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			if (q) {
+				dispatch_release((id)q);
+			}
+			if (g_bg_q == NULL) {
+				line_emit(l);
+				return;
+			}
+		}
+	}
+	l->b[l->n] = '\n';
+	uint32_t len = l->n + 1;
+	os_unfair_lock_lock(&g_bg_lock);
+	/* the flush swaps buffers under the lock and writes the other one: a full current buffer
+	 * waits for that write only by falling back to line_emit */
+	if (g_bg_n + len > BG_LOG_SIZE) {
+		os_unfair_lock_unlock(&g_bg_lock);
+		line_emit(l);
+		return;
+	}
+	__builtin_memcpy(g_bg_buf[g_bg_cur] + g_bg_n, l->b, len);
+	g_bg_n += len;
+	int queue = !g_bg_queued;
+	g_bg_queued = 1;
+	os_unfair_lock_unlock(&g_bg_lock);
+	OM_PERF_ADD(log_lines, 1);
+	if (queue) {
+		dispatch_async_f(g_bg_q, NULL, bg_flush);
+	}
+}
+
 void
 om_log(const char *a, const char *b)
 {
@@ -530,6 +611,67 @@ static os_unfair_lock g_tab_lock;
  */
 static struct onc_ent *g_full[ONC_HASH];
 
+/*
+ * Boot 176: only 28 of 264 om_note calls a frame found a full entry: most selectors have fewer than
+ * four callers, so their slots never fill. A call whose first non-plumbing caller WHO (om_callers,
+ * lock-free: the plumbing test is cached per address) is already one of its entry's callers can
+ * log nothing either (onc_count: not the first call, not a new caller), and neither can a call
+ * with no caller (WHO 0) after the first. Such (selector, kind, WHO) are published here, written
+ * once (the entry, then the key with release); a lookup that finds them counts and returns.
+ */
+#define NOTE_KNOWN 4096u
+#define NOTE_KNOWN_PROBE 8u
+static struct {
+	uintptr_t key;                  /* WHO | 1 (return addresses are 4-byte aligned), 0 empty */
+	struct onc_ent *e;
+} g_known[NOTE_KNOWN];
+
+static uint32_t
+known_hash(const void *sel, int orig, uintptr_t who)
+{
+	uint64_t k = (uint64_t)(uintptr_t)sel * 0x9e3779b97f4a7c15ull ^ (uint64_t)who * 0xbf58476d1ce4e5b9ull ^
+	    (uint64_t)(unsigned)orig;
+	k ^= k >> 31;
+	return (uint32_t)(k >> 20) & (NOTE_KNOWN - 1u);
+}
+
+static struct onc_ent *
+known_find(const void *sel, int orig, uintptr_t who)
+{
+	uint32_t h = known_hash(sel, orig, who);
+	for (uint32_t i = 0; i < NOTE_KNOWN_PROBE; i++, h = (h + 1u) & (NOTE_KNOWN - 1u)) {
+		uintptr_t k = __atomic_load_n(&g_known[h].key, __ATOMIC_ACQUIRE);
+		if (k == 0) {
+			return NULL;
+		}
+		if (k == (who | 1u)) {
+			struct onc_ent *e = g_known[h].e;
+			if (e->sel == sel && e->orig == (uint8_t)orig) {
+				return e;
+			}
+		}
+	}
+	return NULL;
+}
+
+/* under g_tab_lock */
+static void
+known_publish(struct onc_ent *e, uintptr_t who)
+{
+	uint32_t h = known_hash(e->sel, e->orig, who);
+	for (uint32_t i = 0; i < NOTE_KNOWN_PROBE; i++, h = (h + 1u) & (NOTE_KNOWN - 1u)) {
+		uintptr_t k = __atomic_load_n(&g_known[h].key, __ATOMIC_RELAXED);
+		if (k == (who | 1u) && g_known[h].e == e) {
+			return;
+		}
+		if (k == 0) {
+			g_known[h].e = e;
+			__atomic_store_n(&g_known[h].key, who | 1u, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+}
+
 /* under g_tab_lock */
 static void
 full_publish(struct onc_ent *e)
@@ -578,22 +720,40 @@ om_perf_counters(void)
 int
 om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 {
-	uint64_t t0 = mach_absolute_time();
+	/* the fast paths time one call in 8 (x8): a timer read costs ~100 ns on the phone (boot 176) */
+	static uint32_t g_note_seq;
+	uint32_t seq = __atomic_load_n(&g_note_seq, __ATOMIC_RELAXED) + 1u;
+	__atomic_store_n(&g_note_seq, seq, __ATOMIC_RELAXED);   /* racy on purpose: only a sampling phase */
+	int timed = (seq & 7u) == 0;
+	uint64_t t0 = timed ? mach_absolute_time() : 0;
 	uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
 	uintptr_t who[2] = { 0, 0 };
 	int first = 0, newcaller = 0, kind = RET_REGS;
 	uint32_t calls = 0, sz = 0;
 
 	struct onc_ent *fe = __atomic_load_n(&g_full[onc_hash(sel, orig)], __ATOMIC_ACQUIRE);
-	if (fe && fe->sel == sel && fe->orig == (uint8_t)orig) {        /* full: count only, no lock */
+	int nwho = -1;
+	if (!(fe && fe->sel == sel && fe->orig == (uint8_t)orig)) {
+		nwho = om_callers(fp, who, 1);  /* the decision needs the first caller only */
+		fe = known_find(sel, orig, nwho > 0 ? who[0] : 0);
+		if (fe) {
+			OM_PERF_ADD(note_fast_caller, 1);
+		}
+	}
+	if (fe) {       /* full, or a known caller: count only, no lock */
 		(void)__atomic_add_fetch(&fe->calls, 1, __ATOMIC_RELAXED);
 		if (size) {
 			*size = fe->size;
 		}
 		OM_PERF_ADD(note_calls, 1);
 		OM_PERF_ADD(note_fast, 1);
-		OM_PERF_ADD(note_ticks, mach_absolute_time() - t0);
+		if (timed) {
+			OM_PERF_ADD(note_ticks, (mach_absolute_time() - t0) * 8u);
+		}
 		return fe->kind;
+	}
+	if (!timed) {
+		t0 = mach_absolute_time();      /* the locked paths: every call timed */
 	}
 	os_unfair_lock_lock(&g_tab_lock);
 	struct onc_ent *e = onc_find(&g_tab, sel, orig, 1);
@@ -611,13 +771,24 @@ om_note(int orig, id self, SEL sel, const char *extra, uint32_t *size)
 		return kind;
 	}
 	os_unfair_lock_unlock(&g_tab_lock);
-	int nwho = om_callers(fp, who, 1);      /* the decision needs the first caller only */
+	if (nwho < 0) {
+		nwho = om_callers(fp, who, 1);
+	}
+	uintptr_t w0 = nwho > 0 ? who[0] : 0;
 	os_unfair_lock_lock(&g_tab_lock);
 	e = onc_find(&g_tab, sel, orig, 1);
-	calls = onc_count(e, nwho > 0 ? who[0] : 0, &first, &newcaller);
+	calls = onc_count(e, w0, &first, &newcaller);
 	if (e) {
 		kind = e->kind;
 		sz = e->size;
+		/* later calls from W0 can log nothing: W0 is one of the entry's callers now (or 0) */
+		int known = w0 == 0;
+		for (int i = 0; i < ONC_CALLERS && !known; i++) {
+			known = e->callers[i] == w0;
+		}
+		if (known) {
+			known_publish(e, w0);
+		}
 	}
 	os_unfair_lock_unlock(&g_tab_lock);
 	OM_PERF_ADD(note_calls, 1);

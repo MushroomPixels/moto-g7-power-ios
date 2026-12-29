@@ -313,14 +313,26 @@ om_perf_window(uint64_t n, uint64_t enc_ticks)
 			    ticks_ns(D(draw_call_ticks) - D(draw_ticks)) / nd : 0);
 			put_per(&l, "; keeps x", D(keep_calls), nd);
 			put_per(&l, " (new x", D(keep_new), nd);
-			put_per(&l, "); per frame: prebakes x", D(prebakes), n);
+			put_s(&l, ")");
+			line_emit(&l);
+			line_begin(&l);
+			put_per(&l, "frame CPU (per frame): prebakes x", D(prebakes), n);
 			put_us1(&l, " (", D(prebakes) ? ticks_ns(D(prebake_ticks)) / D(prebakes) : 0);
 			put_per(&l, " us each), arena switches x", D(arena_switches), n);
 			put_us1(&l, " (", D(arena_switches) ? ticks_ns(D(arena_switch_ticks)) / D(arena_switches) : 0);
 			put_per(&l, " us each; copies x", D(arena_sh_new), n);
 			put_per(&l, "), viewport kept x", D(vp_skips), n);
 			put_per(&l, ", om_note fast x", D(note_fast), n);
-			put_per(&l, " of x", D(note_calls), n);
+			put_per(&l, " (by caller x", D(note_fast_caller), n);
+			put_per(&l, ") of x", D(note_calls), n);
+			/* section 15.6: render passes begun (in the draws' "pre"), the draw dump's lines */
+			put_per(&l, "; passes x", D(pass_begins), n);
+			put_us1(&l, " (", D(pass_begins) ? ticks_ns(D(pass_begin_ticks)) / D(pass_begins) : 0);
+			put_us1(&l, " us each: clear ", D(pass_begins) ? ticks_ns(D(pass_clear_ticks)) / D(pass_begins) : 0);
+			put_us1(&l, ", target ", D(pass_begins) ? ticks_ns(D(pass_target_ticks)) / D(pass_begins) : 0);
+			put_per(&l, "), dump lines x", D(dump_lines), n);
+			put_us1(&l, " (", D(dump_lines) ? ticks_ns(D(dump_ticks)) / D(dump_lines) : 0);
+			put_s(&l, " us each)");
 			put_ms2(&l, "; commit ", US(commit_ticks));
 			put_ms2(&l, " = submit ", US(commit_submit_ticks));
 			put_ms2(&l, " (pre-GPU sync ", US(commit_flush_ticks));

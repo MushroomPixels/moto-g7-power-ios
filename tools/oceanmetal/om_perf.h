@@ -109,6 +109,14 @@ struct om_perf {
 	 * scheduler pumped by om_sched_add): its time, its pre-GPU sync and its SUBMIT2 ioctl, and how
 	 * many ranges went out that way (the rest the completion thread submitted) */
 	uint64_t commit_submit_ticks, commit_flush_ticks, commit_ioctl_ticks, commit_submits;
+	/* boot 176 follow-up (docs/60fps-plan.md section 15.6): render passes begun (objects.c
+	 * enc_begin_ex, at a pass's first draw) and their time (inside a draw's "pre"), of it the clear
+	 * (M5 quad, cmdbuf.c cb_emit, now via cached scratch) and the target's listing (cb_add_target);
+	 * cb_emit calls that went through the scratch; om_note fast-path hits by known caller (not full) */
+	uint64_t pass_begins, pass_begin_ticks, pass_clear_ticks, pass_target_ticks, clear_emits, note_fast_caller;
+	/* draw lines the frame-grab / OCEANMETAL_DUMP dump queued for the background writer, and the
+	 * time the render thread spent formatting them (the write itself is off the render thread) */
+	uint64_t dump_lines, dump_ticks;
 };
 
 #endif

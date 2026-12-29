@@ -699,6 +699,7 @@ cb_segs_free(struct om_cb *c)
 	c->job.seg = NULL;
 }
 
+#define CB_EMIT_TMP 1024u     /* dwords: an M5 clear is ~575 */
 int
 cb_emit(struct om_cb *c, const struct om_draw *d)
 {
@@ -706,8 +707,29 @@ cb_emit(struct om_cb *c, const struct om_draw *d)
 		return 0;
 	}
 	uint32_t n0 = c->s.n;
-	if (om_emit_draw(&c->s, d) != 0) {
+	/* into cached memory first, then one copy (docs/60fps-plan.md section 15): the stream is GPU
+	 * memory mapped write-combined, and om_emit_draw writes it a dword at a time (a render pass's
+	 * clear: ~575 dwords at the first draw of every Clear pass). The stream is position independent
+	 * (om_pm4.h only appends), so the bytes are the same. */
+	uint32_t room = c->s.cap > n0 ? c->s.cap - n0 : 0;
+	uint32_t tmp[CB_EMIT_TMP];
+	struct om_pm4 t = { tmp, 0, room < CB_EMIT_TMP ? room : CB_EMIT_TMP, 0 };
+	if (om_emit_draw(&t, d) != 0) {
 		return 0;
+	}
+	if (!t.overflow) {
+		__builtin_memcpy(c->dw + n0, tmp, (unsigned long)t.n * 4u);
+		c->s.n = n0 + t.n;
+		c->ndraws++;
+		OM_PERF_ADD(clear_emits, 1);
+		return 1;
+	}
+	if (room >= CB_EMIT_TMP) {      /* larger than the scratch (not the M5 clear): straight in, as before */
+		if (om_emit_draw(&c->s, d) != 0) {
+			return 0;
+		}
+	} else {
+		c->s.overflow = 1;      /* the chunk has no room for it */
 	}
 	if (c->s.overflow) {
 		/* the chunk is full: it ends before this draw, which goes into a new one */

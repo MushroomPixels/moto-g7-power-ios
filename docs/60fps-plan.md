@@ -1664,3 +1664,84 @@ the step that the new line points at.
 - The seed skip can miss a writer that changes a surface without unlocking it. It has been opt-in
   since boot 150.
 - The other changes keep the streams and the logging decisions as they were.
+
+### 15.6 Boot 176: `pre` and `post`, om_note's callers, the emitter
+
+The boot 176 log is `device-info/logs/live-20261229-111851.txt`, with OCEANMETAL_VP_CACHE=1 and
+OCEANMETAL_SEED_SKIP=1. Its last window:
+
+    draw 52.8 = pre 13.6 + lock 0.4 + state 2.1 + bindings 2.6 + tables 4.5 + prep 1.0 + emitter 16.6
+    (WC copy 1.6, KB 4.4) + post 11.3 + untimed 0.6; timer 103 ns; ...; om_note fast x27.9 of x263.7;
+    commit 1.07 = submit 0.91 (pre-GPU sync 0.27, ioctl 0.62) + rest 0.15
+
+`viewport cache` PASSes (80 of 81 draws keep the viewport; GPU 5.38 against 5.56 ms; pixels equal).
+Read imports are 0.42 a frame, 0.16 of them seed-skipped.
+
+Over the log's 40 windows:
+- `post` is 2.3-7.5 µs, except for the windows with a frame grab's draw dump: 11-39 µs (1119 `dump
+  draw` lines in the log).
+- `pre` swings from 5 to 72 µs. It is low in windows with many draws per pass and high in those with
+  few, so it is a per-pass cost charged to each pass's first draw. That first draw begins the pass
+  (`enc_begin_ex`):
+  - the target's listing (`cb_add_target`, IOSurface use count);
+  - the timestamp;
+  - for a Clear pass, the M5 clear quad, whose ~575 dwords `cb_emit` wrote one at a time straight
+    into the write-combined stream.
+- Only 28 of 264 om_note calls a frame took the lock-free path. Most selectors have fewer than four
+  callers, so their entries never become full.
+
+Changes (streams unchanged; check.sh passes):
+1. **The clear quad through cached scratch** (cmdbuf.c `cb_emit`). The quad is emitted into a
+   1024-dword stack buffer and copied with one memcpy. om_pm4.h only appends, so the stream is
+   position independent and the bytes are the same (pm4-check compares om_pm4.h with gen-tri.py).
+   A chunk without room, or a draw larger than the buffer, takes the old path.
+2. **Pass begins counted** (objects.c): `pass_begins`, their time, and within it the clear and the
+   target listing. These counters split `pre` into the per-pass part and the per-draw part.
+3. **The draw dump written off the render thread** (oceanmetal.c `line_emit_bg`, render.c `m8_dump`).
+   - Each line is copied into a 64 KB buffer (two of them, swapped), and a serial dispatch queue
+     writes each batch with one `write`.
+   - The dump lines stay in order among themselves; other lines may come between them.
+   - With no /dev/console, or with the buffer full, the line goes out through `line_emit` as before.
+   - `dump_lines` / `dump_ticks` count what the render thread still spends formatting.
+4. **om_note by known caller** (oceanmetal.c). A call whose first non-plumbing caller is already one
+   of its entry's callers cannot log. Neither can a call with no caller after the first call. Both
+   cases are now answered lock-free: (selector, kind, caller) → entry, published once under the
+   lock. The decision is the one `onc_count` would make (not the first call, not a new caller), so
+   the logging is unchanged. The caller walk was already done outside the lock; it now happens
+   first. The fast paths also time only one call in 8 (x8), because a timer read is 103 ns here.
+
+The new fourth line (the third one shortened; the rest moved here):
+
+    frame CPU (per frame): prebakes x.. (.. us each), arena switches x.. (.. us each; copies x..),
+    viewport kept x.., om_note fast x.. (by caller x..) of x..; passes xP (U us each: clear C, target T),
+    dump lines xD (E us each); commit .. = submit .. (pre-GPU sync .., ioctl ..; ranges x..) + rest ..
+
+Read on the next boot:
+- `pre` against boot 176 at the same draw counts, and `passes ... us each` with its `clear` and
+  `target` split. If `target` is large, the IOSurface use-count call is the cost (CoreAnimation's
+  buffer-reuse test needs it).
+- `post` in grab windows: it should be about 3 µs like the others, with `dump lines ... us each` the
+  formatting only.
+- `om_note fast` should be close to `of x`.
+
+**Emitter (16.6 µs, of which the WC copy is 1.6): state-group skipping is not done.**
+- The emitter's time is computing the words, not storing them. Dropping unchanged register packets
+  from a draw that was already computed (a shadow of the pass's register values) would save only
+  the copy, ≤1.6 µs, and GPU front-end work.
+- The CPU gain needs the emitter (tools/metalsh/ocean_a5xx_emit.c) to skip computing unchanged
+  groups. Two candidates:
+  - memoise the texture / sampler block (the 16 direct descriptors, the 31-slot table, the sampler
+    words), keyed by the shader entry and the bound textures and samplers;
+  - memoise the blend / rasterizer / depth block, keyed by the pipeline.
+- That is a change to a shared file (the tiled-layout work changes the same emitter), and it needs
+  its own m8-host check (memoised = recomputed, word for word, over random binding sequences) and a
+  probe pixel A/B like `viewport cache`. It is the next step if `emitter` stays the largest phase
+  once `pre` and `post` are down.
+- Repeated per-draw parsing (`tex_counts` / `oa5_stage_samplers` run in `oa5_border_size`, in the
+  table sizes and again in the emitter) is part of the same memoisation.
+
+Expected (estimates):
+- `post` back to ~3 µs per draw in grab windows (−8 to −36 µs per draw there);
+- `pre` −5 to −15 µs per Clear pass (the clear's WC stores), i.e. −1 to −3 µs per draw at 5-10 draws
+  a pass;
+- om_note −0.05 to −0.1 ms per frame (~230 more calls lock-free, 7 in 8 untimed).

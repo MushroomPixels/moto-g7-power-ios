@@ -1451,6 +1451,7 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 		return 0;
 	}
 	if (!e->started) {
+		uint64_t tpb = mach_absolute_time();    /* om_perf pass_begin_ticks (60fps-plan section 15.6) */
 		if (e->rt_why) {
 			cb_fail(c, e->rt_why);
 			return 0;
@@ -1472,23 +1473,31 @@ enc_begin_ex(struct om_enc *e, struct om_cb *c, int gm)
 		if (tsc > 0) {
 			e->rt_tile = 3;
 		}
+		uint64_t tat = mach_absolute_time();
 		if (!cb_add_target(c, e->tex, e->rt)) {
 			cb_fail(c, "more than 512 resources that need sync in one command buffer");
 			return 0;
 		}
+		OM_PERF_ADD(pass_target_ticks, mach_absolute_time() - tat);
 		om_gt_pass_begin(c, e->rt_w, e->rt_h);  /* OCEANMETAL_GPU_TIME: the pass's start timestamp */
 		om_gt_pass_load(c, (uint32_t)e->load, om_root(e->rt)->surf != NULL);
 		if (gm && gm_eligible(e, c)) {
 			e->gm = 1;
 			e->gm_x0 = e->gm_y0 = ~0u;
 			e->gm_x1 = e->gm_y1 = 0;
-		} else if (e->load == MTL_LOAD_CLEAR && !enc_emit_clear(e, c)) {
-			return 0;
+		} else if (e->load == MTL_LOAD_CLEAR) {
+			uint64_t tcl = mach_absolute_time();
+			if (!enc_emit_clear(e, c)) {
+				return 0;
+			}
+			OM_PERF_ADD(pass_clear_ticks, mach_absolute_time() - tcl);
 		}
 		if ((e->gm || e->load == MTL_LOAD_CLEAR) && om_root(e->rt)->surf_mode == OM_SURF_SCANOUT) {
 			c->sd_full = 1; /* the clear writes all of it; a GMEM pass resolves whole bins */
 		}
 		e->started = 1;
+		OM_PERF_ADD(pass_begins, 1);
+		OM_PERF_ADD(pass_begin_ticks, mach_absolute_time() - tpb);
 	}
 	return 1;
 }

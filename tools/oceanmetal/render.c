@@ -1356,6 +1356,7 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 			return;
 		}
 	}
+	uint64_t td = mach_absolute_time();
 	struct line l;
 	line_begin(&l);
 	put_s(&l, "dump draw ");
@@ -1435,7 +1436,8 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 	put_s(&l, "; ");
 	put_u(&l, dw);
 	put_s(&l, " dwords");
-	line_emit(&l);
+	line_emit_bg(&l);      /* written by the background queue */
+	OM_PERF_ADD(dump_lines, 1);
 	for (int i = 0; i < 31; i++) {
 		if (st->tex[1][i]) {
 			line_begin(&l);
@@ -1445,7 +1447,8 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 			put_u(&l, (uint64_t)i);
 			put_s(&l, ": ");
 			om_dump_tex(&l, st->tex[1][i]);
-			line_emit(&l);
+			line_emit_bg(&l);      /* written by the background queue */
+			OM_PERF_ADD(dump_lines, 1);
 		}
 	}
 	/* the samplers the app bound (MTLSamplerMinMagFilter 0 nearest 1 linear; mip 0 none 1 nearest
@@ -1476,8 +1479,10 @@ m8_dump(const struct m8_enc *st, const struct m8_pipe *P, const struct oa5_pipel
 		put_u(&l, S->s.lod_min > 0 ? (uint64_t)(S->s.lod_min * 100.0f) : 0);
 		put_s(&l, "..");
 		put_u(&l, S->s.lod_max > 1000.0f ? 100000 : S->s.lod_max > 0 ? (uint64_t)(S->s.lod_max * 100.0f) : 0);
-		line_emit(&l);
+		line_emit_bg(&l);      /* written by the background queue */
+		OM_PERF_ADD(dump_lines, 1);
 	}
+	OM_PERF_ADD(dump_ticks, mach_absolute_time() - td);
 }
 
 /* a draw state with nothing bound (every buffer address "no buffer"): copied, not rebuilt, per draw */

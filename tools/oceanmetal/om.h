@@ -25,6 +25,7 @@ void put_x(struct line *l, uint64_t v);
 void put_u(struct line *l, uint64_t v);
 void line_begin(struct line *l);
 void line_emit(struct line *l);
+void line_emit_bg(struct line *l);      /* the same line, written later by a background queue */
 void om_log(const char *a, const char *b);
 int om_streq(const char *a, const char *b);
 /* log the first call of SEL (and new callers); returns the stub return kind */

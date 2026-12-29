@@ -1,0 +1,270 @@
+ocean: GPU-only render targets: SUBMIT2 hint and swap-deferred invalidates (API 5)
+
+docs/60fps-plan.md item 3. A CoreAnimation swap surface (720x1520 BGRA,
+4.4 MB) that only the GPU writes went through three cache passes a
+frame: the clean + invalidate in OGPU_SUBMIT2 (~3 ms on CA's render
+thread, boot 144 mtl-probe "ioctl 3.24 ms"), OceanMetal's OGPU_SYNC_INVAL
+after the fence (~3 ms on its completion thread), and the swap path's own
+invalidate before the CPU copy (ocean_gpu_surface_wait). Only a CPU write
+(a dirty line evicted over the GPU's data) makes the first one necessary,
+and only a CPU reader needs the second, which the swap path already does.
+
+OGPU_VERSION answers 5. Two hints, both opt-in by the client:
+- OGPU_RES_GPU_ONLY (4) in a struct ogpu_res: no CPU wrote the surface
+  since this handle's last SUBMIT2 maintenance. The kernel leaves the
+  clean (+ invalidate) out only if it did that maintenance itself (new
+  od_buf cdone) and the surface's lock seed is the one it read then (any
+  writer that locks / unlocks bumps it): the first listing of a handle and
+  every seed change still get the full clean.
+- OGPU_SYNC_SWAP (4) with OGPU_SYNC_INVAL alone: the invalidate is left
+  out when the surface is a display swap surface (SweetSurface
+  oceanSwapped, set by AppleCLCD::swap for every layer surface but the
+  panel's own): every kernel reader of such a surface waits for its GPU
+  write and invalidates first (ocean_gpu_surface_wait), the GPU copy
+  (oceanfbgpu=1) needs none. A surface not shown yet is invalidated as
+  before.
+Compatibility: an API 4 driver sends neither flag (unchanged behaviour);
+an API 5 driver sends them only when OGPU_VERSION says 5 (an API 4 kernel
+answers EINVAL to unknown flags). Boot-arg oceangpuonly=0: the kernel
+ignores both hints (full maintenance, as API 4).
+
+Log: "OCEAN GPU: GPU-only hints (API 5, patch 2170) honoured
+(oceangpuonly=1)" at start; the first 4 of each decision ("GPU-only hint
+(API 5): SUBMIT2 clean left out ..." / "... cleaned in full ..." /
+"OGPU_SYNC invalidate left to the swap path ..." / "... done (not a
+display swap surface yet)"), then "OCEAN GPU: GPU-only hints so far: ..."
+every 4096 hinted entries.
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index a1f9f67..37a6534 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -216,6 +216,18 @@ struct ogpu_surf_wait {
+ #define OGPU_SURF_WAIT  _IOWR('g', 14, struct ogpu_surf_wait)
+ #define OGPU_SURF_WAIT_WRITE    1u
+ #define OGPU_SURF_WAIT_INVAL    2u
++/*
++ * version 5 (patch 2170), both hints only from clients that read 5 (an older kernel answers EINVAL):
++ * OGPU_RES_GPU_ONLY in a SUBMIT2 entry: no CPU has written the surface since this handle's last
++ * SUBMIT2 maintenance (the client's own CPU writes clear it). The clean (+ invalidate) is then left
++ * out, if that maintenance happened (od_buf cdone) and the surface's lock seed is unchanged since
++ * (a writer that locks bumps it). OGPU_SYNC_SWAP with OGPU_SYNC_INVAL: leave the invalidate out
++ * when the surface is one the display swaps (SweetSurface oceanSwapped): its swap path invalidates
++ * after the GPU write itself (ocean_gpu_surface_wait), the GPU copy needs none. Boot-arg
++ * oceangpuonly=0: both hints ignored (full maintenance, as API 4).
++ */
++#define OGPU_RES_GPU_ONLY       4u
++#define OGPU_SYNC_SWAP          4u
+ #define OGPU_UC_TYPE    0x4f475055u     /* 'OGPU': IOServiceOpen type of the user client */
+ #define OGPU_RES_READ           1u
+ #define OGPU_RES_WRITE          2u
+@@ -228,7 +240,7 @@ struct ogpu_surf_wait {
+ #define OGPU_WAIT_ABORTED       2u
+ #define OGPU_IMPORT_SURFACE     1u
+ #define OGPU_IMPORT_FRAMEBUFFER 2u
+-#define OGPU_API_VERSION        4u
++#define OGPU_API_VERSION        5u
+ #define OGPU_ENTITLEMENT        "com.ocean.gpu"
+ 
+ extern uint32_t ocean_gpu_last_seq(void);
+@@ -244,6 +256,8 @@ extern int ocean_gpu_surface_pages(void *ref, uint64_t *pages, uint32_t max);
+ extern void *ocean_gpu_surface_task_map(void *ref, int cached, uint64_t *addr);
+ extern void ocean_gpu_surface_release(void *ref);
+ extern void ocean_gpu_surface_used(void *ref, uint32_t seq, int wrote);
++extern uint32_t ocean_gpu_surface_seed(void *ref);         /* patch 2170 */
++extern bool ocean_gpu_surface_swapped(void *ref);
+ extern int ocean_gpu_surface_wait_ref(void *ref, uint32_t milliseconds);
+ extern int ocean_gpu_surface_fence(uint32_t id, uint32_t milliseconds, int write, int inval, uint32_t *seq_out,
+     uint32_t *done_out);
+@@ -292,6 +306,8 @@ static struct {
+ 	uint64_t *pages;        /* VA-mapped import (patch 2082): the 4 KB physical pages behind gva, kalloc_data */
+ 	uint32_t npages;
+ 	uint32_t useq;          /* the last SUBMIT2 that listed it (patch 2084) */
++	bool cdone;             /* OD_SURFACE: a SUBMIT2 cleaned it (patch 2170) ... */
++	uint32_t cseed;         /* ... at this lock seed (read before the clean) */
+ 	void *pt;               /* the GPU page table it is mapped in (NULL: the kernel's; patch 2096) */
+ } od_buf[OD_MAXBUF];
+ static struct {
+@@ -545,6 +561,44 @@ od_submit(struct ogpu_submit *s, unsigned owner)
+  */
+ static void od_cache(unsigned h, uint64_t off, uint64_t len, bool inval);
+ 
++/*
++ * Patch 2170: the GPU-only hints (OGPU_RES_GPU_ONLY, OGPU_SYNC_SWAP; uapi above). Boot 144: a
++ * 720x1520 swap surface CA's frame wrote cost ~3 ms of clean + invalidate inside SUBMIT2 (on CA's
++ * render thread) and ~3 ms more of OGPU_SYNC_INVAL after the fence (the completion thread), on
++ * top of the swap path's own invalidate: three passes over 4.4 MB a frame no CPU wrote. Only
++ * the CPU dirtying a line can make the GPU's data wrong (a dirty line evicted over it), so a
++ * surface no CPU wrote since its last clean needs none before the GPU; and a CPU reader must
++ * invalidate after the GPU anyway, which the display's swap path does. od_go counts what the
++ * hints did; a line every 4096 hinted entries (and the first 4 of each kind).
++ */
++static uint32_t od_gpu_only = 1;        /* boot-arg oceangpuonly: 0 = ignore the hints */
++static struct {
++	uint64_t hinted, skipped, skip_bytes, first, seed, deferred, defer_bytes, ran;
++	uint32_t logged[4], next;
++} od_go;
++
++static void
++od_go_log(unsigned kind, unsigned h, uint64_t bytes)
++{
++	static const char *const what[4] = {
++		"SUBMIT2 clean left out (cleaned before, seed unchanged)",
++		"SUBMIT2 cleaned in full (first listing of this handle, or its seed changed)",
++		"OGPU_SYNC invalidate left to the swap path (a display swap surface)",
++		"OGPU_SYNC invalidate done (not a display swap surface yet)" };
++	if (od_go.logged[kind] < 4) {
++		od_go.logged[kind]++;
++		printf("OCEAN GPU: GPU-only hint (API 5): %s: handle %u, %llu KB\n", what[kind], h + 1, bytes >> 10);
++	}
++	uint64_t n = od_go.hinted + od_go.deferred + od_go.ran;
++	if (n >= od_go.next) {
++		od_go.next = (uint32_t)n + 4096u;
++		printf("OCEAN GPU: GPU-only hints so far: SUBMIT2 %llu hinted entries, %llu cleans left out (%llu MB), "
++		    "%llu cleaned (first listing %llu, seed changed %llu); OGPU_SYNC_SWAP %llu invalidates left to the swap "
++		    "path (%llu MB), %llu done (not a swap surface)\n", od_go.hinted, od_go.skipped, od_go.skip_bytes >> 20,
++		    od_go.first + od_go.seed, od_go.first, od_go.seed, od_go.deferred, od_go.defer_bytes >> 20, od_go.ran);
++	}
++}
++
+ static int
+ od_submit2(struct ogpu_submit2 *s2, unsigned owner)
+ {
+@@ -565,8 +619,8 @@ od_submit2(struct ogpu_submit2 *s2, unsigned owner)
+ 		}
+ 	}
+ 	for (uint32_t i = 0; i < s2->nres; i++) {
+-		if (od_find(res[i].handle, owner) < 0 || res[i].flags == 0 ||
+-		    (res[i].flags & ~(OGPU_RES_READ | OGPU_RES_WRITE)) != 0) {
++		if (od_find(res[i].handle, owner) < 0 || (res[i].flags & (OGPU_RES_READ | OGPU_RES_WRITE)) == 0 ||
++		    (res[i].flags & ~(OGPU_RES_READ | OGPU_RES_WRITE | OGPU_RES_GPU_ONLY)) != 0) {
+ 			return EINVAL;
+ 		}
+ 	}
+@@ -580,7 +634,27 @@ od_submit2(struct ogpu_submit2 *s2, unsigned owner)
+ 	for (uint32_t i = 0; i < s2->nres; i++) {
+ 		unsigned h = res[i].handle - 1;
+ 		if (od_buf[h].kind == OD_SURFACE) {
++			/* patch 2170: the seed before the clean (a writer unlocking meanwhile bumps it again) */
++			uint32_t seed = ocean_gpu_surface_seed(od_buf[h].surface);
++			if ((res[i].flags & OGPU_RES_GPU_ONLY) != 0 && od_gpu_only != 0) {
++				od_go.hinted++;
++				bool same = od_buf[h].cdone && od_buf[h].cseed == seed;
++				if (same) {
++					od_go.skipped++;
++					od_go.skip_bytes += od_buf[h].size;
++				} else if (!od_buf[h].cdone) {
++					od_go.first++;
++				} else {
++					od_go.seed++;
++				}
++				od_go_log(same ? 0 : 1, h, od_buf[h].size);
++				if (same) {
++					continue;
++				}
++			}
+ 			od_cache(h, 0, od_buf[h].size, (res[i].flags & OGPU_RES_WRITE) != 0);
++			od_buf[h].cdone = true;
++			od_buf[h].cseed = seed;
+ 		}
+ 	}
+ 	err = od_submit(&s, owner);
+@@ -657,10 +731,25 @@ static int
+ od_sync(const struct ogpu_sync *y, unsigned owner)
+ {
+ 	int h = od_find(y->handle, owner);
+-	if (h < 0 || y->op == 0 || (y->op & ~(OGPU_SYNC_CLEAN | OGPU_SYNC_INVAL)) != 0 || y->len == 0 ||
++	if (h < 0 || y->op == 0 || (y->op & ~(OGPU_SYNC_CLEAN | OGPU_SYNC_INVAL | OGPU_SYNC_SWAP)) != 0 ||
++	    (y->op & (OGPU_SYNC_CLEAN | OGPU_SYNC_INVAL)) == 0 || y->len == 0 ||
+ 	    y->offset >= od_buf[h].size || y->len > od_buf[h].size - y->offset || y->len > 0xffffffffu) {
+ 		return EINVAL;
+ 	}
++	/* patch 2170: an invalidate only (no clean) of a display swap surface: the swap path does it */
++	if (y->op == (OGPU_SYNC_INVAL | OGPU_SYNC_SWAP) && od_buf[h].kind == OD_SURFACE && od_gpu_only != 0) {
++		bool sw = ocean_gpu_surface_swapped(od_buf[h].surface);
++		if (sw) {
++			od_go.deferred++;
++			od_go.defer_bytes += y->len;
++		} else {
++			od_go.ran++;
++		}
++		od_go_log(sw ? 2 : 3, (unsigned)h, y->len);
++		if (sw) {
++			return 0;
++		}
++	}
+ 	od_cache((unsigned)h, y->offset, y->len, (y->op & OGPU_SYNC_INVAL) != 0);
+ 	return 0;
+ }
+@@ -2668,6 +2757,10 @@ ocean_gpudev_init(void)
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("oceangpuallow", &od_allow_mode, sizeof(od_allow_mode));
++	(void)PE_parse_boot_argn("oceangpuonly", &od_gpu_only, sizeof(od_gpu_only));
++	printf("OCEAN GPU: GPU-only hints (API 5, patch 2170) %s (oceangpuonly=%u): SUBMIT2 entries marked GPU-only skip "
++	    "the clean when cleaned before at the same lock seed; invalidates marked SWAP of display swap surfaces are "
++	    "left to the swap path\n", od_gpu_only ? "honoured" : "ignored", od_gpu_only);
+ 	/* 0666: od_open_fn admits root, the OGPU_ENTITLEMENT entitlement and with oceangpuallow=1 od_allow[] only */
+ 	(void)devfs_make_node_clone(makedev(od_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, od_clone, "oceangpu");
+ 	printf("OCEAN GPU: M4: /dev/oceangpu (major %d) and the IOAcceleratorES user client 'OGPU', API %u: up to %u "
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cca1fc3..6b2a4e4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1591,6 +1591,10 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			if (!sweet_fb_nohold()) {
+ 				sweet_hold(held[i], true);
+ 			}
++			if (held[i] != fSurface) {
++				/* ocean 2170: a swap surface; its readers below invalidate after the GPU themselves */
++				__atomic_store_n(&held[i]->oceanSwapped, true, __ATOMIC_RELEASE);
++			}
+ 		}
+ 	}
+ 	/*
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index c865983..e79c724 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -2006,6 +2006,26 @@ ocean_gpu_surface_gpu_drawn(SweetSurface *s)
+ 	return __atomic_load_n(&s->oceanDrawn, __ATOMIC_ACQUIRE) && *sweet_surface_seed(s) == s->oceanDrawnSeed;
+ }
+ 
++/*
++ * Patch 2170, for ocean_gpudev.c's GPU-only hints: the lock seed (bumped by every unlock that was
++ * not read-only: a CPU writer that locks), and whether a display swap has shown the surface (its
++ * swap path then waits for the GPU and invalidates the CPU caches itself before it reads).
++ */
++extern "C" uint32_t ocean_gpu_surface_seed(void *ref);
++extern "C" bool ocean_gpu_surface_swapped(void *ref);
++
++uint32_t
++ocean_gpu_surface_seed(void *ref)
++{
++	return __atomic_load_n(sweet_surface_seed((SweetSurface *)ref), __ATOMIC_ACQUIRE);
++}
++
++bool
++ocean_gpu_surface_swapped(void *ref)
++{
++	return __atomic_load_n(&((SweetSurface *)ref)->oceanSwapped, __ATOMIC_ACQUIRE);
++}
++
+ /* the pixels' kernel address (the vsync copy's mapping), for the GPU copy self-test (ocean_gpudev.c, patch 2092) */
+ extern "C" uintptr_t ocean_gpu_surface_kva(void *ref);
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 63e33fd..2c4c21e 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -53,8 +53,9 @@ public:
+ 	uint32_t                  oceanWriteSeq; /* ocean: last SUBMIT2 that wrote it, CPU caches not yet invalidated */
+ 	uint32_t                  oceanDrawnSeed; /* ocean: the lock seed when a SUBMIT2 last wrote it (patch 2092) */
+ 	bool                      oceanDrawn;   /* ocean: a SUBMIT2 wrote it (the GPU copy needs oceanDrawnSeed unchanged) */
++	bool                      oceanSwapped; /* ocean (patch 2170): a display swap showed it (its swap path invalidates) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; oceanDrawnSeed = 0; oceanDrawn = false; protection = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; oceanSeq = 0; oceanWriteSeq = 0; oceanDrawnSeed = 0; oceanDrawn = false; oceanSwapped = false; protection = 0; gpuPool = false; poolSize = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */

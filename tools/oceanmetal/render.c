@@ -178,6 +178,7 @@ struct m8_pipe {
 	uint64_t baked_vs, baked_fs;
 	struct oa5_prebaked pb;
 	uint64_t serial;                /* unique per pipeline (a freed one's address may come back) */
+	int luma;                       /* the FS is CoreAnimation's luma_boost_* (luma_skip) */
 };
 static uint64_t g_pipe_serial;
 
@@ -272,6 +273,14 @@ om_m8_pipeline_new(id dev, id desc, id *error)
 	if (fb) {
 		P->has_fb = 1;
 		P->fb = *fb;
+	}
+	{
+		const char *fn = osc_str(f, fs->name), *pre = "luma_boost_";
+		unsigned k = 0;
+		while (fn && pre[k] && fn[k] == pre[k]) {
+			k++;
+		}
+		P->luma = fn && pre[k] == 0;
 	}
 	if (om_m8_pipeline_init_ex(&P->p, f, vs, fs, 8, color, attr, layout, m_bool(desc, "isAlphaToCoverageEnabled"),
 	        g_compat, P->has_fb ? P->fb.unlinked_ok : NULL, msg, sizeof(msg)) != 0) {
@@ -1348,9 +1357,124 @@ gt_tex_kb(const struct oa5_draw_state *ds, uint32_t *tiled)
 	return (uint32_t)(b >> 10);
 }
 
+/*
+ * CoreAnimation's luma boost (docs/60fps-plan.md section 9): on the devices CADeviceNeedsLumaBoost
+ * lists (OLED iPhones; this phone passes as one) CA ends a frame with a full-screen
+ * framebuffer-fetch draw of luma_boost_lph: rgb += u.x * u.z * lut(luma(rgb) * u.y), a 128-texel
+ * curve; u.x is the display's luma_boost_scale (1 at low panel brightness, 0 from a threshold up,
+ * CA skips the draw itself at 0). Boot 147: 2.3-4 ms of GPU per frame, every frame. Here:
+ *  - u.x * u.z == 0 (in half precision): the draw is the identity, left out;
+ *  - OCEANMETAL_LUMA_BOOST=0: every luma boost draw is left out (not the identity: dark tones are
+ *    not lifted; the boost compensates an OLED panel at low brightness, this one is an LCD);
+ *  - the uniforms are logged: the first 4 draws and every change (40 lines at most).
+ */
+static float
+half_f(uint16_t h)
+{
+	uint32_t e = h >> 10 & 31u, m = h & 1023u;
+	float v = e == 0 ? (float)m / 16777216.0f : e == 31 ? 65504.0f : (float)(1024u + m) / 1024.0f;
+	for (; e > 15 && e < 31; e--) {
+		v *= 2.0f;
+	}
+	for (; e > 0 && e < 15; e++) {
+		v *= 0.5f;
+	}
+	return h & 0x8000u ? -v : v;
+}
+
+static int
+luma_mode(void)
+{
+	static int v = -1;
+	int o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o < 0) {
+		const char *e = getenv("OCEANMETAL_LUMA_BOOST");
+		o = !(e && e[0] == '0' && e[1] == 0);
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o;
+}
+
+/* 1: leave this luma boost draw out */
+static int
+luma_skip(id enc, const struct oa5_draw *d)
+{
+	static uint32_t nlog, ndraws, nskip;
+	static uint16_t last[3] = { 0xffffu, 0xffffu, 0xffffu };
+	struct m8_enc *st = enc_state(enc);
+	if (st == NULL) {
+		return 0;
+	}
+	const struct m8_bind *b = &st->buf[1][1];      /* FS buffer 1: LumaBoostUniforms (3 halves) */
+	const uint8_t *u = b->cpu;
+	struct om_res_view v;
+	if (u == NULL && b->obj && om_res_view(b->obj, &v) && !v.is_tex && v.cpu && b->off + 6u <= v.len) {
+		u = v.cpu + b->off;
+	}
+	uint16_t h[3] = { 0, 0, 0 };
+	int known = u != NULL && (st->bufm[1] >> 1 & 1u);
+	if (known) {
+		memcpy(h, u, 6);
+	}
+	float a = half_f(h[0]), bb = half_f(h[1]), c = half_f(h[2]);
+	int identity = known && (a * c == 0.0f);
+	int skip = identity || !luma_mode();
+	uint32_t nd = __atomic_add_fetch(&ndraws, 1, __ATOMIC_RELAXED);
+	uint32_t ns = skip ? __atomic_add_fetch(&nskip, 1, __ATOMIC_RELAXED) : __atomic_load_n(&nskip, __ATOMIC_RELAXED);
+	int changed = h[0] != last[0] || h[1] != last[1] || h[2] != last[2];
+	if ((nd <= 4 || changed) && __atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 40) {
+		last[0] = h[0], last[1] = h[1], last[2] = h[2];
+		struct line l;
+		line_begin(&l);
+		put_s(&l, "luma boost: u ");
+		if (known) {
+			put_s(&l, "(");
+			put_i(&l, a * 1000.0f);
+			put_s(&l, ", ");
+			put_i(&l, bb * 1000.0f);
+			put_s(&l, ", ");
+			put_i(&l, c * 1000.0f);
+			put_s(&l, ") / 1000, boost x.z ");
+			put_i(&l, a * c * 1000.0f);
+			put_s(&l, " / 1000");
+		} else {
+			put_s(&l, "not readable (no FS buffer 1 with a CPU view)");
+		}
+		put_s(&l, skip ? (identity ? ": identity, left out" : ": left out (OCEANMETAL_LUMA_BOOST=0)")
+			      : ": drawn (OCEANMETAL_LUMA_BOOST=0 leaves it out)");
+		put_s(&l, "; ");
+		put_u(&l, d->vertex_count);
+		put_s(&l, " vertices, viewport ");
+		put_i(&l, st->vp_set ? st->vp[2] : 0);
+		put_s(&l, "x");
+		put_i(&l, st->vp_set ? st->vp[3] : 0);
+		put_s(&l, ", scissor ");
+		if (st->sc_set) {
+			put_u(&l, st->sc[0]);
+			put_s(&l, ",");
+			put_u(&l, st->sc[1]);
+			put_s(&l, " ");
+			put_u(&l, st->sc[2]);
+			put_s(&l, "x");
+			put_u(&l, st->sc[3]);
+		} else {
+			put_s(&l, "none");
+		}
+		put_s(&l, "; left out ");
+		put_u(&l, ns);
+		put_s(&l, " of ");
+		put_u(&l, nd);
+		line_emit(&l);
+	}
+	return skip;
+}
+
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
+	if (P->luma && luma_skip(enc, d)) {
+		return;
+	}
 	uint64_t t0 = mach_absolute_time();
 	m8_draw_body(enc, P, d, ibuf);
 	OM_PERF_ADD(draws, 1);

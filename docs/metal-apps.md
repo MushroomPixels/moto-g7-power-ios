@@ -197,7 +197,13 @@ today's kernel. Its fake drawable is not an IOSurface import, so it stays at com
 `mtl-app --gpu-only` with `OCEANMETAL_PRESENT=scheduled` (in mtl-app's environment) exercises the
 Scheduled path on the phone. Without the kernel's surface wait it is unsafe only for CPU readers.
 
-## 6. Kernel requirements (for the kernel agent; nothing here is implemented in the kernel)
+## 6. Kernel requirements
+
+**Status 2026-12-28:** 6.2 and 6.3 are implemented by xnu 2130 as specified (one difference:
+`OGPU_SURF_WAIT` flag 2, `OGPU_SURF_WAIT_INVAL`, also cleans + invalidates the surface's CPU caches;
+transport.c passes it). 6.1 is xnu 2131 in a simpler form: no identifier list, but every platform
+binary at `/Applications/<name>.app/<file>` spawned by launchd, with `oceangpuallow&8`; the userland
+gate picks the apps. Details and the boot test: docs/apps.md section 4-5. Not booted yet.
 
 ### 6.1 App access rule (smallest change, works for both transports)
 - `od_access` (2097, docs/gpu-security.md 4.1) gets an **app allowlist** rule after the backboardd one,

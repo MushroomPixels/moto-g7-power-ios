@@ -696,3 +696,7 @@ Details: docs/60fps-plan.md §11.
   SpringBoard waits for backboardd. The sampler shows SpringBoard and lsd with only 2 threads each
   (14 and up to 5 on the 16 KB kernel): new pthread/workqueue threads are not being created on the 4 KB
   kernel. Kernel fix being written (patches 2163+, docs/eight-cores.md).
+- **165** (16 KB out-2176 = 2175-2176, `oceanbus=1`; log live-20261229-093432): the DDR already runs at
+  the stock top: bimc 931.2 MHz as the boot left it, gcc_bimc_gpu 465.6, snoc 200, sysmmnoc 320, pcnoc 100.
+  The RPM does not follow the apps' clk2 vote (bimc stays 931.2 at a 492 MHz vote), so the bootloader
+  leaves BIMC at max. No NACKs, UI fine (22-59 fps). Bandwidth cannot be raised: the fps work is fewer bytes.

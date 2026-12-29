@@ -5,6 +5,7 @@
     tools/ocean-ui.py swipe X1 Y1 X2 Y2 [MS [HOLD_MS]]
     tools/ocean-ui.py key power|volup|voldown|home [press|down|up] [HOLD_MS]
     tools/ocean-ui.py shot [OUT.png] [--scale N]
+    tools/ocean-ui.py grab [OUT.png] [--count K] [--skip F] [--scale N]
     tools/ocean-ui.py run [SCENARIO] [--out DIR] [--set NAME=VALUE ...] [--dry-run]
 
 Commands go to the phone's UDP command port (192.168.7.2:5141, the one
@@ -107,6 +108,28 @@ class Phone:
         m.png(out, w, h, rgb)
         return "%s: %dx%d in %.1f s, %d pieces lost" % (out, w, h, time.monotonic() - t, lost)
 
+    def grab(self, out, count=1, skip=0, scale=2):
+        """whole presented frames (xnu patch 2150): OUT, or OUT-00.png ... for COUNT > 1; a line per frame"""
+        if self.dry:
+            return ["%s: (dry run, grab %d frame(s) after %d)" % (out, count, skip)]
+        m = shot_module()
+        m.PHONE = self.addr
+        m.LOCAL = self.local
+        t = time.monotonic()
+        frames = m.grab(scale, skip, count)
+        base, ext = os.path.splitext(out)
+        lines = []
+        for k, (w, h, rgb, lost, meta) in enumerate(frames):
+            name = out if len(frames) == 1 and count == 1 else "%s-%02d%s" % (base, k, ext)
+            m.png(name, w, h, rgb)
+            mm = meta or {}
+            fl = mm.get("flags", 0)
+            lines.append("%s: %dx%d, %d pieces lost, swap %s, +%.1f ms (%.1f ms after its SwapEnd)%s%s" % (
+                name, w, h, lost, mm.get("swap", "?"), mm.get("at_us", 0) / 1000.0, mm.get("age_us", 0) / 1000.0,
+                " TORN" if fl & 1 else "", " (still screen)" if fl & 2 else ""))
+        lines.append("%d of %d frame(s) in %.1f s" % (len(frames), count, time.monotonic() - t))
+        return lines
+
 
 def check_xy(x, y):
     if not (0 <= x < PANEL_W and 0 <= y < PANEL_H):
@@ -151,16 +174,24 @@ def input_commands(verb, args):
     raise ValueError("unknown input %r" % verb)
 
 
-def do_input(phone, verb, args, log=print):
+def do_input(phone, verb, args, log=print, wait=True):
+    """WAIT False (a scenario line ending in "&"): no wait after the last datagram, so that a
+    grab can follow while the kernel still plays the gesture"""
     ok = True
-    for cmd, after in input_commands(verb, args):
+    cmds = input_commands(verb, args)
+    for k, (cmd, after) in enumerate(cmds):
         ans = phone.send(cmd)
         log("  > %-34s %s" % (cmd, ans if ans else "no answer"))
         if not ans or ans.startswith("ERR"):
             ok = False
-        if not phone.dry:
+        if not phone.dry and (wait or k < len(cmds) - 1):
             time.sleep(after)     # the kernel plays it in the background: let it finish
     return ok
+
+
+def nowait(args):
+    """(args without a trailing "&", whether it was there)"""
+    return (list(args[:-1]), True) if args and args[-1] == "&" else (list(args), False)
 
 
 class LiveLog:
@@ -268,7 +299,12 @@ def check_scenario(steps, path):
     for n, verb, args in steps:
         try:
             if verb in ("tap", "swipe", "key"):
-                input_commands(verb, args)
+                input_commands(verb, nowait(args)[0])
+            elif verb == "grab":
+                if not 1 <= len(args) <= 4 or not all(x.isdigit() for x in args[1:]):
+                    raise ValueError("grab LABEL [COUNT [SKIP [SCALE]]]")
+                if len(args) > 3 and not 1 <= int(args[3]) <= 4:
+                    raise ValueError("grab: SCALE 1..4")
             elif verb == "wait":
                 float(args[0])
             elif verb == "waitlog":
@@ -343,7 +379,20 @@ def run(a, phone):
             step_no, step_name = 1, "start"
             say("== 01 start")
         if verb in ("tap", "swipe", "key"):
-            if not do_input(phone, verb, args, say):
+            iargs, nw = nowait(args)
+            if not do_input(phone, verb, iargs, say, wait=not nw):
+                failures += 1
+        elif verb == "grab":
+            label = slug(args[0])
+            count = int(args[1]) if len(args) > 1 else 1
+            skip = int(args[2]) if len(args) > 2 else 0
+            scale = int(args[3]) if len(args) > 3 else a.scale
+            name = "%02d-%s-%s.png" % (step_no, slug(step_name), label)
+            try:
+                for line in phone.grab(os.path.join(out, name), count, skip, scale):
+                    say("  grab " + line.replace(os.path.join(out, ""), ""))
+            except (OSError, RuntimeError) as e:
+                say("  grab %s FAILED: %s" % (name, e))
                 failures += 1
         elif verb == "wait":
             if not phone.dry:
@@ -395,6 +444,11 @@ def main():
     p = sub.add_parser("shot")
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "device-info", "screen.png"))
     p.add_argument("--scale", type=int, default=2, choices=(1, 2, 3, 4))
+    p = sub.add_parser("grab")
+    p.add_argument("out", nargs="?", default=os.path.join(ROOT, "device-info", "grab.png"))
+    p.add_argument("--count", type=int, default=1)
+    p.add_argument("--skip", type=int, default=0)
+    p.add_argument("--scale", type=int, default=2, choices=(1, 2, 3, 4))
     p = sub.add_parser("run")
     p.add_argument("scenario", nargs="?", default=os.path.join(ROOT, "tools", "ocean-ui-default.txt"))
     p.add_argument("--out", help="output directory (default device-info/ui-runs/<time>)")
@@ -412,6 +466,9 @@ def main():
             return 0 if do_input(phone, a.cmd, a.args) else 1
         if a.cmd == "shot":
             print(phone.shot(a.out, a.scale))
+            return 0
+        if a.cmd == "grab":
+            print("\n".join(phone.grab(a.out, a.count, a.skip, a.scale)))
             return 0
         return run(a, phone)
     except ValueError as e:

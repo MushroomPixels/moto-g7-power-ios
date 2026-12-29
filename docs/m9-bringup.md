@@ -183,6 +183,8 @@ grep -a -E 'ocean-devload|ocean-caenv|topaz: backboardd|^exec backboardd|oceanme
 grep -a -c '^exec backboardd' "$log"                      # starts (1 + kickstart + crashes)
 python3 -I tools/metalsh/fc-misses.py -o build/metalsh/ca-misses.variants "$log"   # next cache
 python3 -I tools/ocean-screenshot.py build/m9-shot.png    # what the panel shows
+python3 -I tools/ocean-screenshot.py build/m9-grab.png --grab --count 16 --scale 4   # whole presented frames,
+                                                          # copied at present time (xnu 2150; "shot" mixes frames)
 ```
 
 ## 7. Runbook

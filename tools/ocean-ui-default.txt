@@ -7,7 +7,13 @@
 #   swipe X1 Y1 X2 Y2 [MS [HOLD]]   default 300 ms; HOLD keeps the finger at the end
 #   key power|volup|voldown|home [press|down|up] [HOLD_MS]
 #   wait SECONDS
-#   shot [LABEL]                    screenshot NN-step-LABEL.png (tools/ocean-screenshot.py)
+#   shot [LABEL]                    screenshot NN-step-LABEL.png (tools/ocean-screenshot.py; read
+#                                   while the screen changes: frames mix during animations)
+#   grab LABEL [COUNT [SKIP [SCALE]]]  whole presented frames (xnu 2150): SKIP frames, then COUNT
+#                                   consecutive ones, NN-step-LABEL-KK.png; scale default --scale
+#                                   (COUNT <= 5 at scale 2, 64 at scale 4)
+#   tap/swipe/key ... &             a trailing "&": no wait for the gesture, so a grab can follow
+#                                   while it plays
 #   waitlog REGEX [SECONDS]         wait for a kernel log line (default 10 s)
 #   note TEXT                       a line in the report
 #   set NAME VALUE                  $NAME / ${NAME} later; --set NAME=VALUE overrides

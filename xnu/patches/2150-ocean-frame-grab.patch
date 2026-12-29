@@ -1,0 +1,429 @@
+ocean: frame-accurate screenshot over USB ("grab": whole presented frames, copied at present time)
+
+"shot" (patch 2025) reads the live panel memory row by row while it sends
+(0.27 s at scale 4, 0.9 s at scale 2): during an animation the picture is
+strips of many frames (boot 150's app switcher "card in strips"). "grab"
+copies whole frames at the moment they are presented and sends them after.
+
+UDP 5141 "grab[N] [SKIP [COUNT]]": scale N (1..4, default 2); skip SKIP
+presented frames (default 0); then COUNT consecutive presented frames
+(default 1; at most 64 and 16 MiB in all). The present thread (copyPending,
+fCopyLock held, right after present()) copies the panel memory into a
+buffer as RGB at that scale: a row is read with one memcpy from the
+write-combined mapping and subsampled. A frame OceanMetal published by its
+own GPU blit reaches that point once copyPending waited for its fence; the
+next frame's blit may land during the copy, so every 4th row is read again
+and compared: a torn copy is dropped and the next presented frame is taken
+(30 tries, then kept and flagged). If nothing is presented within the
+timeout (2 s + 40 ms per frame asked, at most 10 s: a still screen), one
+copy is made at once (flagged). The GPU-copy present path (oceanfbgpu=1) is
+not hooked (only that fallback copy).
+
+Each frame goes back like a "shot" with its own id; its end marker carries
+32 more bytes: "GRAB", u16 index, u16 count, u32 swap id, u16 flags (1 torn,
+2 still screen), u16 torn copies dropped before it, u32 copy us, u32 us
+since its SwapEnd, u64 us since the request (little endian). Old clients
+ignore them. "ERR grab <errno>" if nothing was taken. Log per frame:
+"OCEAN GRAB: frame i/K: swap S, copied T ms after the request, A us after
+its SwapEnd, copy C us, R torn copies dropped before it".
+PC side: tools/ocean-screenshot.py --grab [--skip F] [--count K].
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index fd54f38..17ae51c 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -864,6 +864,8 @@ extern uint64_t sweet_log_position(void);
+  * port passes the PC's stateful firewall without a new rule.
+  * tools/ocean-screenshot.py is the PC side.
+  *
++ * "grab..." (patch 2150, ud_send_grab) sends whole presented frames instead.
++ *
+  * Input commands ("tap ", "swipe ", "key ": ocean_input_inject() in
+  * bsd/dev/ocean_touch.c, tools/ocean-ui.py) arrive on the same port and
+  * are answered "OK n" or "ERR why" the same way.
+@@ -933,6 +935,87 @@ ud_send_shot(socket_t so, struct sockaddr_in *to, unsigned sc)
+ 	}
+ }
+ 
++/*
++ * ocean 2150: "grab[N] [SKIP [COUNT]]" (N = scale 1..4, default 2; SKIP presented frames first,
++ * default 0; COUNT consecutive presented frames, default 1, at most 64 and 16 MiB): whole frames,
++ * each copied at once right after it was presented (iokit/Kernel/arm/SweetFramebuffer.cpp
++ * ocean_grab_take), instead of "shot"'s row-by-row read of the live panel memory. Each frame goes
++ * back like a "shot" (its own id); its end marker carries 32 more bytes: "GRAB", u16 index, u16
++ * count, u32 swap id, u16 flags (1 torn, 2 still screen), u16 torn copies dropped, u32 copy us,
++ * u32 us since its SwapEnd, u64 us since the request. "ERR grab <errno>" when nothing was taken.
++ */
++extern int ocean_grab_take(uint32_t scale, uint32_t skip, uint32_t count, uint32_t timeout_ms, uint32_t *w,
++    uint32_t *h, uint32_t *got);
++extern const uint8_t *ocean_grab_frame(uint32_t i, uint8_t *meta);
++extern void ocean_grab_done(void);
++
++static void
++ud_send_grab(socket_t so, struct sockaddr_in *to, const char *req, size_t len)
++{
++	static uint8_t pkt[16 + 1404];
++	static uint16_t id = 0x8000;
++	unsigned sc = (len >= 5 && req[4] >= '1' && req[4] <= '4') ? (unsigned)(req[4] - '0') : 2;
++	uint32_t num[2] = { 0, 1 };
++	size_t k = 4;
++	for (int n = 0; n < 2; n++) {
++		while (k < len && req[k] != ' ') {
++			k++;
++		}
++		while (k < len && req[k] == ' ') {
++			k++;
++		}
++		if (k >= len || req[k] < '0' || req[k] > '9') {
++			break;
++		}
++		uint32_t v = 0;
++		while (k < len && req[k] >= '0' && req[k] <= '9' && v < 100000) {
++			v = v * 10 + (uint32_t)(req[k++] - '0');
++		}
++		num[n] = v;
++	}
++	uint32_t skip = num[0] > 10000 ? 10000 : num[0], count = num[1];
++	uint32_t timeout = 2000 + 40 * (skip + (count > 64 ? 64 : count));
++	timeout = timeout > 10000 ? 10000 : timeout;
++	uint32_t w = 0, h = 0, got = 0;
++	int err = ocean_grab_take(sc, skip, count, timeout, &w, &h, &got);
++	if (err != 0 || got == 0) {
++		char ans[32];
++		snprintf(ans, sizeof(ans), "ERR grab %d", err);
++		ud_shot_put(so, to, (uint8_t *)ans, strlen(ans));
++		ocean_grab_done();
++		return;
++	}
++	uint32_t total = w * h * 3;
++	uint16_t w16 = (uint16_t)w, h16 = (uint16_t)h;
++	for (uint32_t i = 0; i < got; i++) {
++		uint8_t meta[32];
++		const uint8_t *rgb = ocean_grab_frame(i, meta);
++		if (rgb == NULL) {
++			break;
++		}
++		id++;
++		memcpy(pkt, "SHOT", 4);
++		memcpy(pkt + 4, &id, 2);
++		pkt[6] = (uint8_t)sc;
++		pkt[7] = 0;
++		memcpy(pkt + 8, &w16, 2);
++		memcpy(pkt + 10, &h16, 2);
++		for (uint32_t off = 0; off < total; off += 1404) {
++			uint32_t n = total - off < 1404 ? total - off : 1404;
++			memcpy(pkt + 12, &off, 4);
++			memcpy(pkt + 16, rgb + off, n);
++			ud_shot_put(so, to, pkt, 16 + (size_t)n);
++		}
++		pkt[7] = 1;
++		memcpy(pkt + 12, &total, 4);
++		memcpy(pkt + 16, meta, 32);
++		for (int r = 0; r < 3; r++) {   /* the end marker, a few times */
++			ud_shot_put(so, to, pkt, 16 + 32);
++		}
++	}
++	ocean_grab_done();
++}
++
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -993,6 +1076,12 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 			size_t got = 0;
+ 			static bool streaming;
+ 			if (sock_receive(go, &rmsg, MSG_DONTWAIT, &got) == 0) {
++				if (got >= 4 && memcmp(req, "grab", 4) == 0) {
++					if (from.sin_family == AF_INET && from.sin_port != 0) {
++						ud_send_grab(go, &from, req, got < sizeof(req) ? got : sizeof(req));
++					}
++					continue;       /* (the log stream carries on unchanged) */
++				}
+ 				if (got >= 4 && memcmp(req, "shot", 4) == 0) {
+ 					unsigned sc = (got >= 5 && req[4] >= '1' && req[4] <= '4') ? (unsigned)(req[4] - '0') : 2;
+ 					if (from.sin_family == AF_INET && from.sin_port != 0) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 32f4df3..cca1fc3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -396,6 +396,9 @@ public:
+ 	unsigned      fGpuSwapNext;
+ 	void          swapDone(uint32_t id);
+ 	IOReturn      swapWait(uint32_t id);
++	/* ocean 2150: frame-accurate screenshot ("grab", bsd/dev/sweet_usb.c): copies of whole presented frames */
++	void          grabHook(uint32_t id, uint64_t swapAt);
++	bool          grabCopy(uint8_t *dst);
+ };
+ 
+ /*
+@@ -405,6 +408,8 @@ public:
+  * the brightness slider is dead. It then sets "brightness-nits" here
+  * (SetBLDriverNitsValue) and IOMFBBrightnessLevel on the framebuffer.
+  */
++static AppleCLCD *ocean_grab_fb;          /* ocean 2150: the framebuffer "grab" copies */
++
+ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ public:
+@@ -824,6 +829,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	ocean_grab_fb = this;      /* ocean 2150 */
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+@@ -1037,6 +1043,9 @@ AppleCLCD::copyPending(uint32_t gpuWaitMs)
+ 	fCopyNs = 0;
+ 	if (!stale) {
+ 		present(rec);
++		if (fCopyLock != NULL) {
++			grabHook(recID, pendAt);        /* ocean 2150 (fCopyLock held: no other writer) */
++		}
+ 	}
+ 	uint64_t copyNs = fCopyNs;
+ 	if (fCopyLock != NULL) {
+@@ -1068,6 +1077,243 @@ AppleCLCD::copyPending(uint32_t gpuWaitMs)
+ 	return true;
+ }
+ 
++/*
++ * ocean 2150: frame-accurate screenshot. "shot" (sweet_usb.c) reads the panel memory row by row
++ * while it sends (0.27 s at scale 4, 0.9 s at scale 2), so an animation came out as strips of
++ * several frames. "grab" asks for whole presented frames instead: the present thread copies the
++ * panel memory right after a frame went in (copyPending, under fCopyLock, so no CPU copy writes
++ * it meanwhile), scaled to RGB, into a buffer sweet_usb.c then sends. A frame OceanMetal itself
++ * published into the panel memory (its GPU blit, OCEANMETAL_SCANOUT_PUBLISH=gpu) reaches this
++ * point once its fence passed (copyPending waited for it); the next frame's blit may come during
++ * the copy, so every 4th row is read again afterwards and compared: a difference is a torn copy,
++ * dropped, and the next presented frame is taken (30 tries, then kept and flagged). The panel
++ * memory is mapped write-combined (uncached): no cache maintenance; a row is read with one
++ * memcpy (2880 bytes) and then subsampled. Skip F frames first, then K consecutive presented
++ * frames (each its own copy; 16 MiB at most). Nothing presented within the timeout (a still
++ * screen): one copy is made at once instead (flagged). The GPU-copy present path (oceanfbgpu=1,
++ * gpuPresent) is not hooked: there only that fallback copy is made.
++ */
++#define OCEAN_GRAB_MAX 64
++#define OCEAN_GRAB_BYTES (16u << 20)
++#define OCEAN_GRAB_TRIES 30
++static struct {
++	uint32_t armed;                 /* 1: the present thread takes frames (atomic; cleared under fCopyLock) */
++	uint32_t scale, skip, want, got, w, h, tries;
++	size_t   fbytes;
++	uint8_t *buf;
++	size_t   buflen;
++	uint64_t t0;                    /* the request (mach time) */
++	uint8_t  meta[OCEAN_GRAB_MAX][32];
++} ocean_grab;
++static uint8_t ocean_grab_row[4 * 2048];
++
++static uint32_t
++ocean_grab_us(uint64_t from, uint64_t to)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(to > from ? to - from : 0, &ns);
++	return ns / 1000 > 0xffffffffull ? 0xffffffffu : (uint32_t)(ns / 1000);
++}
++
++/* 32 bytes after an end packet: "GRAB", u16 index, u16 count, u32 swap id, u16 flags (1 torn: kept after
++ * OCEAN_GRAB_TRIES, 2 still screen: copied without a present), u16 torn copies dropped before it, u32
++ * copy us, u32 us from SwapEnd to the copy, u64 us from the request to the copy (little endian) */
++static void
++ocean_grab_meta(uint32_t i, uint32_t swapid, uint16_t flags, uint16_t tries, uint32_t copyus, uint32_t ageus,
++    uint64_t atus)
++{
++	uint8_t *m = ocean_grab.meta[i];
++	uint16_t idx = (uint16_t)i, cnt = (uint16_t)ocean_grab.want;
++	memcpy(m, "GRAB", 4);
++	memcpy(m + 4, &idx, 2);
++	memcpy(m + 6, &cnt, 2);
++	memcpy(m + 8, &swapid, 4);
++	memcpy(m + 12, &flags, 2);
++	memcpy(m + 14, &tries, 2);
++	memcpy(m + 16, &copyus, 4);
++	memcpy(m + 20, &ageus, 4);
++	memcpy(m + 24, &atus, 8);
++}
++
++/* the panel memory (the front buffer when kernel frames flip) into DST as RGB at ocean_grab.scale;
++ * false: a re-read of every 4th row differs (a GPU publish landed during the copy) */
++bool
++AppleCLCD::grabCopy(uint8_t *dst)
++{
++	const uint8_t *src = fFlip[0] != NULL ? (const uint8_t *)fFlip[fFlipIdx]->getBytesNoCopy() : (const uint8_t *)fPixels;
++	uint32_t sc = ocean_grab.scale, w = ocean_grab.w, h = ocean_grab.h;
++	size_t rowlen = (size_t)fWidth * 4;
++	if (src == NULL || rowlen > sizeof(ocean_grab_row)) {
++		return false;
++	}
++	const uint32_t *row = (const uint32_t *)(void *)ocean_grab_row;
++	for (uint32_t y = 0; y < h; y++) {
++		memcpy(ocean_grab_row, src + (size_t)y * sc * fRowBytes, rowlen);
++		uint8_t *d = dst + (size_t)y * w * 3;
++		for (uint32_t x = 0; x < w; x++) {
++			uint32_t v = row[x * sc];
++			*d++ = (uint8_t)(v >> 16);      /* BGRA in memory */
++			*d++ = (uint8_t)(v >> 8);
++			*d++ = (uint8_t)v;
++		}
++	}
++	for (uint32_t y = 0; y < h; y += 4) {
++		memcpy(ocean_grab_row, src + (size_t)y * sc * fRowBytes, rowlen);
++		const uint8_t *d = dst + (size_t)y * w * 3;
++		for (uint32_t x = 0; x < w; x++, d += 3) {
++			uint32_t v = row[x * sc];
++			if (d[0] != (uint8_t)(v >> 16) || d[1] != (uint8_t)(v >> 8) || d[2] != (uint8_t)v) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/* copyPending, fCopyLock held, right after frame ID (SwapEnd at SWAPAT) went into the panel memory */
++void
++AppleCLCD::grabHook(uint32_t id, uint64_t swapAt)
++{
++	if (__atomic_load_n(&ocean_grab.armed, __ATOMIC_ACQUIRE) == 0 || fPowerOff) {
++		return;
++	}
++	if (ocean_grab.skip != 0) {
++		ocean_grab.skip--;
++		return;
++	}
++	uint32_t i = ocean_grab.got;
++	uint64_t c0 = mach_absolute_time();
++	bool whole = grabCopy(ocean_grab.buf + (size_t)i * ocean_grab.fbytes);
++	uint64_t c1 = mach_absolute_time();
++	if (!whole && ++ocean_grab.tries < OCEAN_GRAB_TRIES) {
++		return;                         /* torn: the next presented frame */
++	}
++	uint32_t tries = whole ? ocean_grab.tries : ocean_grab.tries - 1;
++	uint32_t at = ocean_grab_us(ocean_grab.t0, c0), age = swapAt != 0 ? ocean_grab_us(swapAt, c0) : 0;
++	ocean_grab_meta(i, id, whole ? 0 : 1, (uint16_t)tries, ocean_grab_us(c0, c1), age, at);
++	IOLog("OCEAN GRAB: frame %u/%u: swap %u, copied %u ms after the request, %u us after its SwapEnd, copy %u us%s, "
++	    "%u torn copies dropped before it\n", i + 1, ocean_grab.want, id, at / 1000, age, ocean_grab_us(c0, c1),
++	    whole ? "" : " (TORN, kept)", tries);
++	ocean_grab.tries = 0;
++	ocean_grab.got = i + 1;
++	if (ocean_grab.got >= ocean_grab.want) {
++		__atomic_store_n(&ocean_grab.armed, 0u, __ATOMIC_RELEASE);
++	}
++}
++
++/*
++ * sweet_usb.c "grab": SKIP presented frames, then COUNT of them at SCALE (1..4); waits TIMEOUT_MS at
++ * most. 0 with the frame size and the number taken in *W, *H, *GOT (frames: ocean_grab_frame, then
++ * ocean_grab_done), or an errno. One request at a time (the USB log thread's).
++ */
++extern "C" int
++ocean_grab_take(uint32_t scale, uint32_t skip, uint32_t count, uint32_t timeout_ms, uint32_t *w, uint32_t *h,
++    uint32_t *got)
++{
++	AppleCLCD *fb = ocean_grab_fb;
++	*w = *h = *got = 0;
++	if (fb == NULL || fb->fPixels == 0) {
++		return ENODEV;
++	}
++	if (ocean_grab.buf != NULL) {
++		return EBUSY;
++	}
++	if (scale < 1 || scale > 4) {
++		scale = 2;
++	}
++	uint32_t fw = fb->fWidth / scale, fh = fb->fHeight / scale;
++	size_t fbytes = (size_t)fw * fh * 3;
++	if (fbytes == 0) {
++		return ENODEV;
++	}
++	if (count < 1) {
++		count = 1;
++	}
++	if (count > OCEAN_GRAB_MAX) {
++		count = OCEAN_GRAB_MAX;
++	}
++	if ((size_t)count * fbytes > OCEAN_GRAB_BYTES) {
++		count = (uint32_t)(OCEAN_GRAB_BYTES / fbytes);
++		if (count == 0) {
++			return E2BIG;
++		}
++	}
++	uint8_t *buf = (uint8_t *)IOMallocData((size_t)count * fbytes);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	ocean_grab.buf = buf;
++	ocean_grab.buflen = (size_t)count * fbytes;
++	ocean_grab.scale = scale;
++	ocean_grab.w = fw;
++	ocean_grab.h = fh;
++	ocean_grab.fbytes = fbytes;
++	ocean_grab.skip = skip;
++	ocean_grab.want = count;
++	ocean_grab.got = 0;
++	ocean_grab.tries = 0;
++	ocean_grab.t0 = mach_absolute_time();
++	__atomic_store_n(&ocean_grab.armed, 1u, __ATOMIC_RELEASE);
++	for (uint32_t t = 0; t < timeout_ms && __atomic_load_n(&ocean_grab.armed, __ATOMIC_ACQUIRE) != 0; t += 2) {
++		IOSleep(2);
++	}
++	if (fb->fCopyLock != NULL) {
++		IOLockLock(fb->fCopyLock);      /* the present thread is not inside grabHook */
++	}
++	bool still = ocean_grab.got == 0;
++	bool whole = true;
++	uint64_t c0 = 0, c1 = 0;
++	if (still) {
++		/* nothing presented (a still screen, the display off, or the GPU-copy path): copy what is there */
++		c0 = mach_absolute_time();
++		whole = fb->grabCopy(buf);
++		c1 = mach_absolute_time();
++		ocean_grab.want = 1;
++		ocean_grab_meta(0, 0, (uint16_t)(whole ? 2 : 3), 0, ocean_grab_us(c0, c1), 0, ocean_grab_us(ocean_grab.t0, c0));
++		ocean_grab.got = 1;
++	}
++	__atomic_store_n(&ocean_grab.armed, 0u, __ATOMIC_RELEASE);
++	if (fb->fCopyLock != NULL) {
++		IOLockUnlock(fb->fCopyLock);
++	}
++	if (still) {
++		IOLog("OCEAN GRAB: no frame presented within %u ms: copied the panel memory as it is (a still screen)%s\n",
++		    timeout_ms, whole ? "" : ", but it changed during the copy");
++	} else if (ocean_grab.got < count) {
++		IOLog("OCEAN GRAB: %u of %u frames within %u ms\n", ocean_grab.got, count, timeout_ms);
++	}
++	for (uint32_t i = 0; i < ocean_grab.got; i++) {
++		uint16_t cnt = (uint16_t)ocean_grab.got;
++		memcpy(ocean_grab.meta[i] + 6, &cnt, 2);        /* the count actually sent */
++	}
++	*w = fw;
++	*h = fh;
++	*got = ocean_grab.got;
++	return 0;
++}
++
++/* frame I of the last ocean_grab_take (RGB, W x H), its 32-byte record into META; NULL past the end */
++extern "C" const uint8_t *
++ocean_grab_frame(uint32_t i, uint8_t *meta)
++{
++	if (ocean_grab.buf == NULL || i >= ocean_grab.got) {
++		return NULL;
++	}
++	memcpy(meta, ocean_grab.meta[i], 32);
++	return ocean_grab.buf + (size_t)i * ocean_grab.fbytes;
++}
++
++extern "C" void
++ocean_grab_done(void)
++{
++	if (ocean_grab.buf != NULL) {
++		IOFreeData(ocean_grab.buf, ocean_grab.buflen);
++		ocean_grab.buf = NULL;
++		ocean_grab.buflen = 0;
++	}
++	ocean_grab.got = 0;
++}
++
+ /* patch 2102: the present thread (oceanfb_now=1), entered by SwapEnd: every frame pending, in order */
+ void
+ AppleCLCD::presentWork(thread_call_param_t p0, thread_call_param_t p1 __unused)

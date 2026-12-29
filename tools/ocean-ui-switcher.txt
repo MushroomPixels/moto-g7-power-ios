@@ -12,10 +12,11 @@ shot settings
 
 step swipe up and hold
 note slow swipe up from the home indicator to the middle, finger held: the app becomes a card
-swipe 360 1515 360 900 500 400
-shot right-away
+swipe 360 1515 360 900 500 400 &
+grab shrink 24 0 4          # the shrink-to-card animation, frame by frame (xnu 2150; scale 4)
 wait 1.5
-shot settled
+grab settled                # one whole frame, scale 2
+shot settled-live
 wait 2
 shot later
 
@@ -37,7 +38,8 @@ wait 3
 swipe 360 1515 360 900 500 400
 wait 1.5
 shot open
-swipe 360 760 360 100 200   # flick the card up: close the app
+swipe 360 760 360 100 200 & # flick the card up: close the app
+grab close 24 0 4           # the card-close animation, frame by frame
 wait 1.5
 shot card-closed
 swipe $HOME_SWIPE

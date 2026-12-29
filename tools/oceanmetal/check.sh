@@ -328,10 +328,13 @@ if [ -f "$fccache" ] && [ -f "$fccache.ca-variants" ] && [ -f "$fclib" ]; then
 			# a console-style line of a set the cache has: parsed after "fc-miss: ", then excluded
 			echo "oceanmetal[1 backboardd]: fc-miss: $(grep -m1 '^fixed_frag_lph_cph' "$fccache.ca-variants" |
 				cut -d'#' -f1) # fc-miss digest=0000000000000000 test proc=backboardd" >>"$fctmp/misses.txt"
+			# mtl-probe's deliberate misses (its generic-fallback test) stay out of the next cache
+			echo "oceanmetal[2 mtl-probe]: fc-miss: fixed_frag_lph_cph fc_noise_width:uchar=5 # fc-miss" \
+				"digest=0000000000000001 fallback=generic-entry-1 proc=mtl-probe" >>"$fctmp/misses.txt"
 			if python3 -I "$here/../metalsh/fc-misses.py" -o "$fctmp/misses.variants" \
 				--exclude "$fccache.ca-variants" --check "$fclib" "$fctmp/misses.txt" &&
 				[ "$(grep -c '^fixed_frag' "$fctmp/misses.variants")" = 2 ]; then
-				echo "fc-misses.py: 3 logged misses -> 2 new sets, digests as mkcache.py computes them: ok"
+				echo "fc-misses.py: 3 logged misses -> 2 new sets (mtl-probe's line left out), digests as mkcache.py computes them: ok"
 			else
 				echo "fc-misses.py: FAILED"
 				fail=1

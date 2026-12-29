@@ -41,7 +41,7 @@
 #include "runtime.h"
 
 int mtl_probe_cc(id dev, id q, void (*say)(const char *));
-id mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend);
+id mtl_probe_image_layer_pipeline(id dev, int miss, int blend);
 
 static void
 mcpy(void *d, const void *s, unsigned long n)

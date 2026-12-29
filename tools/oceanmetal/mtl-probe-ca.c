@@ -68,11 +68,12 @@
  */
 #include "runtime.h"
 #include "om_perf.h"
+#include "probe-imgset.h"
 
 extern int g_ca_timing;
 
 int mtl_probe_ca(id dev, void (*say)(const char *));
-id mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend);
+id mtl_probe_image_layer_pipeline(id dev, int miss, int blend);
 int mtl_probe_cc(id dev, id q, void (*say)(const char *));     /* mtl-probe-cc.c */
 
 static void (*g_say)(const char *);
@@ -483,17 +484,18 @@ say_ms3(const char *label, double v)
 }
 
 /* Pipeline::Spec for an image layer on our device (docs/metal-ca-variants.md section 5,
- * TimgA2Xhf_Isrc/A1: all 58 constants; NOISE_WIDTH 0) and its vertex set (VfxU100Xh);
- * NOISE_WIDTH != 0 makes a set the cache does not have: the generic fallback (section 8) */
+ * TimgA2Xhf_Isrc/A1: all 58 constants, probe-imgset.h) and its vertex set (VfxU100Xh);
+ * MISS != 0: the same set with fc_clamp_color 1 (no effect on BGRA8 texels), which the cache
+ * does not have: the generic fallback (section 8; fc-host --miss checks it is a miss) */
 static id
-image_layer_pipeline(id dev, uint8_t noise_width, int blend)
+image_layer_pipeline(id dev, int miss, int blend)
 {
-	return mtl_probe_image_layer_pipeline(dev, noise_width, blend);
+	return mtl_probe_image_layer_pipeline(dev, miss, blend);
 }
 
 /* also mtl-probe-cc.c's (the Control Center-like frame) */
 id
-mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend)
+mtl_probe_image_layer_pipeline(id dev, int miss, int blend)
 {
 	id url = ((id (*)(id, SEL, id))objc_msgSend)(cls("NSURL"), S("fileURLWithPath:"),
 	    str("/System/Library/Frameworks/QuartzCore.framework/default.metallib"));
@@ -502,33 +504,12 @@ mtl_probe_image_layer_pipeline(id dev, uint8_t noise_width, int blend)
 	if (lib == NULL) {
 		return NULL;
 	}
-	static const char *const u8[] = {
-		"fc_attachment_count", "fc_blend_function", "fc_color_inputs0", "fc_color_inputs1", "fc_coord_function0",
-		"fc_coord_function1", "fc_dest_count", "fc_dest_index", "fc_destination_function", "fc_filter0", "fc_filter1",
-		"fc_image_count", "fc_image_function0", "fc_image_function1", "fc_memoryless_index0", "fc_memoryless_index1",
-		"fc_noise_width", "fc_plane_count0", "fc_plane_count1", "fc_texcoord_count0", "fc_texcoord_count1",
-		"fc_texture_function", "fc_vertex_layout",
-	};
-	static const uint8_t u8v[] = { 1, 54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0 };
-	static const char *const b1[] = {
-		"fc_clamp_color", "fc_color_opaque0", "fc_color_opaque1", "fc_debug_xr", "fc_extended_range",
-		"fc_framebuffer_fetch", "fc_framebuffer_sample", "fc_generic", "fc_has_asg_77_weights", "fc_has_attachment_0",
-		"fc_has_attachment_1", "fc_has_attachment_2", "fc_has_color_cube0", "fc_has_color_cube1", "fc_has_color_params",
-		"fc_has_color_trc0", "fc_has_color_trc1", "fc_has_edr_factor", "fc_has_gamma_luts", "fc_has_hdr_scale",
-		"fc_has_image_0A", "fc_has_image_0B", "fc_has_image_0C", "fc_has_image_1A", "fc_has_image_1B", "fc_has_image_1C",
-		"fc_has_lod_bias", "fc_has_lut_tex", "fc_has_noise_scale", "fc_has_noise_tex", "fc_has_premultiply",
-		"fc_has_ycbcr_matrix", "fc_unbounded_range",
-	};
-	static const uint8_t b1v[] = { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0,
-		0, 0, 0, 0, 0 };
-	_Static_assert(sizeof(u8) / sizeof(u8[0]) == sizeof(u8v) && sizeof(b1) / sizeof(b1[0]) == sizeof(b1v) &&
-	    sizeof(u8v) + sizeof(b1v) + 2 == 58, "58 constants");
 	id fcv = msg_id(msg_id(cls("MTLFunctionConstantValues"), "alloc"), "init");
-	for (unsigned i = 0; i < sizeof(u8v); i++) {
-		set_const(fcv, u8[i], DT_UCHAR, i == 16 ? noise_width : u8v[i]);      /* 16: fc_noise_width */
+	for (unsigned i = 0; i < sizeof(pis_u8v); i++) {
+		set_const(fcv, pis_u8[i], DT_UCHAR, pis_u8v[i]);
 	}
-	for (unsigned i = 0; i < sizeof(b1v); i++) {
-		set_const(fcv, b1[i], DT_BOOL, b1v[i]);
+	for (unsigned i = 0; i < sizeof(pis_b1v); i++) {
+		set_const(fcv, pis_b1[i], DT_BOOL, miss && i == PIS_MISS_B1 ? 1 : pis_b1v[i]);
 	}
 	uint8_t op[4] = { 0, 0, 0, 0 };         /* uchar3 (CA stores 4 bytes) */
 	((void (*)(id, SEL, const void *, uint64_t, id))objc_msgSend)(fcv, S("setConstantValue:type:withName:"), op,
@@ -866,6 +847,13 @@ ca_timing_run(id dev, id q, const char *what, id ps, const struct ct_scene *sc, 
 		perf_report(what, &pf0, &pf1, frames, enc / frames, com / frames);
 		say("mtl-probe: CA frame timing: pipelined, ");
 		perf_report(what, &pf1, &pf2, frames, penc / frames, 0);
+		/* did the draws really take the generic fallback (a set that later reached the cache
+		 * runs specialised: boots 141-150 ran the old miss set as a cached 5-instruction FS) */
+		say("mtl-probe: CA frame timing (");
+		say(what);
+		sayu("): generic-fallback draws ", (uint64_t)(pf1.fallback_draws - pf0.fallback_draws));
+		sayu(" of ", (uint64_t)(pf1.draws - pf0.draws));
+		say("\n");
 	}
 	if (!pic) {
 		/* which part: the source texels (CPU upload / readback), the expected values, and where
@@ -1360,7 +1348,8 @@ ca_timing(id dev, id q)
 		}
 	}
 	/* the same frame through the generic fallback (an image-layer set the cache does not have:
-	 * fc_noise_width 7); the miss stays out of the miss file */
+	 * fc_clamp_color 1, probe-imgset.h); the miss stays out of the miss file (and fc-misses.py
+	 * drops mtl-probe's console lines) */
 	const char *old = getenv("OCEANMETAL_FC_MISS_LOG");
 	char keep[256] = { 0 };
 	for (unsigned i = 0; old && old[i] && i + 1 < sizeof(keep); i++) {

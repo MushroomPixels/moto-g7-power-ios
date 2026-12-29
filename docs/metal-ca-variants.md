@@ -444,6 +444,24 @@ line.
 - The 49 non-identical equivalence cases of §5 do not matter here: the fallback runs the same uber shader
   source, with the specification read at run time instead of folded.
 
+**mtl-probe's fallback test (`CA frame timing (generic fallback)`), fixed after boot 150.** It FAILed on every
+boot that ran it (07:41 onward, "output is the clear colour"), and no driver change caused it:
+- Its miss set was the image layer with `fc_noise_width` 7 and no noise texture or noise scale. That set adds
+  `noise_tex` (null: 0) × `noise_scale` (absent: qNaN) to the colour, i.e. NaN; with the uber shader's
+  fast-math flags the compile folds it to a constant-0 output (`fixed_frag_lph_cph.fc86f094d9d19f3e10`: four
+  `mov r0.*, 0`, `end`). The specialised set itself draws nothing, so its fallback could not match either.
+- The set also reached the cache: the probe turns the miss file off, but its `fc-miss:` console line was
+  still read by `fc-misses.py` into `build/metalsh/ca-misses.variants` (line `fc_noise_width:uchar=7 ...
+  procs=mtl-probe`), so from about 14:00 the "fallback" test ran that cached 5-instruction shader (boot 147:
+  `digest 0x86f094d9d19f3e10: cache entry 195 (5 instructions)`).
+- Now the miss set is the image layer with `fc_clamp_color` 1 (no effect on BGRA8 texels: the expected
+  pixels stay the cached set's), in `tools/oceanmetal/probe-imgset.h`, shared with `fc-host --miss`, which
+  checks it is not cached and falls back with clamp_color in the config. `fc-misses.py` leaves `proc=mtl-probe`
+  lines out (`--keep-probe` keeps them). The probe prints `generic-fallback draws N of M`; N must equal M,
+  otherwise the set reached the cache again. The noise-7 line can be deleted from `ca-misses.variants`.
+- So the generic uber shader has still never been seen drawing on this GPU; the next boot's line is the
+  first real test.
+
 ## 9. Predicted sets and the miss loop
 
 ### 9.1 What the misses of boots 105-106 say [obs]

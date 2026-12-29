@@ -44,6 +44,7 @@
 
 #include "m8core.h"
 #include "ocean_shader_cache.h"
+#include "probe-imgset.h"
 
 static void *
 slurp(const char *path, size_t *len)
@@ -385,6 +386,44 @@ miss_main(int argc, char **argv)
 	       vary_ok ? "ok" : "WRONG");
 	if (!miss || fbr != 0 || fb.entry != generic || !cfg_ok || !bind_ok || !vary_ok) {
 		bad++;
+	}
+
+	/* 2b. mtl-probe's sets (probe-imgset.h): the image layer is cached, its miss variant
+	 * (fc_clamp_color 1) is not and takes the generic fallback with clamp_color in the config;
+	 * the old miss variant (fc_noise_width 7, no noise texture / scale) adds NaN: its cached
+	 * compile is a constant-0 FS, so it is no test of the fallback */
+	{
+		int probe_ok = 1;
+		for (int variant = 0; variant < 2; variant++) {
+			char pl[4096];
+			size_t o = (size_t)snprintf(pl, sizeof(pl), "fixed_frag_lph_cph");
+			for (unsigned k = 0; k < sizeof(pis_u8v); k++) {
+				o += (size_t)snprintf(pl + o, sizeof(pl) - o, " %s:uchar=%u", pis_u8[k], pis_u8v[k]);
+			}
+			for (unsigned k = 0; k < sizeof(pis_b1v); k++) {
+				o += (size_t)snprintf(pl + o, sizeof(pl) - o, " %s:bool=%u", pis_b1[k],
+				    variant && k == PIS_MISS_B1 ? 1u : pis_b1v[k]);
+			}
+			snprintf(pl + o, sizeof(pl) - o, " fc_color_opcodes0:uchar3=0 fc_color_opcodes1:uchar3=0");
+			if (parse_set(pl, fns, nfn, &fn, rec, &nrec, msg, sizeof(msg)) != 0) {
+				printf("fc-host --miss: mtl-probe set %d: %s\n", variant, msg);
+				probe_ok = 0;
+				continue;
+			}
+			uint64_t pd = osc_fc_digest(rec, nrec);
+			int cached = osc_find(&f, fn->hash, pd) != NULL;
+			int pfb = variant ? om_fc_fallback(&f, fns, nfn, fn, rec, nrec, &fb, &why) : -1;
+			int ok = variant ? !cached && pfb == 0 && fb.entry == generic && fb.config[41] == 1 && fb.config[39] == 0
+			                 : cached;
+			printf("fc-host --miss: mtl-probe %s (digest %016llx): %s%s: %s\n",
+			    variant ? "miss variant, fc_clamp_color 1" : "image layer", (unsigned long long)pd,
+			    cached ? "cached" : "not cached", variant ? (pfb == 0 ? ", generic fallback" : ", NO fallback") : "",
+			    ok ? "ok" : "WRONG");
+			probe_ok &= ok;
+		}
+		if (!probe_ok) {
+			bad++;
+		}
 	}
 
 	/* 3. refusals */

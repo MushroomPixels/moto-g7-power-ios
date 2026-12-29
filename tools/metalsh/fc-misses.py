@@ -3,7 +3,7 @@
 """Turn OceanMetal's function-constant cache misses into a variants file for
 the next tools/metalsh/mkcache.py run (docs/metal-ca-variants.md section 8).
 
-    python3 -I tools/metalsh/fc-misses.py [-o OUT] [--exclude VARIANTS]... [--check METALLIB] LOG...
+    python3 -I tools/metalsh/fc-misses.py [-o OUT] [--exclude VARIANTS]... [--check METALLIB] [--keep-probe] LOG...
 
 LOG is the miss file the driver appends to (/private/var/tmp/oceanmetal-fc-misses.txt
 on the phone, or $OCEANMETAL_FC_MISS_LOG), or a console/boot log: every line that holds
@@ -17,6 +17,10 @@ The sets are deduplicated (by function and constant values; the processes and ou
 of the repeats are kept in the comment), sets already in an --exclude file (for example
 build/metalsh/ocean-shaders.cache.ca-variants) are dropped, and the rest is written
 sorted to OUT (default stdout), ready for mkcache.py --variants OUT.
+
+Lines from mtl-probe (proc=mtl-probe) are left out unless --keep-probe is given: the probe
+makes misses on purpose (its generic-fallback test) and they must stay misses. Boots 141-150
+ran that test against a cached shader because its set reached the cache this way.
 
 --check METALLIB resolves every set against that metallib's CNST tables with
 mkcache.py's own parser (parse_variant_line, resolve_variant, fc_digest) and fails
@@ -56,7 +60,7 @@ def key_of(fn, kvs):
 
 
 def main(argv):
-    out, excl, check, logs = None, [], None, []
+    out, excl, check, logs, keep_probe = None, [], None, [], False
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -65,6 +69,8 @@ def main(argv):
         elif a == '--exclude':
             excl.append(argv[i + 1])
             i += 2
+        elif a == '--keep-probe':
+            keep_probe, i = True, i + 1
         elif a == '--check':
             check, i = argv[i + 1], i + 2
         elif a in ('-h', '--help'):
@@ -83,7 +89,7 @@ def main(argv):
             if r:
                 have.add(key_of(r[0], r[1]))
     sets, order = {}, []
-    nlines = 0
+    nlines = nprobe = 0
     for p in logs:
         f = sys.stdin if p == '-' else open(p, errors='replace')
         for ln in f:
@@ -97,6 +103,9 @@ def main(argv):
             k = key_of(fn, kvs)
             m = re.search(r'digest=([0-9a-f]{16})', comment)
             proc = re.search(r'proc=(\S+)', comment)
+            if proc and proc[1] == 'mtl-probe' and not keep_probe:
+                nprobe += 1
+                continue
             outcome = re.sub(r'\s*(digest=\S+|proc=\S+|fc-miss)\s*', ' ', comment).strip()
             if k not in sets:
                 sets[k] = dict(fn=fn, toks=sorted(toks, key=lambda t: t.split(':')[0].split('=')[0]),
@@ -142,6 +151,7 @@ def main(argv):
         sys.stdout.write(''.join(lines))
     print(f'fc-misses: {nlines} miss lines, {len(sets)} distinct sets, {len(sets) - len(new)} already in '
           f'{len(excl)} exclude file(s), {len(new)} written{" to " + out if out else ""}'
+          f'{f", {nprobe} mtl-probe lines left out (--keep-probe)" if nprobe else ""}'
           f'{f", {len(new) - bad} digests checked against " + os.path.basename(check) if check else ""}',
           file=sys.stderr)
     return 1 if bad else 0

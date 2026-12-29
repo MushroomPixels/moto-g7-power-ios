@@ -1,7 +1,7 @@
 # 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
 
 Status 2026-12-28. This is a plan made from boot 115's measurements; section 8 adds boot 144 and the
-changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers), section 13 items 5 and 6 (GPU blits, framebuffer-fetch barriers). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers), section 13 items 5 and 6 (GPU blits, framebuffer-fetch barriers), section 14 where the frame time goes between the encode, the GPU and the panel (frames in flight, xnu 2180-2181). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
 
 Sources:
 - the boot 115 log `device-info/logs/live-20261228-072639.txt`;
@@ -1311,3 +1311,140 @@ reading passes, item 12). Item 5 adds nothing measurable now: its gain (every co
 with 93b8351. **Risk**: a reading draw whose pixels lie outside its viewport ∩ scissor would read stale
 memory; the emitter's screen and viewport scissors make that impossible for writes and fragment
 invocations, and the probe's pixel A/B covers the overlapping and the disjoint case.
+
+## 14. Where the frame time goes: one frame in flight (xnu 2180-2181, frames4, not booted yet)
+
+The question from boot 167 (`device-info/logs/live-20261229-095519.txt`, the window at line 8369): encode
+8.86 ms (driver 3.23, CA 5.62), GPU window 18.60 = exec 11.48 + submit ioctl 0.79 + post-GPU sync 0.26 +
+**other 6.06 ms**, yet 25-37 fps with most frames late. If encode and GPU overlapped, it would be ~50 fps.
+Boots 172-173 (`-104317`, `-105135`: `oceanfbgpu=1`, then the luma boost off) are used below as well.
+
+### 14.1 Findings
+
+1. **"other" is not a per-frame cost.** In the steady windows of boot 167 it is 0.7-2.6 ms (lines 6407,
+   6433, 6525-6632, 7850, 8014: 0.70, 0.91, 1.96, 1.22, 1.33, 1.11, 2.09, 2.02, 0.83, 1.32). It holds the
+   pre-GPU sync (0.18-0.34 ms, done in the submit path but outside the ioctl), the resource list and the IB
+   copy, the wait behind the previous frame on the ring, and the fence interrupt plus the completion
+   thread's wake-up.
+   - The large values (6773: 4.39, 6836: 20.50, 6923: 18.59, 7956: 8.27, 8370: 6.06) all come from windows
+     whose GPU max is 79-235 ms while exec max is 20-51 ms. So a few frames sat 100-200 ms outside GPU
+     execution: app launches (new imports at 6836-6905) and the frame grab's draw dumps (8065-8366,
+     `OCEANMETAL_GRABDUMP`, in the very window the question quotes).
+   - Inside a frame the GPU never idles: every `frame passes:` line has span = exec. The gap sits before
+     the first pass or after the last one.
+   - Nothing splits it further today. That is what the new `frames4:` line does (14.2).
+2. **Only one frame is ever in flight between SwapEnd and the panel.** The kernel's first SwapWait lines show
+   the order per frame: `SwapWait 1`, `SwapWait 2`, swap 3; `SwapWait 2`, `SwapWait 3`, swap 4. That is
+   SwapWait(N-1), SwapWait(N), SwapBegin(N+1). The SWEET FPS counts confirm 2 calls per frame (120 at 60
+   frames, 90 at 45, 64 at 32).
+   - The second call is for the swap CoreAnimation made last. It returns only when the present thread has
+     N on the panel: N's GPU work done, plus (for a frame in CA's own swap surface) the 4.4 MB invalidate
+     and the CPU copy.
+   - So CA can swap N+1 no sooner than N's **present latency** P after N's SwapEnd. Boot 167: P = 17.3-20.4
+     ms avg (max 46-57) by CPU copy, copy 4.1-4.5 ms, for about half the frames (CA alternates IOSurface 1
+     and its own surface). Boots 172-173, GPU copy: P = 17.2 / 11.0-14.7 ms avg, max 37-62.
+   - With P > 16.7 ms every swap comes P − 16.7 ms later than the one before. After two or three frames CA
+     misses a tick, and that frame shows for 33 ms: 30-45 fps.
+   - It also matches SwapWait's 1-5 ms average per call (the slipping part) and the 50-90 % "late".
+3. **CA's render thread does not wait for the GPU through Metal.**
+   - `commitAndWaitUntilSubmitted` returns once queued (`wait avg 0.00`, 0 waits).
+   - waitUntilCompleted: 0.04 calls per frame. In the quoted window they total 0.92 ms per frame, window
+     max 67.8 ms (`CA_FORCE_RESOURCE_SYNC`); elsewhere 0.
+   - The driver queues every frame at once (s_can_start only holds frames that write copied resources). So
+     the only frame-to-frame coupling is the IOMFB SwapWait above.
+4. **Where SwapWait is ~0, the limit is upstream.** SwapWait is 2-6 us in Settings / keyboard and many boot
+   173 windows. Boot 167 Settings: encode 10-16 ms plus CA's own work. Boot 173 windows of 27-36 fps: encode
+   7-9 ms and GPU window 8-16 ms. In those windows the render thread or SpringBoard's commit rate sets the
+   pace, not the GPU or the panel. Two frames in flight gains nothing there; frames4's commit-to-commit bins
+   tell the two cases apart.
+5. **The 60 Hz grid.** Since 2102 the present is not on the grid: the present thread copies at GPU
+   completion, and the panel scans by itself. The grid paces only CA's display link. A frame that is not
+   swapped before the next tick waits for the one after, which is the 33 ms.
+   - Presenting "at the next grid tick" would add latency and gain nothing.
+   - Triple buffering would need a third page inside CA, which has 2 (docs/m9-bringup.md §13).
+   - The kernel can give the same effect by not holding the swap of N+1 on N (14.2).
+
+### 14.2 Changes
+
+- **xnu 2180** (`oceanfb_depth`, default 1 = unchanged). With **`oceanfb_depth=2`**, SwapWait of the *newest*
+  swap (id = the last SwapBegin's) returns at once when that frame reaches the panel in GPU order:
+  - every enabled layer is the panel's own surface (OceanMetal draws into its private copy and blits it into
+    the panel memory inside the command buffer), or
+  - the frame went to the GPU copy (2092, `oceanfbgpu=1`), queued on the ring right behind the frame.
+
+  Whatever CA draws next is queued after it on the single ring. So even if CA's pool hands the same surface
+  out again at once, the GPU still reads it before it is overwritten. CA then swaps N+1 while N is on the
+  GPU: two frames in flight. The page-reuse wait (SwapWait of the older swap) and every CPU-copied frame
+  wait as before.
+
+  New log line after each SWEET FPS (`sweetfps=1`):
+
+      SWEET FPS2: SwapWait newest swap N, avg U max U us (K at once: oceanfb_depth=D), older M, avg U max U us;
+      newest waited for U us after its SwapEnd; last SwapWait to next SwapEnd avg U max U us; SwapEnd to SwapEnd
+      avg U us (<= 18 ms a, <= 35 ms b, longer c); CPU-path frames P: queued U + GPU fence and invalidate U
+      (max U) + copy U us; replaced before shown R
+
+  The first 8 SwapWait calls also log CA's 2nd and 3rd arguments (`SWEET FB: SwapWait N: arguments 2 and 3
+  ...`; one may be a timeout).
+- **xnu 2181**: the frame grab (2150) on the GPU-copy path. gpuWatch grabs once a copy's fence passed. With
+  `oceanfbgpu=1` (now the boot-ui default) the grab otherwise fell back to one flagged copy.
+- **OceanMetal `frames4:`** (two lines after `frames3:`, logging only, no switch). Per timed frame, the GPU
+  window is cut at:
+  - the first submit ioctl;
+  - the first pass's start and the last pass's end (always-on counter);
+  - the completion thread's OGPU_WAIT entry and return.
+
+  The host / GPU clock offset is the window's best fence-to-wake. So "to the first pass" is too long and the
+  fence-to-wake too short by the best wake-up latency (tens of us); their sum is exact.
+
+      frames4: per frame (K of N timed): GPU window W = setup S (resource list, pre-GPU sync, IB copy) + submit
+      ioctl I + to the first pass Q (behind earlier GPU work B, in J frames) + passes P (gaps G) + fence to the
+      completion thread F (of it busy with earlier frames C) + retirement R ms; in flight at submit avg A max X;
+      GPU idle before a frame avg D ms (back to back M of L)
+      frames4: commit to commit avg T ms (<= 18 ms a, <= 35 ms b, longer c); slowest GPU window Y = setup ...
+      + ioctl ... + to the first pass ... + passes ... + fence to the completion thread ... + retirement ... ms;
+      GPU clock offset from the best fence-to-wake (clock jumps Z)
+
+  The fields:
+  - "behind earlier GPU work": the previous timed frame's last pass ended after this frame's submit.
+  - "busy with earlier frames": the completion thread entered its OGPU_WAIT after the frame's last pass
+    ended.
+  - "in flight": command buffers committed and not yet retired at the first submit, this one included.
+  - "clock jumps": the GPU counter restarted (a power collapse), so a new offset was taken.
+- Host checks: `tools/oceanmetal/build.sh` and `check.sh` pass (`OM_RE_ROOT` = the main checkout). The xnu
+  patches are built by CI.
+
+### 14.3 Boot plan (the main session boots; one change per boot)
+
+The kernel is main's CI build with 2180-2181. The base is boot 173's boot-args and payload, `oceanfbgpu=1`
+included (`build/boot-ui.sh` default).
+
+| boot | change | read |
+|---|---|---|
+| L1 | new kernel + new bundle, nothing else (`oceanfb_depth` 1) | `SWEET FB: oceanfb_depth=1: ...`. `SWEET FPS2:` per second: newest-swap SwapWait avg (expect ≈ P − 16.7 when busy, 1-5 ms), older ≈ 0. "last SwapWait to next SwapEnd" should be ≈ 0.1 ms: the wait sits right before the swap (finish_update), which is the assumption behind 2180; ≈ encode time would mean it sits before the encode. SwapEnd bins (<= 35 ms dominating on busy steps). `frames4:` on home / swipes: Q, B, F and C per frame, in flight ≈ 1-2. The 2nd / 3rd SwapWait arguments |
+| L2 | L1 + boot-arg **`oceanfb_depth=2`** | `SWEET FB: oceanfb_depth=2: ...`; `SWEET FPS2: ... (K at once ...)` with K ≈ the newest count (every frame GPU-ordered with `oceanfbgpu=1`); newest avg → ~0; SwapEnd bins move to <= 18 ms; `SWEET FPS` frames/s and late per step against L1; `frames4:` in flight max 2-3, "behind earlier GPU work" up (frames now queue: the GPU window grows, that is expected; throughput is the SWEET FPS / commit-to-commit numbers); `replaced before shown` small. Step screenshots against L1's (old or torn frames would mean a surface reused too early); `OCEAN GRAB` lines (2181: grabs on GPU copies, no flagged fallbacks) |
+
+Without `oceanfbgpu=1` only the frames into IOSurface 1 (about half) are GPU-ordered. `oceanfb_depth=2`
+then helps only those, and the CPU-copied ones wait as before.
+
+### 14.4 Expected gain and risks
+
+- **Expected** [est.]: only where the newest-swap SwapWait is the limit, i.e. SwapWait avg 1-3 ms per call.
+  These are the home / app-switcher / swipe windows of boots 167 and 173 at 33-47 fps with encode 7-11 ms and
+  GPU exec 11-14 ms.
+  - With two frames in flight the swap of N+1 no longer waits for P(N). The constraint becomes the page
+    reuse (P ≤ 33 ms) and the throughput max(CA's frame, GPU per frame).
+  - That is ~50-60 fps where both are under 16.7 ms: +10-15 fps on those steps, roughly a quarter more on
+    them.
+  - Nothing on the CA-bound windows (SwapWait ~0) or the GPU-bound ones (Control Center / notifications,
+    exec 20-28 ms).
+  - Latency: one frame more between the commit and the panel.
+- **Risks**:
+  - A CPU writer of a swap surface that the GPU order does not cover. OceanMetal's CPU blit steps and
+    `replaceRegion:` run after the frame's own earlier GPU work, not after the kernel's GPU copy. CA does
+    not CPU-write swap surfaces, so none is known. It would show as a torn or early frame.
+  - The present thread drops a pending frame that a newer one replaces (counted).
+  - 2181 holds fCopyLock during a grab copy, so SwapEnd's GPU copy waits a few ms while a grab is armed.
+  - The CPU-copy ordering hazard of today stays when `oceanfbgpu=0`: a CPU copy of frame N can land after
+    the GPU publish of frame N+1.
+  - Off: drop `oceanfb_depth` (default 1).

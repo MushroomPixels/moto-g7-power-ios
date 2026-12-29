@@ -652,3 +652,17 @@ docs/flashlight.md: hardware facts (SID 3 0xd300 LED1, stock torch 200/300/500 m
 (AVFlashlight -> FigXPC com.apple.coremedia.flashlight -> FigFlashlight -> ISP capture stream, so no
 small IOKit service fits), the design (cap 100 mA default, 200 mA ceiling, auto-off), and the boot test
 (`oceantorch=1 oceantorchtest=1 oceantorchto=60`, 47 bytes; Control Center from the second boot).
+
+## Boots 155-156 (2026-12-29): Gold cores at 1.8 GHz (xnu 2155)
+- 2155 (`oceangold=1555|1804`) raises VDD_APC (PM8953 S5, apps-owned SPMI channel, 2120's write) in
+  5 mV steps to the stock DT ceiling of the Gold corner (1555.2 MHz 920 mV, 1804.8 MHz 990 mV; 990 is
+  a hard limit in the code), stopping at 875 mV to move the APM to APCC, then starts the PLL. A
+  thermal thread (TSENS 5-8) parks Gold on GPLL0 above 85 C.
+- Boot 155: `VDD_APC 870 -> 920 mV (STEP_CTRL 0x8c = 1200 uV/us), APM sts 0x303 (APCC)`, PLL L 81
+  locked, measured 1555 MHz, peak 49.4 C. Boot 156: 870 -> 990 mV, L 94, measured 1804 MHz, peak
+  54.3 C over both UI scenarios, no crash, never parked.
+- UI fps per step (default scenario, luma boost off): 1401 MHz (boot 154) 30.8 29.6 20.8 26.5 41.1
+  32.7 27.1 30.1; 1555 MHz 34.0 35.6 15.9 25.3 42.4 31.1 33.2 27.3; 1804 MHz 31.5 38.2 23.0 27.3
+  43.3 38.6 31.4 34.3 (mean 29.9 -> 33.5). GPU exec is again 21-28 ms on most steps: the GPU is
+  back in the critical path. `oceangold=1804` is used for test boots; tools/mkboot-xnu.sh keeps 1401.
+- All 8 cores need the 4 KB-page kernel (Silver has no 16 KB granule): docs/eight-cores.md (agent).

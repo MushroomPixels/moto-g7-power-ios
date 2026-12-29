@@ -112,7 +112,7 @@ om_gt_pass_begin(struct om_cb *c, uint32_t w, uint32_t h)
 		return;
 	}
 	c->gt_pass[c->ngt] = (struct om_gt_pass){ NULL, 0, (uint16_t)(w > 0xffffu ? 0xffffu : w),
-		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0, 0, 0, 0 };
+		(uint16_t)(h > 0xffffu ? 0xffffu : h), 0, 0, 0, 0, 0, 0, 0 };
 	c->gt_slot[c->ngt++] = (uint16_t)s;
 	c->gt_gen = g_gt_gen;
 	c->gt_px += (uint64_t)w * h;
@@ -171,6 +171,108 @@ om_gt_draw(id cb, const char *fs, uint32_t fs_instrs, int fallback)
 		p->fs = fs;
 		p->fs_instrs = fs_instrs;
 	}
+}
+
+static void put_gms(struct line *l, uint64_t ticks);
+
+void
+om_gt_draw_mem(id cb, uint32_t tex_kb, int blend)
+{
+	struct om_cb *c = om_gt_enabled() && cb ? ST(cb, K_CB) : NULL;
+	if (c == NULL || !c->gt_open || c->ngt == 0) {
+		return;
+	}
+	struct om_gt_pass *p = &c->gt_pass[c->ngt - 1];
+	p->tex_kb = p->tex_kb + tex_kb < p->tex_kb ? ~0u : p->tex_kb + tex_kb;
+	p->blend += blend != 0;
+}
+
+/*
+ * OCEANMETAL_PASSLOG=K (0 or unset: off): every K-th timed command buffer, a line (and continuation
+ * lines, "frame passes (cont.):") with each of its passes in order (docs/60fps-plan.md section 8, where a frame's GPU time goes):
+ *   frame passes: N, exec X ms, span Y ms: T ms WxH LS D draws (B blended, K KB tex) fs(instrs); ...
+ * span is first start to last end (exec plus the gaps between passes: barriers, blits not timed,
+ * CPU steps, the publish); "tex" sums each draw's fragment textures (level 0) as a bandwidth hint.
+ */
+static uint32_t
+passlog_every(void)
+{
+	static uint32_t v = ~0u;
+	uint32_t o = __atomic_load_n(&v, __ATOMIC_RELAXED);
+	if (o == ~0u) {
+		const char *e = getenv("OCEANMETAL_PASSLOG");
+		o = 0;
+		for (; e && *e >= '0' && *e <= '9' && o < 1000000u; e++) {
+			o = o * 10u + (uint32_t)(*e - '0');
+		}
+		__atomic_store_n(&v, o, __ATOMIC_RELAXED);
+	}
+	return o;
+}
+
+static void
+passlog(const struct om_cb *c, uint64_t sum)
+{
+	static uint32_t n;
+	uint32_t k = passlog_every();
+	if (k == 0 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) % k != 0) {
+		return;
+	}
+	uint64_t first = ~0ull, last = 0;
+	for (uint32_t i = 0; i < c->ngt; i++) {
+		uint64_t a = g_gt_cpu[2 * c->gt_slot[i]], b = g_gt_cpu[2 * c->gt_slot[i] + 1];
+		first = a < first ? a : first;
+		last = b > last ? b : last;
+	}
+	struct line l;
+	line_begin(&l);
+	put_s(&l, "frame passes: ");
+	put_u(&l, c->ngt);
+	put_s(&l, ", exec ");
+	put_gms(&l, sum);
+	put_s(&l, " ms, span ");
+	put_gms(&l, last > first ? last - first : 0);
+	put_s(&l, " ms:");
+	for (uint32_t i = 0; i < c->ngt; i++) {
+		const struct om_gt_pass *p = &c->gt_pass[i];
+		if (l.n > sizeof(l.b) - 140) {  /* continued on the next line */
+			line_emit(&l);
+			line_begin(&l);
+			put_s(&l, "frame passes (cont.):");
+			put_s(&l, " ");
+		} else {
+			put_s(&l, i ? "; " : " ");
+		}
+		put_gms(&l, g_gt_cpu[2 * c->gt_slot[i] + 1] - g_gt_cpu[2 * c->gt_slot[i]]);
+		put_s(&l, " ");
+		if (p->w == 0) {
+			put_s(&l, "blit");
+			continue;
+		}
+		put_u(&l, p->w);
+		put_s(&l, "x");
+		put_u(&l, p->h);
+		put_s(&l, p->load == 2 ? " C" : p->load == 1 ? " L" : " D");
+		put_s(&l, p->surf ? "S " : "T ");
+		put_u(&l, p->draws);
+		put_s(&l, " (");
+		put_u(&l, p->blend);
+		put_s(&l, " bl, ");
+		put_u(&l, p->tex_kb);
+		put_s(&l, " KB) ");
+		if (p->gm_bins) {
+			put_s(&l, "gmem");
+			put_u(&l, p->gm_bins);
+			put_s(&l, " ");
+		}
+		put_s(&l, p->fs ? p->fs : "clear");
+		if (p->fs) {
+			put_s(&l, "(");
+			put_u(&l, p->fs_instrs);
+			put_s(&l, ")");
+		}
+	}
+	line_emit(&l);
 }
 
 /*
@@ -348,6 +450,7 @@ om_gt_finish(struct om_cb *c, int ok)
 			gw_pass(&c->gt_pass[i], g_gt_cpu[2 * c->gt_slot[i] + 1] - g_gt_cpu[2 * c->gt_slot[i]]);
 		}
 		os_unfair_lock_unlock(&g_gw_lock);
+		passlog(c, sum);
 	}
 }
 

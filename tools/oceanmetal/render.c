@@ -1238,6 +1238,20 @@ gm_draw_rect(const struct oa5_draw_state *ds, uint32_t w, uint32_t h, uint32_t r
 	r[3] = sy1 < vy1 ? sy1 : vy1;
 }
 
+/* the fragment textures a draw with state DS samples, in KB (level 0, every bound slot) */
+static uint32_t
+gt_tex_kb(const struct oa5_draw_state *ds)
+{
+	uint64_t b = 0;
+	for (int i = 0; i < 31; i++) {
+		const struct oa5_texture *t = ds->fs.textures[i];
+		if (t) {
+			b += (uint64_t)t->layer_size;
+		}
+	}
+	return (uint32_t)(b >> 10);
+}
+
 static void
 m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 {
@@ -1445,9 +1459,11 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 			}
 		}
 		if (placed) {
+			uint32_t tkb = gt_tex_kb(&ds);
 			os_unfair_lock_unlock(&lock);
 			if (p.fs.e) {
 				om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
+				om_gt_draw_mem(cb, tkb, p.blend[0].enable);
 			}
 			if (fetch) {
 				OM_PERF_ADD(fb_barriers, 1);
@@ -1498,6 +1514,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 		}
 		OM_PERF_ADD(emit_ticks, mach_absolute_time() - e0);
 	}
+	uint32_t tkb = fail ? 0 : gt_tex_kb(&ds);
 	os_unfair_lock_unlock(&lock);
 	if (fail) {
 		logm("draw: ", fail, ": the command buffer will fail");
@@ -1508,6 +1525,7 @@ m8_draw_body(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	om_cb_stream_done(cb, start + r.n);
 	if (p.fs.e) {   /* gputime.c: the pass's draws and its longest FS (OCEANMETAL_GPU_TIME only) */
 		om_gt_draw(cb, osc_str(p.fs.f, p.fs.e->name), (uint32_t)p.fs.e->instrlen * 16u, P->has_fb);
+		om_gt_draw_mem(cb, tkb, p.blend[0].enable);
 	}
 	if (om_m8_fb_barrier(&p)) {
 		OM_PERF_ADD(fb_barriers, 1);    /* this draw drains the GPU first (the frames2 line) */

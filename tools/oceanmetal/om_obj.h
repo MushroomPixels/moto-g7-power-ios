@@ -355,6 +355,8 @@ struct om_gt_pass {
 	uint16_t gm_bins;       /* run in GMEM (gmem.c): its bins; 0: in memory */
 	uint8_t load;           /* MTLLoadAction of colour attachment 0 */
 	uint8_t surf;           /* its texture is an IOSurface (CoreAnimation's swap surfaces), else offscreen */
+	uint32_t tex_kb;        /* the draws' fragment textures, KB summed per draw (OCEANMETAL_PASSLOG) */
+	uint32_t blend;         /* draws with blending on (OCEANMETAL_PASSLOG) */
 };
 struct om_cb {
 	int status;

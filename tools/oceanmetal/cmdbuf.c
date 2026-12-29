@@ -1106,7 +1106,7 @@ dump_targets(struct om_cb *c, int ok)
 static os_unfair_lock g_fl_lock;
 /* om_perf fields the frames2 line takes per window (deltas) */
 enum { FLP_PASSES, FLP_FB, FLP_BGPU, FLP_BCPU, FLP_STEPS, FLP_STEP_T, FLP_WAITS, FLP_WAIT_T, FLP_DRAW_T, FLP_CB_T,
-       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_N };
+       FLP_RENC_T, FLP_SURF, FLP_SURF_T, FLP_FLUSH_T, FLP_FLUSH_IO, FLP_N };
 static struct {
 	uint64_t t0, every;             /* window start; length in ticks (0: off, ~0: not read yet) */
 	uint32_t frames, errors;
@@ -1121,7 +1121,8 @@ fl_perf(uint64_t *v)
 {
 	const uint64_t *src[FLP_N] = { &g_perf.renc_new, &g_perf.fb_barriers, &g_perf.blit_gpu, &g_perf.blit_cpu,
 		&g_perf.cpu_steps, &g_perf.cpu_step_ticks, &g_perf.wait_calls, &g_perf.wait_ticks, &g_perf.draw_ticks,
-		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks };
+		&g_perf.cb_new_ticks, &g_perf.renc_new_ticks, &g_perf.tex_surf, &g_perf.tex_surf_ticks, &g_perf.flush_ticks,
+		&g_perf.flush_ioctls };
 	for (int i = 0; i < FLP_N; i++) {
 		v[i] = __atomic_load_n(src[i], __ATOMIC_RELAXED);
 	}
@@ -1284,7 +1285,11 @@ fl_emit(uint64_t now)
 		put_per(&l, p[FLP_SURF], n);
 		put_s(&l, " (");
 		put_ms(&l, p[FLP_SURF_T] / n);
-		put_s(&l, " ms), invalidates left out ");
+		put_s(&l, " ms), pre-GPU sync ");
+		put_ms(&l, p[FLP_FLUSH_T] / n);
+		put_s(&l, " ms (");
+		put_per(&l, p[FLP_FLUSH_IO], n);
+		put_s(&l, " OGPU_SYNC), invalidates left out ");
 		static uint64_t lazy0;
 		uint64_t lz = om_lazy_inval_skipped();
 		put_u(&l, (lz - lazy0) / n >> 10);

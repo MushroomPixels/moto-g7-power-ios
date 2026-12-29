@@ -1,0 +1,161 @@
+ocean: GPU access for built-in apps (oceangpuallow bit 3)
+
+Rule 5 of od_access, oceangpuallow&8 (e.g. oceangpuallow=9): a platform
+binary (CS_VALID) whose executable is /Applications/<name>.app/<file> (one
+level), a root-owned regular file closed to group / other writers, spawned
+by launchd (original parent pid 1). Like rule 3 for backboardd: only root
+writes /Applications, an Apple app cannot be given the com.ocean.gpu
+entitlement, and a user cannot make launchd start one with
+DYLD_INSERT_LIBRARIES. Behind the same GPU isolation gate as rules 2-4.
+od_allow[] identifiers still go through rules 3 / 4. Which apps use the
+GPU stays userland's choice (OceanMetal's oceanmetal-apps.plist).
+Log: "allowed: built-in app (oceangpuallow=9): identifier
+com.apple.mobileslideshow, platform binary at
+/Applications/MobileSlideShow.app/MobileSlideShow, spawned by launchd".
+
+diff --git a/bsd/dev/ocean_gpudev.c b/bsd/dev/ocean_gpudev.c
+index 13cd075..38e8539 100644
+--- a/bsd/dev/ocean_gpudev.c
++++ b/bsd/dev/ocean_gpudev.c
+@@ -959,7 +959,16 @@ od_clone(__unused dev_t dev, int action)
+  *      binary can claim these identifiers: never on a phone others use.
+  *      Without bit 1 the test identifiers are refused, also on the root
+  *      filesystem.
+- * Rules 2-4 also need GPU isolation (per-client page tables and CP_PROTECT,
++ *   5. oceangpuallow bit 3 (8; patch 2131, docs/apps.md): a built-in app, a
++ *      platform binary (CS_VALID) whose executable is
++ *      /Applications/<name>.app/<file> (one level, nothing below), a regular
++ *      file owned by root and not writable by group or others, spawned by
++ *      launchd (FrontBoard / RunningBoard start apps as launchd jobs). Same
++ *      reasoning as rule 3: only root writes /Applications, an Apple app can
++ *      not be given an entitlement, and a user cannot make launchd start one
++ *      with DYLD_INSERT_LIBRARIES. Which of them actually use the GPU is
++ *      userland's choice (OceanMetal's oceanmetal-apps.plist gate).
++ * Rules 2-5 also need GPU isolation (per-client page tables and CP_PROTECT,
+  * patch 2096): without it a client's command buffers can reach every
+  * client's memory and the kernel's. oceangpuallow bit 2 (4) lifts that, for
+  * bring-up only. backboardd (CoreAnimation's compositor, user mobile,
+@@ -968,6 +977,7 @@ od_clone(__unused dev_t dev, int action)
+ #define OD_ALLOW_ON     1u      /* oceangpuallow bit: the allowlist */
+ #define OD_ALLOW_TEST   2u      /* oceangpuallow bit: TEST ONLY, the test identifiers from anywhere */
+ #define OD_ALLOW_UNSAFE 4u      /* oceangpuallow bit: BRING-UP ONLY, non-root clients without GPU isolation */
++#define OD_ALLOW_APPS   8u      /* oceangpuallow bit: built-in apps, rule 5 (patch 2131) */
+ static const struct {
+ 	const char *ident;
+ 	const char *path;       /* the executable, NULL for test clients */
+@@ -1025,6 +1035,84 @@ od_exec_check(proc_t p, const char *path, char *why, size_t len)
+ 	return 0;
+ }
+ 
++/*
++ * Rule 5 (patch 2131): 0 when p's executable is /Applications/<name>.app/<file>, a root-owned regular file
++ * closed to writers; *app gets "<name>.app/<file>" (for the log). Else EPERM and why not.
++ */
++static int
++od_app_check(proc_t p, char *app, size_t alen, char *why, size_t len)
++{
++	static const char pre[] = "/Applications/";
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (vp == NULLVP) {
++		strlcpy(why, "no executable vnode", len);
++		return EPERM;
++	}
++	char *got = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (got == NULL) {
++		vnode_put(vp);
++		strlcpy(why, "no memory for the executable's path", len);
++		return EPERM;
++	}
++	int glen = MAXPATHLEN;
++	int err = vn_getpath(vp, got, &glen);
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_mode);
++	int aerr = err == 0 ? vnode_getattr(vp, &va, vfs_context_current()) : err;
++	bool reg = vnode_isreg(vp);
++	vnode_put(vp);
++	bool shape = err == 0 && strncmp(got, pre, sizeof(pre) - 1) == 0;
++	if (shape) {
++		const char *name = got + sizeof(pre) - 1;
++		const char *slash = strchr(name, '/');
++		shape = slash != NULL && slash - name > 4 && strncmp(slash - 4, ".app", 4) == 0 && slash[1] != 0 &&
++		    strchr(slash + 1, '/') == NULL;
++		if (shape) {
++			strlcpy(app, name, alen);
++		}
++	}
++	if (!shape) {
++		snprintf(why, len, "executable %s is not /Applications/<name>.app/<file>", err == 0 ? got : "(no path)");
++	} else if (aerr != 0 || !reg || !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_mode) ||
++	    va.va_uid != 0 || (va.va_mode & (S_IWGRP | S_IWOTH)) != 0) {
++		snprintf(why, len, "executable %s is not a root-owned regular file closed to writers (uid %d, mode %o, %d)",
++		    got, aerr == 0 ? (int)va.va_uid : -1, aerr == 0 ? (unsigned)va.va_mode : 0u, aerr);
++		shape = false;
++	}
++	kfree_data(got, MAXPATHLEN);
++	return shape ? 0 : EPERM;
++}
++
++/* rule 5: 0 and why, or EPERM and why not (id: the signing identifier, NULL when unsigned) */
++static int
++od_app_access(proc_t p, const char *id, const char *unsafe, char *why, size_t len)
++{
++	if (id == NULL) {
++		strlcpy(why, "not root, no " OGPU_ENTITLEMENT " entitlement, not signed", len);
++		return EPERM;
++	}
++	if (!cs_valid(p) || csproc_get_platform_binary(p) == 0) {
++		snprintf(why, len, "identifier %s: built-in app rule (oceangpuallow&8) needs a valid platform binary%s", id,
++		    cs_valid(p) ? "" : " (CS_VALID clear)");
++		return EPERM;
++	}
++	char app[96], ewhy[200];
++	if (od_app_check(p, app, sizeof(app), ewhy, sizeof(ewhy)) != 0) {
++		snprintf(why, len, "identifier %s, platform binary, but %s", id, ewhy);
++		return EPERM;
++	}
++	if (proc_original_ppid(p) != 1) {
++		snprintf(why, len, "identifier %s, platform binary at /Applications/%s, but not spawned by launchd "
++		    "(original parent pid %d)", id, app, proc_original_ppid(p));
++		return EPERM;
++	}
++	snprintf(why, len, "built-in app (oceangpuallow=%u): identifier %s, platform binary at /Applications/%s, "
++	    "spawned by launchd%s", od_allow_mode, id, app, unsafe);
++	return 0;
++}
++
+ /* 0 and why in *why, or EPERM and why not */
+ static int
+ od_access(proc_t p, char *why, size_t len)
+@@ -1045,6 +1133,16 @@ od_access(proc_t p, char *why, size_t len)
+ 		return 0;
+ 	}
+ 	const char *id = csproc_get_identity(p);        /* NULL when unsigned */
++	if (od_allow_mode & OD_ALLOW_APPS) {
++		/* an od_allow[] identifier goes through rules 3 / 4 (when on); everyone else through rule 5 */
++		bool listed = false;
++		for (unsigned k = 0; id != NULL && k < sizeof(od_allow) / sizeof(od_allow[0]); k++) {
++			listed |= strcmp(id, od_allow[k].ident) == 0;
++		}
++		if (!listed || !(od_allow_mode & OD_ALLOW_ON)) {
++			return od_app_access(p, id, unsafe, why, len);
++		}
++	}
+ 	if (!(od_allow_mode & OD_ALLOW_ON)) {
+ 		snprintf(why, len, "not root, no " OGPU_ENTITLEMENT " entitlement, identifier %s, allowlist off "
+ 		    "(oceangpuallow=0)", id != NULL ? id : "(none)");
+@@ -2570,7 +2668,12 @@ ocean_gpudev_init(void)
+ 		    (od_allow_mode & OD_ALLOW_TEST) ? "; TEST ONLY (oceangpuallow&2): any binary signed as mtl-probe, ogpu-test, "
+ 		    "ogpu-api2 or ogpu-pipe, from anywhere" : "");
+ 	} else {
+-		printf("OCEAN GPU: /dev/oceangpu allowlist off (oceangpuallow=0): root and %s only\n", OGPU_ENTITLEMENT);
++		printf("OCEAN GPU: /dev/oceangpu allowlist off (oceangpuallow=%u): root and %s only%s\n", od_allow_mode,
++		    OGPU_ENTITLEMENT, (od_allow_mode & OD_ALLOW_APPS) ? ", and built-in apps (below)" : "");
++	}
++	if (od_allow_mode & OD_ALLOW_APPS) {
++		printf("OCEAN GPU: built-in apps allowed (oceangpuallow&8): platform binaries at /Applications/<name>.app/<file>, "
++		    "root-owned, spawned by launchd\n");
+ 	}
+ 	bool iso = ocean_gpu_iso_on() && ocean_gpu_protect_on();
+ 	printf("OCEAN GPU: /dev/oceangpu isolation: %s, %s; non-root clients %s\n",

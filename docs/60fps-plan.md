@@ -1,7 +1,7 @@
 # 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
 
-Status 2026-12-28. This is a plan made from boot 115's measurements. No code is changed by it. The
-analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+Status 2026-12-28. This is a plan made from boot 115's measurements; section 8 adds boot 144 and the
+changes made from it. The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
 
 Sources:
 - the boot 115 log `device-info/logs/live-20261228-072639.txt`;
@@ -440,3 +440,110 @@ estimate):
 - **Failed command buffers say why**: the first encode-time failure (cb_fail) becomes the commit
   line's and -error's reason instead of "something the driver does not support". Boot 119's
   62-110 draw commits with that message were the texture-table (arena ENOSPC) failures.
+
+## 8. Boot 144 (650 MHz held): where a frame goes, and three driver changes
+
+Log `device-info/logs/live-20261228-143525.txt`, UI runs `device-info/ui-runs/20261228-143929/` and
+`-144027/` (two passes of the default scenario; the table is the first). GMEM off, specialised
+shaders, `OCEANMETAL_SWAP_EARLY=1`. Per step, frame-weighted over the 2 s windows of the `frames:`,
+`frames2:` and `frame CPU` lines (ms per frame):
+
+| step | windows (frames) | GPU exec | post-GPU sync | other | submit ioctl | GPU window | encode | driver draws (emitter) | commit | CA rest | draws | passes | fb barriers |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 02 unlock | 2 (77) | 20.6 | 5.7 | 15.4 | 3.1 | 44.9 | 17.2 | 3.2 (1.5) | 6.1 | 12.8 | 55 | 9 | 7.9 |
+| 03 home pages | 4 (77) | 25.3 | 6.7 | 2.6 | 4.5 | 39.1 | 22.8 | 8.2 (2.6) | 9.1 | 13.1 | 102 | 14 | 13.8 |
+| 04 Control Center | 2 (55) | 28.4 | 9.5 | 3.1 | 5.1 | 46.2 | 30.5 | 11.0 (3.6) | 9.3 | 15.5 | 141 | 27 | 17.6 |
+| 05 notifications | 2 (48) | 27.2 | 6.7 | 2.6 | 5.3 | 41.8 | 23.2 | 12.2 (4.5) | 8.8 | 9.1 | 187 | 32 | 20.5 |
+| 06 app switcher | 3 (113) | 18.5 | 6.4 | 3.3 | 3.0 | 31.2 | 15.9 | 4.6 (1.7) | 7.1 | 9.9 | 74 | 13 | 11.8 |
+| 07 open Settings | 2 (65) | 12.6 | 5.9 | 2.5 | 2.0 | 22.9 | 19.3 | 3.6 (1.2) | 4.6 | 9.9 | 45 | 11 | 6.8 |
+| 08 Settings scroll | 4 (194) | 10.0 | 5.1 | 3.0 | 1.7 | 19.9 | 13.5 | 7.8 (2.5) | 3.3 | 3.7 | 126 | 20 | 7.3 |
+| 09 keyboard | 3 (114) | 10.5 | 4.7 | 2.8 | 1.7 | 19.8 | 13.8 | 7.9 (2.2) | 3.3 | 3.7 | 109 | 18 | 7.2 |
+| 10 back home | 2 (165) | 12.1 | 3.5 | 29.4 | 1.8 | 46.8 | 12.3 | 3.1 (1.0) | 4.4 | 7.0 | 52 | 9 | 7.5 |
+
+(`commit` is the `frame CPU ... commit` field: -commit on CA's render thread, which pumps the
+scheduler and so runs the pre-GPU cleans and the SUBMIT2 ioctl itself; `CA rest` is the encode
+window minus the driver's measured methods. The unlock and back-home `other` are a few frames of
+100-300 ms in their windows.)
+
+What the numbers say:
+1. **Cache maintenance is the largest non-shader cost, and it is CPU time on the critical path.**
+   mtl-probe's CA frame (same boot) prices it: one 720x1520 IOSurface written by the GPU costs
+   `ioctl 3.24 ms` in SUBMIT2 (the kernel's clean + invalidate, line by line: ~0.7 ms per MB, ~46 ns
+   per 64-byte line with the cluster snoop) and `post-GPU sync 3.03 ms` (OGPU_SYNC_INVAL after the
+   fence). In backboardd the post-GPU sync is 3.5-9.5 ms per frame: every render target a frame
+   wrote, i.e. CA's offscreen targets (IOSurfaces of our own, 1-4.7 MB: backdrops, groups, the blur
+   chain's large steps) and the scanout surface's 4.4 MB private copy. No CPU ever reads them. The
+   submit ioctl, 1.7-5.3 ms, is the kernel cleaning the read imports (the import cache holds 11-12
+   surfaces, ~50 MB; `imports reused ... (seed changed 0)`: their contents never changed).
+2. **GPU exec** 10-12.6 ms on Settings / keyboard, 18.5 on the app switcher, 25-28 ms on home,
+   Control Center and notifications: `fixed_frag_lph_cph` layer passes are 85-95 % of it (the
+   "slowest" passes: 720x1520 Load passes into the scanout copy, 5-14 draws, 6.9-7.6 ms each). Their
+   cost is DRAM traffic (metal-gmem.md §1: 13.2 MB per blended full-screen layer); the poster
+   wallpaper layers sample 1271x1823 / 1326x1326 / 1326x1160 BGRA textures without mipmaps, ~7-9 MB
+   of texels per layer. Which of the 14-32 passes per frame are full-screen is not in the log: the
+   "GPU passes" line keeps only sums and the three slowest of a window (hence PASSLOG below).
+3. **Driver CPU** 3-12 ms per frame: draws 55-65 µs each in backboardd against 26 µs in the probe's
+   50-layer frame; the emitter is a third of it. CA's own encode CPU (`CA rest`) is 4-15 ms. CA's
+   render thread per frame is therefore encode 13-30 + the part of commit not overlapped.
+4. **fb-fetch barriers** 7-20 per frame (each drains the GPU): a smaller item.
+5. **Swap surfaces are reused now** (`SWEET SURF: census` grows by ~30 per minute, not per frame):
+   dirty regions (60fps-plan item 9) are no longer blocked. The driver keeps a target's pixels
+   under Load (sysmem; the scanout private copy is only ever written by CA's passes), so
+   `M9_DIRTY_REGIONS=1` should be correct; it is a GPU win only for small damage (clock, cursor,
+   typing, a toggle), not for swipes.
+
+Changes (tools/oceanmetal, host checks: `check.sh` passes):
+- **Deferred post-GPU invalidates** (default on; `OCEANMETAL_LAZY_INVAL=0` off). post_targets no
+  longer invalidates driver-private textures (OGPU_ALLOC, slab and own-IOSurface backed textures,
+  and the scanout private copy) after the GPU wrote them; it marks them `gpu_stale`, and
+  `res_cpu_view` invalidates at the next CPU access: getBytes: / replaceRegion: (tex_copy), CPU blit
+  steps (both objects), the dump readback, the CPU publish. A stale clean line cannot reach memory
+  (every CPU-dirtied line is cleaned before the GPU runs), so leaving it until a CPU reads (or
+  partially writes) the range is safe. Not deferred: buffers and textures over buffers (-contents is
+  read unannounced), other IOSurface textures (other processes, base-address readers), shadows,
+  and everything while OCEANMETAL_DUMP is on. Expected: post-GPU sync 3.5-9.5 → ~0.1-0.5 ms per frame,
+  the GPU window down by the same, the completion thread (which holds the scheduler lock across it)
+  free sooner. frames2 ends in `invalidates left out N KB` (expect 4000-20000 KB per frame).
+- **OCEANMETAL_SEED_SKIP=1** (opt-in): a read-only import whose IOSurface seed equals the seed read
+  before its last clean (same open), and which the driver did not write, is left out of the SUBMIT2
+  list and not cleaned at all. Writers lock their surfaces and SweetSurface bumps the seed on every
+  non-read-only unlock (trapUnlock); the driver's own CPU writes to IOSurface textures now do a write
+  lock / unlock too. The risk is a writer that never unlocks (its writes would show late), hence
+  opt-in until a boot's screenshots and the app switcher / notifications look right with it.
+  Expected: submit ioctl 1.7-5.3 → ~0.3-1 ms per frame on CA's render thread. frames2: `read
+  imports R (seed-skipped S, K KB)`.
+- **OCEANMETAL_PASSLOG=K**: every K-th timed command buffer, its passes in order (`frame passes: N,
+  exec X ms, span Y ms: T ms WxH LS D (B bl, K KB) fs(instrs); ...`, continued on `frame passes
+  (cont.):` lines): blended draws and the KB of fragment textures each pass samples say whether a
+  pass is texture- or blend-bound; span against exec shows the GPU idle between passes. frames2 also
+  reports the driver's own pre-GPU cleans (`pre-GPU sync X ms (N OGPU_SYNC)`: CA's cached buffers
+  are cleaned whole before each range, their CPU writes are not tracked).
+
+Expected, from the table (estimates): GPU window −4 to −10 ms per frame (all steps) from the
+deferred invalidates; render thread −1.5 to −4.5 ms on home / Control Center / notifications from
+the seed skip. That moves Settings scroll / keyboard to a ~14-15 ms GPU window and ~10 ms of
+render-thread driver time (60 fps reachable if CA's own ~4 ms and encode fit); home / Control Center
+/ notifications stay GPU-exec bound at 25-28 ms (~35-40 fps) until their layer passes get cheaper.
+
+**Next boot (A)**: the base payload plus the pass log:
+
+    M9_SHADERS=specialised tools/ocean-devpayload.sh --wkfix --m9 --caenv "backboardd OCEANMETAL_DUMP=0" \
+        --caenv "backboardd OCEANMETAL_FRAMELOG_S=2" --caenv "backboardd OCEANMETAL_SWAP_EARLY=1" \
+        --caenv "backboardd OCEANMETAL_PASSLOG=60" --oceanmetal build/devpayload-NNN.img
+
+Read: `frames2:` (post-GPU sync ~0, `invalidates left out` in MB, `pre-GPU sync`, `read imports`),
+`frames:` fps per step against the table above, `frame passes:` lines on home / Control Center /
+notifications (which passes are full-screen, their tex KB and blended draws), mtl-probe `CA frame
+timing ... post-GPU sync` (≈ 0 now) and every mtl-probe PASS (BIGTEX, CA frame, CC frame / GMEM
+compare: they read render targets back through getBytes:, i.e. through res_cpu_view), screenshots
+unchanged. If anything reads wrong: `--caenv "backboardd OCEANMETAL_LAZY_INVAL=0"` restores the
+eager invalidate.
+
+**Then (B)**: A plus `--caenv "backboardd OCEANMETAL_SEED_SKIP=1"`. Read `read imports R
+(seed-skipped S, ...)` (S close to R on steady screens), `submit ioctl` and `frame CPU ... commit`
+down; check that the app switcher snapshots, notification content, the clock and wallpaper changes
+update (a stale texture would show old content).
+
+**Then (C)**: A (or B) with `M9_DIRTY_REGIONS=1` in front of the command. Read the lock screen's and
+the keyboard's `frames:` `target kpx/frame` and GPU exec (they should fall to the damaged area), and
+compare screenshots of every step with A's.

@@ -713,3 +713,18 @@ Details: docs/60fps-plan.md §11.
   first 196608 = 768x256 pixels match) and **tiled scanout FAIL** (same 196608 on the clear frame). Agent fixing.
 - **168** (167 + `OCEANMETAL_GMEM_SMALL=2`; log live-20261229-100330): no fps gain, and Control Center tiles
   are clipped with a stale strip at the top. Stays off; sent back to the agent.
+
+## Boots 169-173 (2026-12-29): tiled layout dead end, GMEM-small fixed, GPU panel copy, luma boost off
+
+- **169**: GMEM-small DontCare/mip cases PASS (GMEM ~10 % faster on small targets: 1.0 vs 0.9 ms; the
+  boot-167 "much faster" reading was a misread of glued numbers). Tiled-layout baseline broken by a probe bug
+  (texture matrix identity: every pixel sampled row 0; also fixed image filter nearest / TILED update).
+- **170** (`OCEANMETAL_GMEM_SMALL=2` with the DontCare-as-Load fix): Control Center correct again; fps as 167. Off.
+- **171**: draws (RB) write a different TILE5_3 layout than the 2D engine / TP (x1..x16 swapped with the
+  64-row band bits); with the correct pattern tiling is only ~10 % faster per full-screen pass.
+- **172** (`oceanfbgpu=1`): GPU panel copy self-test 0 wrong; copy 1.7 ms GPU, SwapEnd 0.14 ms CPU; fps
+  28.7 29.7 17.8 28.3 46.4 38.5 30.4 32.8 / 36.0 42.6 32.2 41.7 (slightly up). Now default in build/boot-ui.sh.
+- **173** (172 + `OCEANMETAL_LUMA_BOOST=0`): backboardd GPU exec mean 16.7 -> 13.9 ms; fps 38.5 40.2 16.7
+  25.4 46.4 34.7 31.2 31.3 / 40.3 31.2 46.6 34.4 38.0. RB COLOR_TILE_MODE 1/2/3 all fail: tiled render
+  targets don't work on this GPU in sysmem, tiled scanout stays off (dead end).
+- Home wallpaper still shows black tile blocks on every boot (not caused by these options).

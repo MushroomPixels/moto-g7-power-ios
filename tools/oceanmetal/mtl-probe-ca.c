@@ -587,6 +587,209 @@ struct ct_scene {
 	float mvp[16], texmat[16], lod;
 };
 
+/* ------------------------------------------------------------ image layer filtering */
+
+/*
+ * "image layer filtering": CoreAnimation's own image-layer pipeline (fixed_frag_lph_cph
+ * TimgA2Xhf_Isrc/A1, the shader every image, backdrop and blur result goes through) magnifies a 4x4
+ * BGRA8 texture 16x into a 64x64 target with the sampler the test binds at index 0, as CA binds
+ * img_samp_0 (setFragmentSamplerState:atIndex:). Each pixel against a CPU reference of Metal's
+ * sampling (pixel centres, texel centres at (i + 0.5) / 4, clamp to edge): linear (bilinear
+ * weights) within 3 per channel, then nearest exactly. Boot 150's blocky blurs: the shader cache put
+ * fixed_frag's three constexpr samplers into slots 0..2, over img_samp_0/1, and the emitter replaced
+ * the bound sampler with the constexpr one at slot 0 (nearest, repeat): the linear run then equals
+ * the nearest reference (said in the line). Linear also checks the clamp at the edges (a repeat
+ * sampler blends the opposite edge into the outer 8 pixels).
+ *   mtl-probe: CA frame: image filter linear: status 4, 4096/4096 pixels within 3 of the bilinear
+ *   reference (max error E at x,y), matching the nearest reference N
+ */
+#define IF_TW 4
+#define IF_W 64
+
+static uint32_t
+if_texel(uint32_t i, uint32_t j)
+{
+	/* distinct, non-linear values per channel (B, G, R, A = 255) */
+	static const uint8_t b[IF_TW] = { 0, 200, 40, 255 }, g[IF_TW] = { 255, 30, 180, 10 };
+	uint32_t r = (i * 64u + j * 16u) & 0xffu;
+	return 0xff000000u | r << 16 | (uint32_t)g[(i + j) & 3] << 8 | b[(i * 3u + j) & 3];
+}
+
+/* Metal's sampling of the IF_TW x IF_TW texture at the centre of target pixel (x, y), BGRA bytes */
+static void
+if_reference(uint32_t x, uint32_t y, int linear, double out[4])
+{
+	double u = (x + 0.5) / IF_W * IF_TW - 0.5, v = (y + 0.5) / IF_W * IF_TW - 0.5;
+	if (!linear) {
+		int i = (int)((x + 0.5) / IF_W * IF_TW), j = (int)((y + 0.5) / IF_W * IF_TW);
+		uint32_t t = if_texel((uint32_t)i, (uint32_t)j);
+		for (int c = 0; c < 4; c++) {
+			out[c] = (t >> (8 * c)) & 0xffu;
+		}
+		return;
+	}
+	double fu = u - __builtin_floor(u), fv = v - __builtin_floor(v);
+	int i0 = (int)__builtin_floor(u), j0 = (int)__builtin_floor(v);
+	for (int c = 0; c < 4; c++) {
+		out[c] = 0;
+	}
+	for (int k = 0; k < 4; k++) {
+		int i = i0 + (k & 1), j = j0 + (k >> 1);
+		i = i < 0 ? 0 : i > IF_TW - 1 ? IF_TW - 1 : i;  /* clamp to edge */
+		j = j < 0 ? 0 : j > IF_TW - 1 ? IF_TW - 1 : j;
+		double w = ((k & 1) ? fu : 1 - fu) * ((k >> 1) ? fv : 1 - fv);
+		uint32_t t = if_texel((uint32_t)i, (uint32_t)j);
+		for (int c = 0; c < 4; c++) {
+			out[c] += w * ((t >> (8 * c)) & 0xffu);
+		}
+	}
+}
+
+/* one run: draw with a sampler of FILTER (0 nearest, 1 linear) at index 0; PASS when every pixel is within
+ * TOL of the reference of the same filter */
+static int
+if_run(id dev, id q, id ps, id src, id vb, id ib, uint64_t filter)
+{
+	id sd = msg_id(msg_id(cls("MTLSamplerDescriptor"), "alloc"), "init");
+	msg_v_u64(sd, "setMinFilter:", filter);
+	msg_v_u64(sd, "setMagFilter:", filter);
+	msg_v_u64(sd, "setSAddressMode:", 0);   /* ClampToEdge, as CA's backdrops */
+	msg_v_u64(sd, "setTAddressMode:", 0);
+	id samp = ((id (*)(id, SEL, id))objc_msgSend)(dev, S("newSamplerStateWithDescriptor:"), sd);
+	msg_v(sd, "release");
+	id dst = new_tex(dev, PF_BGRA8, IF_W, IF_W, 0);
+	if (samp == NULL || dst == NULL) {
+		say("mtl-probe: CA frame: image filter: no sampler or target\n");
+		return 0;
+	}
+	float mvp[16], texmat[16], lod = 0;
+	for (int i = 0; i < 16; i++) {
+		mvp[i] = texmat[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+	}
+	id cb = msg_id(q, "commandBuffer");
+	id rpd = msg_id(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+	id ca = msg_id_u64(msg_id(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0);
+	msg_v_id(ca, "setTexture:", dst);
+	msg_v_u64(ca, "setLoadAction:", LOAD_CLEAR);
+	msg_v_u64(ca, "setStoreAction:", STORE_STORE);
+	struct cc4 magenta = { 1, 0, 1, 1 };
+	((void (*)(id, SEL, struct cc4))objc_msgSend)(ca, S("setClearColor:"), magenta);
+	id enc = ((id (*)(id, SEL, id))objc_msgSend)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	struct vp6 vp = { 0, 0, IF_W, IF_W, 0, 1 };
+	((void (*)(id, SEL, struct vp6))objc_msgSend)(enc, S("setViewport:"), vp);
+	msg_v_id(enc, "setRenderPipelineState:", ps);
+	void (*set_buf)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*set_bytes)(id, SEL, const void *, uint64_t, uint64_t) =
+	    (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*set_obj)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	set_buf(enc, S("setVertexBuffer:offset:atIndex:"), vb, 0, 0);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), mvp, sizeof(mvp), 2);
+	set_bytes(enc, S("setVertexBytes:length:atIndex:"), texmat, sizeof(texmat), 3);
+	set_bytes(enc, S("setFragmentBytes:length:atIndex:"), &lod, sizeof(lod), 2);
+	set_obj(enc, S("setFragmentSamplerState:atIndex:"), samp, 0);
+	set_obj(enc, S("setFragmentTexture:atIndex:"), src, 3);
+	((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, id, uint64_t))objc_msgSend)(enc,
+	    S("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), PRIM_TRIANGLE, 6, IDX_UINT16,
+	    ib, 0);
+	msg_v(enc, "endEncoding");
+	msg_v(cb, "commit");
+	msg_v(cb, "waitUntilCompleted");
+	uint64_t st = msg_u64(cb, "status");
+	static uint32_t px[IF_W * IF_W];
+	struct region rg = { 0, 0, 0, IF_W, IF_W, 1 };
+	((void (*)(id, SEL, void *, uint64_t, struct region, uint64_t))objc_msgSend)(dst,
+	    S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px, IF_W * 4, rg, 0);
+	/* within 3 of the own reference (half-precision shader, 8-bit target); and how many pixels equal the
+	 * other filter's reference within 1 (a linear run that matches nearest everywhere is the boot 150 bug) */
+	uint32_t good = 0, other = 0, ex = 0, ey = 0;
+	double emax = 0;
+	for (uint32_t y = 0; y < IF_W; y++) {
+		for (uint32_t x = 0; x < IF_W; x++) {
+			double want[4], alt[4], e = 0, ea = 0;
+			if_reference(x, y, (int)filter, want);
+			if_reference(x, y, !filter, alt);
+			uint32_t p = px[y * IF_W + x];
+			for (int c = 0; c < 4; c++) {
+				double g = (p >> (8 * c)) & 0xffu;
+				double d = g > want[c] ? g - want[c] : want[c] - g, da = g > alt[c] ? g - alt[c] : alt[c] - g;
+				e = d > e ? d : e;
+				ea = da > ea ? da : ea;
+			}
+			good += e <= 3.0;
+			other += ea <= 1.0;
+			if (e > emax) {
+				emax = e, ex = x, ey = y;
+			}
+		}
+	}
+	sayu(filter ? "mtl-probe: CA frame: image filter linear (4x4 texture magnified 16x, clamp to edge): status "
+		    : "mtl-probe: CA frame: image filter nearest (4x4 texture magnified 16x): status ", st);
+	sayu(", ", good);
+	sayu("/", IF_W * IF_W);
+	say(filter ? " pixels within 3 of the bilinear reference (max error " : " pixels within 3 of the nearest reference (max error ");
+	sayu("", (uint64_t)(emax + 0.5));
+	sayu(" at ", ex);
+	sayu(",", ey);
+	sayu("), ", other);
+	say(filter ? " match the nearest reference" : " match the bilinear reference");
+	sayx("; pixel[0] ", px[0]);
+	sayx(" pixel[8,8] ", px[8 * IF_W + 8]);
+	say("\n");
+	msg_v(samp, "release");
+	msg_v(dst, "release");
+	return st == CB_COMPLETED && good == IF_W * IF_W;
+}
+
+static int
+image_filter(id dev, id q)
+{
+	static struct ct_vtx v[4];
+	static const uint16_t ix[6] = { 0, 1, 2, 2, 1, 3 };
+	for (uint32_t k = 0; k < 4; k++) {
+		v[k].pos[0] = (k & 1) ? 1.0f : -1.0f;
+		v[k].pos[1] = (k & 2) ? -1.0f : 1.0f;
+		v[k].pos[2] = 0;
+		v[k].pos[3] = 1;
+		v[k].uv[0] = (k & 1) ? 1.0f : 0.0f;
+		v[k].uv[1] = (k & 2) ? 1.0f : 0.0f;
+		v[k].color[0] = v[k].color[1] = v[k].color[2] = v[k].color[3] = 0x3c00;      /* half 1.0 */
+	}
+	id (*newbuf)(id, SEL, const void *, uint64_t, uint64_t) = (id (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	id vb = newbuf(dev, S("newBufferWithBytes:length:options:"), v, sizeof(v), 0);
+	id ib = newbuf(dev, S("newBufferWithBytes:length:options:"), ix, sizeof(ix), 0);
+	id src = new_tex(dev, PF_BGRA8, IF_TW, IF_TW, 0);
+	id ps = image_layer_pipeline(dev, 0, 0);
+	int ok = 0;
+	if (vb && ib && src && ps) {
+		static uint32_t t[IF_TW * IF_TW];
+		for (uint32_t j = 0; j < IF_TW; j++) {
+			for (uint32_t i = 0; i < IF_TW; i++) {
+				t[j * IF_TW + i] = if_texel(i, j);
+			}
+		}
+		struct region rg = { 0, 0, 0, IF_TW, IF_TW, 1 };
+		((void (*)(id, SEL, struct region, uint64_t, const void *, uint64_t))objc_msgSend)(src,
+		    S("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), rg, 0, t, IF_TW * 4);
+		ok = if_run(dev, q, ps, src, vb, ib, 1);
+		ok &= if_run(dev, q, ps, src, vb, ib, 0);
+	} else {
+		say("mtl-probe: CA frame: image filter: no image-layer pipeline (TimgA2Xhf_Isrc/A1), texture or buffers\n");
+	}
+	if (ps) {
+		msg_v(ps, "release");
+	}
+	if (src) {
+		msg_v(src, "release");
+	}
+	if (vb) {
+		msg_v(vb, "release");
+	}
+	if (ib) {
+		msg_v(ib, "release");
+	}
+	return result("image layer filtering (sampler at img_samp_0, CPU reference)", ok);
+}
+
 /* one frame: CT_DRAWS image layers (a full-screen wallpaper, then 128x128 icons on a
  * 5-column grid), source-over blending, into TEX; the encode time in *ENC_MS */
 static id
@@ -1404,6 +1607,7 @@ mtl_probe_ca(id dev, void (*say_fn)(const char *))
 		ok &= bgr5a1(dev, q);
 		ok &= nil_attachment(dev, q);
 		ok &= big_frame(dev, q);
+		ok &= image_filter(dev, q);
 		if (g_ca_timing) {
 			ok &= ca_timing(dev, q);
 			ok &= mtl_probe_cc(dev, q, say_fn);

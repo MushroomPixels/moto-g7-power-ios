@@ -203,6 +203,33 @@ def cache_records(path):
     return out
 
 
+def slot_clashes(path):
+    """entries whose constexpr sampler hw_index is also the slot of one of their [[sampler(n)]] arguments
+    (air2ir3 before 2026-12-28 missed function-constant arguments: fixed_frag's img_samp_0/1, boot 150)"""
+    b = open(path, 'rb').read()
+    h = struct.unpack_from(mkcache.HEADER_FMT, b, 0)
+    count, _, eoff = h[5:8]
+    strings_off, data_off = h[14], h[16]
+    out = []
+    for i in range(count):
+        v = struct.unpack_from(mkcache.ENTRY_FMT, b, eoff + i * mkcache.ENTRY_SIZE)
+        name = b[strings_off + v[2]:].split(b'\0', 1)[0].decode()
+        arr = v[-24:]
+        off, cnt, sz = arr[3 * mkcache.A_CSAMP:3 * mkcache.A_CSAMP + 3]
+        cs = {struct.unpack_from('<H', b, data_off + off + k * sz)[0] for k in range(cnt)}
+        if not cs:
+            continue
+        off, cnt, sz = arr[3 * mkcache.A_BIND:3 * mkcache.A_BIND + 3]
+        args = set()
+        for k in range(cnt):
+            kind, flags, _, index = struct.unpack_from('<BBHh', b, data_off + off + k * sz)
+            if kind == 5 and not flags & 3 and index >= 0:      # OSC_B_SAMPLER, not unused / output
+                args.add(index)
+        if cs & args:
+            out.append((name, sorted(cs & args)))
+    return out
+
+
 # ---------------------------------------------------------------- 3. reference words
 class Ref:
     """fd5_sampler_state_create (fd5_texture.c) for a Metal sampler, from a5xx.xml fields"""
@@ -413,6 +440,12 @@ def main():
         print(f'cache: {len(records)} CSAMP records ({len(ca)} distinct words) as decode_csamp makes them: '
               f'{"ok" if not wrong else "FAIL " + ", ".join(wrong[:5])}')
         bad += len(wrong) > 0
+        clash = slot_clashes(a.cache)
+        # reported, not failed: the emitter keeps the bound sampler there (oa5_stage_samplers)
+        print('cache: constexpr samplers in the slot of a [[sampler(n)]] argument: '
+              + ('none' if not clash else f'WARNING {len(clash)} entries (e.g. {clash[0][0]} slots {clash[0][1]}): '
+                 'a cache from an air2ir3 before 2026-12-28, rebuild it (tools/metalsh/build.sh, '
+                 'tools/oceanmetal/mkcache-m11.sh)'))
     else:
         print(f'cache: no {a.cache}: skipped the record and CoreAnimation checks')
         ca = []

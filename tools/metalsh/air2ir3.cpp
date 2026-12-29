@@ -1788,23 +1788,29 @@ build_nir(Ctx &c, const nir_shader_compiler_options *opts)
     * sampler slots: s#16 + k (the old assignment, reached through sam.s2en) read slot k on
     * hardware, i.e. the API sampler bound there or fd5's all-zero dummy (nearest, repeat): the
     * shader sweep's 37 constexpr-sampler failures and mtl-probe M11 apl_fast on boot 92
-    * (docs/metal-shader-sweep.md §11). */
+    * (docs/metal-shader-sweep.md §11).
+    * An argument that only exists under a function constant is described as
+    * !{i32 n, !"air.function_constant", !fc, !"air.sampler", !"air.location_index", i32 k, ...}
+    * (CoreAnimation's img_samp_0/1 in fixed_frag_lph_c{ph,pf}): parsed as setup_args does, so its
+    * slot is reserved too. Looking for "air.sampler" at operand 1 only missed those: the three
+    * constexpr samplers of fixed_frag took slots 0..2, the emitter put them over the samplers CA
+    * bound there, and every image layer sampled through CA's nearest "unused_sampler" (the
+    * blocky blurs, boot 150). The slot is reserved whether or not the constant enables the
+    * argument (the digest of a specialised set does not change the slot layout). */
    bool smp_used[16] = {};
    if (auto *args = dyn_cast<MDNode>(entry->getOperand(2)))
       for (const MDOperand &op : args->operands()) {
          auto *an = dyn_cast<MDNode>(op.get());
-         if (!an || an->getNumOperands() < 2)
+         if (!an || an->getNumOperands() < 2 || !mdconst::dyn_extract_or_null<ConstantInt>(an->getOperand(0)))
             continue;
-         auto *kind = dyn_cast<MDString>(an->getOperand(1).get());
-         if (!kind || kind->getString() != "air.sampler")
+         ArgInfo a = parse_arg_md(an, true);
+         if (a.kind == "air.function_constant" && !a.strs.empty())
+            a.kind = a.strs.at(0);
+         if (a.kind != "air.sampler" || !a.ints.count("air.location_index"))
             continue;
-         for (unsigned k = 2; k + 1 < an->getNumOperands(); k++) {
-            auto *s = dyn_cast<MDString>(an->getOperand(k).get());
-            if (s && s->getString() == "air.location_index")
-               if (auto *ci = mdconst::dyn_extract<ConstantInt>(an->getOperand(k + 1)))
-                  if (ci->getZExtValue() < 16)
-                     smp_used[ci->getZExtValue()] = true;
-         }
+         long li = a.ints["air.location_index"];
+         if (li >= 0 && li < 16)
+            smp_used[li] = true;
       }
    if (NamedMDNode *ss = M.getNamedMetadata("air.sampler_states"))
       for (unsigned i = 0; i < ss->getNumOperands(); i++) {

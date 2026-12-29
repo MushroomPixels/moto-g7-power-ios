@@ -942,6 +942,10 @@ oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *o, cha
    return 0;
 }
 
+/* constexpr samplers left out of a slot one of the function's [[sampler(n)]] arguments has (stale caches,
+ * oa5_stage_samplers); statistics only, not synchronised */
+unsigned oa5_csamp_collisions;
+
 int
 oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
                    const struct oa5_sampler *const over[16], struct oa5_sampler store[16],
@@ -954,6 +958,21 @@ oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const st
    if (ncs > 16) {
       snprintf(msg, msglen, "%s: %u constexpr samplers", osc_str(f, e->name), ncs);
       return -1;
+   }
+   /* the slots of the function's own [[sampler(n)]] arguments. A cache from before air2ir3 read
+    * function-constant arguments (!"air.function_constant" before !"air.sampler") gave constexpr
+    * samplers those slots too: fixed_frag_lph_c{ph,pf}'s three took 0..2, over img_samp_0/1, so
+    * every image layer sampled through CA's nearest "unused_sampler" (boot 150's blocky blurs).
+    * There the sampler the app bound wins (image sampling is what those shaders do; the
+    * constexpr ones serve LUTs and an unused placeholder), counted in oa5_csamp_collisions. */
+   uint16_t arg_slots = 0;
+   if (ncs) {
+      unsigned nb;
+      const struct osc_binding *bb = osc_bindings(f, e, &nb);
+      for (unsigned i = 0; i < nb; i++)
+         if (bb[i].kind == OSC_B_SAMPLER && !(bb[i].flags & (OSC_BF_UNUSED | OSC_BF_OUTPUT)) && bb[i].index >= 0 &&
+             bb[i].index < 16)
+            arg_slots |= (uint16_t)(1u << bb[i].index);
    }
    for (unsigned i = 0; i < ncs; i++) {
       unsigned k = i;
@@ -968,6 +987,11 @@ oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const st
       if (over && over[k]) {
          out[cs[i].hw_index] = over[k];
          continue;
+      }
+      if ((arg_slots >> cs[i].hw_index) & 1u) {
+         oa5_csamp_collisions++;
+         if (bound[cs[i].hw_index])
+            continue; /* the app's sampler stays in its slot */
       }
       char m[160];
       if (oa5_const_sampler(&cs[i], &store[k], m, sizeof(m))) {

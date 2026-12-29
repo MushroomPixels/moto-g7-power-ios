@@ -34,6 +34,21 @@ call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %tex, ptr 
   sampler bound there, or fd5's all-zero dummy: nearest, repeat). Boot 92 showed it: 37 sweep tests and
   mtl-probe M11 `apl_fast` (docs/metal-shader-sweep.md §11). In a slot below 16 the shader uses the
   direct `t#`/`s#` forms, and no table unless it fetches the framebuffer.
+- **Function-constant arguments (fixed 2026-12-28, boot 150).** An argument that exists only under a
+  function constant is described as `!{i32 n, !"air.function_constant", !fc, !"air.sampler",
+  !"air.location_index", i32 k, ...}`. air2ir3's slot scan looked for `air.sampler` at operand 1 only,
+  so CoreAnimation's `img_samp_0` / `img_samp_1` (slots 0 and 1 of `fixed_frag_lph_c{ph,pf}`, the uber
+  shader of every image layer, backdrop and blur result) did not reserve their slots: the three
+  constexpr samplers (`0x807bff0000080092` repeat nearest for the noise texture, `...0a49` linear clamp
+  for the colour LUTs, `...0049` CA's `unused_sampler`) took slots 0..2, and `oa5_stage_samplers` put
+  the first over the sampler CA bound at 0. Every image was then sampled nearest with repeat: the
+  blocky blurs of Control Center and the app switcher (2101 of the cache's entries). Now the scan
+  parses the argument as `setup_args` does (slots 2..4 for those three), mkcache.py refuses an entry
+  whose constexpr slot is also a `[[sampler(n)]]` argument's, check-csamp.py reports such a cache
+  (warning: the driver copes), and with a stale cache the emitter keeps the bound sampler in that slot
+  (`oa5_csamp_collisions`; the driver says "sampler slots: stale shader cache" once). mtl-probe's
+  "image layer filtering" test magnifies a 4x4 texture 16x through that pipeline and compares with a
+  CPU bilinear / nearest reference.
 
 In the 610 system metallibs of the 20H392 root (`build/metalre-sh`, 507 distinct ones with
 bitcode), there are 4917 constexpr samplers with 36 distinct words. Every one is an `i64` with
@@ -144,7 +159,8 @@ checks that the record size is 40. mkcache.py and the driver were bumped togethe
 - `oa5_stage_samplers()` builds each stage's 32 hardware sampler slots:
   - slots 0..15 are the samplers the app bound (`setFragmentSamplerState:atIndex:`, ...);
   - constexpr sampler k (the k-th record) goes to its hw_index, a slot the function's sampler
-    arguments do not use, converted from the record by `oa5_const_sampler()`;
+    arguments do not use, converted from the record by `oa5_const_sampler()`; in a stale cache whose
+    hw_index is an argument's slot, the bound sampler stays there (`oa5_csamp_collisions`);
   - `const_samplers[k]`, when the caller sets it, still replaces sampler k (sweep-emit.c uses that).
 - The words come from `oa5_sampler_words()` (`fd5_sampler_state_create`). `compute_emit.c` now uses
   the same function; its own copy is gone. The words go into the direct `SB4_*_TEX` state, or

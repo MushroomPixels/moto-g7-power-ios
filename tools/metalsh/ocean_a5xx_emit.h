@@ -283,9 +283,11 @@ uint32_t oa5_tex_table_size(const struct oa5_shader *s);
 /* a constexpr sampler record of the cache (decoded AIR state) -> emitter sampler;
  * 0, or -1 with a message (undecoded bits, bicubic filtering, min/max reduction) */
 int oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *out, char *msg, unsigned msglen);
+extern unsigned oa5_csamp_collisions; /* constexpr samplers that met an argument sampler's slot (stale cache) */
 /* the samplers one stage's state holds, by hw slot: the bound ones, and constexpr sampler k
  * (the cache's k-th record, over[k] when set, else store[k] decoded from it) at its hw_index,
- * a slot below 16 that no sampler argument uses; 0, or -1 with a message */
+ * a slot below 16 that no sampler argument uses (in a stale cache that has one there, the bound
+ * sampler wins); 0, or -1 with a message */
 int oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
                        const struct oa5_sampler *const over[16], struct oa5_sampler store[16],
                        const struct oa5_sampler *out[32], char *msg, unsigned msglen);

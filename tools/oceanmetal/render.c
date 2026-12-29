@@ -1358,6 +1358,14 @@ m8_draw(id enc, struct m8_pipe *P, const struct oa5_draw *d, id ibuf)
 	if (P->has_fb) {
 		OM_PERF_ADD(fallback_draws, 1);
 	}
+	/* a shader cache from before air2ir3 reserved function-constant [[sampler(n)]] slots (ocean_a5xx_emit.c
+	 * oa5_stage_samplers): said once; the bound sampler is used there */
+	static int g_csamp_said;
+	if (oa5_csamp_collisions != 0 && !__atomic_exchange_n(&g_csamp_said, 1, __ATOMIC_RELAXED)) {
+		om_log("sampler slots: stale shader cache: constexpr samplers in a [[sampler(n)]] argument's slot "
+		       "(fixed_frag img_samp_0/1); the bound sampler is used there (CA's filter wins); rebuild the "
+		       "cache (tools/metalsh/build.sh, tools/oceanmetal/mkcache-m11.sh)", "");
+	}
 }
 
 static void

@@ -444,6 +444,13 @@ def build_entry(r, strings, data):
         flags |= EF['WRITES_DEPTH']         # FRAG_RESULT_DEPTH = 0
     if any('raster_order_group' in x for x in binds):
         flags |= EF['USES_RASTER_ORDER']
+    # a constexpr sampler must not share a slot with a [[sampler(n)]] argument (the emitter would have to
+    # drop one of the two; air2ir3 before 2026-12-28 missed function-constant arguments: boot 150)
+    arg_smp = {x['index'] for x in binds if x.get('kind') == 'air.sampler' and 'index' in x}
+    clash = sorted(arg_smp & {x['constexpr_sampler'] for x in b if 'constexpr_sampler' in x})
+    if clash:
+        sys.exit('%s: constexpr sampler(s) in the slot(s) %s of [[sampler(n)]] arguments (old air2ir3? '
+                 'tools/metalsh/build.sh)' % (r['out'], clash))
     image_mask = ssbo_mask = 0
     for x in binds:
         if 'image' in x:

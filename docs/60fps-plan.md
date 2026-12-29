@@ -1,7 +1,7 @@
 # 60 fps plan: backboardd on OceanMetal (Adreno 506, Moto G7 Power)
 
 Status 2026-12-28. This is a plan made from boot 115's measurements; section 8 adds boot 144 and the
-changes made from it. The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
+changes made from it, section 9 boot 147's large textured passes (TILE5_3 copies, samplers). The analysis script is `tools/ocean-frame-budget.py`, which only reads files.
 
 Sources:
 - the boot 115 log `device-info/logs/live-20261228-072639.txt`;
@@ -547,3 +547,117 @@ update (a stale texture would show old content).
 **Then (C)**: A (or B) with `M9_DIRTY_REGIONS=1` in front of the command. Read the lock screen's and
 the keyboard's `frames:` `target kpx/frame` and GPU exec (they should fall to the damaged area), and
 compare screenshots of every step with A's.
+
+## 9. Boot 147: the big textured layer passes (texture layout, mipmaps, samplers)
+
+Log `device-info/logs/live-20261228-191913.txt` (`OCEANMETAL_PASSLOG=60`). On home, Control Center and
+notifications every frame (9-41 passes, GPU exec 19.5-28.6 ms) has the same three large passes:
+
+| pass (`frame passes:` entry) | ms | what it samples |
+|---|---|---|
+| `720x1520 LS 8 (3 bl, 12592 KB) fixed_frag_lph_cph(64)` | 6.06-6.88 | the poster's 1271x1823 image and others |
+| `828x828` / `693x765 CT 4 (4 bl, 9248 KB)` | 2.87-3.22 | the 1326x1326 image, into an offscreen group |
+| `720x1520 LS 14 (10 bl, 34976-35568 KB) fixed_frag_lph_cph(48)` | 5.92-6.79 | the group, the other layers |
+
+Three entries say that texture bytes are not the whole story: the lock screen's first pass `5.98 720x1520 LS
+4 (0 bl, 144 KB)` costs the same with almost nothing to sample; `luma_boost` (3 draws, 12 KB) costs 3-4 ms;
+`720x1520 LS 20 (15 bl, 27626 KB)` costs 0.85-1.35 ms. "KB" is the level-0 size of every bound texture summed
+per draw, not the area sampled, and a full-screen draw into the 720x1520 sysmem target costs about 1-1.5 ms
+however little it samples. So these passes are part fill / blend (sysmem writes and destination reads of a
+linear target), part texture fetch; the log cannot split the two. The mtl-probe TILED timing line (below)
+measures it: the same 4 full-screen draws with the 1271x1823 image and with a 256x256 one.
+
+Backboardd's large static textures (`resource of 1 MB or more ... usage 0x1`, i.e. ShaderRead only, uploaded
+once by `replaceRegion:`): 1271x1823, 1326x1326, 1326x1160, 720x1520, 504x1064, 650x683 (BGRA8, IOSurfaces of
+our own, 32 MB together). The poster's L008 masks never appear as backboardd textures: CA samples
+CollectionsPoster's IOSurfaces for those.
+
+Findings, by the four questions:
+1. **Layout.** Every texture the GPU samples is linear: `tex_words` (tools/metalsh) wrote TILE5_LINEAR for
+   everything. A 1271x1823 BGRA8 image has 5 KB rows: each texel row of a footprint is another 4 KB SMMU
+   page (the import maps 4 KB pages, docs/gpu-smmu-notes.md) and another DRAM page; a 32x32-pixel screen
+   tile at 0.83x touches about 40 texel rows. **Changed** (below): such textures are sampled from a TILE5_3
+   copy, opt-in.
+2. **Mipmaps.** `texture_view` (render.c) binds level 0 only (`mip_levels = 1`), whatever the texture has.
+   The poster image is aspect-filled at 0.83x (1271x1823 -> 1060x1520, the middle 720 columns), the
+   1326x1326 one at 0.62x (into 828x828): LOD 0.26-0.68, so level 0 bilinear is the right level and what an
+   Apple GPU would mostly read too. A half-size copy would be sampled magnified 1.25-1.6x: visibly softer,
+   not within any pixel tolerance, and it would save at most the 1.45-2.6 texels per pixel that level 0
+   costs at these scales. **Not done.** (Only a layer minified 2x or more would gain; none is in the log.)
+3. **Formats, samplers, UBWC.** The images are BGRA8 / R8 (cache-friendly already; no conversion would
+   shrink them without changing the output). CoreAnimation sets `maxAnisotropy` on some sampler states
+   (docs/metal-ca-usage.md); with level 0 only, an anisotropic sampler is up to that many bilinear taps for a
+   minified texture. **Changed**: the first 8 such samplers are logged (`sampler with maxAnisotropy N`), the
+   pass log counts their draws (`, A an`), and `OCEANMETAL_ANISO_MAX=N` caps them (default 16: unchanged).
+   UBWC not touched: every reader (sampler, 2D engine, display, CPU) would need the flag buffers.
+4. **Other.** Blending in sysmem costs a destination read (4.4 MB per full-screen draw), but whether a
+   blended layer is really opaque depends on its pixels (CA decides from the layer's contents): the driver
+   cannot know without reading them. Not changed. The bigger lever the numbers point at is the render
+   target itself: CA's passes write a linear 720x1520 target (the scanout private copy) at 1-1.5 ms per
+   full-screen draw. Mesa renders into TILE5_3 surfaces in sysmem too (fd5_gmem.c `emit_mrt` takes the
+   surface's tile mode when not binning) and the 2D engine untiles (RB_2D_SRC_INFO TILE_MODE), so a tiled
+   private copy with a tiling publish blit is possible; it is in the scanout-blit code another agent owns,
+   so only noted here (next item for after this boot's numbers).
+
+### 9.1 TILE5_3 copies of large static textures (tools/oceanmetal/tiled.c, om_tl.h)
+
+`OCEANMETAL_TILED=1` (default off: Mesa enables A5xx tiled textures only with `FD_MESA_DEBUG=ttile`, so the
+path never ran on this GPU; on once mtl-probe TILED passes and the pass times drop). Facts from Mesa's
+freedreno (MIT): fd5_layout.c (a tiled level's pitch aligned to 64 texels for 4-byte texels, 128 below;
+rows to 16, 32 for 1 byte; PITCHALIGN = log2 - 6), fd5_resource.c / fd5_blitter.c (TILE5_3 for textures;
+the 2D engine converts linear -> tiled with TILE_MODE in RB_2D_DST_INFO / GRAS_2D_DST_INFO, swap WZYX),
+fd5_texture.c (TEX_CONST_0 TILE_MODE, TEX_CONST_2 PITCHALIGN / PITCH of the tiled slice).
+- **Which textures**: root 2D textures of the driver's own memory (not views, not over a buffer, not
+  IOSurfaces: other processes and the CPU write those unannounced; not NoCopy), BGRA8 / RGBA8 (sRGB too),
+  R8 / A8, RG8, at least `OCEANMETAL_TILED_MIN` texels (262144 = 512x512): the six images above.
+- **When**: a texture sampled by `OCEANMETAL_TILED_AFTER` (3) command buffers in a row with no write in
+  between is queued; the next render pass start of any command buffer (objects.c `enc_begin_ex`, before the
+  pass's first packet) allocates the copy (a texture of our own, `om_tl_layout`) and emits the 2D-engine
+  copy (blit.c `om_blit_tile`, a `blit` entry in the pass log, about 2-3.5 ms once per image); from then on
+  `texture_view` gives the draws the copy's descriptor (TILE_MODE 3, its pitch and address) and the
+  command buffer keeps the copy. Memory: `OCEANMETAL_TILED_MB` (64); the copy goes with its texture.
+- **Never stale** (om_tl.h has the argument): every write counts (a command buffer listing the texture as
+  written, at encode and again at commit; a CPU blit step, when recorded and when it runs; `replaceRegion:`),
+  and the copy is used only while no write happened since its blit and no writer is pending. One more
+  order: a draw on the copy in an open command buffer, and a writer encoded later that commits first: that
+  commit appends a refresh of the copy. A failed command buffer throws away the copies it built.
+  tl-host.c drives these rules through random orders of encodes, commits, drops, GPU runs, CPU writes
+  and steps (6 million draws in the stress run, 400 seeds in check.sh): no draw ever samples a copy
+  older than its texture. The one case it cannot cover, `replaceRegion:` on a texture whose copy a not yet
+  committed command buffer's draws sample, is counted and logged (`OCEANMETAL_TILED: replaceRegion: on a
+  texture whose TILE5_3 copy ...`).
+- **Counters** (`-oceanTiledCounters:count:`): copies made and KB, draws on a copy, queued, changed before
+  the build, allocation failures, blits not emitted, budget refusals, thrown away by a failed command
+  buffer, late CPU writes, refreshes, bytes. The pass log marks the draws (`(B bl, K KB, N tl)`).
+- **mtl-probe TILED** (mtl-probe-tiled.c, after YCBCR; `--no-tiled`): the 1271x1823 BGRA8 ramp + hash image
+  and an R8 one drawn 4 times a frame into 720x1520 through CA's TimgA2Xhf_Isrc pipeline with a linear
+  sampler, aspect fill (x 1.18) and fit (x 1.77), opaque and source-over: GPU ms per frame linear and tiled,
+  a 256x256 texture for scale, every pixel tiled against linear (must be 0 differ), both against a CPU
+  bilinear reference of the ramps (within 4), and an update (200x200 texels replaced while the copy is
+  current: the next frame shows them; the copy is made again).
+- Host checks (check.sh): tl-host.c (the orders above, `om_tl_layout` against fdl5_layout_image's rules,
+  the emitter's TEX_CONST words for a copy: only TILE_MODE and PITCHALIGN differ), blit2d-host.c (the
+  linear -> TILE5_3 copy's registers). With `OCEANMETAL_TILED` unset every stream is as before (m8-check,
+  pm4-check unchanged).
+
+Expected: unknown until the probe's timing line; a guess of 10-30 % of the texture-bound part of the three
+big passes, i.e. 1-4 ms per frame on home / Control Center / notifications (GPU exec 23-29 ms), nothing on
+Settings / keyboard (no large static images). If tiled is not faster in the probe, leave it off. Risk: a
+wrong layout shows as a scrambled wallpaper (blocks of the image in the wrong place), not a hang: the copy is
+written by the 2D engine inside its own memory and only ever read by the sampler.
+
+**Next boot (D)**: the base payload plus
+
+    --caenv "backboardd OCEANMETAL_TILED=1"
+
+Read:
+- mtl-probe: `TILED timing: ...` (fill / fit opaque, source-over: linear against tiled; the 256x256 line
+  says how much of a draw is texture fetch), `TILED picture (fill)` / `(fit)` `0 of 1094400 pixels differ`
+  and `0 wrong` against the CPU, `TILED R8 ... 0 pixels differ`, `TILED update ... 0 of N`, `TILED PASS`;
+- backboardd: `OCEANMETAL_TILED=1: ...` once, then `OCEANMETAL_TILED: TILE5_3 copy of a 1271x1823 texture
+  (format 80 ...)` for the six images (about 32 MB), no `replaceRegion: on a texture whose TILE5_3 copy`;
+- `frame passes:`: the big passes with `, N tl` and their ms against boot 147 (6.06 / 3.00 / 5.92), a
+  `blit` entry of 2-4 ms once per copy; `frames:` GPU exec on home / Control Center / notifications;
+- `sampler with maxAnisotropy` lines and `, A an` in the pass log: if the big passes' draws are
+  anisotropic, one more boot with `--caenv "backboardd OCEANMETAL_ANISO_MAX=1"` (compare screenshots);
+- screenshots: the wallpaper exactly as before. Anything wrong: drop the option (default off).

@@ -728,3 +728,14 @@ Details: docs/60fps-plan.md §11.
   25.4 46.4 34.7 31.2 31.3 / 40.3 31.2 46.6 34.4 38.0. RB COLOR_TILE_MODE 1/2/3 all fail: tiled render
   targets don't work on this GPU in sysmem, tiled scanout stays off (dead end).
 - Home wallpaper still shows black tile blocks on every boot (not caused by these options).
+- **174** (4 KB kernel out-4k-2164 = 2163 cluster-type P + 2164 workq width log, cpus=4; log
+  live-20261229-110138): **the 4 KB kernel reaches the UI.** `cluster 0 type=P`, `OCEAN WQ: cpus=4 max
+  parallelism 4 4 4 4 4 4`, SpringBoard 15 threads; fps 36 39 16 26 44 36 41 30 32 / 30 41 31 37; 3 one-off
+  `OCEAN WQ: ... failed` lines (pipelined kr=3 stack, extensionkitservice / CollectionsPoster kr=5).
+- **175** (same, `OCEAN_EIGHT_CORES=1`; log live-20261229-110959): **8/8 CPUs up**, Gold P + Silver E,
+  `max parallelism 8 8 8 8 4 4`, UI works, no crash; but Silver runs at 19.2 MHz (c1 mux src 0 = XO) so fps
+  fell to 12.5 19 23 34 26 29 / 37 25 38. Silver clock setup: agent (patch 2165+).
+- **176** (16 KB out-2170, `OCEANMETAL_VP_CACHE=1 OCEANMETAL_SEED_SKIP=1`, driver a12c942; log
+  live-20261229-111851): commit 1.07 ms (was 1.3-2.8), draw 52.8 us (pre 13.6, emitter 16.6, post 11.3),
+  encode 6.08 ms; viewport cache PASS; fps 39 30 17 30 45 34 38 29 40 / 37 35 44 32 38. Both now default in
+  build/boot-ui.sh.

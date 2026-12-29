@@ -31,7 +31,7 @@ out, cap mA / 4 in bits 15:8. Started from ocean_keys_init() (ocean only).
 
 
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 0fc9c06..32f9a95 100644
+index 86bb8ed..72e5ee6 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -116,6 +116,7 @@ bsd/dev/topaz_sta.c		standard
@@ -41,7 +41,7 @@ index 0fc9c06..32f9a95 100644
 +bsd/dev/ocean_torch.c			standard
  bsd/dev/ocean_rpm.c			standard
  bsd/dev/ocean_scm.c			standard
- bsd/dev/ocean_touch.c			standard
+ bsd/dev/ocean_wcnss.c			standard
 diff --git a/bsd/dev/ocean_keys.c b/bsd/dev/ocean_keys.c
 index 3108793..4101514 100644
 --- a/bsd/dev/ocean_keys.c

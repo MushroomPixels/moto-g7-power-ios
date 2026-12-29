@@ -686,3 +686,13 @@ Details: docs/60fps-plan.md §11.
     (tiled target, GMEM, mipmaps);
   - "does NOT follow": the RPM scaling enable with keep-alive votes is the next (separate) change.
   - Stop on `?` measurements, any RPM NACK, or display / USB / eMMC errors after the probe.
+
+## Boots 163-164 (2026-12-29): fixed Wi-Fi/BT addresses; 4 KB kernel thread starvation
+
+- **163** (16 KB out-2155, 1804 MHz, ADT with `/chosen mac-address-wifi0` / `mac-address-bluetooth0`,
+  commit 96a0927; log live-20261229-090823): UI works, 0 backboardd crashes, 25-34 fps, peak 50 C.
+- **164** (4 KB out-4k-52475614653, cpus=4; log live-20261229-091649): the MobileGestalt UDID wait is
+  gone, but the UI still never draws. lsd t0 blocks in dispatch_sync on _LSPreferences' queue;
+  SpringBoard waits for backboardd. The sampler shows SpringBoard and lsd with only 2 threads each
+  (14 and up to 5 on the 16 KB kernel): new pthread/workqueue threads are not being created on the 4 KB
+  kernel. Kernel fix being written (patches 2163+, docs/eight-cores.md).

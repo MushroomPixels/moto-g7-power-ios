@@ -951,6 +951,37 @@ On the next boot, read:
 - `TILED` fill / fit / update: should now PASS;
 - the `tiled layout` lines, as described above.
 
+Boot 171 (`device-info/logs/live-20261229-103516.txt`, driver 7ce0371): the corrected test pins the bug
+on the draws. The baseline is exact, and so are 2D -> 2D untile and 2D -> sampled. RB -> untile and RB ->
+sampled are 4608/1179648 in every `OCEANMETAL_TILE_2D_MODE` (the mode registers do not matter), and RB
+leaves 1069056 dwords without a pattern texel.
+
+Per-bit offsets (2D = the texture unit's layout):
+- 2D: x1..x512 at 0x4, 0x10, 0x40, 0x80, 0x700, 0x1a00, 0x1000, 0x2000, 0x4000, 0x8000; y1..y32 at
+  0x8, 0x20, 0x600, 0x1300, 0xe000, 0x18000; y64..y1024 at 0x30000 (64 rows x 3072), 0x60000, ...
+- RB: y1..y32, x256 and x512 as 2D. But RB's x1..x16 land at 2D's y64..y1024 (0x30000 ...), and RB's
+  y64..y1024 at 2D's x1..x16 (0x4 ...); x32..x128 are never seen.
+
+So the draws' TILE5_3 swaps the low x bits with the band (64-row) index. No pitch or array-pitch value
+produces that, and our RB_MRT_BUF_INFO / PITCH / ARRAY_PITCH are what Mesa's fd5_gmem.c emit_mrt writes
+for a tiled sysmem surface. Mesa never shipped that path (FD_MESA_DEBUG=ttile only), so there is no
+reference that it works. Last cheap experiment (mtl-probe `tiled layout`, after the mode loop):
+`-oceanSetTiledRTMode:` 1..3 (ocean_a5xx_emit.c `oa5_tiled_rt_tile_mode`) draws with another
+COLOR_TILE_MODE; the surface and its readers stay TILE5_3. Line: `draws with RB COLOR_TILE_MODE K: RB
+memory = 2D memory of the same image E, RB -> 2D untile E, RB -> sampled E (of 1179648), dwords holding no
+pattern texel J`, its per-bit layout, then `the draws write the readers' TILE5_3 with RB COLOR_TILE_MODE K`
+or `no RB COLOR_TILE_MODE ...`.
+
+Is it worth it? With a correct pattern, the tiled target's gain is ~10 % (opaque 2.81 -> 2.53 ms,
+source-over 4.18 -> 3.77 ms for 50 layers). The earlier 2-3x was the draws leaving most of the surface
+unwritten. Only frames drawn into the panel's own surface would gain (about half), and the publish untile
+costs what the linear publish did. That is [est.] 0.3-1 ms per frame at best, against 4.6 MB more memory,
+a retile after CPU writes, and a code path the hardware does not appear to support. **Recommendation:**
+- if the `COLOR_TILE_MODE` experiment finds no mode, stop here: leave `OCEANMETAL_TILED_SCANOUT` off and
+  remove tscan.c later;
+- spend the effort on bigger levers (the luma boost pass 2-4 ms, dirty regions, the generic-fallback
+  sets, GMEM with a binning pass).
+
 Boot 168 (`OCEANMETAL_GMEM_SMALL=2`, `device-info/logs/live-20261229-100330.txt`): Control Center's
 modules were clipped and a stale strip of the home screen showed. Likely cause (the probe's GMEM small cases
 only had Clear and full-target Load passes): a **DontCare pass whose draws cover part of the target**. In

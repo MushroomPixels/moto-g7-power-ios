@@ -191,6 +191,15 @@ t2d_mode(void)
 	return (uint32_t)m;
 }
 
+/* -[MTLDevice oceanSetTiledRTMode:] (mtl-probe "tiled layout"): the RB tile mode of TILE5_3 render targets'
+ * draws (ocean_a5xx_emit.c oa5_tiled_rt_tile_mode; 0: theirs, 3) */
+static void
+dev_oceanSetTiledRTMode(id self, SEL _cmd, int m)
+{
+	NOTE(self, _cmd);
+	oa5_tiled_rt_tile_mode = m > 0 && m < 4 ? (unsigned)m : 0u;
+}
+
 static void
 dev_oceanSetTile2DMode(id self, SEL _cmd, int m)
 {
@@ -1125,6 +1134,7 @@ om_blit_init(Class dev)
 	int ok = 1;
 	ok &= om_add(dev, "oceanSetTiledTarget:", (void *)dev_oceanSetTiledTarget, "B24@0:8@16");
 	ok &= om_add(dev, "oceanSetTile2DMode:", (void *)dev_oceanSetTile2DMode, "v20@0:8i16");
+	ok &= om_add(dev, "oceanSetTiledRTMode:", (void *)dev_oceanSetTiledRTMode, "v20@0:8i16");
 	(void)t2d_mode();       /* OCEANMETAL_TILE_2D_MODE read (and the draws' register set) at start */
 	Class c = g_cls[K_CB];
 	ok &= om_add(c, "blitCommandEncoder", (void *)cb_blitCommandEncoder, "@16@0:8");

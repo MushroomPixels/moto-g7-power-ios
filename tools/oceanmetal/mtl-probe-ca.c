@@ -1310,6 +1310,46 @@ ca_tiled_layout(id dev, id q, const struct ct_scene *sc)
 			say(shown ? "\n" : "mtl-probe: CA frame: tiled layout: RB and 2D place every texel RB holds alike\n");
 		}
 	}
+	/* boot 171: the draws' TILE5_3 differs from the 2D engine's in every 2D mode (RB's x bits 0..4 where
+	 * 2D has y bits 6..10 and back). The draws with another RB_MRT_BUF_INFO COLOR_TILE_MODE (the
+	 * surface, its pitch and every reader stay TILE5_3): does one of them write what the readers read? */
+	int rt_best = -1;
+	((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), 0);
+	for (int k = 1; ok && k <= 3 && msg_b_sel(dev, "respondsToSelector:", S("oceanSetTiledRTMode:")); k++) {
+		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTiledRTMode:"), k);
+		st |= tl_draw(q, pat, rb, ps, sc) ^ CB_COMPLETED;
+		tl_read(rb, raw_rb);
+		uint64_t er = ts_eq(raw_rb, raw_2dr, n);
+		st |= tl_blit(q, "oceanUntileTexture:toTexture:", rb, lin) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		uint64_t eu = tl_cmp("", buf, ref_d, 0);
+		st |= tl_draw(q, rb, lin, ps, sc) ^ CB_COMPLETED;
+		tl_read(lin, buf);
+		uint64_t es = tl_cmp("", buf, ref_dd, 0);
+		uint64_t jr = tl_map(raw_rb, off_rb);
+		sayu("mtl-probe: CA frame: tiled layout: draws with RB COLOR_TILE_MODE ", (uint64_t)k);
+		sayu(": RB memory = 2D memory of the same image ", er);
+		sayu(", RB -> 2D untile ", eu);
+		sayu(", RB -> sampled ", es);
+		sayu(" (of ", n);
+		sayu("), dwords holding no pattern texel ", jr);
+		say("\n");
+		tl_say_layout(k == 1 ? "RB (draw, COLOR_TILE_MODE 1)" : k == 2 ? "RB (draw, COLOR_TILE_MODE 2)" : "RB (draw, COLOR_TILE_MODE 3)",
+		    off_rb);
+		if (er == n && eu == n && es == n && rt_best < 0) {
+			rt_best = k;
+		}
+	}
+	if (msg_b_sel(dev, "respondsToSelector:", S("oceanSetTiledRTMode:"))) {
+		((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTiledRTMode:"), 0);
+	}
+	if (rt_best >= 0) {
+		sayu("mtl-probe: CA frame: tiled layout: the draws write the readers' TILE5_3 with RB COLOR_TILE_MODE ",
+		    (uint64_t)rt_best);
+		say("\n");
+	} else {
+		say("mtl-probe: CA frame: tiled layout: no RB COLOR_TILE_MODE makes the draws write the readers' TILE5_3\n");
+	}
 	((void (*)(id, SEL, int))objc_msgSend)(dev, S("oceanSetTile2DMode:"), -1);
 	sayu("mtl-probe: CA frame: tiled layout: status ", st);
 	if (best >= 0) {

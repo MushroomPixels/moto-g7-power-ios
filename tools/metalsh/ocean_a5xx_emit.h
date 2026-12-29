@@ -290,6 +290,10 @@ int oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *ou
  * oa5_emit_sysmem_prep of a framebuffer with a TILE5_3 colour buffer (a diagnostic of where the draws'
  * tiled writes differ from the 2D engine's; 0, the default: nothing extra, the streams as before) */
 extern unsigned oa5_tiled_rt_rb_mode_cntl;
+/* boot 171: when non-zero, a TILE5_3 colour buffer's RB_MRT_BUF_INFO COLOR_TILE_MODE is this value instead
+ * (1..3; mtl-probe "tiled layout" tries them: the draws wrote another layout than the 2D engine and the
+ * texture unit read); 0, the default: the surface's tile mode, the streams as before */
+extern unsigned oa5_tiled_rt_tile_mode;
 extern unsigned oa5_csamp_collisions; /* constexpr samplers that met an argument sampler's slot (stale cache) */
 /* the samplers one stage's state holds, by hw slot: the bound ones, and constexpr sampler k
  * (the cache's k-th record, over[k] when set, else store[k] decoded from it) at its hw_index,

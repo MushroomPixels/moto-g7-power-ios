@@ -727,7 +727,8 @@ oa5_emit_sysmem_prep(struct oa5_ring *r, const struct oa5_framebuffer *fb)
          pkt4(r, REG5_RB_MRT_BUF_INFO(i), 5);
          if (s->tile_mode != A5E_TILE5_LINEAR && s->tile_mode != 3)
             fail(r, "render target %u: tile mode %u not supported", i, s->tile_mode);
-         out(r, F5_RB_MRT_BUF_INFO_COLOR_FORMAT(f->rb) | F5_RB_MRT_BUF_INFO_COLOR_TILE_MODE(s->tile_mode) |
+         unsigned rt_tile = s->tile_mode && oa5_tiled_rt_tile_mode ? (oa5_tiled_rt_tile_mode & 3u) : s->tile_mode;
+         out(r, F5_RB_MRT_BUF_INFO_COLOR_FORMAT(f->rb) | F5_RB_MRT_BUF_INFO_COLOR_TILE_MODE(rt_tile) |
                    F5_RB_MRT_BUF_INFO_COLOR_SWAP(f->swap) | F5_RB_MRT_BUF_INFO_COLOR_SRGB(f->srgb));
          out(r, F5_RB_MRT_PITCH(s->pitch));
          out(r, F5_RB_MRT_ARRAY_PITCH(s->layer_size ? s->layer_size : s->pitch * s->height));
@@ -955,6 +956,7 @@ oa5_const_sampler(const struct osc_const_sampler *cs, struct oa5_sampler *o, cha
  * oa5_stage_samplers); statistics only, not synchronised */
 unsigned oa5_csamp_collisions;
 unsigned oa5_tiled_rt_rb_mode_cntl;
+unsigned oa5_tiled_rt_tile_mode;
 
 int
 oa5_stage_samplers(const struct osc_file *f, const struct osc_entry *e, const struct oa5_sampler *const bound[16],
